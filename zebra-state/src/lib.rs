@@ -29,6 +29,8 @@ pub mod metrics;
 pub mod arbitrary;
 
 mod error;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub mod mock;
 mod request;
 mod response;
 mod service;
