@@ -73,6 +73,7 @@ impl Arbitrary for GetBlockchainInfoResponse {
                         estimated_height: Height(height.0 + remaining_blocks),
                         best_block_hash: Hash(hash),
                         difficulty: f64::from(difficulty),
+                        initial_block_download_complete: remaining_blocks == 0,
                         verification_progress: f64::from(progress) / 1024.0,
                         chain_work,
                         size_on_disk,
