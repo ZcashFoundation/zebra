@@ -98,8 +98,10 @@ use zebra_chain::{
 };
 use zebra_consensus::router::BackgroundTaskHandles;
 use zebra_rpc::{
-    config::rpc::StaticCredentialsError, methods::RpcImpl, server::RpcServer, MinerParams,
-    SubmitBlockChannel,
+    config::rpc::{MaxConnectionsError, StaticCredentialsError},
+    methods::RpcImpl,
+    server::RpcServer,
+    MinerParams, SubmitBlockChannel,
 };
 
 use crate::{
@@ -297,11 +299,14 @@ fn warn_if_frozen_pools_leave_miner_address_without_receiver(
     }
 }
 
-/// Report credential configuration errors while preserving panic diagnostics for other RPC failures.
+/// Report RPC configuration errors while preserving panic diagnostics for other RPC failures.
 fn rpc_startup_error(error: tower::BoxError) -> Report {
     match error.downcast::<StaticCredentialsError>() {
         Ok(credentials_error) => Report::new(*credentials_error),
-        Err(error) => panic!("server should start: {error:?}"),
+        Err(error) => match error.downcast::<MaxConnectionsError>() {
+            Ok(max_connections_error) => Report::new(*max_connections_error),
+            Err(error) => panic!("server should start: {error:?}"),
+        },
     }
 }
 
