@@ -998,12 +998,23 @@ mod tests {
     async fn deferred_batch_parsing_retains_array_bytes_only_and_skips_429_batches() {
         let _init_guard = zebra_test::init();
 
-        // Array-shaped body retains bytes without parsing in `request_to_json_rpc_2`.
+        // Array-shaped body retains bytes without parsing or copying in `request_to_json_rpc_2`.
         let array_req = HttpRequest::new(HttpBody::from("  [{\"jsonrpc\":\"2.0\""));
         let parsed_array = HttpRequestMiddleware::<()>::request_to_json_rpc_2(array_req, 4096)
             .await
             .expect("array body should be collected without JSON parsing");
-        assert!(parsed_array.batch_bytes.is_some());
+        let batch_bytes = parsed_array
+            .batch_bytes
+            .expect("array body retains batch bytes");
+        let forwarded = parsed_array
+            .request
+            .into_body()
+            .collect()
+            .await
+            .expect("forwarded body should collect")
+            .to_bytes();
+        assert_eq!(forwarded.as_ptr(), batch_bytes.as_ptr());
+        assert_eq!(forwarded, batch_bytes);
 
         // Single JSON-RPC object does not retain batch bytes.
         let single_req = HttpRequest::new(HttpBody::from(
