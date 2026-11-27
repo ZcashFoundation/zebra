@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Security
+body: The Halo2 and Sapling verifiers run at most one single-item verification per Rayon thread after a batch fails, and a Sapling bundle that fails its checks no longer has its proofs validated on the Rayon pool ([GHSA-64rh-c68m-hq57](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-64rh-c68m-hq57)).
+time: 2026-11-27T02:27:18.946167213+01:00
