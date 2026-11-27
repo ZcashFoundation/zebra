@@ -760,6 +760,17 @@ where
         //
         // TODO: turn this comment into a module-level comment, after splitting the module.
         loop {
+            // # Security
+            //
+            // The framed reader returns the messages already in its buffer without polling the
+            // socket, and messages that need no reply never reach the yields in
+            // `drive_peer_request`. So a peer that floods us with them could keep this task
+            // running without a break, delaying the other tasks on its runtime worker.
+            //
+            // Charging every iteration to the task's cooperative budget makes the task yield
+            // to the scheduler once the budget runs out, whatever the peer sends.
+            tokio::task::coop::consume_budget().await;
+
             self.compact.expire();
             let compact_expiry = self.compact.expiry();
             self.update_state_metrics(None);
