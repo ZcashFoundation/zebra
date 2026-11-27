@@ -9,7 +9,10 @@ use zebra_test::mock_service::{MockService, PanicAssertion};
 use crate::{
     constants::REQUEST_TIMEOUT,
     peer::{register_inventory_status, Connection, ErrorSlot},
-    peer_set::{inventory_registry::RepeatRequests, ActiveConnectionCounter},
+    peer_set::{
+        inventory_registry::{RepeatRequests, MAX_INV_PER_MAP},
+        ActiveConnectionCounter,
+    },
     protocol::{external::Message, internal::InventoryResponse},
 };
 
@@ -271,7 +274,9 @@ async fn caller_drop_does_not_record_block_failure() {
 }
 
 /// Feed a real peer response (or silence) through Connection, Client, and PeerSet accounting.
-async fn connection_block_error_attribution(not_found: bool) {
+///
+/// A `notfound` response lists `notfound_padding` other hashes before the requested block.
+async fn connection_block_error_attribution(not_found: bool, notfound_padding: usize) {
     let _init_guard = zebra_test::init();
     let (mut peer_set, mut guard, addrs, mut handles, _best_tip) =
         peer_set_with_services(&SERVING_AND_NON_SERVING);
@@ -324,8 +329,10 @@ async fn connection_block_error_attribution(not_found: bool) {
         Some(Message::GetData(vec![hash])),
     );
     if not_found {
+        let mut missing = vec![InventoryHash::Block([0x5a; 32].into()); notfound_padding];
+        missing.push(hash);
         remote_tx
-            .try_send(Ok(Message::NotFound(vec![hash])))
+            .try_send(Ok(Message::NotFound(missing)))
             .expect("the peer response channel has room");
     }
     let error = timeout(REQUEST_TIMEOUT + Duration::from_secs(1), pending)
@@ -370,13 +377,65 @@ async fn connection_block_error_attribution(not_found: bool) {
 /// Preservation: an explicit wire notfound records missing inventory, never a peer failure.
 #[tokio::test(start_paused = true)]
 async fn explicit_notfound_records_missing_without_block_failure() {
-    connection_block_error_attribution(true).await;
+    connection_block_error_attribution(true, 0).await;
+}
+
+/// A `notfound` records the requested block as missing, even if it comes after the entries that
+/// the inventory collector keeps. Otherwise, a peer that advertised the block gets every retry.
+#[tokio::test(start_paused = true)]
+async fn oversized_notfound_records_requested_block_as_missing() {
+    connection_block_error_attribution(true, MAX_INV_PER_MAP).await;
+}
+
+/// A peer can't undo its refusal of a block by evicting the inventory statuses with other hashes
+/// and advertising the block again. Otherwise, it could get every retry for the block.
+#[tokio::test(start_paused = true)]
+async fn refusal_survives_inventory_eviction_and_new_advertisement() {
+    let _init_guard = zebra_test::init();
+    let (mut peer_set, mut guard, addrs, mut handles, _best_tip) =
+        peer_set_with_services(&[PeerServices::NODE_NETWORK; 2]);
+    let (request, hash, response) = block_download();
+    send_inventory(&mut guard, InventoryStatus::new_available(hash, addrs[0]));
+    assert!(respond_to_request(
+        &mut peer_set,
+        &mut handles[0],
+        request.clone(),
+        Err(PeerError::NotFoundResponse(vec![hash]).into()),
+    )
+    .await
+    .is_err());
+
+    // The test inventory channel holds one change, so register each change before the next.
+    let other_hashes: Vec<_> = (0_u32..)
+        .take(MAX_INV_PER_MAP)
+        .map(|i| {
+            let mut bytes = [0xa5; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            InventoryHash::Block(block::Hash(bytes))
+        })
+        .collect();
+    peer_set.ready().await.expect("the peers are ready");
+    send_inventory(
+        &mut guard,
+        InventoryStatus::new_missing_multi(&other_hashes, addrs[0]).expect("hashes are listed"),
+    );
+    peer_set.ready().await.expect("the peers are ready");
+    assert_eq!(peer_set.inventory_registry.status_peers(hash).count(), 0);
+    send_inventory(&mut guard, InventoryStatus::new_available(hash, addrs[0]));
+
+    let retry = peer_set
+        .ready()
+        .await
+        .expect("the peers are ready")
+        .call(request.clone());
+    assert_eq!(received_request(&mut handles[0]), None);
+    finish_download(&mut handles[1], request, response, retry).await;
 }
 
 /// Preservation/N13 control: real response-deadline expiry still records a genuine failure.
 #[tokio::test(start_paused = true)]
 async fn connection_timeout_records_block_failure_without_missing() {
-    connection_block_error_attribution(false).await;
+    connection_block_error_attribution(false, 0).await;
 }
 
 /// N14: busy non-serving failed peers have the same last-resort eligibility as ready ones.
