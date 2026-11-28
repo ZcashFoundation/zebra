@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: '`GetBlockTemplateHandler::new` now logs a warning when the configured miner address pays block rewards to a Sapling receiver, which a draft ZIP proposes to disallow in coinbase transactions.'
+time: 2026-11-27T20:51:37.000000Z
