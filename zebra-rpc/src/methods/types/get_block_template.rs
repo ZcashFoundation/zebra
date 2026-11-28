@@ -562,11 +562,13 @@ impl MinerParams {
         }
     }
 
-    /// Returns `true` if the coinbase transaction that pays these parameters has a Sapling output.
+    /// Returns `true` if the coinbase transaction that pays these parameters is expected to have
+    /// a Sapling output.
     ///
-    /// This mirrors the receiver that `TransactionTemplate::new_coinbase()` pays: a unified
-    /// address pays its Orchard receiver first, and its Sapling receiver only when it has no
-    /// Orchard receiver.
+    /// This follows the receiver that `TransactionTemplate::new_coinbase()` tries first: a
+    /// unified address pays its Orchard receiver, and its Sapling receiver only when it has no
+    /// Orchard receiver. It does not cover the builder falling back to the Sapling receiver
+    /// because it failed to add the Orchard or Ironwood output.
     pub(crate) fn pays_sapling_coinbase(&self) -> bool {
         match &self.addr {
             Address::Unified(addr) => addr.orchard().is_none() && addr.sapling().is_some(),
@@ -760,13 +762,14 @@ where
     ) -> Self {
         let miner_params = MinerParams::new(net, conf).ok();
 
-        if miner_params
+        if let Some(miner_params) = miner_params
             .as_ref()
-            .is_some_and(MinerParams::pays_sapling_coinbase)
+            .filter(|miner_params| miner_params.pays_sapling_coinbase())
         {
             tracing::warn!(
-                "`mining.miner_address` pays block rewards to a Sapling address. \
-                 A draft ZIP (https://github.com/zcash/zips/pull/1415) proposes to disallow \
+                miner_address = %miner_params.addr().encode(net),
+                "`mining.miner_address` pays block rewards to a Sapling receiver. \
+                 The draft ZIP \"Disabling Sapling Pool Deposits\" proposes to disallow \
                  Sapling outputs in coinbase transactions from a future network upgrade. \
                  To receive rewards in the Ironwood pool, use a unified address with an \
                  Orchard receiver."
