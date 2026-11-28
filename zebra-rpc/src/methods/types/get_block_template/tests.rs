@@ -5,7 +5,7 @@ use std::iter;
 use zebra_chain::amount::Amount;
 
 use strum::IntoEnumIterator;
-use zcash_keys::address::Address;
+use zcash_keys::address::{Address, UnifiedAddress};
 
 use zebra_chain::parameters::testnet::ConfiguredFundingStreamRecipient;
 
@@ -655,23 +655,22 @@ fn pays_sapling_coinbase_follows_the_coinbase_receiver() {
             .expect("hard-coded miner address is valid")
     };
 
-    assert!(
-        MinerParams::from(decode(MinerAddressType::Sapling)).pays_sapling_coinbase(),
-        "a Sapling address pays a Sapling coinbase"
-    );
-    assert!(
-        !MinerParams::from(decode(MinerAddressType::Unified)).pays_sapling_coinbase(),
-        "a unified address with an Orchard receiver pays its Orchard receiver"
-    );
-    assert!(
-        !MinerParams::from(decode(MinerAddressType::Transparent)).pays_sapling_coinbase(),
-        "a transparent address pays a transparent coinbase"
-    );
+    for (addr_type, pays_sapling, name) in [
+        (MinerAddressType::Sapling, true, "Sapling"),
+        (MinerAddressType::Unified, false, "full unified"),
+        (MinerAddressType::Transparent, false, "transparent"),
+    ] {
+        assert_eq!(
+            MinerParams::from(decode(addr_type)).pays_sapling_coinbase(),
+            pays_sapling,
+            "a {name} miner address"
+        );
+    }
 
     let Address::Unified(unified) = decode(MinerAddressType::Unified) else {
         panic!("hard-coded Unified address decodes as a unified address");
     };
-    let without_orchard = zcash_keys::address::UnifiedAddress::from_receivers(
+    let without_orchard = UnifiedAddress::from_receivers(
         None,
         unified.sapling().copied(),
         unified.transparent().copied(),
