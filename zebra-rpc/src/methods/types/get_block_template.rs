@@ -760,7 +760,19 @@ where
         sync_status: SyncStatus,
         mined_block_sender: Option<mpsc::Sender<(block::Hash, block::Height)>>,
     ) -> Self {
-        let miner_params = MinerParams::new(net, conf).ok();
+        let miner_params = match MinerParams::new(net, conf) {
+            Ok(miner_params) => Some(miner_params),
+            // Mining is optional, so a node without a miner address is not misconfigured.
+            Err(MinerParamsError::MissingAddr) => None,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "ignoring the `mining` configuration because it is invalid: \
+                     Zebra can't build block templates until it is fixed"
+                );
+                None
+            }
+        };
 
         if let Some(miner_params) = miner_params
             .as_ref()

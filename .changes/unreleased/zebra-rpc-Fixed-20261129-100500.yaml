@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Fixed
+body: '`GetBlockTemplateHandler::new` now logs a warning when the mining configuration has an invalid miner address or memo, instead of discarding it silently.'
+time: 2026-11-29T10:05:00.000000Z
