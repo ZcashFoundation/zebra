@@ -2144,3 +2144,154 @@ fn new_test_connection() -> (
 ) {
     super::new_test_connection()
 }
+
+/// The number of buffered messages in the peer message flood tests.
+const FLOOD_MESSAGE_COUNT: usize = 10_000;
+
+/// The most messages a connection can handle before another task on its worker gets to run.
+///
+/// This is well above tokio's cooperative budget, and well below [`FLOOD_MESSAGE_COUNT`].
+const FLOOD_MAX_MESSAGES_BEFORE_YIELD: usize = 1_000;
+
+/// Returns a peer message stream that has [`FLOOD_MESSAGE_COUNT`] no-reply messages ready at once
+/// and then stays open, and a counter of the messages the connection has taken from it.
+///
+/// The real stream behaves the same way while its read buffer holds whole messages.
+fn peer_message_flood() -> (
+    impl futures::Stream<Item = Result<Message, SerializationError>> + Unpin,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = taken.clone();
+
+    let flood = futures::stream::iter(0..FLOOD_MESSAGE_COUNT)
+        .map(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // A pong that doesn't match the nonce of any ping is ignored without a reply.
+            Ok(Message::Pong(Nonce(u64::MAX)))
+        })
+        .chain(futures::stream::pending());
+
+    (flood, taken)
+}
+
+/// Spawns a task that records how many flood messages the connection took before the task
+/// first ran. Spawn it after the connection's task is scheduled, so the connection runs first.
+fn spawn_flood_observer(
+    taken: &Arc<std::sync::atomic::AtomicUsize>,
+) -> tokio::task::JoinHandle<usize> {
+    let taken = taken.clone();
+    tokio::spawn(async move { taken.load(Ordering::SeqCst) })
+}
+
+/// Waits until the connection has taken every flood message.
+///
+/// Panics if it doesn't within a bound, so a connection that stops early fails the test
+/// instead of hanging it.
+async fn wait_for_flood_handled(taken: &Arc<std::sync::atomic::AtomicUsize>) {
+    let all_taken = async {
+        while taken.load(Ordering::SeqCst) < FLOOD_MESSAGE_COUNT {
+            tokio::task::yield_now().await;
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), all_taken)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "connection only took {} of {FLOOD_MESSAGE_COUNT} messages",
+                taken.load(Ordering::SeqCst),
+            )
+        });
+}
+
+/// A peer that floods an idle connection with no-reply messages must not stop other tasks on
+/// the same runtime worker from running.
+#[tokio::test]
+async fn connection_yields_during_no_reply_message_flood() {
+    let _init_guard = zebra_test::init();
+
+    let (peer_rx, taken) = peer_message_flood();
+    let (connection, _client_tx, mut inbound_service, _peer_outbound_messages, shared_error_slot) =
+        new_test_connection();
+
+    // This test's runtime has a single worker, and runs spawned tasks in spawn order.
+    let connection_join_handle = tokio::spawn(connection.run(peer_rx));
+    let taken_before_observer = spawn_flood_observer(&taken)
+        .await
+        .expect("observer task does not panic");
+
+    assert!(
+        taken_before_observer <= FLOOD_MAX_MESSAGES_BEFORE_YIELD,
+        "connection handled {taken_before_observer} messages without yielding",
+    );
+
+    // The yields only change scheduling: every message is still handled, and ignored.
+    wait_for_flood_handled(&taken).await;
+    inbound_service.expect_no_requests().await;
+    let error = shared_error_slot.try_get_error();
+    assert!(error.is_none(), "unexpected error: {error:?}");
+
+    connection_join_handle.abort();
+}
+
+/// A peer that floods a connection with no-reply messages while Zebra is waiting for its
+/// response must not stop other tasks on the same runtime worker from running.
+#[tokio::test]
+async fn connection_yields_during_no_reply_message_flood_awaiting_response() {
+    let _init_guard = zebra_test::init();
+
+    let (peer_rx, taken) = peer_message_flood();
+    let (
+        connection,
+        mut client_tx,
+        mut inbound_service,
+        mut peer_outbound_messages,
+        shared_error_slot,
+    ) = new_test_connection();
+
+    // Hold the flood back until the connection is waiting for a response.
+    let (flood_gate_tx, flood_gate_rx) = oneshot::channel::<()>();
+    let peer_rx = Box::pin(flood_gate_rx.map(move |_| peer_rx).flatten_stream());
+
+    // This test's runtime has a single worker, and runs woken tasks in wake order.
+    let connection_join_handle = tokio::spawn(connection.run(peer_rx));
+
+    let (response_tx, mut response_rx) = oneshot::channel();
+    client_tx
+        .send(ClientRequest {
+            request: Request::Ping(Nonce(1)),
+            tx: response_tx,
+            span: Span::none(),
+        })
+        .await
+        .expect("internal request channel is valid");
+    assert_eq!(
+        peer_outbound_messages.next().await,
+        Some(Message::Ping(Nonce(1))),
+    );
+
+    // Wake the connection before spawning the observer, so the connection's task runs first.
+    flood_gate_tx
+        .send(())
+        .expect("connection holds the peer message stream");
+    let taken_before_observer = spawn_flood_observer(&taken)
+        .await
+        .expect("observer task does not panic");
+
+    assert!(
+        taken_before_observer <= FLOOD_MAX_MESSAGES_BEFORE_YIELD,
+        "connection handled {taken_before_observer} messages without yielding",
+    );
+
+    wait_for_flood_handled(&taken).await;
+    inbound_service.expect_no_requests().await;
+    let error = shared_error_slot.try_get_error();
+    assert!(error.is_none(), "unexpected error: {error:?}");
+    assert!(
+        matches!(response_rx.try_recv(), Ok(None)),
+        "pongs with the wrong nonce must not answer the ping",
+    );
+
+    connection_join_handle.abort();
+}

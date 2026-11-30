@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Fixed
+body: Fixed peer connection tasks running without yielding to the scheduler while a peer sends a continuous stream of messages that need no reply.
+time: 2026-11-27T12:00:00.000000Z
