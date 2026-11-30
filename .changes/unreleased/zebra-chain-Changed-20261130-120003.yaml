@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: Raised the minimum version of `halo2_proofs` to 0.4.2.
+time: 2026-11-30T10:27:01.200000000Z
