@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'This release is supported for 16 days, so it stops around 17 December 2026, after block 3,684,728, the same block as Zebra 7.0.0 and about a week later than 7.1.0. It logs an end of support warning for the last 4 days, from about 13 December (after block 3,670,904). Upgrade to the next release before it stops.'
+time: 2026-11-30T19:45:00.000000000Z
