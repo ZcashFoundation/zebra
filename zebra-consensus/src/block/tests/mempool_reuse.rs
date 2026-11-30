@@ -595,7 +595,7 @@ async fn reused_signature_operations_count_toward_the_block_limit() {
     let _init_guard = zebra_test::init();
     let network = network();
     let block = candidate(&network, Height(3), spend(LockTime::unlocked(), Height(0)));
-    assert_eq!(block.transactions[0].sigops().unwrap(), 1);
+    assert_eq!(block.transactions[0].sigops(), 1);
     const MAX: u32 = MAX_BLOCK_SIGOPS;
     for (legacy, p2sh) in [
         (MAX - 1, 0),

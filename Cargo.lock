@@ -7254,9 +7254,9 @@ dependencies = [
 
 [[package]]
 name = "zcash_script"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10106859d08a2a4119af8a0fa8db72afe35647768b562f94b7a2124adad41275"
+checksum = "6944ad759dda9a90e8f004cd9cc52987c563d176b9fd80d1c93cace3bf775eda"
 dependencies = [
  "bip32",
  "bitflags",
@@ -7390,7 +7390,6 @@ dependencies = [
  "howudoin",
  "jubjub",
  "lazy_static",
- "libzcash_script",
  "metrics",
  "nonempty",
  "once_cell",
@@ -7577,8 +7576,6 @@ version = "15.0.0"
 dependencies = [
  "hex",
  "lazy_static",
- "libzcash_script",
- "rand 0.10.2",
  "ripemd 0.1.3",
  "secp256k1",
  "sha2 0.10.9",
