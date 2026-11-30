@@ -3,7 +3,7 @@
 //! [RFC0005]: https://zebra.zfnd.org/dev/rfcs/0005-state-updates.html
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     mem,
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,8 +20,9 @@ use zebra_chain::{
 
 use crate::{
     constants::{
-        MAX_INVALIDATED_BLOCKS, MAX_NON_FINALIZED_CHAIN_FORKS,
-        MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS,
+        MAX_BLOCK_REORG_HEIGHT, MAX_INVALIDATED_BLOCKS, MAX_NON_FINALIZED_CHAIN_FORKS,
+        MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS, MAX_NON_FINALIZED_INDEX_ENTRIES,
+        MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS, MIN_NON_FINALIZED_BLOCKS_OVER_INDEX_LIMIT,
     },
     error::ReconsiderError,
     request::{ContextuallyVerifiedBlock, FinalizableBlock},
@@ -65,10 +66,30 @@ pub struct NonFinalizedState {
     /// state.
     invalidated_blocks: IndexMap<Height, Arc<Vec<ContextuallyVerifiedBlock>>>,
 
+    /// Note commitment trees that were computed before the commit of the block they belong to.
+    ///
+    /// The block write task sets this for one commit. Clones never carry it.
+    pub(crate) precomputed_trees: Option<crate::service::precomputed_trees::PrecomputedTrees>,
+
+    /// A private copy of the best chain with the latest validated block proposal on top.
+    ///
+    /// Proposal validation runs on a clone of this state, and leaves the chain it built here. A
+    /// commit of the solved proposal rebinds that chain's tip to the solved block, instead of
+    /// applying the block to its parent chain again. Clones share this channel, and only nodes
+    /// that validate proposals keep a chain in it.
+    prepared_chain: watch::Sender<Option<Arc<Chain>>>,
+
     // Configuration
     //
     /// The configured Zcash network.
     pub network: Network,
+
+    /// The maximum [`Self::index_entry_count`] of all chains, if any.
+    max_index_entries: Option<usize>,
+
+    /// Blocks that were only in evicted chains, and haven't been taken by
+    /// [`Self::take_evicted_block_hashes`] yet.
+    evicted_block_hashes: Vec<block::Hash>,
 
     // Diagnostics
     //
@@ -110,7 +131,12 @@ impl Clone for NonFinalizedState {
         Self {
             chain_set: self.chain_set.clone(),
             network: self.network.clone(),
+            max_index_entries: self.max_index_entries,
+            // Only the write task reports evicted blocks.
+            evicted_block_hashes: Vec::new(),
             invalidated_blocks: self.invalidated_blocks.clone(),
+            precomputed_trees: None,
+            prepared_chain: self.prepared_chain.clone(),
             should_count_metrics: self.should_count_metrics,
             // Don't track progress in clones.
             #[cfg(feature = "progress-bar")]
@@ -127,7 +153,15 @@ impl NonFinalizedState {
         NonFinalizedState {
             chain_set: Default::default(),
             network: network.clone(),
+            max_index_entries: Some(if network.is_a_test_network() {
+                MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS
+            } else {
+                MAX_NON_FINALIZED_INDEX_ENTRIES
+            }),
+            evicted_block_hashes: Vec::new(),
             invalidated_blocks: Default::default(),
+            precomputed_trees: None,
+            prepared_chain: watch::Sender::new(None),
             should_count_metrics: true,
             #[cfg(feature = "progress-bar")]
             chain_count_bar: None,
@@ -206,7 +240,13 @@ impl NonFinalizedState {
                     .expect("failed to create non-finalized state backup directory");
 
                 if should_restore_backup {
-                    backup::restore_backup(self, &backup_dir_path, &finalized_state)
+                    let mut restored =
+                        backup::restore_backup(self, &backup_dir_path, &finalized_state);
+                    // The state service's sent hashes are built from the restored chains, so
+                    // blocks evicted while restoring were never sent. A notice for one of them
+                    // would remove a later re-delivery of that block from the sent hashes.
+                    restored.take_evicted_block_hashes();
+                    restored
                 } else {
                     self
                 }
@@ -271,7 +311,7 @@ impl NonFinalizedState {
     }
 
     /// Insert `chain` into `self.chain_set`, apply `chain_filter` to the chains,
-    /// then limit the number of tracked chains.
+    /// then limit the number of tracked chains and the size of their indexes.
     fn insert_with<F>(&mut self, chain: Arc<Chain>, chain_filter: F)
     where
         F: FnOnce(&mut BTreeSet<Arc<Chain>>),
@@ -285,11 +325,19 @@ impl NonFinalizedState {
         } else {
             MAX_NON_FINALIZED_CHAIN_FORKS
         };
-        while self.chain_set.len() > max_forks {
+        loop {
+            let index_entries = self.index_entry_count();
+            let over_index_limit = self
+                .max_index_entries
+                .is_some_and(|max_index_entries| index_entries > max_index_entries);
+            if self.chain_set.len() <= max_forks && !over_index_limit {
+                break;
+            }
+
             // Keep the inserted chain and the best chain, so late forks can grow. Evict the
             // lowest-work chain, and on a work tie the one whose tip was received first.
             let best_chain = self.chain_set.last().cloned();
-            let evicted = self
+            let Some(evicted) = self
                 .chain_set
                 .iter()
                 .filter(|c| **c != chain && Some(*c) != best_chain.as_ref())
@@ -300,14 +348,35 @@ impl NonFinalizedState {
                         .then_with(|| received_time(a).cmp(&received_time(b)))
                         .then_with(|| a.cmp(b))
                 })
-                .expect("the fork limit allows more than two chains")
-                .clone();
+                .cloned()
+            else {
+                // The fork limit allows more than two chains, so only the index limit can
+                // leave just the best and inserted chains.
+                break;
+            };
 
             self.chain_set.remove(&evicted);
+            if self.should_count_metrics() {
+                metrics::counter!("state.memory.fork.evicted.count").increment(1);
+            }
+
+            // Chains contain all their non-finalized ancestors, so once a block is in another
+            // chain, so are all the blocks below it.
+            let evicted_blocks = evicted
+                .blocks
+                .values()
+                .rev()
+                .map(|block| block.hash)
+                .take_while(|hash| !self.any_chain_contains(hash))
+                .collect::<Vec<_>>();
+            self.evicted_block_hashes.extend(evicted_blocks);
+
             tracing::warn!(
                 tip = ?evicted.non_finalized_tip_hash(),
                 height = ?evicted.non_finalized_tip_height(),
                 max_forks,
+                index_entries,
+                max_index_entries = ?self.max_index_entries,
                 "the fork limit evicted a chain: if the node stops advancing, restart it"
             );
         }
@@ -315,9 +384,43 @@ impl NonFinalizedState {
         self.update_metrics_bars();
     }
 
+    /// Sets the maximum [`Self::index_entry_count`] of all chains.
+    #[cfg(test)]
+    pub(crate) fn set_max_index_entries(&mut self, max_index_entries: Option<usize>) {
+        self.max_index_entries = max_index_entries;
+    }
+
+    /// Returns the hashes of blocks that were dropped from the non-finalized state because every
+    /// chain containing them was evicted by the fork limits, and forgets them.
+    ///
+    /// The network can still extend those blocks, so the state service must be able to download
+    /// and commit them again (#11133).
+    pub(crate) fn take_evicted_block_hashes(&mut self) -> Vec<block::Hash> {
+        let mut evicted = mem::take(&mut self.evicted_block_hashes);
+        // `finalize()` re-inserts chains one at a time, so an eviction there can record
+        // blocks that a chain re-inserted later still holds.
+        evicted.retain(|hash| !self.any_chain_contains(hash));
+        evicted
+    }
+
     /// Insert `chain` into `self.chain_set`, then limit the number of tracked chains.
     fn insert(&mut self, chain: Arc<Chain>) {
         self.insert_with(chain, |_ignored_chain| { /* no filter */ })
+    }
+
+    /// Returns `true` if the best chain's root block should be finalized: when the best chain is
+    /// longer than the reorg limit, or when the chains pass the index entry limit and the best
+    /// chain is longer than [`MIN_NON_FINALIZED_BLOCKS_OVER_INDEX_LIMIT`].
+    pub(crate) fn should_finalize_root(&self) -> bool {
+        let Some(best_chain_len) = self.best_chain_len() else {
+            return false;
+        };
+
+        best_chain_len > MAX_BLOCK_REORG_HEIGHT
+            || (best_chain_len > MIN_NON_FINALIZED_BLOCKS_OVER_INDEX_LIMIT
+                && self
+                    .max_index_entries
+                    .is_some_and(|max_index_entries| self.index_entry_count() > max_index_entries))
     }
 
     /// Finalize the lowest height block in the non-finalized portion of the best
@@ -343,6 +446,9 @@ impl NonFinalizedState {
         // also obtain its associated treestate.
         let (best_chain_root, root_treestate) = mut_best_chain.pop_root();
 
+        // Side chains rebuild their maps from the best chain's, so they keep sharing them.
+        let shared_best_chain = best_chain.clone();
+
         // add best_chain back to `self.chain_set`
         if !best_chain.is_empty() {
             self.insert(best_chain);
@@ -364,8 +470,20 @@ impl NonFinalizedState {
             let mut_side_chain = Arc::make_mut(&mut side_chain);
 
             // remove the first block from `chain`
+            //
+            // Popping the root separately from the best chain stops sharing its map paths.
+            mut_side_chain.detach_index_entries_at(best_chain_root.height);
             let (side_chain_root, _treestate) = mut_side_chain.pop_root();
             assert_eq!(side_chain_root.hash, best_chain_root.hash);
+
+            // Rebuilding costs about the entries the chains don't share, so wait until the chain
+            // has removed that many separately since its last rebuild.
+            if mut_side_chain
+                .divergent_index_entries(&shared_best_chain)
+                .is_some_and(|divergent| mut_side_chain.index_removals_since_rebuild >= divergent)
+            {
+                mut_side_chain.share_indexes_with(&shared_best_chain);
+            }
 
             // add the chain back to `self.chain_set`
             if !side_chain.is_empty() {
@@ -380,7 +498,7 @@ impl NonFinalizedState {
         self.update_metrics_for_chains();
 
         // Add the treestate to the finalized block.
-        FinalizableBlock::new(best_chain_root, root_treestate)
+        FinalizableBlock::new(Arc::unwrap_or_clone(best_chain_root), root_treestate)
     }
 
     /// Commit block to the non-finalized state, on top of:
@@ -430,7 +548,11 @@ impl NonFinalizedState {
             }
 
             self.chain_set.remove(&chain);
-            chain.blocks.values().cloned().collect()
+            chain
+                .blocks
+                .values()
+                .map(|block| block.as_ref().clone())
+                .collect()
         } else {
             let (new_chain, invalidated_blocks) = chain
                 .invalidate_block(block_hash)
@@ -438,7 +560,7 @@ impl NonFinalizedState {
 
             // Add the new chain fork or updated chain to the set of recent chains, and
             // remove the chain containing the hash of the block from chain set
-            self.insert_with(Arc::new(new_chain.clone()), |chain_set| {
+            self.insert_with(Arc::new(new_chain), |chain_set| {
                 chain_set.retain(|c| !c.contains_block_hash(block_hash))
             });
 
@@ -589,12 +711,161 @@ impl NonFinalizedState {
         Ok(())
     }
 
+    /// Commits `contextual`, a block that was validated as a block proposal on its parent, and
+    /// then solved, without repeating its contextual validation.
+    ///
+    /// If the chain that the proposal's validation built is still available, this rebinds its
+    /// tip to the solved block. Otherwise, it applies the block to its parent chain.
+    ///
+    /// Returns the proposal's block if the solved block replaced it, so the caller can drop it
+    /// after answering the commit.
+    #[allow(clippy::unwrap_in_result)]
+    pub(crate) fn commit_prevalidated_contextual(
+        &mut self,
+        contextual: ContextuallyVerifiedBlock,
+        finalized_state: &ZebraDb,
+    ) -> Result<Option<Arc<ContextuallyVerifiedBlock>>, ValidateContextError> {
+        // Blocks are invalidated by their solved hashes, which proposals don't have.
+        if self
+            .invalidated_blocks
+            .values()
+            .any(|blocks| blocks.iter().any(|block| block.hash == contextual.hash))
+        {
+            return Err(ValidateContextError::BlockPreviouslyInvalidated {
+                block_hash: contextual.hash,
+            });
+        }
+
+        let parent_hash = contextual.block.header.previous_block_hash;
+        let (height, hash) = (contextual.height, contextual.hash);
+
+        let mut replaced_proposal = None;
+        let chain = if parent_hash == finalized_state.finalized_tip_hash() {
+            Chain::new(
+                &self.network,
+                finalized_state
+                    .finalized_tip_height()
+                    .expect("a validated proposal has a finalized parent"),
+                finalized_state.note_commitment_trees_for_tip(),
+                finalized_state.history_tree(),
+                finalized_state.finalized_value_pool(),
+            )
+            .push(contextual)?
+        } else {
+            let parent_chain = self.parent_chain(parent_hash)?;
+
+            match self.take_prepared_chain_for(&contextual, &parent_chain) {
+                Some(mut prepared_chain) => {
+                    replaced_proposal = Some(prepared_chain.rebind_tip(contextual)?);
+                    prepared_chain
+                }
+                None => Arc::unwrap_or_clone(parent_chain).push(contextual)?,
+            }
+        };
+
+        self.insert_with(Arc::new(chain), |chain_set| {
+            chain_set.retain(|chain| chain.non_finalized_tip_hash() != parent_hash)
+        });
+        self.update_metrics_for_committed_block(height, hash);
+
+        Ok(replaced_proposal)
+    }
+
+    /// Stores `chain`, which has a validated block proposal at its tip, for the commit of the
+    /// solved proposal. Replaces the chain of any earlier proposal.
+    pub(crate) fn store_prepared_chain(&self, chain: Arc<Chain>) {
+        self.prepared_chain.send_replace(Some(chain));
+    }
+
+    /// Drops the prepared chain once the best chain is longer than it.
+    ///
+    /// A block that solved its proposal now wouldn't extend the best chain, and nothing else
+    /// replaces a prepared chain on a node that has stopped validating proposals. The block
+    /// write task calls this after its commits. Proposal validation runs on a copy of the
+    /// non-finalized state, and doesn't.
+    pub(crate) fn drop_passed_prepared_chain(&self) {
+        let Some(best_tip_height) = self
+            .best_chain()
+            .map(|chain| chain.non_finalized_tip_height())
+        else {
+            return;
+        };
+
+        self.prepared_chain.send_if_modified(|prepared| {
+            if prepared
+                .as_ref()
+                .is_some_and(|prepared| prepared.non_finalized_tip_height() < best_tip_height)
+            {
+                *prepared = None;
+            }
+
+            // Nothing waits for changes to the prepared chain.
+            false
+        });
+    }
+
+    /// Returns `true` if there is a prepared chain.
+    #[cfg(test)]
+    pub(crate) fn has_prepared_chain(&self) -> bool {
+        self.prepared_chain.borrow().is_some()
+    }
+
+    /// Takes the prepared chain, if it is `parent_chain` with a proposal for `block` on top.
+    ///
+    /// The returned chain has the same blocks as `parent_chain` below its tip. Another prepared
+    /// chain is left for the commit of its own proposal.
+    fn take_prepared_chain_for(
+        &self,
+        block: &ContextuallyVerifiedBlock,
+        parent_chain: &Chain,
+    ) -> Option<Chain> {
+        let mut prepared_chain = None;
+        self.prepared_chain.send_if_modified(|prepared| {
+            if prepared
+                .as_ref()
+                .is_some_and(|prepared| is_prepared_chain_for(prepared, block, parent_chain))
+            {
+                prepared_chain = prepared.take();
+            }
+
+            // Nothing waits for changes to the prepared chain.
+            false
+        });
+        let mut prepared_chain = Arc::unwrap_or_clone(prepared_chain?);
+
+        // The proposal was validated on a snapshot of the best chain, which can still have root
+        // blocks that the block write task has finalized since then.
+        while prepared_chain.non_finalized_root_height() < parent_chain.non_finalized_root_height()
+        {
+            // Popping the root separately from the chains in the chain set stops sharing its
+            // map paths with them, as it does for a side chain when a block is finalized.
+            prepared_chain.detach_index_entries_at(prepared_chain.non_finalized_root_height());
+            prepared_chain.pop_root();
+        }
+        // Fork diagnostics aren't part of the chain's blocks.
+        prepared_chain.last_fork_height = parent_chain.last_fork_height;
+
+        prepared_chain.can_rebind_tip().then_some(prepared_chain)
+    }
+
+    /// Removes and returns the chain whose tip block is `tip`, if there is one.
+    pub(crate) fn remove_chain_with_tip(&mut self, tip: block::Hash) -> Option<Arc<Chain>> {
+        let chain = self.find_chain(|chain| chain.non_finalized_tip_hash() == tip)?;
+        self.chain_set.remove(&chain);
+
+        Some(chain)
+    }
+
     /// Contextually validate `prepared` using `finalized_state`.
     /// If validation succeeds, push `prepared` onto `new_chain`.
     ///
     /// `new_chain` should start as a clone of the parent chain fork,
     /// or the finalized tip.
-    #[tracing::instrument(level = "debug", skip(self, finalized_state, new_chain))]
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, finalized_state, new_chain, prepared),
+        fields(height = ?prepared.height, hash = %prepared.hash)
+    )]
     fn validate_and_commit(
         &self,
         new_chain: Arc<Chain>,
@@ -616,7 +887,7 @@ impl NonFinalizedState {
         // TODO: if these disk reads show up in profiles, run them in parallel, using std::thread::spawn()
         let spent_utxos = check::utxo::transparent_spend(
             &prepared,
-            &new_chain.unspent_utxos(),
+            &new_chain,
             &new_chain.spent_utxos,
             finalized_state,
         )?;
@@ -676,16 +947,25 @@ impl NonFinalizedState {
             )?;
         }
 
-        Self::validate_and_update_parallel(new_chain, contextual, sprout_final_treestates)
+        Self::validate_and_update_parallel(
+            new_chain,
+            contextual,
+            sprout_final_treestates,
+            self.precomputed_trees.as_ref(),
+        )
     }
 
     /// Validate `contextual` and update `new_chain`, doing CPU-intensive work in parallel batches.
     #[allow(clippy::unwrap_in_result)]
-    #[tracing::instrument(skip(new_chain, sprout_final_treestates))]
+    #[tracing::instrument(
+        skip(new_chain, contextual, sprout_final_treestates, precomputed_trees),
+        fields(height = ?contextual.height, hash = %contextual.hash)
+    )]
     fn validate_and_update_parallel(
         new_chain: Arc<Chain>,
         contextual: ContextuallyVerifiedBlock,
         sprout_final_treestates: HashMap<sprout::tree::Root, Arc<sprout::tree::NoteCommitmentTree>>,
+        precomputed_trees: Option<&crate::service::precomputed_trees::PrecomputedTrees>,
     ) -> Result<Arc<Chain>, ValidateContextError> {
         let mut block_commitment_result = None;
         let mut sprout_anchor_result = None;
@@ -729,7 +1009,11 @@ impl NonFinalizedState {
                 // https://github.com/rust-lang/rust/issues/93610
                 let new_chain = Arc::try_unwrap(new_chain)
                     .unwrap_or_else(|shared_chain| (*shared_chain).clone());
-                chain_push_result = Some(new_chain.push(contextual).map(Arc::new));
+                chain_push_result = Some(
+                    new_chain
+                        .push_with_trees(contextual, precomputed_trees)
+                        .map(Arc::new),
+                );
             });
         });
 
@@ -755,9 +1039,24 @@ impl NonFinalizedState {
             .map(|chain| chain.non_finalized_root_height())
     }
 
+    /// Returns the index entries in all chains, counting the entries of blocks that chains share
+    /// once, and the entries that chains have stopped sharing.
+    pub(crate) fn index_entry_count(&self) -> usize {
+        let mut seen_blocks = HashSet::new();
+        let mut entries = 0;
+        for chain in &self.chain_set {
+            entries += chain.detached_index_entry_count();
+            for block in chain.blocks.values() {
+                if seen_blocks.insert(Arc::as_ptr(block)) {
+                    entries += chain.block_index_entry_count(block);
+                }
+            }
+        }
+        entries
+    }
+
     /// Returns `true` if `hash` is contained in the non-finalized portion of any
     /// known chain.
-    #[allow(dead_code)]
     pub fn any_chain_contains(&self, hash: &block::Hash) -> bool {
         self.chain_set
             .iter()
@@ -985,6 +1284,12 @@ impl NonFinalizedState {
         metrics::gauge!("state.memory.chain.count").set(self.chain_set.len() as f64);
         metrics::gauge!("state.memory.best.chain.length",)
             .set(self.best_chain_len().unwrap_or_default() as f64);
+        // Index entry counts are far below the integers f64 represents exactly.
+        metrics::gauge!("state.memory.index.entries").set(self.index_entry_count() as f64);
+        metrics::gauge!("state.memory.best.chain.index.entries").set(
+            self.best_chain()
+                .map_or(0, |chain| chain.index_entry_count()) as f64,
+        );
 
         if let Some(best_chain) = self.best_chain() {
             let value_pools = best_chain.chain_value_pools;
@@ -1125,6 +1430,56 @@ impl NonFinalizedState {
             count_bar.chain(fork_bars).for_each(howudoin::Tx::close);
         }
     }
+}
+
+/// Returns `true` if `prepared` is `parent_chain` with a validated proposal for `block` on top.
+///
+/// A block's hash commits to its ancestors, so two chains with the same block at a height have
+/// the same blocks below it. `prepared` can also have root blocks that `parent_chain` has
+/// finalized, but not the other way around, because it was built from an earlier best chain.
+fn is_prepared_chain_for(
+    prepared: &Chain,
+    block: &ContextuallyVerifiedBlock,
+    parent_chain: &Chain,
+) -> bool {
+    if parent_chain.is_empty() {
+        return false;
+    }
+
+    let Some(proposal) = prepared.tip_block() else {
+        return false;
+    };
+    let parent_height = parent_chain.non_finalized_tip_height();
+
+    same_block_except_proof_of_work(proposal, block)
+        && parent_height.next().ok() == Some(prepared.non_finalized_tip_height())
+        && prepared.hash_by_height(parent_height) == Some(parent_chain.non_finalized_tip_hash())
+        && prepared.non_finalized_root_height() <= parent_chain.non_finalized_root_height()
+}
+
+/// Returns `true` if `proposal` and `block` have the same transactions, height, and header apart
+/// from the nonce and Equihash solution.
+///
+/// Both blocks' transactions were validated against their headers: `proposal`'s by the state,
+/// and `block`'s by the sender of [`Request::CommitContextuallyVerifiedBlock`]. A validated
+/// header's Merkle root and block commitments cover the transactions and their authorizing data,
+/// so this means the same block contents.
+///
+/// [`Request::CommitContextuallyVerifiedBlock`]: crate::Request::CommitContextuallyVerifiedBlock
+fn same_block_except_proof_of_work(
+    proposal: &ContextuallyVerifiedBlock,
+    block: &ContextuallyVerifiedBlock,
+) -> bool {
+    let (proposal_header, header) = (&proposal.block.header, &block.block.header);
+
+    proposal.height == block.height
+        && proposal.transaction_hashes == block.transaction_hashes
+        && proposal_header.version == header.version
+        && proposal_header.previous_block_hash == header.previous_block_hash
+        && proposal_header.merkle_root == header.merkle_root
+        && proposal_header.commitment_bytes == header.commitment_bytes
+        && proposal_header.time == header.time
+        && proposal_header.difficulty_threshold == header.difficulty_threshold
 }
 
 impl Drop for NonFinalizedState {

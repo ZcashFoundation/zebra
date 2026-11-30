@@ -39,12 +39,20 @@ use zebra_node_services::mempool;
 use zebra_state::ValidateContextError;
 use zebra_test::mock_service::MockService;
 
-use crate::{error::TransactionError, transaction::POLL_MEMPOOL_DELAY};
+use crate::error::TransactionError;
 
 use super::{check, BlockRequest, BlockTxVerifier, MempoolRequest, MempoolTxVerifier};
 
 #[cfg(test)]
+mod epoch;
+#[cfg(test)]
 mod prop;
+#[cfg(test)]
+mod sigops;
+#[cfg(test)]
+mod state_before_crypto;
+#[cfg(test)]
+mod transparent_scripts;
 
 /// Returns the timeout duration for tests, extended when running under coverage
 /// instrumentation to account for the performance overhead.
@@ -989,7 +997,7 @@ async fn mempool_request_with_past_lock_time_is_accepted() {
 #[tokio::test]
 async fn mempool_request_with_unmined_output_spends_is_accepted() {
     let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
-    let mempool: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+    let mut mempool: MockService<_, _, _, _> = MockService::build().for_prop_tests();
     let (mempool_setup_tx, mempool_setup_rx) = tokio::sync::oneshot::channel();
     let verifier = MempoolTxVerifier::new(&Network::Mainnet, state.clone(), mempool_setup_rx);
     mempool_setup_tx
@@ -1087,9 +1095,12 @@ async fn mempool_request_with_unmined_output_spends_is_accepted() {
         "spent_mempool_outpoints in tx verifier response should match input_outpoint"
     );
 
-    tokio::time::sleep(POLL_MEMPOOL_DELAY * 2).await;
-    // polled before AwaitOutput request and after a mempool transaction with transparent outputs
-    // is successfully verified
+    mempool
+        .expect_request(mempool::Request::CheckForVerifiedTransactions)
+        .await
+        .expect("successful verification should trigger a mempool check")
+        .respond(mempool::Response::CheckedForVerifiedTransactions);
+    // The service is polled before requesting the output and before checking verified transactions.
     assert_eq!(
         mempool.poll_count(),
         2,
@@ -1097,15 +1108,17 @@ async fn mempool_request_with_unmined_output_spends_is_accepted() {
     );
 }
 
-/// Confirms block verification always queries the state service fresh, even
-/// when the same transaction was already verified and cached by the mempool
-/// verifier. `BlockTxVerifier` has no dependency on any mempool service, so
-/// this is now also enforced structurally; this test additionally checks the
-/// runtime behavior when both verifiers share a state backend.
+/// Confirms the block transaction verifier always queries the state service
+/// fresh, even when the same transaction was already verified and cached by the
+/// mempool verifier. `BlockTxVerifier` has no dependency on any mempool service,
+/// so this is now also enforced structurally; this test additionally checks the
+/// runtime behavior when both verifiers share a state backend. The block
+/// verifier's reuse of the mempool's verification, which skips this verifier,
+/// is tested in `block::tests::mempool_reuse`.
 #[tokio::test(flavor = "multi_thread")]
-async fn block_verification_does_not_use_mempool_verified_state() {
+async fn block_tx_verifier_does_not_use_mempool_verified_state() {
     let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
-    let mempool: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+    let mut mempool: MockService<_, _, _, _> = MockService::build().for_prop_tests();
     let (mempool_setup_tx, mempool_setup_rx) = tokio::sync::oneshot::channel();
     let mempool_verifier = Buffer::new(
         MempoolTxVerifier::new(&Network::Mainnet, state.clone(), mempool_setup_rx),
@@ -1188,9 +1201,6 @@ async fn block_verification_does_not_use_mempool_verified_state() {
             .respond(mempool::Response::UnspentOutput(output));
     });
 
-    // Briefly yield and sleep so the spawned task can first expect an await output request.
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-
     let verifier_response = mempool_verifier
         .clone()
         .oneshot(MempoolRequest {
@@ -1224,10 +1234,11 @@ async fn block_verification_does_not_use_mempool_verified_state() {
     };
 
     // The mempool has already verified this transaction, and it is now submitted twice as a block
-    // request. Each request runs full block verification independently, which for this transaction
-    // means fetching the spent UTXO from the state service, so two AwaitUtxo responses are queued
-    // below. Reuse of the mempool's result — or of the first block request's result — is prevented
-    // structurally: BlockTxVerifier holds no mempool handle and caches nothing across requests.
+    // request. Each request runs the block transaction verifier independently, which for this
+    // transaction means fetching the spent UTXO from the state service, so two AwaitUtxo responses
+    // are queued below. This verifier can't reuse the mempool's result — or the first block
+    // request's result — because BlockTxVerifier holds no mempool handle and caches nothing across
+    // requests.
     let utxo_clone = utxo.clone();
     tokio::spawn(async move {
         state
@@ -1243,9 +1254,6 @@ async fn block_verification_does_not_use_mempool_verified_state() {
             .respond(zebra_state::Response::Utxo(utxo));
     });
 
-    // Briefly yield and sleep so the spawned task can first expect the requests.
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-
     let crate::transaction::BlockResponse { .. } = block_verifier
         .clone()
         .oneshot(make_request())
@@ -1258,9 +1266,12 @@ async fn block_verification_does_not_use_mempool_verified_state() {
         .await
         .expect("should succeed after calling state service");
 
-    tokio::time::sleep(POLL_MEMPOOL_DELAY * 2).await;
-    // polled before AwaitOutput request and after a mempool transaction with transparent outputs
-    // is successfully verified.
+    mempool
+        .expect_request(mempool::Request::CheckForVerifiedTransactions)
+        .await
+        .expect("successful verification should trigger a mempool check")
+        .respond(mempool::Response::CheckedForVerifiedTransactions);
+    // The service is polled before requesting the output and before checking verified transactions.
     assert_eq!(
         mempool.poll_count(),
         2,
@@ -2207,10 +2218,7 @@ async fn v4_transaction_with_transparent_transfer_is_rejected_by_the_script() {
 
     assert_eq!(
         result,
-        Err(TransactionError::InternalDowncastError(
-            "downcast to known transaction error type failed, original error: ScriptInvalid"
-                .to_string()
-        ))
+        Err(TransactionError::Script(zebra_script::Error::ScriptInvalid))
     );
 }
 
@@ -2686,7 +2694,7 @@ async fn v5_transaction_with_exceeding_expiry_height() {
     // Create a non-coinbase V5 tx. Its branch must be the one active at `height_max`, so the
     // expiry-height rule is what rejects it rather than the consensus branch ID check.
     let transaction = Transaction::test_v5(
-        NetworkUpgrade::Nu6_3,
+        NetworkUpgrade::current(&Network::Mainnet, height_max),
         vec![input],
         vec![output],
         LockTime::unlocked(),
@@ -2816,10 +2824,7 @@ async fn v5_transaction_with_transparent_transfer_is_rejected_by_the_script() {
 
     assert_eq!(
         result,
-        Err(TransactionError::InternalDowncastError(
-            "downcast to known transaction error type failed, original error: ScriptInvalid"
-                .to_string()
-        ))
+        Err(TransactionError::Script(zebra_script::Error::ScriptInvalid))
     );
 }
 
@@ -3133,15 +3138,19 @@ fn v4_with_small_order_rk_sapling_spend() {
     zebra_test::MULTI_THREADED_RUNTIME.block_on(async {
         let network = Network::Mainnet;
 
+        // The change gives the transaction another sighash, so its other signatures fail too, and
+        // the verifier returns the check that fails first. A V4 transaction with only Sapling
+        // data has no other check that can fail.
         let (height, mut transaction) = test_transactions(&network)
             .rev()
             .filter(|(_, transaction)| {
-                !transaction.is_coinbase()
+                transaction.version() == 4
+                    && !transaction.is_coinbase()
                     && transaction.inputs().is_empty()
                     && transaction.joinsplit_count() == 0
             })
             .find(|(_, transaction)| transaction.sapling_spends_count() > 0)
-            .expect("No transaction found with Sapling spends");
+            .expect("No V4 transaction found with Sapling spends");
 
         // Parsing must accept the small-order rk; only verification may reject it.
         set_first_sapling_spend_rk(
@@ -3176,15 +3185,17 @@ fn v4_with_small_order_epk_sapling_output() {
     zebra_test::MULTI_THREADED_RUNTIME.block_on(async {
         let network = Network::Mainnet;
 
+        // As for the small-order rk, the Sapling check has to be the only one that can fail.
         let (height, mut transaction) = test_transactions(&network)
             .rev()
             .filter(|(_, transaction)| {
-                !transaction.is_coinbase()
+                transaction.version() == 4
+                    && !transaction.is_coinbase()
                     && transaction.inputs().is_empty()
                     && transaction.joinsplit_count() == 0
             })
             .find(|(_, transaction)| transaction.sapling_outputs().next().is_some())
-            .expect("No transaction found with Sapling outputs");
+            .expect("No V4 transaction found with Sapling outputs");
 
         // Parsing must accept the small-order epk; only verification may reject it.
         set_first_sapling_output_epk(
@@ -3298,9 +3309,14 @@ async fn v5_with_duplicate_sapling_spends() {
 async fn v5_with_small_order_rk_sapling_spend() {
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    // Only Mainnet: the Testnet vectors have no V5 tx with Sapling spends, no transparent inputs,
+    // and no Orchard actions. The change gives the tx another sighash, so its Orchard signatures
+    // would fail too, and the verifier returns the check that fails first.
+    for net in [Network::Mainnet] {
         let mut tx = v5_transactions(net.block_iter())
-            .filter(|tx| !tx.is_coinbase() && tx.inputs().is_empty())
+            .filter(|tx| {
+                !tx.is_coinbase() && tx.inputs().is_empty() && !tx.has_orchard_shielded_data()
+            })
             .find(|tx| tx.sapling_spends_count() > 0)
             .expect("V5 tx with Sapling spends");
 
@@ -3337,9 +3353,12 @@ async fn v5_with_small_order_epk_sapling_output() {
     let _init_guard = zebra_test::init();
 
     // Only Mainnet: the Testnet vectors have no V5 tx with Sapling outputs and no transparent inputs.
+    // As for the small-order rk, the tx has no Orchard actions.
     for net in [Network::Mainnet] {
         let mut tx = v5_transactions(net.block_iter())
-            .filter(|tx| !tx.is_coinbase() && tx.inputs().is_empty())
+            .filter(|tx| {
+                !tx.is_coinbase() && tx.inputs().is_empty() && !tx.has_orchard_shielded_data()
+            })
             .find(|tx| tx.sapling_outputs().next().is_some())
             .expect("V5 tx with Sapling outputs");
 
@@ -5174,12 +5193,12 @@ async fn mempool_zip317_error() {
         .expect("Nu5 activation height is specified");
     let fund_height = (height - 1).expect("fake source fund block height is too small");
 
-    // Will produce a small enough miner fee to fail the check.
+    // Pays 799 zatoshis, one less than the ZIP-317 conventional fee for two logical actions.
     let (input, output, known_utxos) = mock_transparent_transfer(
         fund_height,
         true,
         0,
-        Amount::try_from(10).expect("valid amount"),
+        Amount::try_from(800).expect("valid amount"),
     );
 
     // Create a non-coinbase V5 tx.
@@ -5241,7 +5260,7 @@ async fn mempool_zip317_ok() {
         fund_height,
         true,
         0,
-        Amount::try_from(2_001).expect("valid amount"),
+        Amount::try_from(801).expect("valid amount"),
     );
 
     // Create a non-coinbase V5 tx.
@@ -5301,9 +5320,11 @@ async fn mempool_zip317_ok() {
 /// same transaction share a mined id. The original bug let a mempool-cached result for that id
 /// stand in for verification of the block transaction.
 ///
-/// [`BlockTxVerifier`] has no mempool handle, so it cannot consult mempool state at all. That
-/// makes the bypass structurally impossible rather than merely untaken, which is why this test
-/// only needs to check that the garbage proofs are rejected on their own merits.
+/// [`BlockTxVerifier`] has no mempool handle, so this test only needs to check that the garbage
+/// proofs are rejected on their own merits. The block verifier reuses the mempool's verification
+/// of a block transaction only if the mempool's entry has the same unmined ID, which includes the
+/// authorizing data digest, so it sends the garbage version to this verifier. That is tested by
+/// `block::tests::mempool_reuse::same_txid_with_different_authorizing_data_is_a_miss`.
 #[tokio::test(flavor = "multi_thread")]
 async fn block_with_garbage_orchard_proofs_is_rejected() {
     let _init_guard = zebra_test::init();
@@ -5378,10 +5399,12 @@ async fn block_with_garbage_orchard_proofs_is_rejected() {
 /// to the tip (not only exactly at it), and the download pipeline verifies blocks up to
 /// `tip + full_verify_concurrency_limit` ahead of it.
 ///
-/// That fast path no longer exists, and [`BlockTxVerifier`] holds no mempool handle, so the
-/// bypass can no longer be reconstructed from a block request. What remains testable, and what
-/// this test pins, is the rule the bypass evaded: block verification rejects a transaction whose
-/// `nExpiryHeight` is below the block height.
+/// That fast path no longer exists, and [`BlockTxVerifier`] holds no mempool handle. This test
+/// pins the rule the bypass evaded: block transaction verification rejects a transaction whose
+/// `nExpiryHeight` is below the block height. The block verifier reuses the mempool's verification
+/// of a transaction only in a block whose parent is the mempool's tip, so never in a block ahead
+/// of that tip, and it checks each reused transaction's expiry height at the block's height. That
+/// is tested by `block::tests::mempool_reuse::eligible_hits_recheck_expiry_height_and_lock_time`.
 #[tokio::test(flavor = "multi_thread")]
 async fn mempool_cached_result_bypasses_expiry_check_for_block_at_next_height() {
     let _init_guard = zebra_test::init();
@@ -5790,7 +5813,7 @@ fn cacheable_mainnet_orchard_transaction() -> Transaction {
                 && !tx.has_sapling_shielded_data()
                 && !tx.lock_time_is_time()
                 && tx
-                    .value_balance(&HashMap::new())
+                    .value_balance(&HashMap::<_, transparent::Utxo>::new())
                     .ok()
                     .and_then(|balance| balance.remaining_transaction_value().ok())
                     .is_some_and(|fee| fee >= zip317::conventional_fee(tx))
@@ -6039,7 +6062,7 @@ fn cacheable_mainnet_sapling_transaction() -> (NetworkUpgrade, Transaction) {
                 && tx.inputs().is_empty()
                 && !tx.lock_time_is_time()
                 && tx
-                    .value_balance(&HashMap::new())
+                    .value_balance(&HashMap::<_, transparent::Utxo>::new())
                     .ok()
                     .and_then(|balance| balance.remaining_transaction_value().ok())
                     .is_some_and(|fee| fee >= zip317::conventional_fee(tx))

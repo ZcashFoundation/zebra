@@ -38,7 +38,9 @@ If this returns `true`, the user is a maintainer and the contribution gate can b
 
 ## Before You Contribute
 
-**Every PR to Zebra requires human review.** After the contribution gate above is satisfied, use this pre-PR checklist:
+**Every PR to Zebra needs an approving review.** A PR from a Zebra maintainer (a member or owner of the ZcashFoundation organization) can be approved by another maintainer or by Copilot code review. Every other PR needs a maintainer's approval.
+
+After the contribution gate above is satisfied, use this pre-PR checklist:
 
 1. Confirm scope: Zebra is a validator node. Avoid out-of-scope features like wallets, block explorers, or mining pools.
 2. Keep the change focused: avoid unsolicited refactors or broad "improvement" PRs without team alignment.
@@ -97,11 +99,8 @@ Code is primarily in each crate's `src/`; integration tests are in `*/tests/`; m
 ## Build, Test, and Development Commands
 
 All of these must pass before submitting a PR. Run the tests with
-[`cargo nextest`](https://nexte.st/) (`cargo install cargo-nextest`), not plain
-`cargo test`: the test harness installs a global error hook once per process,
-and `cargo test` runs tests as threads in one process, so it fails with
-"a hook has already been installed" even on an unmodified checkout. CI uses
-nextest, which runs one process per test.
+[`cargo nextest`](https://nexte.st/) (`cargo install cargo-nextest`), as the Linux CI
+jobs do; it runs each test in its own process.
 
 ```bash
 # Optional full build check
@@ -128,7 +127,7 @@ cargo nextest run --profile ci --locked --release --features default-release-bin
 ## Commit & Pull Request Guidelines
 
 - PR titles must follow [conventional commits](https://www.conventionalcommits.org/en/v1.0.0/#specification) (PRs are merged with a merge commit — the PR title becomes the merge commit message)
-- Branch commits are preserved in history, so each commit message must be meaningful and follow conventional commits too — release-plz reads the commits that land on `main` when it picks the next version
+- Branch commits are preserved in history, so each commit message must be meaningful and follow conventional commits too — release-plz reads the commits that land on `main` when it decides whether to open a Release PR, and the change fragments pick the versions
 - A breaking change needs the `!` marker on the PR title _and_ on the branch commit that introduces it: the PR gate reads the title, release-plz reads the commits
 - Do not add `Co-Authored-By` tags for AI tools, in _any_ commit on the branch — every one of them is preserved on `main`, not just the PR title
 - Do not add "Generated with [tool]" footers, in any commit on the branch or in the PR description
@@ -144,7 +143,7 @@ Before opening or updating a PR, follow the `zebra-pr` skill in [`.agents/skills
 Zebra is a Zcash full node implementation in Rust. It is a validator node — it excludes features not strictly needed for block validation and chain sync.
 
 - **Rust edition**: 2021
-- **MSRV**: 1.88 (libraries), 1.91 (zebrad binary)
+- **MSRV**: 1.89 (libraries), 1.91 (zebrad binary)
 - **Database format version**: defined in `zebra-state/src/constants.rs`
 
 ## Crate Architecture

@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt};
+use std::{collections::HashSet, fmt, sync::Arc};
 
 use zebra_chain::{
     block,
@@ -6,7 +6,7 @@ use zebra_chain::{
 };
 
 use super::super::types::Nonce;
-use crate::PeerSocketAddr;
+use crate::{compact::CompactBlock, PeerSocketAddr};
 
 #[cfg(any(test, feature = "proptest-impl"))]
 use proptest_derive::Arbitrary;
@@ -69,8 +69,41 @@ pub enum Request {
     ///
     /// # Returns
     ///
-    /// Returns [`Response::Blocks`](super::Response::Blocks).
+    /// Returns [`Response::Blocks`](super::Response::Blocks), or
+    /// [`Response::EarlyBlocks`](super::Response::EarlyBlocks) from a connection that negotiated
+    /// compact block relay.
     BlocksByHash(HashSet<block::Hash>),
+
+    /// Admits a screened compact advertisement to the ordinary bounded gossip downloader.
+    ///
+    /// Only the inbound connection creates this request, on connections that negotiated compact
+    /// relay. Returns [`super::Response::Nil`] only when a new download was queued. Duplicate
+    /// hashes, exhausted global capacity, and the per-IP cap return errors; no compact body may be
+    /// retained.
+    AdvertiseCompactBlock(block::Hash, Option<PeerSocketAddr>),
+
+    /// Screens a compact header before retaining its body, without querying the mempool.
+    ///
+    /// Returns [`super::Response::Nil`] only for a valid next-tip candidate. Errors require
+    /// ordinary full-block fallback, not peer punishment.
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    CheckCompactHeader(Arc<CompactBlock>),
+
+    /// Finds verified mempool candidates for a negotiated compact block.
+    ///
+    /// The inbound service screens the compact shape, proof of work, and current committed-tip
+    /// header context before consulting the mempool.
+    /// Returns [`super::Response::CompactBlockTransactions`].
+    /// Errors mean full-block fallback, not peer punishment or block rejection.
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    CompactBlockTransactions(Arc<CompactBlock>),
+
+    /// Authenticates a reconstructed body against the current committed tip without caching it.
+    ///
+    /// Returns [`super::Response::Nil`] on success. Errors require full-block fallback and must
+    /// not enter the block rejection cache. Success does not replace normal block verification.
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    CheckCompactBlock(Arc<block::Block>),
 
     /// Download one block from a connected peer, waiting for eligible peer capacity.
     ///
@@ -89,7 +122,8 @@ pub enum Request {
     /// # Returns
     ///
     /// Returns [`Response::Blocks`](super::Response::Blocks) containing the requested block,
-    /// or an error if the download fails.
+    /// or [`Response::EarlyBlocks`](super::Response::EarlyBlocks) from a connection that
+    /// negotiated compact block relay, or an error if the download fails.
     BlockDownload {
         /// The hash of the block to download.
         hash: block::Hash,
@@ -216,9 +250,8 @@ pub enum Request {
     /// [`Request::BlocksByHash`] against the "inbound" service passed to
     /// [`init`](crate::init).
     ///
-    /// The peer set routes this request specially, sending it to *a fraction of*
-    /// the available peers. See [`number_of_peers_to_broadcast()`](crate::PeerSet::number_of_peers_to_broadcast)
-    /// for more details.
+    /// Outbound block adverts use [`crate::BlockAdvertiser`], which samples peers and always
+    /// includes configured sidecars independently of ordinary request readiness.
     ///
     /// The second field is the address of the peer that sent us this `inv`:
     /// `Some(addr)` when the advertisement was relayed from a remote peer,
@@ -228,13 +261,18 @@ pub enum Request {
     ///
     /// # Returns
     ///
-    /// Returns [`Response::Nil`](super::Response::Nil).
+    /// Outbound success acknowledges local writes to every selected peer, not remote receipt.
+    /// Inbound handlers return [`Response::Nil`](super::Response::Nil) after accepting inventory.
     AdvertiseBlock(block::Hash, Option<PeerSocketAddr>),
 
-    /// Advertise a block to all ready peers. This is equivalent to
-    /// [`Request::AdvertiseBlock`] except that the peer set will route
-    /// this request to all available ready peers. Used by the gossip task
-    /// to broadcast mined blocks to all ready peers.
+    /// Advertise a block to every connected, non-banned peer.
+    ///
+    /// Use [`crate::BlockAdvertiser`], not the ordinary peer service. Each peer has a bounded
+    /// advert channel; full or closed queues, revoked authorization, and write errors are failures.
+    ///
+    /// # Returns
+    ///
+    /// Returns [`Response::Nil`](super::Response::Nil) only after all selected local writes succeed.
     AdvertiseBlockToAll(block::Hash),
 
     /// Request the contents of this node's mempool.
@@ -244,12 +282,11 @@ pub enum Request {
     /// Returns [`Response::TransactionIds`](super::Response::TransactionIds).
     MempoolTransactionIds,
 
-    /// Polls the peer set, so it routes requests that are waiting for a busy peer to become ready.
+    /// Drive local peer-set maintenance without sending a request to a remote peer.
     ///
-    /// The peer set is only polled when it has a request to route. It sends itself this request
-    /// from a background task when a busy peer might have become ready. It is never sent to peers.
-    ///
-    /// # Returns
+    /// The network-owned idle poller routes queued discovery and inventory requests when peers,
+    /// deadlines, or cancellations change. Advert maintenance is acknowledged independently of
+    /// ordinary readiness.
     ///
     /// Returns [`Response::Nil`](super::Response::Nil).
     #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
@@ -266,6 +303,10 @@ impl fmt::Display for Request {
                 format!("BlocksByHash({})", hashes.len())
             }
             Request::BlockDownload { .. } => "BlockDownload".to_string(),
+            Request::AdvertiseCompactBlock(..) => "AdvertiseCompactBlock".to_string(),
+            Request::CheckCompactHeader(_) => "CheckCompactHeader".to_string(),
+            Request::CompactBlockTransactions(_) => "CompactBlockTransactions".to_string(),
+            Request::CheckCompactBlock(_) => "CheckCompactBlock".to_string(),
             Request::TransactionsById(ids) => format!("TransactionsById({})", ids.len()),
 
             Request::FindBlocks { known_blocks, stop } => format!(
@@ -301,6 +342,10 @@ impl Request {
 
             Request::BlocksByHash(_) => "BlocksByHash",
             Request::BlockDownload { .. } => "BlockDownload",
+            Request::AdvertiseCompactBlock(..) => "AdvertiseCompactBlock",
+            Request::CheckCompactHeader(_) => "CheckCompactHeader",
+            Request::CompactBlockTransactions(_) => "CompactBlockTransactions",
+            Request::CheckCompactBlock(_) => "CheckCompactBlock",
             Request::TransactionsById(_) => "TransactionsById",
 
             Request::FindBlocks { .. } => "FindBlocks",

@@ -7,7 +7,7 @@
 //! See the full list of
 //! [Differences between JSON-RPC 1.0 and 2.0.](https://www.simple-is-better.org/rpc/#differences-between-1-0-and-2-0)
 
-use std::{fmt, panic};
+use std::{collections::HashSet, fmt, panic, sync::Arc};
 
 use cookie::Cookie;
 use jsonrpsee::server::{middleware::rpc::RpcServiceBuilder, Server, ServerHandle};
@@ -27,8 +27,9 @@ use crate::{
     config,
     methods::{RpcImpl, RpcServer as _},
     server::{
-        http_request_compatibility::HttpRequestMiddlewareLayer,
-        rpc_call_compatibility::FixRpcResponseMiddleware, rpc_metrics::RpcMetricsMiddleware,
+        http_request_compatibility::{HttpRequestMiddlewareLayer, RpcAuth},
+        rpc_call_compatibility::FixRpcResponseMiddleware,
+        rpc_metrics::RpcMetricsMiddleware,
         rpc_tracing::RpcTracingMiddleware,
     },
 };
@@ -130,22 +131,33 @@ impl RpcServer {
         // The largest RPC request is submitblock, which sends a full block
         // as a hex string (2x MAX_BLOCK_BYTES) plus a small JSON-RPC wrapper.
         let max_request_body_size = (MAX_BLOCK_BYTES as usize) * 2 + 1024;
-        let http_middleware_layer = if conf.enable_cookie_auth {
+        // Static credentials take precedence over the cookie, then the cookie
+        // over no authentication at all.
+        let auth = if let Some((user, password)) = conf.static_credentials()? {
+            info!("RPC server requires static user/password authentication");
+            Some(RpcAuth::static_credentials(&user, password.as_str()))
+        } else if conf.enable_cookie_auth {
             let cookie = Cookie::default();
             cookie::write_to_disk(&cookie, &conf.cookie_dir)
                 .expect("Zebra must be able to write the auth cookie to the disk");
-            HttpRequestMiddlewareLayer::new(Some(cookie), max_request_body_size)
+            Some(RpcAuth::Cookie(cookie))
         } else {
-            HttpRequestMiddlewareLayer::new(None, max_request_body_size)
+            None
         };
+        let http_middleware_layer =
+            HttpRequestMiddlewareLayer::with_auth(auth, max_request_body_size);
 
         let http_middleware = tower::ServiceBuilder::new().layer(http_middleware_layer);
+
+        let rpc = rpc.into_rpc();
+        let registered_methods: Arc<HashSet<_>> = Arc::new(rpc.method_names().collect());
+        let traced_methods = registered_methods.clone();
 
         let rpc_middleware = RpcServiceBuilder::new()
             .rpc_logger(1024)
             .layer_fn(FixRpcResponseMiddleware::new)
-            .layer_fn(RpcMetricsMiddleware::new)
-            .layer_fn(RpcTracingMiddleware::new);
+            .layer_fn(move |service| RpcMetricsMiddleware::new(service, registered_methods.clone()))
+            .layer_fn(move |service| RpcTracingMiddleware::new(service, traced_methods.clone()));
 
         let server = Server::builder()
             .http_only()
@@ -158,7 +170,7 @@ impl RpcServer {
         info!("{OPENED_RPC_ENDPOINT_MSG}{}", server.local_addr()?);
 
         Ok(tokio::spawn(async move {
-            server.start(rpc.into_rpc()).stopped().await;
+            server.start(rpc).stopped().await;
             Ok(())
         }))
     }
@@ -192,7 +204,8 @@ impl RpcServer {
         let span = Span::current();
         let wait_on_shutdown = move || {
             span.in_scope(|| {
-                if config.enable_cookie_auth {
+                // Static credentials never write a cookie, so there is nothing to remove.
+                if config.enable_cookie_auth && !config.uses_static_auth() {
                     if let Err(err) = cookie::remove_from_disk(&config.cookie_dir) {
                         warn!(
                             ?err,
