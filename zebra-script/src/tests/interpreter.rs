@@ -9,7 +9,67 @@ use zebra_chain::{
     transparent::{self, Output},
 };
 
-use crate::legacy_sigop_count;
+use crate::{legacy_sigop_count, CachedFfiTransaction, Error};
+
+/// Returns a v5 transaction with one input for each of `unlock_scripts`, and one output.
+fn spend(unlock_scripts: &[&[u8]]) -> Transaction {
+    let inputs = unlock_scripts
+        .iter()
+        .zip(0..)
+        .map(|(unlock_script, index)| transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint {
+                hash: transaction::Hash([0u8; 32]),
+                index,
+            },
+            unlock_script: transparent::Script::new(unlock_script),
+            sequence: u32::MAX,
+        })
+        .collect();
+
+    Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        inputs,
+        vec![Output {
+            value: 1u64.try_into().expect("1 zatoshi is a valid amount"),
+            lock_script: transparent::Script::new(&[0x00]),
+        }],
+        LockTime::unlocked(),
+        block::Height(0),
+    )
+}
+
+/// Returns the outputs that the inputs of a [`spend`] spend: `inputs` outputs locked by
+/// `lock_script`.
+fn previous_outputs(lock_script: &[u8], inputs: usize) -> Arc<Vec<Output>> {
+    Arc::new(vec![
+        Output {
+            value: 1u64.try_into().expect("1 zatoshi is a valid amount"),
+            lock_script: transparent::Script::new(lock_script),
+        };
+        inputs
+    ])
+}
+
+/// Verifies input `input_index` of a [`spend`] with `unlock_scripts`, when each of its inputs
+/// spends an output locked by `lock_script`.
+fn is_valid(unlock_scripts: &[&[u8]], lock_script: &[u8], input_index: usize) -> Result<(), Error> {
+    CachedFfiTransaction::new(
+        Arc::new(spend(unlock_scripts)),
+        previous_outputs(lock_script, unlock_scripts.len()),
+        NetworkUpgrade::Nu5,
+    )
+    .expect("NU5 has a consensus branch ID, and each input has a spent output")
+    .is_valid(input_index)
+}
+
+/// Returns the P2SH lock script for `redeem_script`: `OP_HASH160 <script hash> OP_EQUAL`.
+fn p2sh_lock_script(redeem_script: &[u8]) -> Vec<u8> {
+    use ripemd::{Digest as _, Ripemd160};
+    use sha2::Sha256;
+
+    let script_hash: [u8; 20] = Ripemd160::digest(Sha256::digest(redeem_script)).into();
+    [&[0xa9, 0x14][..], &script_hash, &[0x87]].concat()
+}
 
 /// Checks that a signature whose sighash can't be computed fails only its own `OP_CHECKSIG`.
 ///
@@ -31,59 +91,20 @@ fn unavailable_sighash_fails_only_its_signature_check() {
     let pubkey_bytes = secp256k1::PublicKey::from_secret_key(&secret_key).serialize();
 
     // <0x21> <pubkey 33 bytes> OP_CHECKSIG (0xac) OP_NOT (0x91)
-    let mut lock_script_bytes = vec![0x21];
-    lock_script_bytes.extend_from_slice(&pubkey_bytes);
-    lock_script_bytes.extend_from_slice(&[0xac, 0x91]);
-
-    let previous_outputs = Arc::new(vec![
-        transparent::Output {
-            value: 1_0000_0000u64.try_into().expect("valid amount"),
-            lock_script: transparent::Script::new(&lock_script_bytes),
-        };
-        2
-    ]);
+    let lock_script = [&[0x21][..], &pubkey_bytes, &[0xac, 0x91]].concat();
 
     // Two inputs and one output, so the second input has no output at its index. The v5 sighash
     // doesn't depend on the unlock scripts, so the signed transaction can be rebuilt with them.
-    let spend = |unlock_scripts: [&[u8]; 2]| {
-        let inputs = unlock_scripts
-            .into_iter()
-            .zip(0..)
-            .map(|(unlock_script, index)| transparent::Input::PrevOut {
-                outpoint: transparent::OutPoint {
-                    hash: transaction::Hash([0u8; 32]),
-                    index,
-                },
-                unlock_script: transparent::Script::new(unlock_script),
-                sequence: u32::MAX,
-            })
-            .collect();
-
-        Transaction::test_v5(
-            NetworkUpgrade::Nu5,
-            inputs,
-            vec![transparent::Output {
-                value: 9000_0000u64.try_into().expect("valid amount"),
-                lock_script: transparent::Script::new(&[0x00]),
-            }],
-            LockTime::unlocked(),
-            block::Height(0),
-        )
-    };
-
     let sighasher = SigHasher::new(
-        &spend([&[], &[]]),
+        &spend(&[&[], &[]]),
         NetworkUpgrade::Nu5,
-        previous_outputs.clone(),
+        previous_outputs(&lock_script, 2),
     )
     .expect("NU5 has a consensus branch ID, and each input has a spent output");
 
     // Signs `input_index` with `SIGHASH_ALL`, then replaces the hash type byte.
-    let is_valid = |input_index: usize, hash_type: u8| {
-        let sighash = sighasher.sighash(
-            HashType::ALL,
-            Some((input_index, lock_script_bytes.clone())),
-        );
+    let is_valid_with_hash_type = |input_index: usize, hash_type: u8| {
+        let sighash = sighasher.sighash(HashType::ALL, Some((input_index, lock_script.clone())));
         let signature =
             secp256k1::ecdsa::sign(Message::from_digest(*sighash.as_ref()), &secret_key);
         let der_signature = signature.serialize_der();
@@ -96,22 +117,16 @@ fn unavailable_sighash_fails_only_its_signature_check() {
         let mut unlock_scripts: [&[u8]; 2] = [&[], &[]];
         unlock_scripts[input_index] = &unlock_script;
 
-        crate::CachedFfiTransaction::new(
-            Arc::new(spend(unlock_scripts)),
-            previous_outputs.clone(),
-            NetworkUpgrade::Nu5,
-        )
-        .expect("NU5 has a consensus branch ID, and each input has a spent output")
-        .is_valid(input_index)
+        is_valid(&unlock_scripts, &lock_script, input_index)
     };
 
     assert_eq!(
-        is_valid(0, 0x50),
+        is_valid_with_hash_type(0, 0x50),
         Ok(()),
         "an undefined v5 hash type fails only its signature check, matching zcashd"
     );
     assert_eq!(
-        is_valid(1, 0x03),
+        is_valid_with_hash_type(1, 0x03),
         Ok(()),
         "SIGHASH_SINGLE without a corresponding output fails only its signature check, \
          matching zcashd"
@@ -119,8 +134,8 @@ fn unavailable_sighash_fails_only_its_signature_check() {
 
     for input_index in [0, 1] {
         assert_eq!(
-            is_valid(input_index, 0x01),
-            Err(crate::Error::ScriptInvalid),
+            is_valid_with_hash_type(input_index, 0x01),
+            Err(Error::ScriptInvalid),
             "the SIGHASH_ALL signature passes its check, so OP_NOT leaves a false value"
         );
     }
@@ -186,45 +201,12 @@ fn legacy_sigop_count_follows_zcashd_get_op() {
 fn is_valid_reports_the_failed_script_component() {
     use std::error::Error as _;
 
-    use ripemd::{Digest as _, Ripemd160};
-    use sha2::Sha256;
     use zcash_script::script::ComponentType;
-
-    use crate::Error;
 
     let _init_guard = zebra_test::init();
 
-    let verify = |unlock_script: &[u8], lock_script: &[u8]| {
-        let tx = Transaction::test_v5(
-            NetworkUpgrade::Nu5,
-            vec![transparent::Input::PrevOut {
-                outpoint: transparent::OutPoint {
-                    hash: transaction::Hash([0u8; 32]),
-                    index: 0,
-                },
-                unlock_script: transparent::Script::new(unlock_script),
-                sequence: u32::MAX,
-            }],
-            vec![Output {
-                value: 1u64.try_into().expect("valid amount"),
-                lock_script: transparent::Script::new(&[0x00]),
-            }],
-            LockTime::unlocked(),
-            block::Height(0),
-        );
-        let previous_output = Output {
-            value: 1u64.try_into().expect("valid amount"),
-            lock_script: transparent::Script::new(lock_script),
-        };
-
-        crate::CachedFfiTransaction::new(
-            Arc::new(tx),
-            Arc::new(vec![previous_output]),
-            NetworkUpgrade::Nu5,
-        )
-        .expect("network upgrade should be valid for v5 tx")
-        .is_valid(0)
-    };
+    let verify =
+        |unlock_script: &[u8], lock_script: &[u8]| is_valid(&[unlock_script], lock_script, 0);
 
     const OP_0: u8 = 0x00;
     const OP_1: u8 = 0x51;
@@ -247,13 +229,9 @@ fn is_valid_reports_the_failed_script_component() {
         })
     ));
 
-    // A P2SH spend of `redeem_script`: the unlock script pushes the one-byte redeem script, and
-    // the lock script is `OP_HASH160 <script hash> OP_EQUAL`.
-    let verify_p2sh = |redeem_script: u8| {
-        let script_hash: [u8; 20] = Ripemd160::digest(Sha256::digest([redeem_script])).into();
-        let lock_script = [&[0xa9, 0x14][..], &script_hash, &[0x87]].concat();
-        verify(&[0x01, redeem_script], &lock_script)
-    };
+    // A P2SH spend of a one-byte redeem script, which the unlock script pushes.
+    let verify_p2sh =
+        |redeem_script: u8| verify(&[0x01, redeem_script], &p2sh_lock_script(&[redeem_script]));
 
     assert_eq!(verify_p2sh(OP_1), Ok(()));
     assert_eq!(verify_p2sh(OP_0), Err(Error::ScriptInvalid));
