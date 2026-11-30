@@ -1452,6 +1452,121 @@ fn stale_sighash_buffer_v5_two_checksig_rejected() {
     );
 }
 
+/// Checks that a signature whose sighash can't be computed fails only its own `OP_CHECKSIG`.
+///
+/// The lock script is `<pubkey> OP_CHECKSIG OP_NOT`, so the spend is valid exactly when the
+/// signature check fails and the script keeps running. zcashd's `CheckSig` returns false when
+/// `SignatureHash` throws, so it accepts a v5 spend whose signature has an undefined hash type, or
+/// `SIGHASH_SINGLE` without an output at the input's index. An interpreter that aborted on those
+/// signatures would reject both spends.
+///
+/// The same signature with `SIGHASH_ALL` passes its check, so `OP_NOT` leaves a false value. This
+/// shows that the first two spends are accepted because of their hash types.
+#[test]
+fn unavailable_sighash_fails_only_its_signature_check() {
+    use secp256k1::{Message, SecretKey};
+
+    let _init_guard = zebra_test::init();
+
+    let secret_key = SecretKey::from_secret_bytes([0xcd; 32]).expect("valid secret key");
+    let pubkey_bytes = secp256k1::PublicKey::from_secret_key(&secret_key).serialize();
+
+    // <0x21> <pubkey 33 bytes> OP_CHECKSIG (0xac) OP_NOT (0x91)
+    let mut lock_script_bytes = vec![0x21];
+    lock_script_bytes.extend_from_slice(&pubkey_bytes);
+    lock_script_bytes.extend_from_slice(&[0xac, 0x91]);
+
+    let previous_outputs = Arc::new(vec![
+        transparent::Output {
+            value: 1_0000_0000u64.try_into().expect("valid amount"),
+            lock_script: transparent::Script::new(&lock_script_bytes),
+        };
+        2
+    ]);
+
+    // Two inputs and one output, so the second input has no output at its index. The v5 sighash
+    // doesn't depend on the unlock scripts, so the signed transaction can be rebuilt with them.
+    let spend = |unlock_scripts: [&[u8]; 2]| {
+        let inputs = unlock_scripts
+            .into_iter()
+            .zip(0..)
+            .map(|(unlock_script, index)| transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint {
+                    hash: transaction::Hash([0u8; 32]),
+                    index,
+                },
+                unlock_script: transparent::Script::new(unlock_script),
+                sequence: u32::MAX,
+            })
+            .collect();
+
+        Transaction::test_v5(
+            NetworkUpgrade::Nu5,
+            inputs,
+            vec![transparent::Output {
+                value: 9000_0000u64.try_into().expect("valid amount"),
+                lock_script: transparent::Script::new(&[0x00]),
+            }],
+            LockTime::unlocked(),
+            block::Height(0),
+        )
+    };
+
+    let sighasher = SigHasher::new(
+        &spend([&[], &[]]),
+        NetworkUpgrade::Nu5,
+        previous_outputs.clone(),
+    )
+    .expect("NU5 has a consensus branch ID, and each input has a spent output");
+
+    // Signs `input_index` with `SIGHASH_ALL`, then replaces the hash type byte.
+    let is_valid = |input_index: usize, hash_type: u8| {
+        let sighash = sighasher.sighash(
+            HashType::ALL,
+            Some((input_index, lock_script_bytes.clone())),
+        );
+        let signature =
+            secp256k1::ecdsa::sign(Message::from_digest(*sighash.as_ref()), &secret_key);
+        let der_signature = signature.serialize_der();
+
+        let mut unlock_script = vec![u8::try_from(der_signature.len() + 1)
+            .expect("a DER signature and its hash type fit in a direct push")];
+        unlock_script.extend_from_slice(&der_signature);
+        unlock_script.push(hash_type);
+
+        let mut unlock_scripts: [&[u8]; 2] = [&[], &[]];
+        unlock_scripts[input_index] = &unlock_script;
+
+        super::CachedFfiTransaction::new(
+            Arc::new(spend(unlock_scripts)),
+            previous_outputs.clone(),
+            NetworkUpgrade::Nu5,
+        )
+        .expect("NU5 has a consensus branch ID, and each input has a spent output")
+        .is_valid(input_index)
+    };
+
+    assert_eq!(
+        is_valid(0, 0x50),
+        Ok(()),
+        "an undefined v5 hash type fails only its signature check, matching zcashd"
+    );
+    assert_eq!(
+        is_valid(1, 0x03),
+        Ok(()),
+        "SIGHASH_SINGLE without a corresponding output fails only its signature check, \
+         matching zcashd"
+    );
+
+    for input_index in [0, 1] {
+        assert_eq!(
+            is_valid(input_index, 0x01),
+            Err(super::Error::ScriptInvalid),
+            "the SIGHASH_ALL signature passes its check, so OP_NOT leaves a false value"
+        );
+    }
+}
+
 #[test]
 fn p2sh_sigop_count_uses_accurate_multisig_mode() -> Result<()> {
     let _init_guard = zebra_test::init();
