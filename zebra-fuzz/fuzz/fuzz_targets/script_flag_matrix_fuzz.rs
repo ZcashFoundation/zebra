@@ -68,7 +68,7 @@
 //!   4. **Sigop count differential** — `zebra_script::legacy_sigop_count`
 //!      MUST return the same count as the C++ interpreter's
 //!      `legacy_sigop_count_script` for both scripts. Zebra counts
-//!      legacy sigops with its own walk over the script bytes, so a
+//!      legacy sigops with the Rust `zcash_script` counter, so a
 //!      difference would make Zebra and zcashd disagree on the block
 //!      sigop limit.
 //!   5. **Production verdict differential** — under the flags Zebra
