@@ -143,7 +143,7 @@ pub struct InventoryRegistry {
     /// Map tracking the peers that refused inventory in the previous interval period.
     refused_prev: IndexMap<InventoryHash, IndexSet<PeerSocketAddr>>,
 
-    /// The blocks that some peer failed to return in the current interval period, see
+    /// The blocks that some peer failed to return or refused in the current interval period, see
     /// [`InventoryRegistry::is_repeat_request()`].
     ///
     /// # Security
@@ -152,7 +152,7 @@ pub struct InventoryRegistry {
     /// disconnecting or reconnecting. This set is limited using [`MAX_INV_PER_MAP`].
     unanswered_current: IndexSet<InventoryHash>,
 
-    /// The blocks that some peer failed to return in the previous interval period.
+    /// The blocks that some peer failed to return or refused in the previous interval period.
     unanswered_prev: IndexSet<InventoryHash>,
 
     /// Map tracking the peers that returned a block they were asked for because the block was
@@ -368,7 +368,8 @@ impl InventoryRegistry {
         Self::register_peer(&mut self.failed_current, hash, peer);
     }
 
-    /// Records that a peer failed to return `hash`, whether or not that peer is still connected.
+    /// Records that a peer failed to return `hash` or answered `notfound` for it, whether or not
+    /// that peer is still connected.
     ///
     /// These records expire after the registry rotates twice, like inventory statuses.
     pub fn register_unanswered(&mut self, hash: InventoryHash) {
@@ -386,14 +387,14 @@ impl InventoryRegistry {
     }
 
     /// Returns true if a request for `hash` is a repeat: a peer recently failed to return
-    /// `hash`, or returned it after it was chosen for an advertisement or in a repeat request.
+    /// `hash`, refused it, or returned it after it was chosen for an advertisement or in a repeat request.
     ///
     /// # Security
     ///
     /// The advertisements for a block can't be trusted once a request for it didn't deliver a
     /// block the caller accepted. A peer can advertise a block and serve its header with other
     /// transactions (GHSA-g9rc-89v4-hhvf), or advertise it from many addresses and never answer
-    /// (GHSA-g9wm-xjq3-x3c2). Advertising is free, so in both cases the peers that advertised
+    /// or answer `notfound` (GHSA-g9wm-xjq3-x3c2). Advertising is free, so in both cases the peers that advertised
     /// the block must not get every request for it. See [`InventoryRegistry::repeat_requests()`].
     pub fn is_repeat_request(&self, hash: InventoryHash) -> bool {
         self.unanswered_current.contains(&hash)

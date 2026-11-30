@@ -894,8 +894,9 @@ async fn repeat_request_for_withheld_advertised_block_asks_another_peer_first() 
     // The reporters measured that 16 to 24 withholding advertisers took every request.
     const ADVERTISERS: usize = 24;
 
-    // Whether the advertisers stay connected after they fail to answer.
-    for disconnect in [false, true] {
+    // The advertisers let the request time out, disconnect without answering, or answer
+    // `notfound`. A `notfound` isn't a failure, but it leaves the request unanswered as well.
+    for (disconnect, not_found) in [(false, false), (true, false), (false, true)] {
         // Peer 0 is honest: it has the block, but didn't advertise it. The others advertise the
         // block and never return it.
         let services = vec![PeerServices::NODE_NETWORK; 1 + ADVERTISERS];
@@ -942,6 +943,10 @@ async fn repeat_request_for_withheld_advertised_block_asks_another_peer_first() 
                         handle.try_to_receive_outbound_client_request().request()?;
                     if index == 0 {
                         let _ = client_request.tx.send(Ok(response.clone()));
+                    } else if not_found {
+                        let _ = client_request
+                            .tx
+                            .send(Err(PeerError::NotFoundResponse(vec![inventory]).into()));
                     } else if !disconnect {
                         let _ = client_request
                             .tx
@@ -980,17 +985,17 @@ async fn repeat_request_for_withheld_advertised_block_asks_another_peer_first() 
 
         assert_ne!(
             recipients[0], 0,
-            "the first request must prefer an advertiser (disconnect: {disconnect})",
+            "the first request must prefer an advertiser (disconnect: {disconnect}, not_found: {not_found})",
         );
         assert_eq!(
             recipients.get(1),
             Some(&0),
             "the first request after a failure must go to a peer that didn't advertise the \
-             block, but the requests went to peers {recipients:?} (disconnect: {disconnect})",
+             block, but the requests went to peers {recipients:?} (disconnect: {disconnect}, not_found: {not_found})",
         );
         assert!(
             delivered,
-            "the honest peer returned the block (disconnect: {disconnect})",
+            "the honest peer returned the block (disconnect: {disconnect}, not_found: {not_found})",
         );
         assert_eq!(
             peer_set.inventory_registry.repeat_requests(inventory),
