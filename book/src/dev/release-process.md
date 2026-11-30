@@ -142,7 +142,7 @@ Every new Release PR commit automatically runs `PR Gate / Release readiness`. Th
 - **Versions:** each package moves to the version its change fragments plan. A new prerelease of the planned version, such as `7.0.0-rc.0` for `7.0.0`, is also accepted, unless the planned version is compatible with the current one and another workspace package depends on it. Its dependents' requirements would reject the prerelease, and the plan doesn't release them. A package that is a prerelease and has no new fragments may keep its version, graduate to its release version, or move to another prerelease. The workflow always applies the release version. To release a prerelease, such as `zebrad` `7.0.0-rc.1`, save the plan with `.github/scripts/plan-release-versions.sh <base> > releases.tsv`, change that package's version in `releases.tsv`, then run `.github/scripts/apply-release-plan.sh <base> releases.tsv` on the Release PR branch and push the result. The next workflow update replaces it with the release version.
 - **Manifests:** a package whose `Cargo.toml` changes is released.
 - **Fragments:** a released package has no fragments left in `.changes/unreleased`, so the next plan doesn't count them again.
-- **Cargo release:** Cargo 1.91's multi-package dry-run. It also observes crates.io, tags, and the GitHub Release without changing them.
+- **Cargo release:** Cargo 1.100's multi-package dry-run. It also observes crates.io, tags, and the GitHub Release without changing them.
 
 `.github/scripts/plan-release-versions.sh <base>` prints the plan. It follows these rules:
 

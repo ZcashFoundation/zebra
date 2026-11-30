@@ -83,11 +83,12 @@ fn decode_hex(hex: &[u8]) -> Option<Vec<u8>> {
     }
 
     let mut any_digit = 0;
-    let bytes = hex
-        .chunks_exact(2)
-        .map(|pair| {
-            let high = HEX_DIGITS[usize::from(pair[0])];
-            let low = HEX_DIGITS[usize::from(pair[1])];
+    let (pairs, _) = hex.as_chunks::<2>();
+    let bytes = pairs
+        .iter()
+        .map(|[high, low]| {
+            let high = HEX_DIGITS[usize::from(*high)];
+            let low = HEX_DIGITS[usize::from(*low)];
             any_digit |= high | low;
 
             (high << 4) | (low & 0x0f)
