@@ -7,7 +7,7 @@ use once_cell::sync::Lazy;
 use tower::{buffer::Buffer, util::BoxService};
 
 use zebra_chain::{
-    amount::{DeferredPoolBalanceChange, MAX_MONEY},
+    amount::{Amount, DeferredPoolBalanceChange, MAX_MONEY},
     block::{
         tests::generate::{
             large_multi_transaction_block, large_single_transaction_block_many_inputs,
@@ -27,7 +27,10 @@ use crate::transaction;
 use super::check::{miner_fees_are_valid, subsidy_is_valid};
 use super::*;
 
+mod mempool_reuse;
+mod mining_candidate;
 mod nu7;
+mod proposals;
 
 static VALID_BLOCK_TRANSCRIPT: Lazy<Vec<(Request, Result<block::Hash, ExpectedTranscriptError>)>> =
     Lazy::new(|| {
@@ -1116,6 +1119,10 @@ async fn nsm_block_verifier_leaves_subsidy_checks_to_the_state() -> Result<(), R
             .expect_request(zs::Request::KnownBlock(hash))
             .await
             .respond(zs::Response::KnownBlock(None));
+        state
+            .expect_request(zs::Request::MiningCandidate(block.clone()))
+            .await
+            .respond(zs::Response::MiningCandidate(None));
 
         transaction_verifier
             .expect_request_that(|_| true)

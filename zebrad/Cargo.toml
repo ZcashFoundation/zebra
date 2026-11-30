@@ -38,6 +38,8 @@ pre-release-replacements = [
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }{ archive-suffix }"
 pkg-fmt = "tgz"
 bin-dir = "{ bin }{ binary-ext }"
+# cargo-binstall cannot verify Sigstore signatures, so never fall back to third-party QuickInstall builds.
+disabled-strategies = ["quick-install"]
 
 [package.metadata.docs.rs]
 
@@ -186,6 +188,7 @@ color-eyre = { workspace = true, features = ["issue-url"] }
 thiserror = { workspace = true }
 
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tracing-log = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-error = { workspace = true }
 tracing = { workspace = true }
@@ -291,6 +294,9 @@ tokio-stream = { workspace = true }
 
 # test feature sentry
 sentry = { workspace = true, features = ["test"] }
+
+# test feature opentelemetry
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 # test feature lightwalletd-grpc-tests
 prost = { workspace = true }

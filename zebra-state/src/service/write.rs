@@ -23,10 +23,11 @@ use crate::{
         check,
         finalized_state::{FinalizedState, ZebraDb},
         non_finalized_state::NonFinalizedState,
+        precomputed_trees::PrecomputedTrees,
         queued_blocks::{QueuedCheckpointVerified, QueuedSemanticallyVerified},
-        ChainTipBlock, ChainTipSender, InvalidateError, ReconsiderError,
+        read, ChainTipBlock, ChainTipSender, InvalidateError, ReconsiderError,
     },
-    SemanticallyVerifiedBlock, ValidateContextError,
+    GetBlockTemplateChainInfo, SemanticallyVerifiedBlock, ValidateContextError,
 };
 
 // These types are used in doc links
@@ -176,9 +177,9 @@ fn update_latest_chain_channels(
     non_finalized_state_sender: &watch::Sender<NonFinalizedState>,
     backup_dir_path: Option<&Path>,
 ) -> Option<block::Height> {
+    // The tip only needs the block's transactions and hashes, so don't copy its UTXO maps.
     let non_finalized_tip = non_finalized_state
         .best_tip_block()
-        .cloned()
         .map(ChainTipBlock::from);
     let tip_block_height = if let Some(tip) = &non_finalized_tip {
         Some(tip.height)
@@ -248,6 +249,16 @@ pub enum NonFinalizedWriteMessage {
     Reconsider {
         hash: block::Hash,
         rsp_tx: oneshot::Sender<Result<Vec<block::Hash>, ReconsiderError>>,
+    },
+    /// A block whose proof of work is valid, but which is still being verified.
+    ///
+    /// The block write task computes the chain info for mining on top of it, and keeps the
+    /// block's note commitment trees for its commit. Computing them here, in order with the
+    /// commits, means the work is always based on the latest committed tip, and the commit of
+    /// the same block never computes its trees at the same time.
+    MiningCandidate {
+        block: Arc<block::Block>,
+        rsp_tx: oneshot::Sender<Option<GetBlockTemplateChainInfo>>,
     },
 }
 
@@ -465,9 +476,33 @@ impl WriteBlockWorkerTask {
         // Save any errors to propagate down to queued child blocks
         let mut parent_error_map: IndexMap<block::Hash, ValidateContextError> = IndexMap::new();
 
+        // The note commitment trees of the latest mining candidate, for its commit to reuse.
+        let mut candidate_trees: Option<PrecomputedTrees> = None;
+
         while let Some(msg) = non_finalized_block_write_receiver.blocking_recv() {
             let queued_child_and_rsp_tx = match msg {
                 NonFinalizedWriteMessage::Commit(queued_child) => Some(queued_child),
+                NonFinalizedWriteMessage::MiningCandidate { block, rsp_tx } => {
+                    let candidate = read::difficulty::mining_candidate_chain_info(
+                        non_finalized_state,
+                        &finalized_state.db,
+                        &block,
+                    );
+
+                    let chain_info = match candidate {
+                        Ok((chain_info, trees)) => {
+                            candidate_trees = Some(trees);
+                            Some(chain_info)
+                        }
+                        Err(error) => {
+                            tracing::debug!(?error, "block can't be used for early mining work");
+                            None
+                        }
+                    };
+
+                    let _ = rsp_tx.send(chain_info);
+                    continue;
+                }
                 NonFinalizedWriteMessage::Invalidate { hash, rsp_tx } => {
                     tracing::info!(?hash, "invalidating a block in the non-finalized state");
                     let _ = rsp_tx.send(non_finalized_state.invalidate_block(hash));
@@ -481,7 +516,7 @@ impl WriteBlockWorkerTask {
                 }
             };
 
-            let Some((queued_child, rsp_tx)) = queued_child_and_rsp_tx else {
+            let Some((queued_child, rsp_tx, contextual)) = queued_child_and_rsp_tx else {
                 forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
                 update_latest_chain_channels(
                     non_finalized_state,
@@ -497,6 +532,15 @@ impl WriteBlockWorkerTask {
             let parent_hash = queued_child.block.header.previous_block_hash;
             let parent_error = parent_error_map.get(&parent_hash);
 
+            // A commit replaces the chain that it extends. The published snapshot can hold the
+            // last reference to that chain. Once the best chain is at the reorg limit, the state
+            // holds it instead, because finalizing a block after each commit copies the chain.
+            // Freeing a chain or a block takes time proportional to its indexes, so what this
+            // commit replaces is kept until its caller has the response.
+            let replaced_snapshot = non_finalized_state_sender.borrow().clone();
+            let replaced_chain = non_finalized_state.best_chain().cloned();
+            let mut replaced_proposal = None;
+
             // If the parent block was marked as rejected, also reject all its children.
             //
             // At this point, we know that all the block's descendants
@@ -508,13 +552,24 @@ impl WriteBlockWorkerTask {
             // parent's misbehaviour score.
             let result = if let Some(parent_error) = parent_error {
                 Err(parent_error.for_descendant(parent_hash))
+            } else if let Some(contextual) = contextual {
+                // The block was validated as a proposal, so only apply it to its parent chain.
+                candidate_trees = None;
+                non_finalized_state
+                    .commit_prevalidated_contextual(*contextual, &finalized_state.db)
+                    .map(|replaced| replaced_proposal = replaced)
             } else {
                 tracing::trace!(?child_hash, "validating queued child");
-                validate_and_commit_non_finalized(
+                // A commit is the only use for a candidate's trees: they are for its own block,
+                // and any other block's commit changes the tip they were computed from.
+                non_finalized_state.precomputed_trees = candidate_trees.take();
+                let result = validate_and_commit_non_finalized(
                     &finalized_state.db,
                     non_finalized_state,
                     queued_child,
-                )
+                );
+                non_finalized_state.precomputed_trees = None;
+                result
             };
 
             // TODO: fix the test timing bugs that require the result to be sent
@@ -578,6 +633,10 @@ impl WriteBlockWorkerTask {
 
             // Update the caller with the result.
             let _ = rsp_tx.send(result.map(|()| child_hash).map_err(Into::into));
+            drop((replaced_snapshot, replaced_chain, replaced_proposal));
+
+            // A prepared chain that the best chain has passed can't be used any more.
+            non_finalized_state.drop_passed_prepared_chain();
 
             finalize_root_blocks_and_forget_evicted(
                 finalized_state,

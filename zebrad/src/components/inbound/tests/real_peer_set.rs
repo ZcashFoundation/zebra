@@ -812,7 +812,7 @@ async fn setup(
     // Mempool
     let (misbehavior_tx, _misbehavior_rx) = tokio::sync::mpsc::channel(1);
     let mempool_config = MempoolConfig::default();
-    let (mut mempool_service, transaction_subscriber) = Mempool::new(
+    let (mut mempool_service, transaction_subscriber, _transaction_verified) = Mempool::new(
         &network,
         &mempool_config,
         peer_set.background_service(),
@@ -823,6 +823,7 @@ async fn setup(
         chain_tip_change.clone(),
         misbehavior_tx,
     );
+    mempool_service.skip_tip_age_check();
 
     // Enable the mempool
     mempool_service.enable(&mut recent_syncs).await;

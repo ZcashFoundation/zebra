@@ -170,9 +170,15 @@ queries can group nodes by the commit they run.
 | Metric | Unit | Labels | Description |
 |---|---|---|---|
 | `zebra.consensus.block.phase.duration_seconds` | seconds | `phase` | Time each phase of full block verification took: `block_checks`, `transaction_verification`, or `state_commit`. Recorded for blocks from sync, gossip, and `submitblock`, but not for block proposals. `block_checks` and `transaction_verification` are recorded when they pass, even if a later phase rejects the block. `state_commit` is recorded only for committed blocks, and includes any wait for the parent block. |
+| `zebra.consensus.block.mempool_reuse.hit` | count | | Transactions in fully verified blocks that the block verifier took from the mempool's verification, instead of verifying them. Recorded once the block's transactions pass verification, even if a later check or the commit rejects the block. Not recorded for block proposals. |
+| `zebra.consensus.block.mempool_reuse.miss` | count | | Transactions other than coinbase transactions in fully verified blocks that the block verifier verified while it had a mempool: the mempool didn't have them or its tip wasn't the block's parent, it verified them for another verification rules epoch or with other authorizing data, or the lookup failed or timed out. Recorded once the block's transactions pass verification, even if a later check or the commit rejects the block. Not recorded for block proposals. |
+| `zebra.consensus.block.mempool_reuse.timeout` | count | | Mempool lookups for fully verified blocks that the block verifier stopped waiting for, so it verified all the block's transactions. Recorded once the block's transactions pass verification, even if a later check or the commit rejects the block. Not recorded for block proposals. |
+| `zebra.consensus.block.mempool_reuse.error` | count | | Mempool lookups for fully verified blocks that failed with a mempool service error, so the block verifier verified all the block's transactions. Recorded once the block's transactions pass verification, even if a later check or the commit rejects the block. Not recorded for block proposals. |
 | `state.block_writer.phase.duration_seconds` | seconds | `phase` | Time each phase of committing a checkpoint-verified block took, from loading the history tree to the RocksDB write. The phases start with `checkpoint_`. |
 | `zebra.net.block.decode.wait_seconds` | seconds | | Time a received block message waited for a rayon thread to start decoding it. |
 | `zebra.net.block.decode.duration_seconds` | seconds | | Time taken to decode a received block message, including that wait. |
+| `zebra.net.compact_block.admitted` | count | | Compact block announcements that this node kept, to rebuild the block when it is downloaded. Only with `network.compact_block_relay`. |
+| `zebra.net.compact_block.rebuilt` | count | | Blocks that this node rebuilt from a compact announcement and its mempool, instead of downloading them in full. |
 | `gossip.block.download.duration_seconds` | seconds | | Time taken to download a gossiped block from a peer. |
 | `gossip.block.verify_commit.duration_seconds` | seconds | | Time from sending a downloaded gossiped block to the verifier until it was committed. |
 | `rpc.getblocktemplate.build.duration_seconds` | seconds | | Time taken to select transactions and build a block template. |
@@ -277,7 +283,8 @@ Metric labels use bounded values:
 - Handshake `remote_version` and `negotiated_version`: known protocol versions or
   `other`.
 - `zcash.net.peers.missing_services` `missing_service`: the required service the
-  rejected peer doesn't advertise, `NODE_NETWORK`. It replaces the
+  rejected peer doesn't provide, `NODE_NETWORK`. The peer doesn't serve full history:
+  it doesn't advertise `NODE_NETWORK`, or advertises it with `NODE_PRUNED`. It replaces the
   `remote_services` label, whose value was the service bits the peer sent.
 
 `zcash.net.peers.initial` and `zcash.net.peers.cache` no longer have a `cache`

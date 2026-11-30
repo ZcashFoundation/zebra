@@ -14,7 +14,11 @@
 use std::{sync::Arc, time::Duration};
 
 use jsonrpsee::core::RpcResult;
-use tokio::{sync::watch, task::JoinHandle, time::sleep};
+use tokio::{
+    sync::{broadcast, watch},
+    task::JoinHandle,
+    time::{sleep, sleep_until, Instant},
+};
 
 use tower::ServiceExt;
 
@@ -24,11 +28,12 @@ use zebra_chain::{
     chain_sync_status::ChainSyncStatus,
     chain_tip::ChainTip,
     parameters::{Network, NetworkUpgrade},
-    serialization::{DateTime32, Duration32},
+    serialization::{DateTime32, Duration32, ZcashSerialize},
     work::difficulty::ParameterDifficulty,
 };
-use zebra_node_services::mempool::MempoolService;
-use zebra_state::{ReadRequest, ReadResponse, ReadState};
+use zebra_consensus::router::service_trait::BlockVerifierService;
+use zebra_node_services::mempool::{MempoolChange, MempoolService};
+use zebra_state::{GetBlockTemplateChainInfo, ReadRequest, ReadResponse, ReadState};
 
 use crate::{
     methods::types::{long_poll::LongPollInput, transaction::TransactionTemplate},
@@ -36,9 +41,12 @@ use crate::{
 };
 
 use super::{
-    check_synced_to_tip, constants::MEMPOOL_LONG_POLL_INTERVAL, fetch_chain_info,
-    fetch_mempool_transactions, nsm_value_balance_for_next_block,
-    zip317::select_mempool_transactions, BlockTemplateResponse, CoinbaseCache, MinerParams,
+    check_synced_to_tip,
+    constants::MEMPOOL_LONG_POLL_INTERVAL,
+    fetch_chain_info, fetch_mempool_transactions, nsm_value_balance_for_next_block,
+    proposal::{proposal_block_from_template, BlockTemplateTimeSource, ProposalTransactions},
+    zip317::select_mempool_transactions,
+    BlockTemplateResponse, CoinbaseCache, MinerParams,
 };
 
 #[cfg(test)]
@@ -72,6 +80,21 @@ pub(crate) fn new_tip_timeout(miner_params: &MinerParams) -> Duration {
     }
 }
 
+/// The shortest time between a template build and the next build for a newly verified mempool
+/// transaction.
+///
+/// The first transaction after a quiet time rebuilds the template straight away, so miners pick
+/// up its fee without waiting for the periodic refresh.
+pub(crate) const MEMPOOL_REBUILD_PAUSE: Duration = Duration::from_secs(1);
+
+/// How long [`validate_templates()`] waits for the validation of one block template.
+///
+/// A validation normally takes milliseconds. But the block verifier waits for a transparent input
+/// that isn't in the chain yet, for much longer than a template is useful, and no other template
+/// is validated in the meantime. A template whose validation takes longer than this has been
+/// replaced many times over, so the validation is dropped and the latest template gets its turn.
+pub(crate) const TEMPLATE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long [`run()`] waits before retrying, when Zebra isn't synced to the chain tip, or the state
 /// and the mempool disagree about the tip.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -103,6 +126,30 @@ impl TemplateChanges {
             std::future::pending::<()>().await
         }
     }
+
+    /// Waits for a published template that doesn't extend `previous_block_hash`.
+    ///
+    /// Doesn't mark any template as seen, so the next [`Self::changed()`] still returns for the
+    /// templates published during this wait.
+    async fn extends_another_block(&self, previous_block_hash: block::Hash) {
+        let mut templates = self.0.clone();
+
+        loop {
+            if templates.changed().await.is_err() {
+                // No sender, so no other template will ever be published.
+                std::future::pending::<()>().await
+            }
+
+            let extends_another_block = templates
+                .borrow_and_update()
+                .as_ref()
+                .is_some_and(|template| template.previous_block_hash != previous_block_hash);
+
+            if extends_another_block {
+                return;
+            }
+        }
+    }
 }
 
 impl TemplateCache {
@@ -131,7 +178,12 @@ impl TemplateCache {
 
     /// Publishes `template` as the precomputed template.
     pub(crate) fn publish(&self, template: BlockTemplateResponse) {
-        self.0.send_replace(Some(Arc::new(template)));
+        self.replace(Arc::new(template));
+    }
+
+    /// Publishes `template` as the precomputed template, and returns the template it replaces.
+    fn replace(&self, template: Arc<BlockTemplateResponse>) -> Option<Arc<BlockTemplateResponse>> {
+        self.0.send_replace(Some(template))
     }
 
     /// Returns a template for `tip_hash` whose timestamp range still satisfies the local-clock
@@ -196,6 +248,7 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
     coinbase_cache: CoinbaseCache,
     cache: TemplateCache,
     mempool: Mempool,
+    mut mempool_changes: broadcast::Receiver<MempoolChange>,
     read_state: ReadStateService,
     mut latest_chain_tip: Tip,
     sync_status: SyncStatus,
@@ -211,6 +264,29 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
 
     // Whether the last build failed, so a failing spell is logged once rather than every second.
     let mut was_failing = false;
+
+    // Subscribing tells the state to compute early mining work on blocks it is still verifying.
+    // Templates are only precomputed once this succeeds, so it is retried.
+    let mut is_first_attempt = true;
+    let mut candidate_changes = loop {
+        match read_state
+            .clone()
+            .oneshot(ReadRequest::MiningCandidateChanges)
+            .await
+        {
+            Ok(ReadResponse::MiningCandidateChanges(candidate_changes)) => break candidate_changes,
+            response => {
+                if is_first_attempt {
+                    tracing::warn!(
+                        ?response,
+                        "the state is unavailable, so block templates are not precomputed yet"
+                    );
+                    is_first_attempt = false;
+                }
+                sleep(RETRY_DELAY).await;
+            }
+        }
+    };
 
     loop {
         // `getblocktemplate` returns an error until Zebra is synced to the tip, so there's nothing
@@ -229,6 +305,87 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
         // Mark tip changes up to this point as seen, so a change while we build a template wakes up
         // the wait at the end of this iteration, rather than being missed.
         latest_chain_tip.mark_best_tip_seen();
+        candidate_changes.mark_seen();
+
+        // A block with a valid proof of work that is still being verified is the newest block
+        // miners can build on. Publish a coinbase-only template on top of it, then wait until it
+        // is committed, which makes it the chain tip, or its work is withdrawn.
+        if let Some(candidate) = mining_candidate(read_state.clone()).await {
+            // The template that the candidate's template replaces.
+            let mut replaced_template = None;
+
+            if !cache.holds_tip(candidate.tip_hash) {
+                if let Ok(height) = candidate.tip_height.next() {
+                    store_precomputed_coinbase(&mut next_coinbase, height, &coinbase_cache).await;
+                }
+
+                match build(
+                    &network,
+                    &miner_params,
+                    &coinbase_cache,
+                    read_state.clone(),
+                    None::<Mempool>,
+                    Some(candidate),
+                )
+                .await
+                {
+                    Ok(Some(template)) => replaced_template = cache.replace(Arc::new(template)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(?error, "failed to build a template for a mining candidate")
+                    }
+                }
+            }
+
+            let mut tip_change = latest_chain_tip.clone();
+            tokio::select! {
+                _ = candidate_changes.changed() => {}
+                tip_changed = tip_change.best_tip_changed() => {
+                    if tip_changed.is_err() {
+                        return;
+                    }
+                }
+            }
+
+            // The state withdraws a candidate's work when the block is rejected, and when it
+            // takes too long to verify. A waiting `getblocktemplate` request is only woken by a
+            // template, and building one for the chain tip can take a shielded coinbase proof.
+            // So if the replaced template is the tip's, publish it again straight away. The
+            // state updates the chain tip before it withdraws the work of a committed block, so
+            // this only goes back to the tip when the candidate wasn't committed.
+            let extends_tip = |template: &Arc<BlockTemplateResponse>| {
+                latest_chain_tip.best_tip_hash() == Some(template.previous_block_hash)
+            };
+            if let Some(tip_template) = replaced_template.filter(extends_tip) {
+                // Work on another candidate is published at the start of the loop instead.
+                if mining_candidate(read_state.clone()).await.is_some() {
+                    continue;
+                }
+
+                let candidate_template = cache.replace(tip_template);
+
+                // A block that took too long to verify can still be committed. Its template is
+                // kept until the tip's template is due for a refresh, so a late commit gets work
+                // straight away. Refreshing the tip's template sooner could keep this task busy
+                // with a coinbase proof when the block is committed.
+                tokio::select! {
+                    biased;
+                    tip_changed = tip_change.best_tip_changed() => {
+                        if tip_changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = candidate_changes.published() => {}
+                    _ = sleep(Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL)) => {}
+                }
+
+                if let Some(candidate_template) = candidate_template.filter(extends_tip) {
+                    cache.replace(candidate_template);
+                }
+            }
+
+            continue;
+        }
 
         // If we have no template for the current tip, publish a coinbase-only one immediately, so
         // miners extend the new tip instead of wasting work on a shorter chain while we select
@@ -245,6 +402,7 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
                     &coinbase_cache,
                     read_state.clone(),
                     None::<Mempool>,
+                    None,
                 )
                 .await
                 {
@@ -259,6 +417,10 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
             }
         }
 
+        // Only wait for mempool changes that this build's mempool snapshot can't include.
+        mempool_changes = mempool_changes.resubscribe();
+        let build_started = Instant::now();
+
         // Await the full build even if the tip changes: dropping it would detach its
         // `spawn_blocking` proof, letting repeated tip changes accumulate CPU-heavy work.
         let built = match build(
@@ -267,6 +429,7 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
             &coinbase_cache,
             read_state.clone(),
             Some(mempool.clone()),
+            None,
         )
         .await
         {
@@ -285,20 +448,18 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
             result => result,
         };
 
-        match built {
+        let is_built = match built {
             Ok(Some(template)) => {
                 if was_failing {
                     tracing::info!("block template builds recovered");
                     was_failing = false;
                 }
 
-                cache.publish(template)
+                cache.publish(template);
+                true
             }
             // The state and the mempool disagreed about the tip, so retry with fresh data.
-            Ok(None) => {
-                sleep(RETRY_DELAY).await;
-                continue;
-            }
+            Ok(None) => false,
             Err(error) => {
                 // While this keeps failing the RPC serves the last template, so miners silently
                 // lose the fees of everything that has arrived since. Log the start of a failing
@@ -315,10 +476,34 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
                     was_failing = true;
                 }
 
-                sleep(RETRY_DELAY).await;
-                continue;
+                false
             }
+        };
+
+        if !is_built {
+            // Wait before retrying the build, but not before publishing work on a new chain tip
+            // or mining candidate.
+            let mut tip_change = latest_chain_tip.clone();
+            tokio::select! {
+                biased;
+                tip_changed = tip_change.best_tip_changed() => {
+                    if tip_changed.is_err() {
+                        return;
+                    }
+                }
+                _ = candidate_changes.published() => {}
+                _ = sleep(RETRY_DELAY) => {}
+            }
+
+            continue;
         }
+
+        // A steady flow of transactions rebuilds the template at most once per pause, and a
+        // build that takes longer than the pause, like one that proves a shielded coinbase, is
+        // followed by a pause of at least its own duration.
+        let build_finished = Instant::now();
+        let next_mempool_build =
+            build_finished + MEMPOOL_REBUILD_PAUSE.max(build_finished - build_started);
 
         // Build the coinbase transaction for the block after next while we're idle, so the next tip
         // change doesn't have to wait for a shielded coinbase proof.
@@ -333,6 +518,9 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
         // Refresh the template when the chain tip changes, or when the mempool has had time to
         // change. Miners can keep working on an old set of transactions, so they don't need to know
         // about new mempool transactions immediately.
+        //
+        // The state withdraws a mining candidate just after it commits the candidate's block.
+        // That block is the tip this template is for, so a withdrawal doesn't rebuild it.
         let mut tip_change = latest_chain_tip.clone();
         tokio::select! {
             biased;
@@ -341,8 +529,157 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
                     return;
                 }
             }
+            _ = candidate_changes.published() => {}
+            _ = verified_transaction_added(&mut mempool_changes, next_mempool_build) => {}
             _ = sleep(Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL)) => {}
         }
+    }
+}
+
+/// Waits until the mempool has verified a new transaction, and it is at least `not_before`.
+///
+/// Never returns if the mempool has shut down, so it can be used in a `select!`.
+async fn verified_transaction_added(
+    mempool_changes: &mut broadcast::Receiver<MempoolChange>,
+    not_before: Instant,
+) {
+    loop {
+        match mempool_changes.recv().await {
+            Ok(change) if change.is_added() => break,
+            // Rejected and mined transactions don't add anything to a template. Mined ones come
+            // with a chain tip change, which rebuilds the template anyway.
+            Ok(_) => {}
+            // The missed changes could include a verified transaction.
+            Err(broadcast::error::RecvError::Lagged(_)) => break,
+            Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+        }
+    }
+
+    sleep_until(not_before).await;
+}
+
+/// Validates each block template that [`run()`] publishes as a block proposal, one at a time.
+///
+/// The block verifier keeps the result of each successful validation, and `proposal_transactions`
+/// keeps the validated transactions. So when a miner submits a solved template, Zebra only checks
+/// its proof of work before committing it, without decoding its transactions. A template that is
+/// published during a validation waits for it, and then only the latest template is validated.
+///
+/// A validation is dropped when a template is published on another block, because miners no
+/// longer work on the template it validates, and after [`TEMPLATE_VALIDATION_TIMEOUT`]. Dropping
+/// it also drops the block verifier's request, so the verifier stops waiting for it. A template
+/// that isn't validated is verified like any other block when a miner submits it.
+///
+/// Runs until the task is aborted.
+pub(crate) async fn validate_templates<BlockVerifierRouter>(
+    mut templates: TemplateChanges,
+    network: Network,
+    block_verifier_router: BlockVerifierRouter,
+    proposal_transactions: ProposalTransactions,
+) where
+    BlockVerifierRouter: BlockVerifierService,
+{
+    loop {
+        templates.changed().await;
+
+        let Some(template) = templates.0.borrow_and_update().clone() else {
+            continue;
+        };
+        let previous_block_hash = template.previous_block_hash;
+
+        let validation = tokio::time::timeout(
+            TEMPLATE_VALIDATION_TIMEOUT,
+            validate_template(
+                template,
+                &network,
+                block_verifier_router.clone(),
+                &proposal_transactions,
+            ),
+        );
+
+        let result = tokio::select! {
+            biased;
+
+            () = templates.extends_another_block(previous_block_hash) => {
+                Err("a template was published on another block".into())
+            }
+            result = validation => match result {
+                Ok(result) => result,
+                Err(elapsed) => Err(elapsed.into()),
+            },
+        };
+
+        // This is expected when the chain tip changes during the validation, or for a template
+        // on a block that is still being verified.
+        if let Err(error) = result {
+            tracing::debug!(
+                ?error,
+                "could not validate a block template as a block proposal"
+            );
+        }
+    }
+}
+
+/// Validates `template` as a block proposal, and keeps its transactions in
+/// `proposal_transactions` if it is valid.
+async fn validate_template<BlockVerifierRouter>(
+    template: Arc<BlockTemplateResponse>,
+    network: &Network,
+    block_verifier_router: BlockVerifierRouter,
+    proposal_transactions: &ProposalTransactions,
+) -> Result<(), zebra_consensus::BoxError>
+where
+    BlockVerifierRouter: BlockVerifierService,
+{
+    // Miners that don't change a template submit it with its current time, so that is the
+    // block to validate. Building it re-serializes the template, so it runs off the executor.
+    // A miner's block has the same transaction bytes as this block, so serialize them here,
+    // rather than when the solved block is submitted.
+    let (proposal, proposal_bytes) = {
+        let network = network.clone();
+        let proposal_transactions = proposal_transactions.clone();
+        tokio::task::spawn_blocking(move || {
+            let proposal = proposal_block_from_template(
+                &template,
+                BlockTemplateTimeSource::CurTime,
+                &network,
+            )?;
+            let proposal_bytes = proposal.zcash_serialize_to_vec()?;
+
+            // A refreshed template often only has a new time. Its proposal takes the
+            // transactions of the validated proposal with the same transaction bytes, so a
+            // block that solves either proposal has the transaction objects of both.
+            let proposal = proposal_transactions
+                .block_with_validated_transactions(&proposal_bytes)
+                .unwrap_or(proposal);
+
+            Ok::<_, zebra_chain::serialization::SerializationError>((
+                Arc::new(proposal),
+                proposal_bytes,
+            ))
+        })
+        .await??
+    };
+
+    block_verifier_router
+        .oneshot(zebra_consensus::Request::CheckProposal(proposal.clone()))
+        .await?;
+    proposal_transactions.insert(proposal, &proposal_bytes);
+
+    Ok(())
+}
+
+/// Returns the state information for mining on top of a block with a valid proof of work that
+/// is still being verified, if there is one.
+pub(crate) async fn mining_candidate<ReadStateService>(
+    read_state: ReadStateService,
+) -> Option<GetBlockTemplateChainInfo>
+where
+    ReadStateService: ReadState,
+{
+    match read_state.oneshot(ReadRequest::MiningCandidate).await {
+        Ok(ReadResponse::MiningCandidate(candidate)) => candidate,
+        _ => None,
     }
 }
 
@@ -364,7 +701,8 @@ where
     Ok(tip.map(|(_, tip_hash)| tip_hash))
 }
 
-/// Builds a block template for the block after the current chain tip.
+/// Builds a block template for the block after the current chain tip, or after the block that
+/// `candidate` is the state information for.
 ///
 /// Selects mempool transactions if `mempool` is `Some`, and builds a coinbase-only template
 /// otherwise. Returns `None` if the state and the mempool disagree about the chain tip.
@@ -374,12 +712,16 @@ async fn build<Mempool, ReadStateService>(
     coinbase_cache: &CoinbaseCache,
     read_state: ReadStateService,
     mempool: Option<Mempool>,
+    candidate: Option<GetBlockTemplateChainInfo>,
 ) -> RpcResult<Option<BlockTemplateResponse>>
 where
     Mempool: MempoolService,
     ReadStateService: ReadState,
 {
-    let chain_info = fetch_chain_info(read_state).await?;
+    let chain_info = match candidate {
+        Some(candidate) => candidate,
+        None => fetch_chain_info(read_state).await?,
+    };
     let height = chain_info.tip_height.next().map_misc_error()?;
 
     let (mempool_txs, mempool_tx_deps) = match mempool {

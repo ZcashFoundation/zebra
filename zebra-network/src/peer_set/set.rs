@@ -142,7 +142,7 @@ use crate::{
         InventoryChange, InventoryRegistry,
     },
     protocol::{
-        external::{connection_limit_key, types::PeerServices, InventoryHash},
+        external::{connection_limit_key, InventoryHash},
         internal::{Request, Response},
     },
     BanList, BoxError, Config, PeerError, PeerSocketAddr, SharedPeerError,
@@ -380,8 +380,8 @@ where
     /// [`Self::prune_disconnected_sidecar_keys`].
     zcashd_compat_peer_keys: HashSet<D::Key>,
 
-    /// The keys of connected peers that advertised [`PeerServices::NODE_NETWORK`],
-    /// so they can serve historic blocks.
+    /// The keys of connected peers whose services
+    /// [serve full history](crate::types::PeerServices::serves_full_history).
     ///
     /// Busy peers' services are not otherwise accessible, but block and find routing need to
     /// know whether a busy peer can serve blocks. Stale keys of disconnected peers are pruned by
@@ -999,7 +999,7 @@ where
                         self.zcashd_compat_peer_keys.insert(key);
                     }
 
-                    if svc.remote_services().contains(PeerServices::NODE_NETWORK) {
+                    if svc.remote_services().serves_full_history() {
                         self.serving_peer_keys.insert(key);
                     } else {
                         self.serving_peer_keys.remove(&key);
@@ -1491,7 +1491,7 @@ where
     /// Returns where to route an inventory request for `hash`.
     ///
     /// Prefers a ready peer that advertised the inventory, then a ready peer that isn't missing it.
-    /// For blocks, that fallback prefers peers that advertised [`PeerServices::NODE_NETWORK`].
+    /// For blocks, that fallback prefers peers that [serve full history](crate::types::PeerServices::serves_full_history).
     /// Non-serving peers usually answer `notfound` for historic blocks, so they only get a block
     /// if no connected serving peer might have it, or if some peer advertised it (so it is recent).
     ///
@@ -1506,6 +1506,9 @@ where
     /// advertised it take turns with the peers that didn't, starting with the peers that didn't.
     /// If the group whose turn it is has no ready peer, the other group gets the request, and
     /// the next turn goes back to the group that missed out.
+    ///
+    /// The first request for a block goes to the peer that announced it, if the request carries
+    /// that peer, it is ready, and its connection negotiated compact block relay.
     ///
     /// Uses P2C to choose the least loaded peer in each list.
     fn select_inv_route(&self, request: &Request, hash: InventoryHash) -> InvRoute<D::Key> {
@@ -1566,6 +1569,37 @@ where
             }),
             _ => None,
         };
+
+        // # Correctness
+        //
+        // A peer that negotiated compact block relay announces blocks in compact form, and the
+        // carried advertiser is the connection whose announcement the downloader admitted. Only
+        // that connection holds the announcement, so only it can rebuild the block from the
+        // mempool, and any other peer is asked for the full block. So the first request for the
+        // block goes to the advertiser, if it is ready.
+        //
+        // # Security
+        //
+        // The advertiser gets no preference in a repeat request, or after it failed to return
+        // the block, like the other advertisers. An advertiser that didn't negotiate compact
+        // block relay gets no preference either: it can only send the full block, so the choice
+        // among the block's advertisers stays random, and one peer can't take every first
+        // request by announcing each block first.
+        if !is_repeat {
+            if let Some(peer) = advertiser.filter(|addr| {
+                !has_failed(addr)
+                    && self
+                        .ready_services
+                        .get(addr)
+                        .is_some_and(|peer| peer.connection_info().early_block_relay)
+            }) {
+                tracing::trace!(?hash, ?peer, "routing to the peer that announced the block");
+                return InvRoute::Peer {
+                    peer,
+                    advertised: true,
+                };
+            }
+        }
 
         let advertising_peers: Vec<PeerSocketAddr> = self
             .inventory_registry
@@ -1755,7 +1789,7 @@ where
                     // evidence. Dropping a caller, losing hedge or sync reset remains neutral.
                     (!missing).then_some(InvOutcome::Failed)
                 }
-                Ok(Response::Blocks(blocks))
+                Ok(Response::Blocks(blocks) | Response::EarlyBlocks(blocks))
                     if (advertised || is_repeat)
                         && blocks.iter().any(|block| block.available().is_some()) =>
                 {
@@ -2365,6 +2399,10 @@ where
         // Drain stall events first, so disconnects free up slots that
         // `poll_discover` can fill in the same poll cycle.
         self.drain_stall_events(&mut peer_cx);
+
+        // Remove banned and outdated connections before they can block admission
+        // of eligible replacements in the same connection-limit group.
+        self.disconnect_from_ineligible_peers();
 
         // Check for new peers, and register a task wakeup when the next new peers arrive. New peers
         // can be infrequent if our connection slots are full, or we're connected to all

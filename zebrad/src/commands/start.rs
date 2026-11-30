@@ -94,7 +94,9 @@ use tracing::Instrument;
 
 use zebra_chain::block::genesis::regtest_genesis_block;
 use zebra_consensus::router::BackgroundTaskHandles;
-use zebra_rpc::{methods::RpcImpl, server::RpcServer, SubmitBlockChannel};
+use zebra_rpc::{
+    config::rpc::StaticCredentialsError, methods::RpcImpl, server::RpcServer, SubmitBlockChannel,
+};
 
 use crate::{
     application::{build_version, user_agent, LAST_WARN_ERROR_LOG_SENDER},
@@ -170,6 +172,14 @@ fn check_tcp_slow_start_after_idle() {
 
 #[cfg(not(target_os = "linux"))]
 fn check_tcp_slow_start_after_idle() {}
+
+/// Report credential configuration errors while preserving panic diagnostics for other RPC failures.
+fn rpc_startup_error(error: tower::BoxError) -> Report {
+    match error.downcast::<StaticCredentialsError>() {
+        Ok(credentials_error) => Report::new(*credentials_error),
+        Err(error) => panic!("server should start: {error:?}"),
+    }
+}
 
 impl StartCmd {
     /// Extra time Zebra waits for the zcashd-compat supervisor task beyond the
@@ -383,10 +393,13 @@ impl StartCmd {
             .load_shed()
             .buffer(inbound::downloads::MAX_INBOUND_CONCURRENCY)
             .timeout(MAX_INBOUND_RESPONSE_TIME)
-            .service(Inbound::new(
-                config.sync.full_verify_concurrency_limit,
-                setup_rx,
-            ));
+            .service(
+                Inbound::new(config.sync.full_verify_concurrency_limit, setup_rx)
+                    .with_compact_relay(
+                        config.network.network.clone(),
+                        read_only_state_service.clone(),
+                    ),
+            );
 
         let (peer_set, address_book, misbehavior_sender, block_advertiser) =
             zebra_network::init_with_block_gossip_peer_ips(
@@ -424,7 +437,7 @@ impl StartCmd {
         );
 
         info!("initializing mempool");
-        let (mempool, mempool_transaction_subscriber) = Mempool::new(
+        let (mempool, mempool_transaction_subscriber, mempool_transaction_verified) = Mempool::new(
             &config.network.network,
             &config.mempool,
             peer_set.background_service(),
@@ -501,7 +514,7 @@ impl StartCmd {
         let block_template_task_handle =
             if config.rpc.listen_addr.is_some() || is_internal_miner_enabled {
                 rpc_impl
-                    .spawn_block_template_updater()
+                    .spawn_block_template_updater(&mempool_transaction_subscriber)
                     .inspect(|_| info!("spawned block template updater task"))
             } else {
                 None
@@ -516,7 +529,7 @@ impl StartCmd {
         let rpc_task_handle = if config.rpc.listen_addr.is_some() {
             RpcServer::start(rpc_impl.clone(), config.rpc.clone())
                 .await
-                .expect("server should start")
+                .map_err(rpc_startup_error)?
         } else {
             tokio::spawn(std::future::pending().in_current_span())
         };
@@ -627,7 +640,8 @@ impl StartCmd {
             };
 
         info!("spawning mempool queue checker task");
-        let mempool_queue_checker_task_handle = mempool::QueueChecker::spawn(mempool.clone());
+        let mempool_queue_checker_task_handle =
+            mempool::QueueChecker::spawn(mempool.clone(), mempool_transaction_verified);
 
         info!("spawning mempool transaction gossip task");
         let tx_gossip_task_handle = tokio::spawn(
@@ -853,7 +867,7 @@ impl StartCmd {
                 state_checkpoint_verify_result = &mut state_checkpoint_verify_handle_fused => {
                     state_checkpoint_verify_result
                         .unwrap_or_else(|_| panic!(
-                            "unexpected panic checking previous state followed the best chain"));
+                            "unexpected panic in checkpoint validation or Orchard tree precomputation"));
 
                     exit_when_task_finishes = false;
                     Ok(())

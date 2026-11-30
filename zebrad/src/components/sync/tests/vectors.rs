@@ -735,6 +735,225 @@ async fn sync_singleton_extend_tips_ok() -> Result<(), crate::BoxError> {
     Ok(())
 }
 
+/// Test that `extend_tips` asks other peers when no peer answers a round, instead of dropping the tip.
+#[tokio::test(start_paused = true)]
+async fn sync_extend_tips_retries_unanswered_tip() -> Result<(), crate::BoxError> {
+    let (
+        chain_sync_future,
+        _sync_status,
+        mut block_verifier_router,
+        mut peer_set,
+        mut state_service,
+        _mock_chain_tip_sender,
+    ) = setup();
+
+    let block0: Arc<Block> =
+        zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES.zcash_deserialize_into()?;
+    let block0_hash = block0.hash();
+
+    let block1: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_1_BYTES.zcash_deserialize_into()?;
+    let block1_hash = block1.hash();
+
+    let block2: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_2_BYTES.zcash_deserialize_into()?;
+    let block2_hash = block2.hash();
+
+    let block3: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_3_BYTES.zcash_deserialize_into()?;
+    let block3_hash = block3.hash();
+
+    let chain_sync_task_handle = tokio::spawn(chain_sync_future);
+
+    // ChainSync::request_genesis
+
+    state_service
+        .expect_request(zs::Request::KnownBlock(block0_hash))
+        .await
+        .respond(zs::Response::KnownBlock(None));
+
+    peer_set
+        .expect_request(zn::Request::BlockDownload {
+            hash: block0_hash,
+            advertiser: None,
+        })
+        .await
+        .respond(zn::Response::Blocks(vec![Available((
+            block0.clone(),
+            None,
+        ))]));
+
+    block_verifier_router
+        .expect_request(zebra_consensus::Request::Commit(block0))
+        .await
+        .respond(block0_hash);
+
+    peer_set.expect_no_requests().await;
+    block_verifier_router.expect_no_requests().await;
+
+    state_service
+        .expect_request(zs::Request::KnownBlock(block0_hash))
+        .await
+        .respond(zs::Response::KnownBlock(Some(zs::KnownBlock::BestChain)));
+
+    // ChainSync::obtain_tips
+
+    state_service
+        .expect_request(zs::Request::BlockLocator)
+        .await
+        .respond(zs::Response::BlockLocator(vec![block0_hash]));
+
+    peer_set
+        .expect_request(zn::Request::FindBlocks {
+            known_blocks: vec![block0_hash],
+            stop: None,
+        })
+        .await
+        .respond(zn::Response::BlockHashes(vec![block1_hash, block2_hash]));
+
+    // Find the first unknown hash in this peer response.
+    state_service
+        .expect_request(zs::Request::KnownBlock(block1_hash))
+        .await
+        .respond(zs::Response::KnownBlock(None));
+
+    for _ in 1..sync::FANOUT {
+        peer_set
+            .expect_request(zn::Request::FindBlocks {
+                known_blocks: vec![block0_hash],
+                stop: None,
+            })
+            .await
+            .respond(Err(zn::BoxError::from("synthetic test obtain tips error")));
+    }
+
+    peer_set.expect_no_requests().await;
+    block_verifier_router.expect_no_requests().await;
+
+    // Recheck every hash in the merged download set.
+    state_service
+        .expect_request(zs::Request::KnownBlock(block1_hash))
+        .await
+        .respond(zs::Response::KnownBlock(None));
+    state_service
+        .expect_request(zs::Request::KnownBlock(block2_hash))
+        .await
+        .respond(zs::Response::KnownBlock(None));
+
+    peer_set
+        .expect_request(zn::Request::BlockDownload {
+            hash: block1_hash,
+            advertiser: None,
+        })
+        .await
+        .respond(zn::Response::Blocks(vec![Available((
+            block1.clone(),
+            None,
+        ))]));
+    peer_set
+        .expect_request(zn::Request::BlockDownload {
+            hash: block2_hash,
+            advertiser: None,
+        })
+        .await
+        .respond(zn::Response::Blocks(vec![Available((
+            block2.clone(),
+            None,
+        ))]));
+
+    let mut remaining_blocks: HashMap<block::Hash, Arc<Block>> =
+        [(block1_hash, block1), (block2_hash, block2)]
+            .iter()
+            .cloned()
+            .collect();
+
+    for _ in 1..=2 {
+        block_verifier_router
+            .expect_request_that(|req| {
+                matches!(req, zebra_consensus::Request::Commit(_))
+                    && remaining_blocks.remove(&req.block().hash()).is_some()
+            })
+            .await
+            .respond_with(|req| req.block().hash());
+    }
+    assert!(
+        remaining_blocks.is_empty(),
+        "expected obtain tips to verify blocks 1 and 2; remaining blocks: {:?}",
+        remaining_blocks.keys().collect::<Vec<_>>(),
+    );
+
+    block_verifier_router.expect_no_requests().await;
+    state_service.expect_no_requests().await;
+
+    // ChainSync::extend_tips: no peer answers the first round, so the tip is asked again.
+    // An unrelated single hash, like a new block advertisement, isn't an answer.
+
+    peer_set
+        .expect_request(zn::Request::FindBlocks {
+            known_blocks: vec![block1_hash],
+            stop: None,
+        })
+        .await
+        .respond(zn::Response::BlockHashes(vec![block3_hash]));
+
+    for _ in 1..sync::FANOUT {
+        peer_set
+            .expect_request(zn::Request::FindBlocks {
+                known_blocks: vec![block1_hash],
+                stop: None,
+            })
+            .await
+            .respond(Err(zn::BoxError::from(
+                "synthetic test extend tips timeout",
+            )));
+    }
+
+    peer_set
+        .expect_request(zn::Request::FindBlocks {
+            known_blocks: vec![block1_hash],
+            stop: None,
+        })
+        .await
+        .respond(zn::Response::BlockHashes(vec![
+            block2_hash, // expected overlap
+            block3_hash, // singleton unknown hash
+        ]));
+
+    for _ in 1..sync::FANOUT {
+        peer_set
+            .expect_request(zn::Request::FindBlocks {
+                known_blocks: vec![block1_hash],
+                stop: None,
+            })
+            .await
+            .respond(Err(zn::BoxError::from("synthetic test extend tips error")));
+    }
+
+    block_verifier_router.expect_no_requests().await;
+    state_service.expect_no_requests().await;
+
+    peer_set
+        .expect_request(zn::Request::BlockDownload {
+            hash: block3_hash,
+            advertiser: None,
+        })
+        .await
+        .respond(zn::Response::Blocks(vec![Available((
+            block3.clone(),
+            None,
+        ))]));
+
+    block_verifier_router
+        .expect_request(zebra_consensus::Request::Commit(block3))
+        .await
+        .respond(block3_hash);
+
+    let chain_sync_result = chain_sync_task_handle.now_or_never();
+    assert!(
+        chain_sync_result.is_none(),
+        "unexpected error or panic in chain sync task: {chain_sync_result:?}",
+    );
+
+    Ok(())
+}
+
 /// Test that the syncer downloads genesis, blocks 1-2 using obtain_tips, and blocks 3-4 using extend_tips,
 /// with duplicate block hashes.
 ///
@@ -4066,4 +4285,108 @@ fn infrastructure_verification_errors_restart_sync() {
         };
         assert!(TestChainSync::should_restart_sync(&error), "{error:?}");
     }
+}
+
+/// A block from a peer that negotiated compact block relay, which passed the checks that
+/// authenticate it for early relay and then failed later validation, isn't downloaded or verified
+/// again, by the syncer's retry or by a later request. Refusing it doesn't restart the sync, or
+/// stop the rest of a batch from being queued.
+#[tokio::test(start_paused = true)]
+async fn rejected_early_relay_block_is_not_downloaded_again() {
+    let _init_guard = zebra_test::init();
+
+    let rejected: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let other: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_2_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let rejected_hash = rejected.hash();
+    let other_hash = other.hash();
+    let advertiser: PeerSocketAddr = "127.0.0.1:8233".parse().unwrap();
+
+    let blocks = [rejected.clone(), other.clone()];
+    let network = tower::service_fn(move |request| {
+        let zn::Request::BlockDownload { hash, .. } = request else {
+            panic!("no tip requests are needed without prospective tips");
+        };
+        let block = blocks.iter().find(|block| block.hash() == hash).unwrap();
+        futures::future::ok::<_, crate::BoxError>(zn::Response::EarlyBlocks(vec![Available((
+            block.clone(),
+            Some(advertiser),
+        ))]))
+    });
+    let mut verifier = MockService::build()
+        .with_max_request_delay(MAX_SERVICE_REQUEST_DELAY)
+        .for_unit_tests();
+    let mut read_state = MockService::build()
+        .with_max_request_delay(MAX_SERVICE_REQUEST_DELAY)
+        .for_unit_tests();
+    let (tip, _tip_sender) = MockChainTip::new();
+    let (misbehavior_tx, mut misbehavior_rx) = tokio::sync::mpsc::channel(4);
+    let (mut chain_sync, _status) = ChainSync::new(
+        &ZebradConfig::default(),
+        Height(0),
+        network,
+        verifier.clone(),
+        MockService::build().for_unit_tests(),
+        read_state.clone(),
+        tip,
+        misbehavior_tx,
+    );
+    chain_sync.full_verify_concurrency_limit = 1;
+
+    chain_sync
+        .request_blocks([rejected_hash].into_iter().collect())
+        .await
+        .unwrap();
+    verifier
+        .expect_request(zebra_consensus::Request::Commit(rejected.clone()))
+        .await
+        .respond_error(crate::BoxError::from(RouterError::from(
+            VerifyBlockError::Transaction(TransactionError::BadBalance),
+        )));
+    read_state
+        .expect_request(zs::ReadRequest::CheckBestTipBlockCommitments(
+            rejected.clone(),
+        ))
+        .await
+        .respond(zs::ReadResponse::ValidBestTipBlockCommitments);
+
+    // The syncer retries blocks with invalid transactions, but the downloader refuses this one.
+    let extra = tokio::time::timeout(
+        MAX_SERVICE_REQUEST_DELAY,
+        chain_sync.try_to_sync_once(Default::default()),
+    )
+    .await
+    .expect("handling the failed block must not wait for a download")
+    .expect("a refused block must not restart the sync round");
+    assert!(extra.is_empty());
+    assert!(chain_sync.reobtain_hashes.is_empty());
+    assert_eq!(chain_sync.downloads.in_flight(), 0);
+    assert!(
+        misbehavior_rx.try_recv().is_err(),
+        "the first later failure on a parent must not score the peer",
+    );
+
+    // A later request skips the refused block, and queues the rest of its batch.
+    chain_sync.full_verify_concurrency_limit = 2;
+    let extra = chain_sync
+        .request_blocks([rejected_hash, other_hash].into_iter().collect())
+        .await
+        .expect("a refused block must not stop the batch");
+    assert!(extra.is_empty());
+    assert_eq!(chain_sync.downloads.in_flight(), 1);
+    let _other_verification = verifier
+        .expect_request(zebra_consensus::Request::Commit(other.clone()))
+        .await;
+    verifier.expect_no_requests().await;
+
+    assert!(!TestChainSync::should_restart_sync(
+        &BlockDownloadVerifyError::AlreadyRejected {
+            hash: rejected_hash
+        }
+    ));
+
+    chain_sync.downloads.cancel_all();
 }

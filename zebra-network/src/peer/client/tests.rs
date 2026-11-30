@@ -354,8 +354,10 @@ where
 
         let connection_info = Arc::new(ConnectionInfo {
             connected_addr: self.connected_addr.unwrap_or(ConnectedAddr::Isolated),
-            remote,
             negotiated_version,
+            // A test peer that advertises compact block relay has negotiated it.
+            early_block_relay: remote.services.contains(PeerServices::NODE_COMPACT_BLOCKS),
+            remote,
         });
 
         let client = Client {

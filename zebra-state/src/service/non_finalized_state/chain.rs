@@ -28,7 +28,7 @@ use zebra_chain::{
     transaction::{self, Transaction},
     transparent,
     value_balance::ValueBalance,
-    work::difficulty::PartialCumulativeWork,
+    work::{difficulty::PartialCumulativeWork, equihash::Solution},
 };
 
 use crate::{
@@ -385,10 +385,20 @@ impl Chain {
     /// subsidy and miner fees. This method validates the chain updates in
     /// [`Self::update_chain_tip_with`]; success alone does not establish contextual validity.
     #[instrument(level = "debug", skip(self, block), fields(block = %block.block))]
-    pub fn push(mut self, block: ContextuallyVerifiedBlock) -> Result<Chain, ValidateContextError> {
+    pub fn push(self, block: ContextuallyVerifiedBlock) -> Result<Chain, ValidateContextError> {
+        self.push_with_trees(block, None)
+    }
+
+    /// Pushes `block` like [`Self::push`], reusing the `precomputed` note commitment trees if
+    /// they were computed from the same block body and this chain's tip trees.
+    pub(crate) fn push_with_trees(
+        mut self,
+        block: ContextuallyVerifiedBlock,
+        precomputed: Option<&crate::service::precomputed_trees::PrecomputedTrees>,
+    ) -> Result<Chain, ValidateContextError> {
         // update cumulative data members
         let entries_before = self.shared_map_entry_count();
-        self.update_chain_tip_with(&block)?;
+        self.update_chain_tip_with_block_parallel(&block, precomputed)?;
         let block_entries = self.shared_map_entry_count() - entries_before;
         self.index_entries_by_height
             .insert(block.height, block_entries);
@@ -1482,6 +1492,84 @@ impl Chain {
         self.blocks.values().nth(n).map(|block| block.hash)
     }
 
+    /// Replaces the tip block with `block`, which has the same transactions and the same header
+    /// apart from the nonce and Equihash solution, like a solved block proposal.
+    ///
+    /// Only the block hash index, the tip's history tree, the recorded block size and the stored
+    /// block depend on those header fields, so this costs a history tree append rather than a
+    /// block push. An error leaves the chain unchanged.
+    ///
+    /// Returns the replaced tip block, so the caller chooses when to free what only that block
+    /// holds.
+    ///
+    /// # Panics
+    ///
+    /// If [`Self::can_rebind_tip()`] is false, or `block` is not at the tip height with the
+    /// tip's transactions.
+    #[allow(clippy::unwrap_in_result)]
+    pub(crate) fn rebind_tip(
+        &mut self,
+        block: ContextuallyVerifiedBlock,
+    ) -> Result<Arc<ContextuallyVerifiedBlock>, ValidateContextError> {
+        let height = self.non_finalized_tip_height();
+        let previous = self
+            .tip_block()
+            .expect("only called while the chain has blocks");
+        assert_eq!(block.height, height, "rebinding replaces the tip block");
+        assert_eq!(
+            block.transaction_hashes, previous.transaction_hashes,
+            "rebinding keeps the tip's transactions"
+        );
+        let previous_hash = previous.hash;
+        // Proposals skip proof of work, so the solution can change length when it is solved.
+        let (previous_size, size) = (solution_size(&previous.block), solution_size(&block.block));
+
+        let mut history_tree = self
+            .parent_history_tree()
+            .expect("checked by can_rebind_tip");
+        let sapling_root = self.sapling_note_commitment_tree_for_tip().root();
+        let orchard_root = self.orchard_note_commitment_tree_for_tip().root();
+        let ironwood_root = self.ironwood_note_commitment_tree_for_tip().root();
+        Arc::make_mut(&mut history_tree)
+            .push(
+                &self.network,
+                block.block.clone(),
+                BlockCommitmentTreeRoots {
+                    sapling: &sapling_root,
+                    orchard: &orchard_root,
+                    ironwood: &ironwood_root,
+                },
+            )
+            .map_err(Arc::new)?;
+
+        self.history_trees_by_height.insert(height, history_tree);
+        let info = self
+            .block_info_by_height
+            .get_mut(&height)
+            .expect("every block in the chain has block info");
+        *info = BlockInfo::new(*info.value_pools(), info.size() + size - previous_size);
+        self.height_by_hash.remove(&previous_hash);
+        self.height_by_hash.insert(block.hash, height);
+        let replaced = self
+            .blocks
+            .insert(height, Arc::new(block))
+            .expect("the tip block was read above");
+
+        Ok(replaced)
+    }
+
+    /// Returns `true` if the tip block can be rebound: the chain holds the history tree of the
+    /// tip's parent, which finalizing the parent removes.
+    pub(crate) fn can_rebind_tip(&self) -> bool {
+        !self.is_empty() && self.parent_history_tree().is_some()
+    }
+
+    /// Returns the history tree of the tip block's parent, if the chain still holds it.
+    fn parent_history_tree(&self) -> Option<Arc<HistoryTree>> {
+        let parent_height = self.non_finalized_tip_height().previous().ok()?;
+        self.history_trees_by_height.get(&parent_height).cloned()
+    }
+
     /// Remove the highest height block of the non-finalized portion of a chain.
     fn pop_tip(&mut self) {
         let block_height = self.non_finalized_tip_height();
@@ -1982,23 +2070,9 @@ impl Chain {
         tx_ids
     }
 
-    /// Update the chain tip with the `contextually_valid` block,
-    /// running note commitment tree updates in parallel with other updates.
-    ///
-    /// Used to implement `update_chain_tip_with::<ContextuallyVerifiedBlock>`.
-    #[instrument(
-        skip(self, contextually_valid),
-        fields(height = ?contextually_valid.height, hash = %contextually_valid.hash)
-    )]
-    #[allow(clippy::unwrap_in_result)]
-    fn update_chain_tip_with_block_parallel(
-        &mut self,
-        contextually_valid: &ContextuallyVerifiedBlock,
-    ) -> Result<(), ValidateContextError> {
-        let height = contextually_valid.height;
-
-        // Prepare data for parallel execution
-        let mut nct = NoteCommitmentTrees {
+    /// Returns the tip's note commitment trees and subtrees, which a new block's trees extend.
+    pub(crate) fn note_commitment_trees_for_tip(&self) -> NoteCommitmentTrees {
+        NoteCommitmentTrees {
             sprout: self.sprout_note_commitment_tree_for_tip(),
             sapling: self.sapling_note_commitment_tree_for_tip(),
             sapling_subtree: self.sapling_subtree_for_tip(),
@@ -2006,7 +2080,27 @@ impl Chain {
             orchard_subtree: self.orchard_subtree_for_tip(),
             ironwood: self.ironwood_note_commitment_tree_for_tip(),
             ironwood_subtree: self.ironwood_subtree_for_tip(),
-        };
+        }
+    }
+
+    /// Update the chain tip with the `contextually_valid` block,
+    /// running note commitment tree updates in parallel with other updates.
+    ///
+    /// Used to implement `update_chain_tip_with::<ContextuallyVerifiedBlock>`.
+    #[instrument(
+        skip(self, contextually_valid, precomputed),
+        fields(height = ?contextually_valid.height, hash = %contextually_valid.hash)
+    )]
+    #[allow(clippy::unwrap_in_result)]
+    fn update_chain_tip_with_block_parallel(
+        &mut self,
+        contextually_valid: &ContextuallyVerifiedBlock,
+        precomputed: Option<&crate::service::precomputed_trees::PrecomputedTrees>,
+    ) -> Result<(), ValidateContextError> {
+        let height = contextually_valid.height;
+
+        // Prepare data for parallel execution
+        let mut nct = self.note_commitment_trees_for_tip();
 
         let mut tree_result = None;
         let mut partial_result = None;
@@ -2016,7 +2110,21 @@ impl Chain {
         // - the rest of the Chain updates
         rayon::in_place_scope_fifo(|scope| {
             // Spawns a separate rayon task for each note commitment tree
-            tree_result = Some(nct.update_trees_parallel(&contextually_valid.block.clone()));
+            tree_result = Some(
+                match precomputed
+                    .and_then(|precomputed| precomputed.reuse(&contextually_valid.block, &nct))
+                {
+                    Some(trees) => {
+                        #[cfg(test)]
+                        crate::service::precomputed_trees::REUSED_TREES
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+                        nct = trees;
+                        Ok(())
+                    }
+                    None => nct.update_trees_parallel(&contextually_valid.block.clone()),
+                },
+            );
 
             scope.spawn_fifo(|_scope| {
                 partial_result =
@@ -2285,7 +2393,7 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
         &mut self,
         contextually_valid: &ContextuallyVerifiedBlock,
     ) -> Result<(), ValidateContextError> {
-        self.update_chain_tip_with_block_parallel(contextually_valid)
+        self.update_chain_tip_with_block_parallel(contextually_valid, None)
     }
 
     #[instrument(
@@ -2484,6 +2592,16 @@ impl UpdateWith<(ValueBalance<NegativeAllowed>, Height, usize)> for Chain {
         }
         self.block_info_by_height.remove(height);
     }
+}
+
+/// Returns the serialized length of `block`'s Equihash solution, including its length prefix.
+fn solution_size(block: &block::Block) -> u32 {
+    let size = match block.header.solution {
+        Solution::Common(_) => Solution::SERIALIZED_SIZE,
+        Solution::Regtest(_) => Solution::REGTEST_SERIALIZED_SIZE,
+    };
+
+    u32::try_from(size).expect("solutions are shorter than a block, which fits in a u32")
 }
 
 impl Ord for Chain {
