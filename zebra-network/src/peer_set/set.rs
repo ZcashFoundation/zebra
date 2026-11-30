@@ -1145,13 +1145,21 @@ where
         {
             match outcome {
                 InvOutcome::Failed => {
+                    // Security: this record is about the block, so keep it even if the peer
+                    // was disconnected. Otherwise, peers that advertise a block and disconnect
+                    // when they are asked for it would keep their routing preference.
+                    self.inventory_registry.register_unanswered(hash);
                     if self.is_current_connection(peer, &connection_info) {
                         self.inventory_registry.register_failed(hash, peer);
                     }
                 }
                 // Like the inventory collector's markers, this one is about the peer's address,
                 // not its connection, so reconnecting doesn't clear it.
+                //
+                // Security: a `notfound` also leaves the request unanswered. Otherwise, peers
+                // that advertise a block and refuse it would keep their routing preference.
                 InvOutcome::Refused => {
+                    self.inventory_registry.register_unanswered(hash);
                     self.inventory_registry.register_refused(hash, peer);
                 }
                 // The record is about the block, so keep it even if the peer was disconnected,
@@ -1511,8 +1519,8 @@ where
     /// Peers that recently failed to return a block are skipped for that block, unless no other
     /// peer might have it.
     ///
-    /// A block that a peer already returned because it was advertised is being asked for again,
-    /// so the peers that returned it are skipped like failed peers. The other peers that
+    /// A block that a peer already failed to return or refused, or returned because it was
+    /// advertised, is being asked for again. The peers that returned it are skipped like failed peers. The other peers that
     /// advertised it take turns with the peers that didn't, starting with the peers that didn't.
     /// If the group whose turn it is has no ready peer, the other group gets the request, and
     /// the next turn goes back to the group that missed out.
@@ -1545,7 +1553,12 @@ where
             .served_peers(hash)
             .copied()
             .collect();
-        let is_repeat = !served_peer_list.is_empty();
+        //
+        // Advertising a block is also free, so many addresses can advertise a block, and never
+        // answer requests for it or answer `notfound`. Each address is skipped afterwards, but
+        // the others would still get every retry (GHSA-g9wm-xjq3-x3c2). So a request is also a
+        // repeat once any peer failed to return the block, or refused it.
+        let is_repeat = self.inventory_registry.is_repeat_request(hash);
 
         // # Security
         //
@@ -1781,7 +1794,7 @@ where
             .expect("inventory routing selected a ready connection")
             .connection_info()
             .clone();
-        let is_repeat = self.inventory_registry.served_peers(hash).next().is_some();
+        let is_repeat = self.inventory_registry.is_repeat_request(hash);
         if is_repeat {
             self.inventory_registry
                 .register_repeat_request(hash, advertised);
