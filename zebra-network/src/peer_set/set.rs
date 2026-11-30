@@ -250,6 +250,9 @@ enum InvOutcome {
     /// The peer failed to return the block.
     Failed,
 
+    /// The peer answered the request with a `notfound` that lists the block.
+    Refused,
+
     /// The peer returned a block, after it was chosen because the block was advertised, or in a
     /// repeat request for the block.
     Served,
@@ -1122,8 +1125,9 @@ where
         }
     }
 
-    /// Records block requests that peers failed to answer, and blocks that peers returned after
-    /// they were chosen for an advertisement or in a repeat request, in the inventory registry.
+    /// Records block requests that peers failed to answer or answered with `notfound`, and blocks
+    /// that peers returned after they were chosen for an advertisement or in a repeat request, in
+    /// the inventory registry.
     ///
     /// Peers declare their own services, and request timeouts don't mark inventory as missing. So
     /// otherwise a peer that falsely claims to serve blocks, and withholds them, could get every
@@ -1134,6 +1138,7 @@ where
     /// A response future sends its outcome before it returns the block to its caller, and
     /// `poll_ready()` calls this before a request is routed. So if a caller rejects a block and
     /// asks for it again, that request is always routed after the block is recorded as served.
+    /// A retry after a `notfound` is likewise routed after the refusal is recorded.
     fn drain_inv_failures(&mut self, cx: &mut Context<'_>) {
         while let Poll::Ready(Some((peer, connection_info, hash, outcome))) =
             self.inv_failure_rx.poll_recv(cx)
@@ -1143,6 +1148,11 @@ where
                     if self.is_current_connection(peer, &connection_info) {
                         self.inventory_registry.register_failed(hash, peer);
                     }
+                }
+                // Like the inventory collector's markers, this one is about the peer's address,
+                // not its connection, so reconnecting doesn't clear it.
+                InvOutcome::Refused => {
+                    self.inventory_registry.register_refused(hash, peer);
                 }
                 // The record is about the block, so keep it even if the peer was disconnected,
                 // for example because the caller rejected the block and got the peer banned.
@@ -1749,8 +1759,9 @@ where
     /// Sends the inventory request `req` for `hash` to the ready peer `key`, and returns its
     /// response future.
     ///
-    /// If a block request fails, reports the failure to the peer set. If `advertised` is true,
-    /// the peer was chosen because it advertised the block, so a returned block is reported too.
+    /// If a block request fails, reports the failure or the peer's `notfound` to the peer set. If
+    /// `advertised` is true, the peer was chosen because it advertised the block, so a returned
+    /// block is reported too.
     /// A repeat request is counted when it is sent, see [`Self::select_inv_route()`].
     fn call_inv_peer(
         &mut self,
@@ -1787,7 +1798,17 @@ where
                         .is_some_and(|error| error.inner_debug().contains("NotFoundResponse"));
                     // Only a completed peer error, including its response timeout, is failure
                     // evidence. Dropping a caller, losing hedge or sync reset remains neutral.
-                    (!missing).then_some(InvOutcome::Failed)
+                    //
+                    // # Security
+                    //
+                    // A `notfound` isn't a failure, but the peer must not get the retry. The
+                    // inventory collector can't be relied on to record it: it drops hashes after
+                    // the first `MAX_INV_PER_MAP`, and peers can evict its records.
+                    Some(if missing {
+                        InvOutcome::Refused
+                    } else {
+                        InvOutcome::Failed
+                    })
                 }
                 Ok(Response::Blocks(blocks) | Response::EarlyBlocks(blocks))
                     if (advertised || is_repeat)

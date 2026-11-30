@@ -1,0 +1,4 @@
+project: zebrad
+kind: Security
+body: Ask another peer for a block after a peer answers `notfound` for it, wherever the `notfound` lists the block. Before this fix, peers that advertised a block and listed it after the first 1,000 entries of their `notfound` got every retry for it, and could stall sync below that block ([GHSA-65g4-c4v4-9rfq](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-65g4-c4v4-9rfq)).
+time: 2026-11-27T01:37:01.916279484+01:00
