@@ -1,4 +1,0 @@
-project: zebrad
-kind: Security
-body: Fixed a denial of service where peers that advertised a block and never returned it could take every download of that block, and stop the node's sync. Once a peer fails to return a block, the peers that advertised it now take turns with the other peers ([GHSA-g9wm-xjq3-x3c2](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9wm-xjq3-x3c2)).
-time: 2026-11-27T12:00:00.000000Z

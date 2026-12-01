@@ -1,4 +1,0 @@
-project: zebrad
-kind: Security
-body: Limit how many Orchard, Ironwood and Sapling proofs are verified one by one after a batch of proofs fails. Before this fix, peers could crash Zebra with a thread stack overflow by sending many transactions with invalid Orchard or Ironwood proofs ([GHSA-64rh-c68m-hq57](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-64rh-c68m-hq57)).
-time: 2026-11-27T01:37:44.873708419+01:00

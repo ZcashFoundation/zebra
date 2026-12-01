@@ -1,4 +1,0 @@
-project: zebra-network
-kind: Security
-body: The peer set marks a block as missing from a peer that answers a request for it with `notfound`, wherever the `notfound` lists the block ([GHSA-65g4-c4v4-9rfq](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-65g4-c4v4-9rfq)).
-time: 2026-11-27T02:27:18.941595495+01:00
