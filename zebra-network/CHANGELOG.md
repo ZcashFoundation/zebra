@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Security
 
-- Bound the upfront body-capacity reservation in the P2P codec, so a peer can no longer force a reservation near the 2 MiB protocol maximum by sending only a header and withholding the body. The buffer now grows as body bytes arrive, never beyond the declared length. (#10564)
+- Bound the upfront body-capacity reservation in the P2P codec, so a peer can no longer force a reservation near the 2 MiB protocol maximum by sending only a header and withholding the body. The buffer now grows as body bytes arrive, never beyond the declared length. ([#10564](https://github.com/ZcashFoundation/zebra/issues/10564))
 - The peer set marks a block as missing from a peer that answers a request for it with `notfound`, wherever the `notfound` lists the block ([GHSA-65g4-c4v4-9rfq](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-65g4-c4v4-9rfq)).
 - The peer set makes the peers that advertised a block take turns with the other peers once a peer fails to return the block ([GHSA-g9wm-xjq3-x3c2](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9wm-xjq3-x3c2)).
 

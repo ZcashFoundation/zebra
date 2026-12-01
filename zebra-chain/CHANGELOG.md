@@ -10,8 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 ### Added
 
 - `sapling::tree::NoteCommitmentTree::append_batch` and `orchard::tree::NoteCommitmentTree::append_batch` append a block of note commitments at once, reducing aligned subtrees in parallel.
-- Add Block::zcash_deserialize_parallel, which decodes large blocks' transactions in parallel, one block at a time, and limits the work spent past an invalid transaction to about the size of the valid prefix.
-- Added level-wise batch appends for Orchard and Ironwood note commitment trees, preserving sequential frontiers and completed subtrees. The Merkle hash tables cover all 52 message words without a build-time environment override ([#11846](https://github.com/ZcashFoundation/zebra/pull/11846)).
+- Added `Block::zcash_deserialize_parallel`, which decodes large blocks' transactions in parallel, one block at a time, and limits the work spent past an invalid transaction to about the size of the valid prefix.
 - Added `ChainTip::best_tip_changed_at`, which returns when the current best tip was published if its hash matches, with a default implementation that returns `None`.
 
 ### Changed
@@ -21,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Documented that `VerifiedUnminedTx::height` must be the tip height that the mempool verified a transaction at, because the block verifier in `zebra-consensus` reuses the mempool's verification of a transaction based on it.
 - Updated `equihash` to 0.3.1 and enabled its `unsafe-verifier` feature, so `Solution::check` uses AVX2 or NEON instructions when the CPU has them. The `internal-miner` feature now also enables `equihash/unsafe-solver`, which speeds up `Solution::solve`.
 - Updated `zcash_primitives` to 0.31.1 and `zcash_transparent` to 0.11.1, which read and write Orchard proofs and transparent scripts in bulk when a `Transaction` is parsed or serialized.
-- Updated `sinsemilla` to 0.2.1 and enabled its `merkle-table` feature, which hashes Orchard Merkle nodes with precomputed lookup tables and batch evaluation. The tables are built on first use and take about 1 MiB on most targets; set `SINSEMILLA_TABLE_LIMIT` at build time to change that.
+- Updated `sinsemilla` to 0.2.1, which hashes Orchard Merkle nodes with precomputed lookup tables and batch evaluation. The tables are built on first use and take about 3.3 MiB, or 4 MiB on macOS. Setting `SINSEMILLA_TABLE_LIMIT` at build time can only make them larger.
 - Raised the minimum version of `halo2_proofs` to 0.4.2.
 
 ### Fixed

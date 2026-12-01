@@ -28,7 +28,6 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - The block template updater builds a coinbase-only template on a block that is still being verified, from the early mining work that the state publishes for that block, and `getblocktemplate` serves that template as soon as the block is the best chain tip. The block template updater only precomputes templates once the read state answers `ReadRequest::MiningCandidateChanges`.
 - The block template updater validates each template it publishes as a block proposal, one at a time. It validates a template once its parent block is the chain tip. It drops a validation after 30 seconds, or when a template is published on another block. A template that isn't validated is verified like any other block when a miner submits it.
 - `submit_block` returns `SubmitBlockErrorResponse::Inconclusive` for a block that is not verified and committed within 30 seconds, instead of waiting until the block is committed or dropped. The block is still verified in the background.
-- Kept the `getstandardfee` recommendation at 1,000 zatoshis per logical action on test networks and from Mainnet height 3,590,000, instead of lowering it with `zip317::MARGINAL_FEE` to 400, so that transactions that pay it still relay through nodes that require 1,000.
 
 ## [20.0.0] - 2026-11-16
 
