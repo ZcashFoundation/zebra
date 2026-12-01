@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: Added `LatestChainTip::best_tip_block`, which returns the best chain tip block, including its parent hash.
+time: 2026-12-01T17:24:41.132912419Z

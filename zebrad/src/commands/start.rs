@@ -664,6 +664,7 @@ impl StartCmd {
                 latest_chain_tip.clone(),
                 sync_status.clone(),
                 chain_tip_metrics_sender,
+                config.health.ready_max_tip_age,
             )
             .in_current_span(),
         );
