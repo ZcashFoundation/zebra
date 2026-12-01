@@ -1,6 +1,6 @@
 [package]
 name = "zebra-script"
-version = "15.0.1"
+version = "16.0.0"
 authors.workspace = true
 description = "Zebra transparent script verification with the Rust zcash_script interpreter"
 license.workspace = true

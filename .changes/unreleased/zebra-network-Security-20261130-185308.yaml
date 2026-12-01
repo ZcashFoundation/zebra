@@ -1,4 +1,0 @@
-project: zebra-network
-kind: Security
-body: The peer set makes the peers that advertised a block take turns with the other peers once a peer fails to return the block ([GHSA-g9wm-xjq3-x3c2](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9wm-xjq3-x3c2)).
-time: 2026-11-30T18:53:08.204282270-05:00

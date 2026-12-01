@@ -1,4 +1,0 @@
-project: zebrad
-kind: Fixed
-body: Fixed a peer delaying other node work, such as RPC responses, by sending a continuous stream of messages that need no reply. Peer connections now yield to the scheduler regularly while handling inbound messages.
-time: 2026-11-27T12:00:00.000000Z
