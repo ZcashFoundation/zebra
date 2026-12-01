@@ -549,6 +549,23 @@ async fn refusal_survives_inventory_eviction_and_new_advertisement() {
     assert_eq!(peer_set.inventory_registry.status_peers(hash).count(), 0);
     send_inventory(&mut guard, InventoryStatus::new_available(hash, addrs[0]));
 
+    // A retry after a `notfound` goes to a peer that didn't advertise the block first, so the
+    // routing below doesn't show whether the refusal was kept. Check the records as well.
+    peer_set.ready().await.expect("the peers are ready");
+    assert_eq!(peer_set.inventory_registry.status_peers(hash).count(), 1);
+    assert_eq!(
+        peer_set.inventory_registry.advertising_peers(hash).count(),
+        0
+    );
+    assert_eq!(
+        peer_set
+            .inventory_registry
+            .missing_peers(hash)
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![addrs[0]],
+    );
+
     let retry = peer_set
         .ready()
         .await
