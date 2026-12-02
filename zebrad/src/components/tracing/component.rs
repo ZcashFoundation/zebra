@@ -335,11 +335,26 @@ impl Tracing {
             }
         }
 
+        // Warning if Sentry is configured but feature not compiled
+        #[cfg(not(feature = "sentry"))]
+        if std::env::var_os("SENTRY_DSN").is_some_and(|dsn| !dsn.is_empty()) {
+            warn!(
+                "unable to activate Sentry: SENTRY_DSN is set, \
+                 but zebrad was compiled without the 'sentry' feature",
+            );
+        }
+
         // Warning if OpenTelemetry is configured but feature not compiled
         #[cfg(not(feature = "opentelemetry"))]
-        if config.opentelemetry_endpoint.is_some() {
+        let opentelemetry_endpoint = config.opentelemetry_endpoint.clone().or_else(|| {
+            std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .ok()
+                .filter(|endpoint| !endpoint.is_empty())
+        });
+        #[cfg(not(feature = "opentelemetry"))]
+        if opentelemetry_endpoint.is_some() {
             warn!(
-                endpoint = ?config.opentelemetry_endpoint,
+                endpoint = ?opentelemetry_endpoint,
                 "unable to activate OpenTelemetry tracing: \
                  enable the 'opentelemetry' feature when compiling zebrad",
             );

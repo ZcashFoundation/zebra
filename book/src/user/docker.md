@@ -267,7 +267,7 @@ docker compose -f docker/docker-compose.observability.yml build --no-cache
 docker compose -f docker/docker-compose.observability.yml up
 ```
 
-This builds a local Zebra image with the default release feature set, which now includes OpenTelemetry support, and starts all observability services. Once running:
+This builds a local Zebra image with the default release feature set plus the `opentelemetry` feature, and starts all observability services. Once running:
 
 - Grafana: `http://localhost:3000` (default login: admin/admin)
 - Prometheus: `http://localhost:9094`

@@ -16,8 +16,8 @@ services:
       dockerfile: docker/Dockerfile
       target: runtime
       args:
-        # OpenTelemetry tracing is included transitively in default-release-binaries.
-        FEATURES: "default-release-binaries"
+        # Release builds leave OpenTelemetry out, so the trace exporter is added here.
+        FEATURES: "default-release-binaries opentelemetry"
     volumes:
       - zebrad-cache:/home/zebra/.cache/zebra
     tty: true

@@ -74,9 +74,10 @@ and the [`flamegraph`][flamegraph] runtime config option.
 
 ## OpenTelemetry Export
 
-Official Zebra release builds include OpenTelemetry support. Export is disabled
-until you configure an OpenTelemetry endpoint using the tracing config or the
-`OTEL_EXPORTER_OTLP_ENDPOINT` environment variable.
+OpenTelemetry support needs the `opentelemetry` compile-time feature, which
+official release builds leave out. Build with `--features opentelemetry` to add it.
+Export is disabled until you configure an OpenTelemetry endpoint using the
+tracing config or the `OTEL_EXPORTER_OTLP_ENDPOINT` environment variable.
 
 Zebra starts a trace for each peer connection attempt, inbound handshake,
 request from a peer, checkpoint verification, and RPC or gRPC request. An
@@ -93,8 +94,9 @@ takes precedence. Without either, Zebra exports every trace.
 
 ## Sentry Production Monitoring
 
-Official Zebra release builds include Sentry support. Sentry is only activated
-when the `SENTRY_DSN` environment variable is set.
+Sentry support needs the `sentry` compile-time feature, which official release
+builds leave out. Build with `--features sentry` to add it. Sentry is only
+activated when the `SENTRY_DSN` environment variable is set.
 
 When Sentry is active, Zebra sends:
 

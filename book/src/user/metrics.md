@@ -141,8 +141,8 @@ unlimited.
 
 ## Block timing
 
-These histograms show how quickly a node accepts new blocks. Official release builds
-also send them to [Sentry](tracing.md#sentry-production-monitoring) as distributions
+These histograms show how quickly a node accepts new blocks. Builds with the `sentry`
+feature also send them to [Sentry](tracing.md#sentry-production-monitoring) as distributions
 when `SENTRY_DSN` is set, even with the Prometheus endpoint off.
 
 | Metric | Unit | Labels | Description |
@@ -206,7 +206,7 @@ histogram_quantile(0.95,
 These metrics show why the syncer stopped advancing the chain tip. Their labels have a fixed
 set of values. Block heights and hashes are in the matching log fields instead.
 
-Official release builds also send them to [Sentry](tracing.md#sentry-production-monitoring)
+Builds with the `sentry` feature also send them to [Sentry](tracing.md#sentry-production-monitoring)
 when `SENTRY_DSN` is set, even with the Prometheus endpoint off. Sentry receives each counter's
 increase once a minute for each set of labels, and each gauge's latest value in the minute it
 changes, and at least every 5 minutes.
@@ -238,7 +238,7 @@ warning includes the latest `last_restart` reason, `restarts_without_progress`, 
 
 These metrics show how much memory `zebrad` uses, and how large the non-finalized state is.
 
-Official release builds also send them to [Sentry](tracing.md#sentry-production-monitoring)
+Builds with the `sentry` feature also send them to [Sentry](tracing.md#sentry-production-monitoring)
 when `SENTRY_DSN` is set, even with the Prometheus endpoint off. Sentry receives the counter as
 one total per minute, and each gauge's latest value once a minute.
 

@@ -85,7 +85,7 @@ jobs:
       JUNIT_UNIT_REPORT: target/nextest/ci/junit-unit.xml
       JUNIT_INDEXER_REPORT: target/nextest/ci/junit-indexer.xml
       # Compile feature-gated tests so their selectors can be checked too.
-      TEST_FEATURES: default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload
+      TEST_FEATURES: default-release-binaries,opentelemetry,sentry,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2

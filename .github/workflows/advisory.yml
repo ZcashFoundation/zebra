@@ -93,7 +93,7 @@ jobs:
           tool: cargo-nextest
       - uses: ./.github/actions/setup-zebra-build
       - name: Run unit tests
-        run: cargo nextest run --profile ci --locked --release --features default-release-binaries --run-ignored=all
+        run: cargo nextest run --profile ci --locked --release --features default-release-binaries,opentelemetry,sentry --run-ignored=all
 
   live-mainnet-peer-handshake:
     name: Live Mainnet peer handshake

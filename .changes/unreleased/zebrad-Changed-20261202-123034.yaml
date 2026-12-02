@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'Release builds no longer include Sentry and OpenTelemetry support. Build with `--features sentry` or `--features opentelemetry` to add them. A build without them logs a warning when `SENTRY_DSN` or an OpenTelemetry endpoint is set.'
+time: 2026-12-02T12:30:34.000000000Z
