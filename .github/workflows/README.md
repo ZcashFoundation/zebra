@@ -227,10 +227,12 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 ### Main Workflows
 
 - **Unit Tests** (`tests-unit.yml`): Linux unit tests via nextest
-  Pull requests in the upstream repository, including `next` and stacked PRs, use workspace
-  optimisation level 0; dependencies keep their configured profiles. The `main` merge queue and
-  pushes to `main` run level 3, so `next` changes reach level 3 when `next` merges into `main`.
-  Forks' own repositories retain the unmodified release command.
+  Pull requests, merge queue runs, and pushes to `main` all use Cargo's `ci-test` profile.
+  It builds workspace crates at optimisation level 1 and dependencies at level 3, with
+  cross-crate LTO disabled and build scripts and proc-macros kept at optimisation level 0.
+  Nextest runs at most two of the grouped proof-heavy tests at a time. The `zebrad` build
+  script tracks Git HEAD for version diagnostics, so a new revision can rebuild `zebrad` while
+  reusing dependency artifacts.
 - **Lint** (`lint.yml`): Clippy, fmt, deny, features, docs build checks
 - **Coverage** (`coverage.yml`): llvm-cov with nextest, uploads to Codecov
 - **Test Docker Config** (`test-docker.yml`): Validates zebrad configs against built test image

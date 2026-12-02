@@ -2,7 +2,7 @@
 #
 # Profiles:
 #   default       Local dev: runs unit + integration (excludes stateful, e2e, zcashd-compat)
-#   ci            PR CI: same scope, CI-tuned output
+#   ci            CI unit tests: same scope, CI-tuned scheduling and output
 #   ci-stateful   GCP: runs stateful tests selected by --filter-expr
 #   ci-e2e        GCP: runs E2E tests selected by --filter-expr
 #   check-no-git-dependencies  Special CI release check
@@ -17,7 +17,7 @@ slow-timeout = { period = "5m", terminate-after = 4 }
 # `TEST_ZCASHD_COMPAT` is unset, so it runs only under its own profiles.
 default-filter = 'not test(/^stateful::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/) and not test(=unit::end_of_support::check_no_git_dependencies)'
 
-# --- CI Profile (PRs) ---
+# --- CI Unit Test Profile ---
 
 [profile.ci]
 fail-fast = false
@@ -70,6 +70,7 @@ slow-timeout = { period = "30m", terminate-after = 2 }
 
 [test-groups]
 serial-state = { max-threads = 1 }
+heavy-proving = { max-threads = 2 }
 # Live Mainnet tests compete for the same limited set of usable peers when they
 # connect concurrently from one public IP.
 serial-live-mainnet = { max-threads = 1 }
@@ -138,6 +139,17 @@ test-group = 'serial-live-mainnet'
 [[profile.ci.overrides]]
 filter = 'test(=integration::network::disconnects_from_misbehaving_peers) or test(=integration::network::synced_node_keeps_upstream_peer_connected) or test(=unit::config::persistent_mode_peer_cache) or test(=methods::types::get_block_template::tests::coinbase) or test(/^peer_set::initialize::tests::vectors::peer_limit_(one|two)_(mainnet|testnet)$/)'
 priority = 100
+
+# Limit concurrent proving and verifier-key generation while other tests run.
+[[profile.ci.overrides]]
+filter = '''
+    test(=methods::types::get_block_template::tests::coinbase)
+    or test(=methods::types::get_block_template::tests::coinbase_at_nu6_3_routes_shielded_output_to_ironwood)
+    or test(=block::tests::nu7::nu7_semantic_block_ironwood_proof_and_signatures)
+    or test(=primitives::halo2::tests::orchard_verifier_routing_selects_the_correct_key)
+    or test(=primitives::halo2::tests::pre_nu6_2_proof_only_verifies_under_pre_nu6_2_key)
+'''
+test-group = 'heavy-proving'
 
 # Stateful tests share on-disk state, so run them serially. This override sets
 # only the test-group: adding slow-timeout here would shadow every per-test
