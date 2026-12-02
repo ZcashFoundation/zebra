@@ -133,11 +133,13 @@ fn assert_ibd_incomplete(info: &GetBlockchainInfoResponse, tip_height: Height) {
     assert!(info.verification_progress() < 1.0);
 }
 
+/// Asserts that IBD is complete and `estimatedheight` stops extrapolating past `blocks`.
+///
+/// `verificationprogress` is independent of the IBD latch, so callers assert it separately.
 fn assert_ibd_complete(info: &GetBlockchainInfoResponse, tip_height: Height) {
     assert!(info.initial_block_download_complete());
     assert_eq!(info.blocks(), tip_height);
     assert_eq!(info.estimated_height(), tip_height);
-    assert_eq!(info.verification_progress(), 1.0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -166,10 +168,12 @@ async fn rpc_getblockchaininfo_mainnet_ibd_transition_and_latching() {
     // Synced: at checkpoint, close to tip, and recent tip (10 min old -> would extrapolate >0 blocks).
     harness.sync_status.set_is_close_to_tip(true);
     harness.send_tip(max_checkpoint, tip_hash, recent_tip);
-    let info = harness.fetch_info(Some((max_checkpoint, tip_hash))).await;
-    assert_ibd_complete(&info, max_checkpoint);
+    let synced_info = harness.fetch_info(Some((max_checkpoint, tip_hash))).await;
+    assert_ibd_complete(&synced_info, max_checkpoint);
+    assert!(synced_info.verification_progress() > 0.999);
 
-    // Once latched, later syncer stalls or old tips do not revert IBD on `rpc` or clones.
+    // Once latched, later syncer stalls or old tips do not revert IBD on `rpc` or clones,
+    // but `verificationprogress` still tracks how far the tip has fallen behind.
     harness.sync_status.set_is_close_to_tip(false);
     harness
         .tip_sender
@@ -177,11 +181,39 @@ async fn rpc_getblockchaininfo_mainnet_ibd_transition_and_latching() {
 
     let info = harness.fetch_info(Some((max_checkpoint, tip_hash))).await;
     assert_ibd_complete(&info, max_checkpoint);
+    assert!(info.verification_progress() < synced_info.verification_progress());
 
     let clone_info = harness
         .fetch_info_with(&rpc_clone, Some((max_checkpoint, tip_hash)))
         .await;
     assert_ibd_complete(&clone_info, max_checkpoint);
+    assert!(clone_info.verification_progress() < synced_info.verification_progress());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getblockchaininfo_mainnet_failed_tip_read_after_ibd_is_not_reported_as_synced() {
+    let _init_guard = zebra_test::init();
+
+    let max_checkpoint = Mainnet.checkpoint_list().max_height();
+    let tip_hash = Hash([0x55; 32]);
+    let mut harness = IbdTestHarness::new(Mainnet, false);
+
+    harness.sync_status.set_is_close_to_tip(true);
+    harness.send_tip(
+        max_checkpoint,
+        tip_hash,
+        chrono::Utc::now() - chrono::Duration::minutes(10),
+    );
+    let info = harness.fetch_info(Some((max_checkpoint, tip_hash))).await;
+    assert_ibd_complete(&info, max_checkpoint);
+
+    // A failed `TipPoolValues` read falls back to genesis for `blocks`. The latch stays set,
+    // but the response must not describe that fallback as a synced chain.
+    let info = harness.fetch_info(None).await;
+    assert!(info.initial_block_download_complete());
+    assert_eq!(info.blocks(), Height::MIN);
+    assert!(info.estimated_height() >= max_checkpoint);
+    assert_eq!(info.verification_progress(), 0.0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -242,6 +274,7 @@ async fn rpc_getblockchaininfo_mainnet_ibd_latches_from_sync_without_prior_rpc_c
     // The very first `getblockchaininfo` call still reports IBD complete without extrapolating.
     let info = harness.fetch_info(Some((max_checkpoint, tip_hash))).await;
     assert_ibd_complete(&info, max_checkpoint);
+    assert!(info.verification_progress() < 1.0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -330,6 +363,7 @@ async fn rpc_getblockchaininfo_regtest_empty_state_then_genesis() {
     );
     let info = harness.fetch_info(Some((Height(0), genesis_hash))).await;
     assert_ibd_complete(&info, Height(0));
+    assert_eq!(info.verification_progress(), 1.0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
