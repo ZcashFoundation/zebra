@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Fixed
+body: Read-only secondary databases now open only the column families present on disk, so direct secondary readers can open a database last written by an older Zebra version that lacks newer column families.
+time: 2026-12-02T11:51:01.033883082Z
