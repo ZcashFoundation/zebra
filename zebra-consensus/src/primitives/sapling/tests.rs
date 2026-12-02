@@ -408,3 +408,12 @@ fn embedded_verifying_keys_match_parameters() {
     assert_eq!(spend, super::SPEND_VK_BYTES);
     assert_eq!(output, super::OUTPUT_VK_BYTES);
 }
+
+/// The coinbase prover is available exactly when this build bundles the proving parameters.
+#[test]
+fn coinbase_prover_matches_sapling_coinbase_feature() {
+    assert_eq!(
+        super::prover().is_available(),
+        cfg!(feature = "sapling-coinbase")
+    );
+}

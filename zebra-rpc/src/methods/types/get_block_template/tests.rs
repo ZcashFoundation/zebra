@@ -23,7 +23,7 @@ use zebra_chain::{
 use crate::client::TransactionTemplate;
 use crate::config::mining::{default_miner_address, MinerAddressType};
 
-use super::MinerParams;
+use super::{check_sapling_coinbase, MinerParams, MinerParamsError};
 
 /// PoW test networks can restart a stalled chain, but must still be synchronized.
 #[test]
@@ -962,4 +962,81 @@ fn proposal_transactions_are_bounded() {
         proposals.block_with_validated_transactions(&proposal_with_suffix(2)),
         None
     );
+}
+
+/// Without a Sapling prover, only miner addresses that the coinbase can pay through Sapling are
+/// rejected.
+#[test]
+fn sapling_miner_addresses_need_the_sapling_prover() -> Result<(), anyhow::Error> {
+    use zcash_keys::address::UnifiedAddress;
+
+    let net = Network::Mainnet;
+    let addr = |net: &Network, addr_type| {
+        Address::decode(net, default_miner_address(net.kind(), &addr_type))
+            .ok_or(anyhow!("hard-coded addr must be valid"))
+    };
+    let unsupported = |result| matches!(result, Err(MinerParamsError::SaplingCoinbaseUnavailable));
+
+    let sapling = addr(&net, MinerAddressType::Sapling)?;
+    assert!(unsupported(check_sapling_coinbase(&net, &sapling, false)));
+    check_sapling_coinbase(&net, &sapling, true)?;
+
+    let Address::Unified(unified) = addr(&net, MinerAddressType::Unified)? else {
+        return Err(anyhow!("the default unified miner address is unified"));
+    };
+    assert!(unified.orchard().is_some() && unified.sapling().is_some());
+    check_sapling_coinbase(&net, &Address::Unified(unified.clone()), false)?;
+
+    let ua = |orchard, sapling, transparent| {
+        UnifiedAddress::from_receivers(orchard, sapling, transparent, None, None)
+            .map(|ua| Address::Unified(Box::new(ua)))
+            .ok_or(anyhow!("unified address with a receiver is valid"))
+    };
+    let sapling_and_transparent = ua(
+        None,
+        unified.sapling().copied(),
+        unified.transparent().copied(),
+    )?;
+    assert!(unsupported(check_sapling_coinbase(
+        &net,
+        &sapling_and_transparent,
+        false
+    )));
+
+    let transparent_only = ua(None, None, unified.transparent().copied())?;
+    check_sapling_coinbase(&net, &transparent_only, false)?;
+    check_sapling_coinbase(&net, &addr(&net, MinerAddressType::Transparent)?, false)?;
+
+    // The default Testnet is mined above NU5, so Orchard is always paid.
+    let testnet = Network::new_default_testnet();
+    check_sapling_coinbase(&testnet, &addr(&testnet, MinerAddressType::Unified)?, false)?;
+
+    // Default Regtest never activates NU5, so Orchard falls back to Sapling.
+    let regtest = Network::new_regtest(Default::default());
+    let regtest_unified = addr(&regtest, MinerAddressType::Unified)?;
+    assert!(unsupported(check_sapling_coinbase(
+        &regtest,
+        &regtest_unified,
+        false
+    )));
+    let Address::Unified(regtest_ua) = &regtest_unified else {
+        return Err(anyhow!("the default unified miner address is unified"));
+    };
+    let orchard_and_transparent = ua(
+        regtest_ua.orchard().copied(),
+        None,
+        regtest_ua.transparent().copied(),
+    )?;
+    check_sapling_coinbase(&regtest, &orchard_and_transparent, false)?;
+
+    let regtest_nu5 = Network::new_regtest(testnet::RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu5: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    check_sapling_coinbase(&regtest_nu5, &regtest_unified, false)?;
+
+    Ok(())
 }

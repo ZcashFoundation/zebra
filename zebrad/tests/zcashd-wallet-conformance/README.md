@@ -86,7 +86,7 @@ Zebra Regtest chain; the corresponding Zebra fixes live on this branch:
 ## Requirements
 
 ```sh
-export ZEBRAD_BIN=/path/to/zebrad          # built from this branch (has generatetoaddress + zcashd-compat)
+export ZEBRAD_BIN=/path/to/zebrad          # built from this branch with --features sapling-coinbase (mines to Sapling)
 export ZCASHD_BIN=/path/to/sidecar/zcashd  # a P2P-sidecar zcashd build (ZcashFoundation/zcashd zebra-compat release)
 ```
 

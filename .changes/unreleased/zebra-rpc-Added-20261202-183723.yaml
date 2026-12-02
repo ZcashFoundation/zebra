@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Added
+body: 'Re-exported `MinerParamsError` from the crate root.'
+time: 2026-12-02T18:37:23.000000000Z

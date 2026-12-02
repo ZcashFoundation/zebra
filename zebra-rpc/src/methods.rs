@@ -814,7 +814,7 @@ pub trait Rpc {
     ///
     /// - `num_blocks`: (numeric, required, example=1) Number of blocks to generate.
     /// - `address`: (string, required) The transparent or shielded address to
-    ///   pay the coinbase subsidy and fees to.
+    ///   pay the coinbase subsidy and fees to. Sapling needs the `sapling-coinbase` feature.
     ///
     /// # Notes
     ///

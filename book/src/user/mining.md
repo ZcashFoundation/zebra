@@ -45,7 +45,7 @@ Tweak the following options in order to prepare for mining.
 A miner address is required. Zebra accepts:
 
 - a transparent `p2pkh` or `p2sh` address,
-- a Sapling shielded address, or
+- a Sapling shielded address, only in builds with the `sapling-coinbase` feature, or
 - a Unified Address.
 
 ```toml
@@ -56,6 +56,8 @@ miner_address = 't3dvVE3SQEi7kqNzwrfNePxZ1d4hUyztBA1'
 The above address is the ZF Mainnet funding stream address. It is used here purely as an example.
 
 If `miner_address` is a Unified Address with more than one receiver, Zebra sends the block reward (and the [miner memo](#miner-memo), if set) to a single receiver, preferring Orchard, then Sapling, then transparent — whichever is the first of those present in the address.
+
+Paying a Sapling receiver needs the Sapling proving parameters, which only builds with `--features sapling-coinbase` include. Without them, Zebra refuses to start with a miner address it can pay through Sapling. That includes a Unified Address with Orchard and Sapling receivers on test networks where NU5 activates after the first block, such as the default Regtest, because Orchard outputs fall back to Sapling below NU5.
 
 ### Extra coinbase data
 

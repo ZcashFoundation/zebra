@@ -8,7 +8,7 @@ One of these proving systems is [Groth16](https://eprint.iacr.org/2016/260.pdf) 
 
 The Groth16 proving system requires a trusted setup, this is a set of predefined parameters that every node should possess to verify the proofs that will show up in the blockchain.
 
-These parameters are built into the `zebrad` binary. They are predefined keys that will allow verification of the circuits. They were initially obtained by [this process](https://eprint.iacr.org/2017/1050.pdf).
+The verifying keys from these parameters are built into the `zebrad` binary. They are predefined keys that will allow verification of the circuits. They were initially obtained by [this process](https://eprint.iacr.org/2017/1050.pdf).
 
 3 parameters are needed, one for each circuit, this is part of the Zcash consensus protocol:
 
@@ -16,7 +16,6 @@ These parameters are built into the `zebrad` binary. They are predefined keys th
 
 Zebra uses the [bellman crate groth16 implementation](https://crates.io/crates/groth16) for all groth16 types.
 
-Each time a transaction has any sprout joinsplit, sapling spend or sapling output these loaded parameters will be used for the verification process. Zebra verifies in parallel and by batches, these parameters are used on each verification done.
+Each time a transaction has any sprout joinsplit, sapling spend or sapling output these verifying keys will be used for the verification process. Zebra verifies in parallel and by batches, these keys are used on each verification done.
 
-The first time any parameters are used, Zebra automatically parses all of the parameters. This work
-is only done once.
+Creating Sapling proofs needs the full Sapling proving parameters (about 50 MB). Zebra only creates them for a coinbase paid to a Sapling address, so the parameters are only included in builds with the `sapling-coinbase` feature.

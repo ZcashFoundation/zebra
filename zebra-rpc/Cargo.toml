@@ -30,6 +30,9 @@ exclude = ["*.proto"]
 # Experimental internal miner support
 internal-miner = []
 
+# Bundles the Sapling proving parameters, so `getblocktemplate` can pay a Sapling miner address
+sapling-coinbase = ["zebra-consensus/sapling-coinbase"]
+
 # Test-only features
 proptest-impl = [
     "proptest",
@@ -136,6 +139,7 @@ zebra-chain = { path = "../zebra-chain", features = [
 ] }
 zebra-consensus = { path = "../zebra-consensus", features = [
     "proptest-impl",
+    "sapling-coinbase",
 ] }
 zebra-network = { path = "../zebra-network", features = [
     "proptest-impl",
