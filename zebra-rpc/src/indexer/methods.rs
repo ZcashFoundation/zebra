@@ -1031,5 +1031,81 @@ mod tests {
                 "stream must end after status"
             );
         }
+
+        #[tokio::test(start_paused = true)]
+        async fn mempool_change_returns_deadline_exceeded_when_slow_consumer_times_out() {
+            let (tip, _tip_sender, _weak) = TrackedChainTip::new();
+            let (mempool_tx, _) = broadcast::channel(4);
+            let read_state = MockService::build().for_unit_tests();
+
+            let rpc = IndexerRPC {
+                read_state,
+                chain_tip_change: tip,
+                mempool_change: MempoolTxSubscriber::new(mempool_tx.clone()),
+            };
+
+            let mut stream = rpc
+                .mempool_change(tonic::Request::new(Empty {}))
+                .await
+                .expect("mempool_change should return a stream")
+                .into_inner();
+
+            let full_batch: HashSet<UnminedTxId> = (0..RESPONSE_BUFFER_SIZE)
+                .map(|idx| {
+                    let mut bytes = [0u8; 32];
+                    bytes[..8].copy_from_slice(
+                        &u64::try_from(idx)
+                            .expect("buffer index fits in u64")
+                            .to_le_bytes(),
+                    );
+                    UnminedTxId::Legacy(transaction::Hash::from(bytes))
+                })
+                .collect();
+            mempool_tx
+                .send(MempoolChange::added(full_batch))
+                .expect("mempool_change task should be subscribed");
+            tokio::task::yield_now().await;
+
+            // Enqueue one more item without draining `stream` so `send_item` blocks on `SEND_TIMEOUT`.
+            let overflow_tx: HashSet<UnminedTxId> =
+                [UnminedTxId::Legacy(transaction::Hash::from([0xffu8; 32]))]
+                    .into_iter()
+                    .collect();
+            mempool_tx
+                .send(MempoolChange::added(overflow_tx))
+                .expect("mempool_change task should still be subscribed");
+            tokio::task::yield_now().await;
+            assert_eq!(mempool_tx.receiver_count(), 1);
+
+            tokio::time::advance(SEND_TIMEOUT + Duration::from_secs(1)).await;
+            assert!(
+                wait_until(|| mempool_tx.receiver_count() == 0).await,
+                "slow-consumer mempool_change task should exit after SEND_TIMEOUT"
+            );
+
+            for idx in 0..RESPONSE_BUFFER_SIZE {
+                let item = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                    .await
+                    .expect("buffered item should be readable")
+                    .unwrap_or_else(|| panic!("missing buffered item {idx}"));
+                assert!(item.is_ok(), "buffered item {idx} should succeed");
+            }
+
+            let status = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .expect("terminal deadline-exceeded status should follow buffered items")
+                .expect("stream must yield terminal DEADLINE_EXCEEDED status instead of EOF")
+                .expect_err("terminal item must be an error status");
+            assert_eq!(status.code(), Code::DeadlineExceeded);
+            assert!(
+                status.message().contains("timed out"),
+                "expected timeout message, got: {}",
+                status.message()
+            );
+            assert!(
+                stream.next().await.is_none(),
+                "stream must end after status"
+            );
+        }
     }
 }
