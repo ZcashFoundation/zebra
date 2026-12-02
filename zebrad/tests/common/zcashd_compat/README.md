@@ -19,19 +19,30 @@ TEST_ZCASHD_PATH=/path/to/zcashd        (optional — uses embedded download if 
 Run:
 
 ```console
-# Via make
+# Via make (full regtest suite)
 make compat-test-regtest TEST_ZCASHD_PATH=/path/to/zcashd
+
+# Via make (fast PR smoke subset: startup, chain agreement, wallet, depth-1 reorg)
+make compat-test-smoke TEST_ZCASHD_PATH=/path/to/zcashd
 
 # Via cargo directly
 TEST_ZCASHD_PATH=/path/to/zcashd \
-  cargo nextest run --profile zcashd-compat-integration --run-ignored=only
+  cargo nextest run --profile zcashd-compat-integration --cargo-profile ci-test --locked -p zebrad --test zebrad-tests --run-ignored=only
+
+TEST_ZCASHD_PATH=/path/to/zcashd \
+  cargo nextest run --profile zcashd-compat-smoke --cargo-profile ci-test --locked -p zebrad --test zebrad-tests --run-ignored=only
 ```
 
 The tests are ignored by default. Select them with a zcashd-compat Nextest
-profile and `--run-ignored=only`. In CI the Regtest suite runs weekly and on
-manual dispatch. See
+profile (`zcashd-compat-integration` for the full suite, or
+`zcashd-compat-smoke` for the fast 7-test smoke subset) and `--run-ignored=only`.
+The managed Regtest profiles (`zcashd-compat-integration`, `zcashd-compat-smoke`,
+and `zcashd-compat-soak`) fail loudly if `TEST_ZCASHD_COMPAT_NETWORK` is set to
+an external network (`Mainnet` or `Testnet`).
+In CI, pull requests targeting `main` or `next` that modify zcashd-compat files
+run `make compat-test-smoke`, while weekly scheduled runs and manual dispatches
+run the full `make compat-test-regtest` suite. See
 [`.github/workflows/zcashd-compat-regtest.yml`](../../../../.github/workflows/zcashd-compat-regtest.yml).
-It is not a required PR check yet.
 
 ### Reorg Stress Tests
 
@@ -115,7 +126,7 @@ TEST_ZCASHD_COMPAT_NETWORK=Mainnet \
   TEST_ZEBRAD_RPC_ADDR=127.0.0.1:8232 \
   TEST_ZCASHD_RPC_ADDR=127.0.0.1:28232 \
   TEST_ZCASHD_COOKIE_FILE=/home/user/.zcash/.cookie \
-  cargo nextest run --profile zcashd-compat-external --run-ignored=only
+  cargo nextest run --profile zcashd-compat-external -p zebrad --test zebrad-tests --run-ignored=only
 ```
 
 ### Missing prerequisites
@@ -245,7 +256,7 @@ Entry points are the `#[tokio::test] #[ignore]` functions in
    }
    ```
 
-3. Add a corresponding entry point in `zebrad/tests/acceptance.rs`:
+3. Add a corresponding entry point in `zebrad/tests/integration/zcashd_compat.rs`:
 
    ```rust
    #[tokio::test]

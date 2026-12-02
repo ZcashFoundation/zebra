@@ -185,11 +185,22 @@ pub async fn setup_zcashd_compat() -> Result<launch::ZcashdCompatSetup> {
     use zebra_chain::parameters::NetworkKind;
 
     let network_kind = config::read_test_network_kind()?;
-    if std::env::var("NEXTEST_PROFILE").as_deref() == Ok("zcashd-compat-external")
+    let profile = std::env::var("NEXTEST_PROFILE");
+    if profile.as_deref() == Ok("zcashd-compat-external")
         && matches!(network_kind, NetworkKind::Regtest)
     {
         return Err(eyre!(
             "NEXTEST_PROFILE=zcashd-compat-external requires {TEST_ZCASHD_COMPAT_NETWORK}=Mainnet or Testnet; refusing to fall back to managed Regtest"
+        ));
+    }
+    if matches!(
+        profile.as_deref(),
+        Ok("zcashd-compat-integration" | "zcashd-compat-smoke" | "zcashd-compat-soak")
+    ) && !matches!(network_kind, NetworkKind::Regtest)
+    {
+        let profile = profile.as_deref().unwrap_or_default();
+        return Err(eyre!(
+            "NEXTEST_PROFILE={profile} runs managed Regtest tests; refusing external {TEST_ZCASHD_COMPAT_NETWORK}={network_kind:?}"
         ));
     }
 

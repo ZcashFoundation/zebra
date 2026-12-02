@@ -7,14 +7,14 @@
 //! They require a sidecar zcashd binary. Select the Regtest suite with:
 //!
 //! ```console
-//! cargo nextest run --profile zcashd-compat-integration --run-ignored=only
+//! cargo nextest run --profile zcashd-compat-integration -p zebrad --test zebrad-tests --run-ignored=only
 //! ```
 //!
 //! Or with an explicit binary:
 //!
 //! ```console
 //! TEST_ZCASHD_PATH=/path/to/zcashd \
-//!   cargo nextest run --profile zcashd-compat-integration --run-ignored=only
+//!   cargo nextest run --profile zcashd-compat-integration -p zebrad --test zebrad-tests --run-ignored=only
 //! ```
 
 use color_eyre::eyre::Result;
