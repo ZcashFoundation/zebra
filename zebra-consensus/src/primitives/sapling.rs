@@ -15,7 +15,11 @@ use tower::{util::ServiceFn, Service};
 use tower_batch_control::{Batch, BatchControl, RequestWeight};
 use tower_fallback::Fallback;
 
-use sapling_crypto::{bundle::Authorized, BatchValidator, Bundle};
+use sapling_crypto::{
+    bundle::Authorized,
+    circuit::{OutputVerifyingKey, SpendVerifyingKey},
+    BatchValidator, Bundle,
+};
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::value::ZatBalance;
 use zebra_chain::transaction::{SigHash, UnminedTxId};
@@ -32,11 +36,22 @@ mod tests;
 
 /// Sapling prover containing spend and output params for the Sapling circuit.
 ///
-/// Used to:
-///
-/// - construct Sapling outputs in coinbase txs, and
-/// - verify Sapling shielded data in the tx verifier.
+/// Used to construct Sapling outputs in coinbase txs.
 static SAPLING: Lazy<LocalTxProver> = Lazy::new(LocalTxProver::bundled);
+
+/// The encoded Sapling Spend verifying key, from the Sapling proving parameters.
+const SPEND_VK_BYTES: &[u8] = include_bytes!("sapling/spend.vk");
+
+/// The encoded Sapling Output verifying key, from the Sapling proving parameters.
+const OUTPUT_VK_BYTES: &[u8] = include_bytes!("sapling/output.vk");
+
+/// The Sapling verifying keys, so verification doesn't need the proving parameters.
+static VERIFYING_KEYS: Lazy<(SpendVerifyingKey, OutputVerifyingKey)> = Lazy::new(|| {
+    (
+        SpendVerifyingKey::read(SPEND_VK_BYTES).expect("embedded Spend verifying key is valid"),
+        OutputVerifyingKey::read(OUTPUT_VK_BYTES).expect("embedded Output verifying key is valid"),
+    )
+});
 
 /// Returns the shared Sapling prover.
 ///
@@ -142,10 +157,10 @@ impl Drop for Verifier {
 
         // The validation is CPU-intensive; do it on a dedicated thread so it does not block.
         rayon::spawn_fifo(move || {
-            let (spend_vk, output_vk) = SAPLING.verifying_keys();
+            let (spend_vk, output_vk) = &*VERIFYING_KEYS;
 
             // Validate the batch and send the result through the channel.
-            let res = batch.validate(&spend_vk, &output_vk, rand::rng());
+            let res = batch.validate(spend_vk, output_vk, rand::rng());
             let _ = tx.send(Some(res));
         });
     }
@@ -202,8 +217,8 @@ impl Service<BatchControl<Item>> for Verifier {
                 async move {
                     let start = std::time::Instant::now();
                     let spawn_result = tokio::task::spawn_blocking(move || {
-                        let (spend_vk, output_vk) = SAPLING.verifying_keys();
-                        batch.validate(&spend_vk, &output_vk, rand::rng())
+                        let (spend_vk, output_vk) = &*VERIFYING_KEYS;
+                        batch.validate(spend_vk, output_vk, rand::rng())
                     })
                     .await;
                     let duration = start.elapsed().as_secs_f64();
@@ -251,9 +266,9 @@ pub fn verify_single(
         // The task holds the permit, because dropping this future doesn't cancel the task.
         let is_valid = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (spend_vk, output_vk) = SAPLING.verifying_keys();
+            let (spend_vk, output_vk) = &*VERIFYING_KEYS;
 
-            batch.validate(&spend_vk, &output_vk, rand::rng())
+            batch.validate(spend_vk, output_vk, rand::rng())
         })
         .await
         .map_err(|_| BoxError::from("Sapling bundle validation thread panicked"))?;
