@@ -119,7 +119,7 @@ cargo nextest run -p zebra-state
 cargo nextest run -p zebra-chain test_name
 
 # CI-like nextest profile (unit + integration, excludes stateful and E2E)
-cargo nextest run --profile ci --cargo-profile ci-test --locked --features default-release-binaries,zcashd-download,opentelemetry,sentry,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload --run-ignored=all
+cargo nextest run --profile ci --cargo-profile ci-test --locked --features default-release-binaries,progress-bar,zcashd-download,opentelemetry,sentry,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload --run-ignored=all
 
 # Zebrad test category and GCP profile examples are maintained in zebrad/tests/main.rs.
 ```

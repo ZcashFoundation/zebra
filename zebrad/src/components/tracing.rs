@@ -328,7 +328,7 @@ fn runtime_default_log_file(
 
     // If the progress bar is active, we want to use a log file regardless of the config.
     // (Logging to a terminal erases parts of the progress bars, making both unreadable.)
-    if progress_bar.is_some() {
+    if progress_bar.is_some() && cfg!(feature = "progress-bar") {
         return default_log_file();
     }
 
@@ -344,7 +344,7 @@ fn disk_default_log_file(
 ) -> Option<PathBuf> {
     // If the progress bar is active, and we've likely substituted the default log file path,
     // don't write that substitute to the config on disk.
-    if progress_bar.is_some() && log_file == default_log_file() {
+    if progress_bar.is_some() && cfg!(feature = "progress-bar") && log_file == default_log_file() {
         return None;
     }
 

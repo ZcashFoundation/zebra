@@ -56,6 +56,7 @@ features = [
     "prometheus",
     "sentry",
     "indexer",
+    "progress-bar",
     "zcashd-download",
 ]
 
@@ -70,8 +71,9 @@ required-features = ["sentry", "prometheus"]
 
 [features]
 # In release builds, don't compile debug logging code, to improve performance.
-# Sentry and OpenTelemetry are opt-in: add the `sentry` or `opentelemetry` feature to report to them.
-default-release-binaries = ["release_max_level_info", "progress-bar", "prometheus"]
+# Sentry, OpenTelemetry and progress bars are opt-in: add the `sentry`, `opentelemetry` or
+# `progress-bar` feature to use them.
+default-release-binaries = ["release_max_level_info", "prometheus"]
 
 
 # Default features for official ZF binary release builds

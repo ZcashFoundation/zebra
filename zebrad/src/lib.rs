@@ -67,7 +67,7 @@
 //!
 //! * configuring a `tracing.progress_bar`: shows key metrics in the terminal using progress bars,
 //!   and automatically configures Zebra to send logs to a file.
-//!   (The `progress-bar` feature is activated by default.)
+//!   (Needs the `progress-bar` feature.)
 //! * `prometheus`: export metrics to prometheus.
 //!
 //! Read the [metrics](https://zebra.zfnd.org/user/metrics.html) section of the book

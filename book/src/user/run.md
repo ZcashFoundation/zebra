@@ -37,8 +37,9 @@ in the [ZebradConfig documentation][config-options].
 ### Configuring Progress Bars
 
 Configure `tracing.progress_bar` in your `zebrad.toml` to show key metrics in
-the terminal using progress bars. Progress bars are included in default release
-builds. When progress bars are active, Zebra automatically sends logs to a file.
+the terminal using progress bars. Progress bars need the `progress-bar` compile-time
+feature, which release builds leave out: build with `--features progress-bar`.
+When progress bars are active, Zebra automatically sends logs to a file.
 Note that there is a known issue where [progress bar estimates become extremely
 large][1]. The `progress_bar = "summary"` config shows a few key metrics, and
 `detailed` shows all available metrics.
@@ -47,13 +48,13 @@ large][1]. The `progress_bar = "summary"` config shows a few key metrics, and
 
 ### Custom Build Features
 
-Zebra release builds include several features by default:
+Zebra release builds include this optional feature by default:
 
-- `progress-bar` for terminal progress bars (see above)
 - `prometheus` for [Prometheus metrics](https://zebra.zfnd.org/user/metrics.html)
 
 Additional [Cargo features](https://doc.rust-lang.org/cargo/reference/features.html#command-line-feature-options) that require explicit enabling:
 
+- `progress-bar` for terminal progress bars (see above)
 - `sentry` for [Sentry monitoring](https://zebra.zfnd.org/user/tracing.html#sentry-production-monitoring)
 - `opentelemetry` for [OpenTelemetry trace export](https://zebra.zfnd.org/user/tracing.html#opentelemetry-export)
 - `internal-miner` for [Regtest internal mining](https://zebra.zfnd.org/user/regtest.html)

@@ -335,6 +335,15 @@ impl Tracing {
             }
         }
 
+        // Warning if progress bars are configured but feature not compiled
+        #[cfg(not(feature = "progress-bar"))]
+        if config.progress_bar.is_some() {
+            warn!(
+                "unable to show progress bars: tracing.progress_bar is set, \
+                 but zebrad was compiled without the 'progress-bar' feature",
+            );
+        }
+
         // Warning if Sentry is configured but feature not compiled
         #[cfg(not(feature = "sentry"))]
         if std::env::var_os("SENTRY_DSN").is_some_and(|dsn| !dsn.is_empty()) {

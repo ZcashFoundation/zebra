@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'Release builds no longer include terminal progress bars. Build with `--features progress-bar` to use `tracing.progress_bar`. A build without them logs a warning and keeps logging to the terminal when `tracing.progress_bar` is set.'
+time: 2026-12-02T13:17:44.000000000Z
