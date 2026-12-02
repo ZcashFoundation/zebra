@@ -4809,7 +4809,8 @@ dependencies = [
 [[package]]
 name = "sapling-crypto"
 version = "0.9.0"
-source = "git+https://github.com/zcash/sapling-crypto?rev=752298d32f9c97f8487becf6ead88c198dfe4762#752298d32f9c97f8487becf6ead88c198dfe4762"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a2cbdcfeef20006adf72699cd466f21fe349674277cc05d3fc9b7302db7b182"
 dependencies = [
  "aes",
  "bellman",
@@ -4831,7 +4832,6 @@ dependencies = [
  "memuse",
  "rand 0.10.2",
  "rand_core 0.10.1",
- "rayon",
  "redjubjub",
  "subtle",
  "tracing",
