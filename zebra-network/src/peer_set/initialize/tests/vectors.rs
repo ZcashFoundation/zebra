@@ -33,7 +33,11 @@ use tokio::{
 };
 use tower::{service_fn, Layer, Service, ServiceExt};
 
-use zebra_chain::{chain_tip::NoChainTip, parameters::Network, serialization::DateTime32};
+use zebra_chain::{
+    chain_tip::NoChainTip,
+    parameters::{test_networks, Network},
+    serialization::DateTime32,
+};
 
 use crate::{
     address_book_updater::{change_channel, AddressBookUpdater},
@@ -117,7 +121,7 @@ async fn local_listener_unspecified_port_unspecified_addr_v4() {
 
     // these tests might fail on machines with no configured IPv4 addresses
     // (localhost should be enough)
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("0.0.0.0:0".parse().unwrap(), network).await;
     }
 }
@@ -139,7 +143,7 @@ async fn local_listener_unspecified_port_unspecified_addr_v6() {
     }
 
     // these tests might fail on machines with no configured IPv6 addresses
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("[::]:0".parse().unwrap(), network).await;
     }
 }
@@ -155,7 +159,7 @@ async fn local_listener_unspecified_port_localhost_addr_v4() {
     }
 
     // these tests might fail on machines with unusual IPv4 localhost configs
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("127.0.0.1:0".parse().unwrap(), network).await;
     }
 }
@@ -175,7 +179,7 @@ async fn local_listener_unspecified_port_localhost_addr_v6() {
     }
 
     // these tests might fail on machines with no configured IPv6 addresses
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("[::1]:0".parse().unwrap(), network).await;
     }
 }
@@ -189,7 +193,7 @@ async fn local_listener_bound_port_localhost_addr_v4() {
         return;
     }
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_bound_port_with("127.0.0.1:0".parse().unwrap(), network).await;
     }
 }
@@ -207,7 +211,7 @@ async fn local_listener_bound_port_localhost_addr_v6() {
         return;
     }
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_bound_port_with("[::1]:0".parse().unwrap(), network).await;
     }
 }

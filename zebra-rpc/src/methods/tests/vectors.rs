@@ -24,6 +24,7 @@ use zebra_chain::{
     chain_tip::{mock::MockChainTip, NoChainTip},
     history_tree::HistoryTree,
     parameters::{
+        test_networks,
         testnet::{self, Parameters},
         Network::*,
         NetworkKind,
@@ -1934,7 +1935,7 @@ async fn rpc_getaddresstxids_invalid_arguments() {
 async fn rpc_getaddresstxids_response() {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         let blocks: Vec<Arc<Block>> = network
             .blockchain_map()
             .values()

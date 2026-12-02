@@ -208,6 +208,10 @@ pub struct Config {
     /// - regularly, every time `crawl_new_peer_interval` elapses, and
     /// - if the peer set is busy, and there aren't any peer addresses for the
     ///   next connection attempt.
+    ///
+    /// When no peer cache file exists on disk yet and this interval is shorter than 20 seconds,
+    /// Zebra makes its first peer cache update attempt after this interval, rather than after
+    /// 20 seconds. Existing cache files and unsuccessful retries still wait 20 seconds.
     #[serde(with = "humantime_serde")]
     pub crawl_new_peer_interval: Duration,
 
@@ -285,7 +289,7 @@ impl Config {
     pub fn initial_peer_hostnames(&self) -> IndexSet<String> {
         match &self.network {
             Network::Mainnet => self.initial_mainnet_peers.clone(),
-            Network::Testnet(params) if params.is_regtest() => self
+            Network::Testnet(params) if params.local_initial_peers_only() => self
                 .initial_testnet_peers
                 .iter()
                 .filter(|peer| !is_default_initial_peer(peer))
@@ -304,8 +308,8 @@ impl Config {
     pub async fn initial_peers(&self) -> HashSet<PeerSocketAddr> {
         let hostnames = self.initial_peer_hostnames().iter().cloned().collect();
 
-        if self.network.is_regtest() {
-            // Only return local peer addresses and skip loading the peer cache on Regtest.
+        if self.network.local_initial_peers_only() {
+            // Only return localhost seed peer addresses and skip loading the disk peer cache.
             return Config::resolve_peers(&hostnames, true)
                 .await
                 .into_iter()
