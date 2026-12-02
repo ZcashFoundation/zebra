@@ -76,20 +76,21 @@ A maintainer PR with no issue omits the link block.
 
 ### Summary
 
-Say what changes and why, starting with the concrete problem/outcome and sizing context to the PR's links:
+Write for a reviewer who has not opened **Files changed** yet — explain **why** the PR exists and what outcome changes in plain domain language:
 
-1. **Opening (1–3 sentences):** Name the broken invariant, symptom, or operational outcome in present tense with concrete subjects (for example, `"The inbound service drops..."` instead of `"This PR edits..."`).
-   - **Issue-linked (`Fixes #N`):** One-sentence anchor + landed outcome + any deviation from the issue's plan. Do not copy the issue's background, investigation timeline, or acceptance checklist.
-   - **Standalone or stacked without a linked issue:** Sentence 1 must state the concrete trigger, bug, measured bottleneck, or operational failure today — never describe only the mechanism or bury motivation in `AI Disclosure`. If covering part of an umbrella issue with no sub-issue, state what remains out of scope.
-2. **Optional visual (at most 1 per concern):** Replace prose when control flow, message ordering, state transitions, file splits, or multi-option comparisons are clearer visually. Default to a 4–12 line compressed pseudocode `diff` for Rust logic; use Mermaid `sequenceDiagram`, `stateDiagram-v2`, `flowchart`, shallow trees, or tables per [`references/visuals-and-citations.md`](references/visuals-and-citations.md).
-3. **Decision bullets (0–4 bold-lead bullets, <=2 sentences each):** `- **Why <choice>:** ...`, `- **Out of scope:** ...`, `- **Operator / caller action:** ...`. Include only constraints, tradeoffs, rejected alternatives, or migrations a reviewer would otherwise question. Delete when the diff is self-explanatory.
-4. **Citations & `Sources:`:** Cite stable specs inline (`ZIP 317 §Fee calculation`, `Zcash Protocol Spec §7.1.2`, `RFC ...`) without URLs, distinguishing consensus rules from `zcashd` parity and Zebra policy. Add a `Sources:` footer only for pinned external code (40-char commit SHA permalinks), moving draft ZIP PRs (`owner/repo#N` shorthand), advisories, or conflicting docs ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
+1. **Why before What (2–3 sentences, required on EVERY PR):**
+   - Sentence 1 **must** explain **why** we are making this change — what is broken, slow, unsafe, or missing today and why it matters — in plain domain language. This applies to **every** PR, whether `Fixes #N` is linked or not (linking an issue skips its investigation timeline and discussion thread, _never_ the concise reason the PR exists).
+   - Sentence 2 states **what** changes as an observable outcome (not which files or functions were edited). If covering only part of an umbrella issue with no sub-issue, state what remains out of scope.
+2. **No file or symbol soup:** Keep file paths, internal struct/method/field names, and helper names out of prose — reviewers use **Files changed** to read the code. Name an identifier in prose only when callers or operators directly interact with it (an RPC method, config key, env var, CLI flag, metric, or breaking public API type).
+3. **Optional visual (at most 1 per concern):** Replace prose when control flow, message ordering, state transitions, file splits, or multi-option comparisons are clearer visually. Use plain domain labels inside `diff` and Mermaid visuals rather than Rust signatures or internal module paths ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
+4. **Restraint on bullets (0–3 bold-lead bullets, <=2 sentences each):** Include only high-level tradeoffs, out-of-scope boundaries, or required caller/operator actions. Do **not** add bullets explaining low-level implementation details (why an internal field is separated or why a guard checks a specific condition) — put those in code comments. Delete all bullets when the diff is self-explanatory.
+5. **Citations & `Sources:`:** Cite stable specs inline (`ZIP 317 §Fee calculation`, `Zcash Protocol Spec §7.1.2`, `RFC ...`) without URLs, distinguishing consensus rules from `zcashd` parity and Zebra policy. Add a `Sources:` footer only for pinned external code (40-char commit SHA permalinks), moving draft ZIP PRs (`owner/repo#N` shorthand), advisories, or conflicting docs ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
 
 ### Evidence
 
-Give concrete observations from the current head commit matching the PR class ([`references/evidence-by-class.md`](references/evidence-by-class.md)):
+Give plain observed outcomes from the current head commit matching the PR class ([`references/evidence-by-class.md`](references/evidence-by-class.md)):
 
-- Prefer `- **Before:** ...` / `- **After:** ...` behavioral contrasts, named failing-then-passing regression tests, isolated benchmark comparisons, or screenshots/dry-runs.
+- Lead with `- **Before:** ...` / `- **After:** ...` behavioral contrasts, isolated benchmark comparisons, or screenshots/dry-runs rather than dumping lists of internal unit-test function names (name a test only when needed to locate a specific regression test or run an ignored/stateful command).
 - Keep `- **Not tested:** <what and why>` beside the result only for material gaps a reviewer might assume were covered.
 - Skip `cargo fmt`, `clippy`, and routine CI suite counts; ban `"should pass"` or `"expected to"`.
 - Delete `## Evidence` only when nothing changes at runtime (prose-only docs or version bumps).
@@ -113,7 +114,8 @@ One sentence naming the tool and what it did (plus human review), for example `"
 
 Before opening or updating, apply these cuts to every sentence:
 
-- **Restates the diff or linked issue:** cut file-by-file narration, repeated issue backstory, and implementation details that belong in a code comment.
+- **Internal code, file, and test-name soup:** cut file paths, internal struct/method/helper names, test-function catalogs, and low-level implementation rationales — those belong in **Files changed** and inline code comments.
+- **Restates the diff or linked issue:** cut file-by-file narration and repeated issue investigation history (keep Sentence 1's concise _why_).
 - **Duplicates a visual or CI:** cut prose that narrates a `diff`/diagram/table beside it, or recites CI checks.
 - **Session history or future plans:** cut drafting history, review-round logs, and follow-up plans (put follow-ups in an issue).
 - **Zero-impact sentence or empty section:** delete any sentence whose removal leaves the approval decision intact, and delete sections with nothing to add rather than writing `"None"` or `"N/A"`.

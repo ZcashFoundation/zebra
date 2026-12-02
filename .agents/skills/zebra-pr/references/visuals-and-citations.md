@@ -6,11 +6,11 @@ Pick the smallest representation that answers the reviewer's question faster tha
 
 | Change type | Best visual | Bounds and formatting |
 |---|---|---|
-| Control flow, validation bounds, admission order, or workflow condition change | Compressed pseudocode `diff` (default for Rust logic) | 4–12 lines; strip Rust ceremony (`Arc`, `.await?`) and show `- old rule` vs `+ new rule` in domain terms. |
+| Control flow, validation bounds, admission order, or workflow condition change | Compressed pseudocode `diff` (default for Rust logic) | 4–12 lines using plain domain labels (such as `block verifier`, `batch UTXO lookup`); strip Rust signatures, internal module paths, `Arc`, and `.await?`, showing `- old rule` vs `+ new rule`. |
 | User-visible RPC JSON, `zebrad.toml`, or CLI behavior change | Output or config `diff` | Trim to the changed fields or flags users actually observe. |
-| Async actor, Tower service, P2P, or RPC-to-state message ordering or cancellation | Mermaid `sequenceDiagram` | At most 5 participants and 12 arrows covering only the affected interaction window. |
-| Lifecycle or FSM with 3+ states (peer connection, sync phase, DB upgrade stages) | Mermaid `stateDiagram-v2` | At most 8 states; use a `diff` block instead when only one transition changes. |
-| Multi-branch verification pipeline or CI job graph | Mermaid `flowchart LR` or `TD` | At most 10 nodes; quote labels containing `()`, `[]`, or `:`; avoid HTML tags. |
+| Async actor, Tower service, P2P, or RPC-to-state message ordering or cancellation | Mermaid `sequenceDiagram` | At most 5 participants and 12 arrows with plain domain names covering only the affected interaction window. |
+| Lifecycle or FSM with 3+ states (peer connection, sync phase, DB upgrade stages) | Mermaid `stateDiagram-v2` | At most 8 states with plain domain labels; use a `diff` block instead when only one transition changes. |
+| Multi-branch verification pipeline or CI job graph | Mermaid `flowchart LR` or `TD` | At most 10 nodes with plain domain labels; quote labels containing `()`, `[]`, or `:`; avoid HTML tags. |
 | Crate or module split, file move, or synchronous call order | Shallow file or call tree (`diff` or `text`) | At most 12 lines with 3–6 word ownership comments on new or moved entries. |
 | Comparing 3+ options, versions, column families, or benchmark workloads | Markdown table | At most 6 columns and 10 rows; contrast two items on one property in one sentence instead. |
 | Grafana dashboard, `book/` rendering, or `zebra-tui` appearance | Screenshot (or Before/After table) | Pair with one sentence stating what visual delta to inspect. |
@@ -28,4 +28,4 @@ Pick the smallest representation that answers the reviewer's question faster tha
 2. **Compact `Sources:` footer only when needed.** Add a `Sources:` line or list (at most 5 entries) at the end of `## Summary` only when the change depends on external code (`zcashd`, `librustzcash`, `zaino`, `zallet`, `rocksdb`), moving draft ZIP PRs, vendor or tool changelogs, or conflicting documentation.
 3. **Pin external code to immutable commit SHAs.** Use 40-character commit SHA permalinks with `#Lstart-Lend` line ranges for pinned external code rather than mutable `main` or `master` links; moving draft PRs (such as `zcash/zips#1344`, which rebase and force-push) may use `owner/repo#N` shorthand. When two sources disagree, link both and state which one Zebra follows.
 4. **Verify and keep public.** Open every external URL before publishing, omit `"checked on <date>"` notes (the PR timestamp dates the citation), and cite only sources every reader can access. Omit `Sources:` on routine internal PRs.
-5. **Reference Zebra files without URLs.** Use backticked repo paths and symbol names (for example `` `zebra-state/src/service/read.rs` `` or `` `ReadStateService` ``), and `#123` or short commit SHAs for same-repo history. Never URL-link files in the PR's own diff.
+5. **Keep internal code details in Files changed.** Avoid naming repo file paths, internal structs, or helper functions in PR prose unless callers or operators interact with them directly; when a repo path or public symbol _is_ needed, write it in backticks (never as a GitHub URL), and use `#123` or short commit SHAs for same-repo history.

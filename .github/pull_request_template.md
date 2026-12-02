@@ -11,18 +11,23 @@ First lines above Summary, one per line (omit if standalone or `gh stack`):
 ## Summary
 
 <!--
-1–3 sentences: what changes and why (outcomes, not file-by-file narration).
-- With Fixes #N: one-sentence anchor + landed outcome; don't repeat the
-  issue's backstory. Note any deviation from the issue.
-- Standalone or stacked without an issue: sentence 1 must state the concrete
-  trigger, bug, or bottleneck today. If covering only part of an umbrella issue
-  with no sub-issue, name what remains out of scope here.
+2–3 sentences in plain domain language, for a reviewer who hasn't opened Files changed:
+1. Why we are making this change (what is broken, slow, unsafe, or missing today
+   and why it matters — ALWAYS include this, even when `Fixes #N` is linked;
+   skip the issue's investigation history, not the reason).
+2. What changes at the outcome level (not which files or methods were edited).
+If covering only part of an umbrella issue with no sub-issue, note what remains.
+
+Keep internal file paths, struct/method names, and test names out of prose —
+reviewers have Files changed for code details. Name an identifier only when
+callers or operators interact with it directly (RPC, config key, env var, CLI
+flag, metric, or breaking public type).
 
 Add below only when it helps review:
-- One compact visual (4–12 line pseudocode `diff`, Mermaid diagram, shallow
-  tree, or table) that replaces the prose it illustrates.
-- Up to 4 bold-lead bullets (`- **Why X:** ...`) for non-obvious constraints,
-  tradeoffs, caller/operator actions, or inline spec citations (`ZIP 317 §...`).
+- One compact visual (4–12 line plain-domain `diff`, Mermaid diagram, shallow
+  tree, or table) that replaces prose.
+- 0–3 short bullets for high-level tradeoffs, out-of-scope boundaries, or
+  caller/operator actions. Put low-level implementation reasons in code comments.
 - A `Sources:` footer only for pinned external code (40-char SHA permalinks),
   moving draft PRs (`owner/repo#N` shorthand), advisories, or conflicting docs.
 -->
@@ -30,10 +35,12 @@ Add below only when it helps review:
 ## Evidence
 
 <!--
-Observed results from this PR's head commit (never "should pass"). Keep the PR
-in Draft with `- **Missing before ready:** <what>` until required evidence exists:
-- Bug fix: `- **Before:** ...` and `- **After:** ...` naming the regression test
-  and confirming it fails without the fix.
+Observed outcomes from this PR's head commit in plain behavior or numbers (never
+"should pass" or catalogs of internal test function names; name a test only when
+helpful to locate a specific regression test or run an ignored/stateful command).
+Keep the PR in Draft with `- **Missing before ready:** <what>` until required evidence exists:
+- Bug fix: `- **Before:** ...` and `- **After:** ...` showing the failure without
+  the fix and passing outcome on head.
 - Performance: workload, network/hardware, and isolated Before vs. After numbers.
 - Workflow, script, or DB upgrade: how it ran (dry-run, `dev` dispatch, or
   upgrade + fresh-sync check); name the first live trigger if unrunnable on PRs.
