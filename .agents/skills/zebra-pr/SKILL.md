@@ -5,7 +5,7 @@ description: Prepare, open, or update a Zebra pull request, including its title 
 
 # Open a Zebra pull request
 
-Release PRs from release-plz, checkpoint update PRs, and dependabot PRs write their own descriptions, so this skill doesn't apply to them. A break-glass manual release follows `.github/PULL_REQUEST_TEMPLATE/release-checklist-legacy.md`.
+Release PRs from `release-plz`, checkpoint update PRs, and dependabot PRs write their own descriptions, so this skill doesn't apply to them. A break-glass manual release follows `.github/PULL_REQUEST_TEMPLATE/release-checklist-legacy.md`.
 
 ## 1. Confirm the PR can be opened
 
@@ -19,138 +19,115 @@ Otherwise, the change needs an issue that a Zebra team member has acknowledged. 
 
 If the change fixes a vulnerability that affects a tagged release, follow `SECURITY.md` before opening a public PR.
 
-## 2. Prepare the branch
+## 2. Gather evidence and prepare the branch
 
-Run the checks for what the PR changes. CI runs them too, but a failure there costs a review round.
+Gather the observed evidence required for the PR class ([`references/evidence-by-class.md`](references/evidence-by-class.md)) _before_ opening the PR as ready for review.
+
+- Capture pre-fix failures (or revert-falsification) and isolated performance baselines during implementation rather than writing post-hoc assertions.
+- If central evidence cannot be gathered yet (for example, it needs a hosted dispatch run or a cluster comparison), keep work local or open as a Draft (`gh pr create --draft`) with `- **Missing before ready:** <what>` at the top of `## Evidence`. Never mark the PR ready until that evidence is observed on the head commit.
+
+Run the local quality checks for what the PR changes (CI runs them too, and a failure costs a review round):
 
 | The PR changes | Run |
 |---|---|
 | Rust code | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo nextest run` for the affected crates |
-| Workflows and actions | actionlint and zizmor, comparing findings before and after the change |
-| Shell scripts | shellcheck, and the script's tests under `.github/scripts/` if it has them |
-| Markdown and the book | markdownlint with `.trunk/configs/.markdownlint.yaml`, codespell, and `mdbook build book` for book changes |
+| Workflows and actions | `actionlint` and `zizmor`, comparing findings before and after the change |
+| Shell scripts | `shellcheck`, and the script's tests under `.github/scripts/` if it has them |
+| Markdown and the book | `markdownlint` with `.trunk/configs/.markdownlint.yaml`, `codespell`, and `mdbook build book` for book changes |
 | Dependencies | `cargo deny check` |
 | Dashboards and alerts | Load them in `docker/docker-compose.observability.yml` |
 
 Then:
 
-- The PR gate requires a change fragment for each changed publishable crate when the title type is `feat`, `fix`, `perf`, `refactor`, or `build`, or the title has `!`. See "Changelog" in `AGENTS.md`. `test`, `ci`, `docs`, and `chore` PRs don't need one.
+- The PR gate requires a change fragment for each changed publishable crate when the title type is `feat`, `fix`, `perf`, `refactor`, or `build`, or the title has `!`. See "Changelog" in `AGENTS.md`. `test`, `ci`, `docs`, and `chore` PRs don't need one. Write user- or caller-visible entries symptom-first (what callers observe before any internal cause).
 - Update the docs in the same PR when the change affects what users, operators, or contributors do: configuration, RPC methods, metrics, CLI behavior, or a procedure in `book/`.
-- Write every commit message in conventional commit format. Branch commits land on `main`, and release-plz reads them. Add no `Co-Authored-By` trailers or "Generated with" footers.
+- Write every commit message in conventional commit format. Branch commits land on `main`, and `release-plz` reads them. Add no `Co-Authored-By` trailers or "Generated with" footers.
 
 ## 3. Write the title
 
-Use conventional commit format: `type(scope): description`. The title is the merge commit message, and the PR gate checks it.
+Use conventional commit format: `type(scope): description`, in at most **72 characters** including the prefix. The title is the merge commit message, and the PR gate checks it.
 
-- Name the behavior a reviewer is approving, not the files you touched.
+- Name the single behavior a reviewer is approving, not the files you touched.
 - Pick the type by what changes for users of the code: `fix(ci)` and `ci` both fit a workflow fix, but `fix(state)` on a crate change requires a change fragment, and `test(state)` doesn't.
 - Mark a breaking change to a published crate with `!` on the title and on the commit that introduces it.
 - If one title can't honestly cover the change, split the PR.
 
 ## 4. Write the description
 
-Build the body from `.github/pull_request_template.md` and remove its HTML comments. Write for a reviewer who hasn't opened the code. The body grows with the change only in Reviewer Notes and Evidence. The links and the Summary stay short for every PR, even a new subsystem. For a draft, say what is missing before it is ready for review.
+Build the body from `.github/pull_request_template.md` and remove all HTML comments. Write for a reviewer deciding whether to approve without having opened the diff yet. Keep the visible prose (outside fenced code blocks) **under 400 words** (target **under 300 words**), regardless of diff size. If a PR cannot fit inside this budget, split the PR or move durable architecture/design prose into the issue, an ADR in `docs/decisions/`, or `book/` and link it.
 
 ### Links
 
-The body's first lines say how the PR relates to issues and other PRs, so a reviewer sees what it fixes before reading anything else. Put each link on its own line, above `## Summary`:
+Put every relation to an issue or another PR on its own line above `## Summary` (replace unstructured `#N` mentions inside prose):
 
 ```markdown
 Fixes #123
 Part of #124: adds the RPC field; the state index is left for a later PR
 Closes #456: supersedes it with a smaller fix
 Depends on #789: review only the last commit until it merges
+Related to #790: changes the same function and needs a rebase onto this PR
 ```
 
-- `Fixes` is for an issue this PR resolves.
-- `Part of` is for an issue it only partly resolves, with the part it covers.
-- `Closes` is for another PR it replaces, with a one-line reason. GitHub doesn't close a PR through this keyword, so close the replaced PR by hand once this one merges.
-- `Depends on` is for a PR this one is stacked on. Say which commits to review, and describe only this PR's layer.
+- `Fixes` resolves an issue. Note that GitHub ignores closing keywords when the PR merges into `next` instead of the default branch `main`; close the issue when promoting `next` to `main`.
+- `Part of` partly resolves an issue; name the slice delivered here and what remains.
+- `Closes` supersedes another PR, with a one-line reason. GitHub doesn't close a PR through this keyword, so close the replaced PR by hand once this one merges.
+- `Depends on` marks a stacked PR. Say which commits to review and describe only this layer.
+- `Related to` notes another issue or PR that affects review or landing order.
 
-A maintainer change with no issue has no links. Its Summary says why the change is needed.
+A maintainer PR with no issue omits the link block.
 
 ### Summary
 
-Say what changes and why, in at most three sentences or four short bullets. A reviewer reads it to decide what the PR is, not to learn how it works. Name outcomes, such as "each panic becomes its own Sentry issue", not mechanisms, such as how the panic hook builds the event.
+Say what changes and why, starting with the concrete problem/outcome and sizing context to the PR's links:
 
-Design choices, tradeoffs, and what users must do go in Reviewer Notes, not here.
-
-### Reviewer Notes
-
-Add only what a reviewer needs and can't get from the diff, as a short paragraph each:
-
-- a design choice or tradeoff a reviewer would otherwise question, with the constraint that forced it
-- what users must do after the change: operators updating dashboards that group by a removed metric label, RPC clients handling a new response shape, or crate users replacing a removed API
-- what the PR deliberately leaves unchanged, when a reviewer might expect it to fix that too
-- the external source the change follows: a ZIP or protocol specification section, zcashd behavior pinned to a commit, a GitHub or tool changelog, or the commits of code ported from another project
-
-Implementation details that matter only to someone editing the code, such as why a value is read from an atomic, belong in a code comment.
-
-Add a visual only when it shows something faster than prose, and place it beside the sentence it supports:
-
-- A pseudocode `diff` when the control flow is the point:
-
-  ```diff
-   on(notfound)
-  -  end the pending request
-  +  if it names an item the request is waiting for
-  +    end the pending request
-  +  else
-  +    ignore it as unsolicited
-  ```
-
-- A Mermaid `stateDiagram` or `sequenceDiagram` for a lifecycle or a message exchange between components. GitHub renders it.
-- A call tree for runtime order, or a shallow file tree for a move or split.
-- A table when reviewers compare three or more options, versions, or settings.
-
-Delete the section when there is nothing to add. Most small PRs don't need it.
+1. **Opening (1–3 sentences):** Name the broken invariant, symptom, or operational outcome in present tense with concrete subjects (for example, `"The inbound service drops..."` instead of `"This PR edits..."`).
+   - **Issue-linked (`Fixes` / `Part of`):** One-sentence anchor + landed outcome + any deviation from the issue's plan. Do not copy the issue's background, investigation timeline, or acceptance checklist.
+   - **Standalone or `Depends on` only:** Sentence 1 must state the concrete trigger, bug, measured bottleneck, or operational failure today — never describe only the mechanism or bury motivation in `AI Disclosure`.
+2. **Optional visual (at most 1 per concern):** Replace prose when control flow, message ordering, state transitions, file splits, or multi-option comparisons are clearer visually. Default to a 4–12 line compressed pseudocode `diff` for Rust logic; use Mermaid `sequenceDiagram`, `stateDiagram-v2`, `flowchart`, shallow trees, or tables per [`references/visuals-and-citations.md`](references/visuals-and-citations.md).
+3. **Decision bullets (0–4 bold-lead bullets, <=2 sentences each):** `- **Why <choice>:** ...`, `- **Out of scope:** ...`, `- **Operator / caller action:** ...`. Include only constraints, tradeoffs, rejected alternatives, or migrations a reviewer would otherwise question. Delete when the diff is self-explanatory.
+4. **Citations & `Sources:`:** Cite stable specs inline (`ZIP 317 §Fee calculation`, `Zcash Protocol Spec §7.1.2`, `RFC ...`) without URLs, distinguishing consensus rules from `zcashd` parity and Zebra policy. Add a `Sources:` footer with 40-char commit SHA permalinks only for external code, moving drafts, advisories, or conflicting docs ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
 
 ### Evidence
 
-Give a before and after that a reviewer can check, and claim only what it shows. Leave out fmt, clippy, and test-suite runs that CI already reports. Under "Not tested", list only what a reviewer might assume was tested, and say why it wasn't. What counts as evidence depends on the change:
+Give concrete observations from the current head commit matching the PR class ([`references/evidence-by-class.md`](references/evidence-by-class.md)):
 
-- **A fix:** the test that fails without the change and passes with it, named and described by what it checks.
-- **A performance change:** the benchmark or workload, the network and hardware, and before and after numbers for this PR alone. If other unmerged PRs were applied, say which.
-- **New tests only:** what behavior they cover, and a mutation check showing they catch the bug they target. For ignored, stateful, or regtest tests that CI doesn't run on PRs, say how you ran them.
-- **A workflow or script:** how you ran it, such as on a fork, with `workflow_dispatch` on the branch, or against stubbed tools. For a job that only runs on `main`, a release, or a schedule, say when its first real run will be.
-- **A dependency update:** the advisory or changelog that motivates it, and the command that changed the lockfile.
-- **A dashboard or the book's appearance:** a screenshot, with a sentence on what it shows.
-
-Delete the section when there is no behavior to show, such as a prose-only docs change.
+- Prefer `- **Before:** ...` / `- **After:** ...` behavioral contrasts, named failing-then-passing regression tests, isolated benchmark comparisons, or screenshots/dry-runs.
+- Keep `- **Not tested:** <what and why>` beside the result only for material gaps a reviewer might assume were covered.
+- Skip `cargo fmt`, `clippy`, and routine CI suite counts; ban `"should pass"` or `"expected to"`.
+- Delete `## Evidence` only when nothing changes at runtime (prose-only docs or version bumps).
 
 ### Merge Danger
 
-**Door:** "two-way" if reverting the PR fully undoes it, or "one-way" if it acts outside the repository in a way a revert doesn't undo:
+Evaluate reversibility **at merge time** for the PR's actual target branch (`main` or `next`), keeping `**Door:**` machine-parseable and separate from post-release contract lock-in ([`references/merge-danger.md`](references/merge-danger.md)):
 
-- database format changes, once a node upgrades its state on disk
-- publishing crates, Docker images, tags, or GitHub releases
-- production deployments
-- deleted data, cached disks, or other infrastructure
-- changes to secrets, permissions, or required checks that take effect on merge
-
-Consensus rule changes, peer protocol changes, breaking changes to a published crate, and changes to configuration, RPC responses, or metrics can be reverted on `main`, but they become one-way once a release ships them. Write "two-way until the next release" and name who is affected after that.
-
-For a one-way door, name what it affects beyond the diff and any migration it needs.
-
-**Blast radius:** what a defect would affect, in a few words, such as "sync", "mempool", "RPC clients", "state on disk", "release path", "merge queue", or "CI only".
+- **`Door:`** — write bare lowercase `two-way` or `one-way` alone on its line with no period:
+  - `two-way`: reverting the PR (plus ordinary CD redeploy on `stage` or `next`) leaves nothing behind.
+  - `one-way`: merging mutates persistent node disks (`stage`/`next` DB format upgrades), deletes/renames infrastructure, runs a `main` release publish, or mutates secrets/permissions/required checks that a revert cannot undo.
+- Add 1–2 sentences below `**Door:**` only when `one-way` (naming what remains and recovery steps) or when merging immediately exposes live `main` assets (such as `curl` installer scripts or `book/` docs for unreleased flags).
+- **`After release:`** _(optional — delete when internal-only)_ — when changing consensus, P2P wire protocol, published crate API (`!`), RPC, config, CLI, or metrics, name the exact release boundary (`<crate>` on `crates.io` via `main` Release PR, `main` stable `zebrad` release, or `next` pre-release) and affected callers.
+- **`Blast radius:`** — what a defect would affect in a few words (`sync`, `mempool`, `RPC clients`, `state on disk`, `CI only`), plus 1 sentence only for a non-obvious security or performance tradeoff.
 
 ### AI Disclosure
 
-Name the tool and what it did, for example "Claude Code wrote the implementation and tests; I reviewed both."
+One sentence naming the tool and what it did (plus human review), for example `"Claude Code wrote the implementation and tests; I reviewed both."` or `"No AI tools."`.
 
-### Leave out
+### Deletion pass
 
-- file-by-file narration and drafting history
-- review-round history, such as what a reviewer found and how it was fixed
-- follow-up plans, which belong in an issue
-- sections with nothing to add, rather than "None" or "N/A"
+Before opening or updating, apply these cuts to every sentence:
+
+- **Restates the diff or linked issue:** cut file-by-file narration, repeated issue backstory, and implementation details that belong in a code comment.
+- **Duplicates a visual or CI:** cut prose that narrates a `diff`/diagram/table beside it, or recites CI checks.
+- **Session history or future plans:** cut drafting history, review-round logs, and follow-up plans (put follow-ups in an issue).
+- **Zero-impact sentence or empty section:** delete any sentence whose removal leaves the approval decision intact, and delete sections with nothing to add rather than writing `"None"` or `"N/A"`.
 
 ## 5. Open and maintain the PR
 
-Write the body to a file and pass it with `--body-file`, so the template's shape survives:
+Write the body to a file and pass it with `--body-file` so formatting survives:
 
 ```bash
 gh pr create --repo ZcashFoundation/zebra --base main --title "fix(network): ..." --body-file pr-body.md
 ```
 
-After pushing changes that alter the scope, update the title and description to match the final diff. Rewrite the affected section rather than appending to it, and keep the Summary within its limit. A fix for a review comment changes the body only when it changes what the PR does or what its evidence shows. Explain the fix in a reply on the review thread. When a PR this one depends on merges, retarget or rebase and remove the `Depends on` note.
+Use `--base next` for changes targeting `next`, and `--draft` whenever required evidence is not yet observed.
+
+After pushing changes that alter the scope, base branch, or behavior, re-verify the evidence and `Merge Danger` against the final head diff and rewrite the affected sections in place — never append a `## Update after review` section. Explain review-comment fixes in replies on the review thread; update the PR body only when the PR's behavior, evidence, or risk changes. When a PR this one depends on merges, retarget or rebase and remove the `Depends on` line.

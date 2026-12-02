@@ -1,0 +1,30 @@
+# Visuals and Citations Playbook
+
+Pick the smallest representation that answers the reviewer's question faster than prose. Default to **no visual** when the diff is small and obvious, mechanical (renames, version bumps), or prose-only documentation. Never paste raw git hunks into the PR body.
+
+## Visual Decision Matrix
+
+| Change type | Best visual | Bounds and formatting |
+|---|---|---|
+| Control flow, validation bounds, admission order, or workflow condition change | Compressed pseudocode `diff` (default for Rust logic) | 4–12 lines; strip Rust ceremony (`Arc`, `.await?`) and show `- old rule` vs `+ new rule` in domain terms. |
+| User-visible RPC JSON, `zebrad.toml`, or CLI behavior change | Output or config `diff` | Trim to the changed fields or flags users actually observe. |
+| Async actor, Tower service, P2P, or RPC-to-state message ordering or cancellation | Mermaid `sequenceDiagram` | At most 5 participants and 12 arrows covering only the affected interaction window. |
+| Lifecycle or FSM with 3+ states (peer connection, sync phase, DB upgrade stages) | Mermaid `stateDiagram-v2` | At most 8 states; use a `diff` block instead when only one transition changes. |
+| Multi-branch verification pipeline or CI job graph | Mermaid `flowchart LR` or `TD` | At most 10 nodes; quote labels containing `()`, `[]`, or `:`; avoid HTML tags. |
+| Crate or module split, file move, or synchronous call order | Shallow file or call tree (`diff` or `text`) | At most 12 lines with 3–6 word ownership comments on new or moved entries. |
+| Comparing 3+ options, versions, column families, or benchmark workloads | Markdown table | At most 6 columns and 10 rows; contrast two items on one property in one sentence instead. |
+| Grafana dashboard, `book/` rendering, or `zebra-tui` appearance | Screenshot (or Before/After table) | Pair with one sentence stating what visual delta to inspect. |
+
+### Placement and Standalone Prose
+
+- Place each visual directly beside the sentence it supports and delete the prose that narrated those same steps or branches.
+- One visual per concern is enough; rarely use more than one.
+- Because Mermaid diagrams do not render in email notifications or `gh pr view`, the adjacent sentence must still state the core takeaway on its own.
+
+## Citation and Reference Rules
+
+1. **Stable specs inline without URLs.** Cite `Zcash Protocol Spec §...`, `ZIP ...`, `BIP ...`, `RFC ...`, and `RUSTSEC-...` inline by exact section where the body relies on them. Explicitly distinguish consensus mandates, `zcashd` compatibility behavior, and Zebra local policy.
+2. **Compact `Sources:` footer only when needed.** Add a `Sources:` line or list (at most 5 entries) at the end of `## Summary` only when the change depends on external code (`zcashd`, `librustzcash`, `zaino`, `zallet`, `rocksdb`), moving draft ZIP PRs, vendor or tool changelogs, or conflicting documentation.
+3. **Pin external code to immutable commit SHAs.** Use 40-character commit SHA permalinks with `#Lstart-Lend` line ranges rather than mutable `main` or `master` links. When two sources disagree, link both and state which one Zebra follows.
+4. **Verify and keep public.** Open every external URL before publishing, omit `"checked on <date>"` notes (the PR timestamp dates the citation), and cite only sources every reader can access. Omit `Sources:` on routine internal PRs.
+5. **Reference Zebra files without URLs.** Use backticked repo paths and symbol names (for example `` `zebra-state/src/service/read.rs` `` or `` `ReadStateService` ``), and `#123` or short commit SHAs for same-repo history. Never URL-link files in the PR's own diff.

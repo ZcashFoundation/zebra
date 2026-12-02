@@ -1,0 +1,27 @@
+# Evidence by PR Class
+
+Evidence is an observed result from this PR's head commit, not a test plan or a summary of CI status. Gather it before opening the PR as ready for review.
+
+## Required Evidence Before Ready
+
+| PR class | Minimum evidence required |
+|---|---|
+| Bug fix (`fix`) | Triggering condition, observed failure on the base commit or with the fix reverted (revert-falsification), and passing result on head from a named regression test or reproduction. |
+| Performance (`perf`) | Workload or benchmark, network or state height, hardware, baseline commit, and isolated Before vs. After numbers for this PR alone (name any stacked PRs if included). |
+| New RPC, config, CLI, or crate API (`feat`) | Real request and response, config parse output, or type contract through the public entrypoint, plus the old-client, default, or rejection case; include `zcashd` comparison where parity applies. |
+| Consensus or P2P wire protocol | Named test vectors with their source (`ZIP`, `Zcash Protocol Spec`, or `zcashd`) and boundary checks (such as `activation_height - 1` and `activation_height`), or observed peer interop. |
+| State DB format (`zebra-state`) | Upgrade run from prior cached state plus fresh-sync equivalence and restart verification (see `book/src/dev/state-db-upgrades.md`), and behavior when an older binary opens the upgraded state. |
+| Refactor (`refactor`) | Named existing tests that continue to cover the moved or rewritten behavior without weakening assertions. |
+| New or changed tests only (`test`) | Target behavior plus a mutation check showing the new test fails when the guarded production check breaks; state the invocation command if ignored, stateful, or regtest. |
+| CI workflow, deploy, or shell script | Before/after `actionlint` and `zizmor` findings or `shellcheck` plus `.github/scripts/test-*.sh`, and an actual run (`workflow_dispatch` on `dev`, fork run, or dry/stubbed run); if runnable only on `main`, release, or schedule, name the first live trigger. |
+| Dependency update | Motivating `RUSTSEC-*` advisory or upstream changelog entry, the command that updated `Cargo.lock`, and affected feature build or test output. |
+| Visual (`book/`, dashboard, `zebra-tui`) | Rendered screenshot or terminal capture with a one-sentence caption naming what to inspect. |
+| Prose-only docs or `chore(release)` bump | No runtime behavior to demonstrate — delete `## Evidence`. |
+
+## Gate Rules
+
+1. **Observed facts only.** Write results in past or present tense from the current head commit. Never claim a `- **Before:**` failure unless you actually observed it fail.
+2. **Draft when missing.** If the central claim lacks evidence (for example, a live cluster or `dev` dispatch has not run yet, or a baseline benchmark is pending), keep the work local or open via `gh pr create --draft` with `- **Missing before ready:** <exact observation needed>` as the first line under `## Evidence`. Do not mark the PR ready for review while that line remains.
+3. **Ban CI recitals and speculation.** Never list `cargo fmt`, `cargo clippy`, routine `cargo nextest run` totals, or file counts — CI already reports them. Never write speculative claims such as `"should pass"`, `"will fix"`, or `"expected to reduce"`.
+4. **Honest caveats.** Use `- **Not tested:** <what and why>` only for gaps a reviewer might otherwise assume were covered (such as a live node run after unit-level simulation).
+5. **Re-verify after scope changes.** Whenever new commits alter behavior, configuration, or stack base, re-run the affected check and rewrite `## Evidence` to match the final head commit.

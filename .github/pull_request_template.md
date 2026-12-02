@@ -1,47 +1,68 @@
 <!--
-First lines: how this PR relates to issues and other PRs, one per line:
-- "Fixes #123" for an issue this PR resolves
-- "Part of #123: <the part it covers>" for an issue it only partly resolves
-- "Closes #456: <reason>" for another PR this one replaces
-- "Depends on #789: <the commits to review>" for a PR this one is stacked on
+Remove all HTML comments before opening. Keep visible prose under 400 words
+(target under 300) outside fenced code blocks.
+
+First lines above Summary, one per line (omit if standalone):
+  Fixes #123
+  Part of #123: <slice this PR delivers; what remains>
+  Closes #456: <why this PR replaces PR #456>
+  Depends on #789: <commits to review>
+  Related to #790: <how it affects review or merge order>
 -->
 
 ## Summary
 
 <!--
-What changes and why, in at most three sentences or four short bullets. A
-reviewer should understand the PR from this alone in 30 seconds, without the
-code. Leave how it works to Reviewer Notes.
--->
+1–3 sentences: what changes and why (outcomes, not file-by-file narration).
+- With Fixes / Part of: one-sentence anchor + landed outcome; don't repeat the
+  issue's backstory. Note any deviation from the issue.
+- Standalone or Depends on only: sentence 1 must state the concrete trigger,
+  bug, or bottleneck today.
 
-## Reviewer Notes
-
-<!--
-Only what a reviewer needs and can't get from the diff: a design choice or
-tradeoff, what users must do after the change, or an external specification.
-A short paragraph each. Add a diagram, pseudocode, or table only when it shows
-something faster than prose. Delete this section when there is nothing to add.
+Add below only when it helps review:
+- One compact visual (4–12 line pseudocode `diff`, Mermaid diagram, shallow
+  tree, or table) that replaces the prose it illustrates.
+- Up to 4 bold-lead bullets (`- **Why X:** ...`) for non-obvious constraints,
+  tradeoffs, caller/operator actions, or inline spec citations (`ZIP 317 §...`).
+- A `Sources:` footer with pinned 40-char SHA permalinks only for external code
+  (`zcashd`, `librustzcash`), moving drafts, advisories, or conflicting docs.
 -->
 
 ## Evidence
 
 <!--
-Before and after: a test that failed and now passes, real output, or a
-screenshot. Skip what CI already reports (fmt, clippy, the existing suite).
-Delete this section when there is no behavior to show, such as a docs change.
+Observed results from this PR's head commit (never "should pass"). Keep the PR
+in Draft with `- **Missing before ready:** <what>` until required evidence exists:
+- Bug fix: `- **Before:** ...` and `- **After:** ...` naming the regression test
+  and confirming it fails without the fix.
+- Performance: workload, network/hardware, and isolated Before vs. After numbers.
+- Workflow, script, or DB upgrade: how it ran (dry-run, `dev` dispatch, or
+  upgrade + fresh-sync check); name the first live trigger if unrunnable on PRs.
+- Visual (`book/`, dashboard, TUI): screenshot + one-sentence caption.
+- `- **Not tested:** <what and why>` only when a reviewer might assume coverage.
+
+Skip `cargo fmt`, `clippy`, and routine CI suite runs. Delete this section only
+when nothing changes at runtime (prose-only docs or version bumps).
 -->
 
 ## Merge Danger
 
 <!--
-Door: "two-way" if reverting this PR fully undoes it, or "one-way" if it acts
-outside the repository in a way a revert doesn't undo: a database format
-upgrade, a publish, a production deployment, or deleted data or infrastructure.
-"two-way until the next release" for consensus, peer protocol, crate API,
-configuration, RPC, or metrics changes.
-
-Blast radius: what a defect would affect, in a few words, such as "sync",
-"RPC clients", "state on disk", "release path", or "CI only".
+Evaluate AT MERGE TIME for this base branch (`main` deploys `stage` MIGs and
+`zebra.zfnd.org`; `next` deploys `next` MIGs and `/next` book):
+- **Door:** write bare lowercase `two-way` or `one-way` alone on the line
+  (parsed by automation, no trailing period):
+  - `two-way`: reverting the PR (plus ordinary CD redeploy) leaves nothing behind.
+  - `one-way`: merging mutates state or artifacts outside git that revert does
+    not undo (state-DB format upgrade on `stage`/`next` disks, deleted/renamed
+    infra, Release PR publish, or secrets/permissions/required checks).
+- Add 1–2 sentences below Door only when `one-way` (what remains and recovery)
+  or when merging immediately exposes live `main` assets (e.g., `curl` scripts).
+- If a later release turns this into a contract (consensus, P2P wire, crate API
+  `!`, RPC, config, CLI, metrics), add a line:
+  `**After release:** <exact release boundary and affected callers>`
+- **Blast radius:** affected runtime surface, callers, or environment in a few
+  words (+ 1 sentence only for a non-obvious security or performance tradeoff).
 -->
 
 **Door:**
@@ -50,7 +71,4 @@ Blast radius: what a defect would affect, in a few words, such as "sync",
 
 ## AI Disclosure
 
-<!--
-The tool and what it did, for example "Claude Code wrote the implementation and
-tests; I reviewed both." If you used no AI tools, say so.
--->
+<!-- One sentence naming the tool and what it did, or "No AI tools." -->
