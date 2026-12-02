@@ -4,7 +4,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc,
     },
     task::{Context, Poll},
@@ -51,6 +51,8 @@ struct TestReadState {
     stall_chain_info: Arc<AtomicBool>,
     stall_tip_rx: watch::Receiver<bool>,
     yield_tip: Arc<AtomicBool>,
+    yield_chain_info: Arc<AtomicBool>,
+    tip_calls: Arc<AtomicUsize>,
 }
 
 impl Service<ReadRequest> for TestReadState {
@@ -68,9 +70,12 @@ impl Service<ReadRequest> for TestReadState {
         let stall = self.stall_chain_info.load(Ordering::SeqCst);
         let mut stall_tip_rx = self.stall_tip_rx.clone();
         let yield_tip = self.yield_tip.load(Ordering::SeqCst);
+        let yield_chain_info = self.yield_chain_info.load(Ordering::SeqCst);
+        let tip_calls = self.tip_calls.clone();
         Box::pin(async move {
             match request {
                 ReadRequest::Tip => {
+                    tip_calls.fetch_add(1, Ordering::SeqCst);
                     let _ = stall_tip_rx.wait_for(|stalled| !*stalled).await;
                     if yield_tip {
                         tokio::task::yield_now().await;
@@ -86,6 +91,9 @@ impl Service<ReadRequest> for TestReadState {
                     if stall {
                         std::future::pending().await
                     } else {
+                        if yield_chain_info {
+                            tokio::task::yield_now().await;
+                        }
                         Ok(ReadResponse::ChainInfo(chain_info_rx.borrow().clone()))
                     }
                 }
@@ -158,6 +166,8 @@ struct LongPollHarness {
     stall_mempool: Arc<AtomicBool>,
     stall_tip_tx: watch::Sender<bool>,
     yield_tip: Arc<AtomicBool>,
+    yield_chain_info: Arc<AtomicBool>,
+    tip_calls: Arc<AtomicUsize>,
 }
 
 fn test_chain_info(net: &Network, max_time_offset_secs: i64) -> GetBlockTemplateChainInfo {
@@ -189,6 +199,8 @@ impl LongPollHarness {
         let stall_mempool = Arc::new(AtomicBool::new(false));
         let (stall_tip_tx, stall_tip_rx) = watch::channel(false);
         let yield_tip = Arc::new(AtomicBool::new(false));
+        let yield_chain_info = Arc::new(AtomicBool::new(false));
+        let tip_calls = Arc::new(AtomicUsize::new(0));
 
         let read_state = TestReadState {
             chain_info_rx,
@@ -196,6 +208,8 @@ impl LongPollHarness {
             stall_chain_info: stall_state_chain_info.clone(),
             stall_tip_rx,
             yield_tip: yield_tip.clone(),
+            yield_chain_info: yield_chain_info.clone(),
+            tip_calls: tip_calls.clone(),
         };
         let mempool = TestMempool {
             tip_rx: mempool_tip_rx,
@@ -248,6 +262,8 @@ impl LongPollHarness {
             stall_mempool,
             stall_tip_tx,
             yield_tip,
+            yield_chain_info,
+            tip_calls,
         }
     }
 
@@ -685,7 +701,11 @@ async fn assert_long_poll_handles_yielding_tip_read_at_deadline(cached: bool) {
     );
     assert_eq!(harness.rpc.gbt.active_long_polls(), 1);
 
+    // Expiry also makes the mempool retry timer ready. Yielding `ChainInfo` would time out a
+    // refresh against the elapsed deadline, so this only passes if expiry validates via `Tip`.
     harness.yield_tip.store(true, Ordering::SeqCst);
+    harness.yield_chain_info.store(true, Ordering::SeqCst);
+    let tip_calls_before_expiry = harness.tip_calls.load(Ordering::SeqCst);
     tokio::time::advance(MAX_LONG_POLL_DURATION).await;
 
     let response = tokio::time::timeout(Duration::from_secs(1), waiting)
@@ -696,6 +716,10 @@ async fn assert_long_poll_handles_yielding_tip_read_at_deadline(cached: bool) {
         .expect("template-mode response");
     assert_eq!(response.long_poll_id, template.long_poll_id);
     assert_eq!(response.submit_old, Some(true), "cached: {cached}");
+    assert!(
+        harness.tip_calls.load(Ordering::SeqCst) > tip_calls_before_expiry,
+        "expiry must validate against the committed tip, cached: {cached}"
+    );
     assert_eq!(harness.rpc.gbt.active_long_polls(), 0);
 
     // If the committed state tip advances right before deadline without updating the long poll,
@@ -719,6 +743,8 @@ async fn assert_long_poll_handles_yielding_tip_read_at_deadline(cached: bool) {
         .chain_info_tx
         .send_replace(stale_harness.next_chain_info());
     stale_harness.yield_tip.store(true, Ordering::SeqCst);
+    stale_harness.yield_chain_info.store(true, Ordering::SeqCst);
+    let stale_tip_calls_before_expiry = stale_harness.tip_calls.load(Ordering::SeqCst);
     tokio::time::advance(MAX_LONG_POLL_DURATION).await;
 
     let err = tokio::time::timeout(Duration::from_secs(1), stale_waiting)
@@ -726,12 +752,16 @@ async fn assert_long_poll_handles_yielding_tip_read_at_deadline(cached: bool) {
         .expect("expired long poll must finish promptly")
         .expect_err("superseded template must not be returned after state tip advances");
     assert_eq!(err.code(), ErrorCode::ServerIsBusy.code());
+    assert!(
+        stale_harness.tip_calls.load(Ordering::SeqCst) > stale_tip_calls_before_expiry,
+        "expiry must reject via committed tip validation, cached: {cached}"
+    );
     assert_eq!(stale_harness.rpc.gbt.active_long_polls(), 0);
 }
 
 /// Both cached and uncached parked long polls whose `ReadRequest::Tip` validation yields at
-/// deadline still return the valid current template, while a committed tip advance before deadline
-/// returns `ServerIsBusy`.
+/// deadline validate against the committed tip instead of a concurrently ready retry wake, then
+/// return the valid current template, or `ServerIsBusy` when the committed tip advanced.
 #[tokio::test(start_paused = true)]
 async fn getblocktemplate_long_poll_handles_yielding_tip_read_at_deadline() {
     let _init_guard = zebra_test::init();

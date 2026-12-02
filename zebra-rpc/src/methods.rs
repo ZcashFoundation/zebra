@@ -1524,6 +1524,10 @@ where
         tokio::select! {
             biased;
 
+            // Lifetime expiry takes priority over a simultaneous retry wake, so an expired poll
+            // validates its cached template instead of refreshing against an elapsed deadline.
+            () = tokio::time::sleep_until(long_poll_deadline) => PrecomputedWake::LifetimeReached,
+
             // A closed chain tip channel means Zebra is shutting down.
             tip_changed = tip_change.best_tip_changed() => {
                 if tip_changed.is_ok() {
@@ -1537,8 +1541,6 @@ where
 
             // Recheck wall time after waking: the monotonic timer cannot detect clock changes.
             () = wait_for_max_time, if long_poll_started <= max_time => PrecomputedWake::Retry,
-
-            () = tokio::time::sleep_until(long_poll_deadline) => PrecomputedWake::LifetimeReached,
         }
     }
 
@@ -1772,6 +1774,12 @@ where
 
         tokio::select! {
             biased;
+            // Lifetime expiry takes priority over a simultaneous retry wake, so an expired poll
+            // validates its snapshot instead of refreshing against an elapsed deadline.
+            () = tokio::time::sleep_until(long_poll_deadline) => {
+                tracing::debug!(?max_time, ?cur_time, ?server_long_poll_id, ?client_long_poll_id, ?MAX_LONG_POLL_DURATION, "ending long poll after maximum lifetime");
+                Ok(OnDemandWake::LifetimeReached)
+            }
             _ = wait_for_mempool => {
                 tracing::debug!(?max_time, ?cur_time, ?server_long_poll_id, ?client_long_poll_id, MEMPOOL_LONG_POLL_INTERVAL, "checking for a new mempool change");
                 Ok(OnDemandWake::Retry)
@@ -1785,10 +1793,6 @@ where
             () = wait_for_max_time, if long_poll_started <= max_time => {
                 tracing::info!(?max_time, ?cur_time, ?server_long_poll_id, ?client_long_poll_id, "rechecking long poll after the max time deadline");
                 Ok(OnDemandWake::Retry)
-            }
-            () = tokio::time::sleep_until(long_poll_deadline) => {
-                tracing::debug!(?max_time, ?cur_time, ?server_long_poll_id, ?client_long_poll_id, ?MAX_LONG_POLL_DURATION, "ending long poll after maximum lifetime");
-                Ok(OnDemandWake::LifetimeReached)
             }
         }
     }
