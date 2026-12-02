@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: 'Dropped the `serde_with` dependency. RPC types and the mining config serialize the same way.'
+time: 2026-12-02T20:00:41.000000000Z

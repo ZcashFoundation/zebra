@@ -3,8 +3,6 @@
 use std::{collections::HashMap, ops::Deref};
 
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::{serde_as, DisplayFromStr};
-
 use strum_macros::EnumIter;
 use zcash_address::ZcashAddress;
 use zcash_transparent::coinbase::{MAX_COINBASE_HEIGHT_LEN, MAX_COINBASE_SCRIPT_LEN};
@@ -30,14 +28,13 @@ pub(crate) const MAX_USER_COINBASE_DATA_LEN: usize =
     MAX_MINER_DATA_LEN - ZEBRA_COINBASE_MARKER.len() - ZEBRA_COINBASE_SEPARATOR.len() - 2;
 
 /// Mining configuration section.
-#[serde_as]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     /// Address for receiving miner subsidy and tx fees.
     ///
     /// Used in coinbase tx constructed in `getblocktemplate` RPC.
-    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[serde(with = "optional_address")]
     pub miner_address: Option<ZcashAddress>,
 
     /// Optional tag that Zebra appends to the coinbase input of every block it builds, after the
@@ -168,4 +165,61 @@ lazy_static::lazy_static! {
             (MinerAddressType::Transparent, "tmJymvcUCn1ctbghvTJpXBwHiMEB8P6wxNV"),
         ].into()),
     ].into();
+}
+
+/// Serializes an optional [`ZcashAddress`] as its string encoding.
+mod optional_address {
+    use serde::{de, Deserialize, Deserializer, Serializer};
+    use zcash_address::ZcashAddress;
+
+    pub fn serialize<S: Serializer>(
+        address: &Option<ZcashAddress>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match address {
+            Some(address) => serializer.serialize_some(&address.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<ZcashAddress>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|address| address.parse().map_err(de::Error::custom))
+            .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn miner_address_uses_the_address_string_and_defaults_to_none() {
+        let encoded = "t1bmMa1wJDFdbc2TiURQP5BbBz6jHjUBuHq";
+        let config: Config =
+            serde_json::from_value(serde_json::json!({ "miner_address": encoded })).unwrap();
+        assert_eq!(config.miner_address.as_ref().unwrap().to_string(), encoded);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["miner_address"],
+            encoded
+        );
+
+        for json in [
+            serde_json::json!({}),
+            serde_json::json!({ "miner_address": null }),
+        ] {
+            assert!(serde_json::from_value::<Config>(json)
+                .unwrap()
+                .miner_address
+                .is_none());
+        }
+        for invalid in [serde_json::json!("invalid"), serde_json::json!(42)] {
+            assert!(serde_json::from_value::<Config>(
+                serde_json::json!({ "miner_address": invalid })
+            )
+            .is_err());
+        }
+    }
 }

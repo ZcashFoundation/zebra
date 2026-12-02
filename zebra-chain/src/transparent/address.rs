@@ -25,9 +25,7 @@ use zcash_transparent::address::TransparentAddress;
 ///
 /// <https://zips.z.cash/protocol/protocol.pdf#transparentaddrencoding>
 // TODO Remove this type and move to `TransparentAddress` in `zcash-transparent`.
-#[derive(
-    Clone, Copy, Eq, PartialEq, Hash, serde_with::SerializeDisplay, serde_with::DeserializeFromStr,
-)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub enum Address {
     /// P2SH (Pay to Script Hash) addresses
     PayToScriptHash {
@@ -134,6 +132,20 @@ impl fmt::Display for Address {
                 f.write_str(&bs58::encode(bytes.get_ref()).with_check().into_string())
             }
         }
+    }
+}
+
+impl serde::Serialize for Address {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Address {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -345,6 +357,28 @@ mod tests {
     use sha2::Sha256;
 
     use super::*;
+
+    #[test]
+    fn serde_uses_the_address_string() {
+        for encoded in [
+            "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd",
+            "t1bmMa1wJDFdbc2TiURQP5BbBz6jHjUBuHq",
+            "tmTc6trRhbv96kGfA99i7vrFwb5p7BVFwc3",
+        ] {
+            let address: Address = encoded.parse().unwrap();
+            let json = serde_json::Value::String(encoded.into());
+            assert_eq!(serde_json::to_value(address).unwrap(), json);
+            assert_eq!(serde_json::from_value::<Address>(json).unwrap(), address);
+        }
+
+        for invalid in [
+            serde_json::json!("invalid"),
+            serde_json::json!(42),
+            serde_json::json!(null),
+        ] {
+            assert!(serde_json::from_value::<Address>(invalid).is_err());
+        }
+    }
 
     trait ToAddressWithNetwork {
         /// Convert `self` to an `Address`, given the current `network`.

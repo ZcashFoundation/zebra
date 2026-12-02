@@ -197,7 +197,7 @@ impl Default for Treestate {
 /// # Data representation
 ///
 /// The fields hold **raw bytes** (`Vec<u8>`). They are hex-encoded only when the
-/// struct is serialized to JSON (via `serde_as` / `serde_with::hex`), so callers
+/// struct is serialized to JSON (via `crate::hex_serde`), so callers
 /// that read the Rust fields directly — through the generated getters or `new` —
 /// receive unencoded bytes, not hex strings.
 ///
@@ -205,20 +205,19 @@ impl Default for Treestate {
 /// contains the field `finalRoot`. Zebra does *not* use this field.
 ///
 /// [1]: https://zcash.github.io/rpc/z_gettreestate.html
-#[serde_with::serde_as]
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
 pub struct Commitments {
     /// The raw bytes of the Orchard or Sapling note commitment tree root.
     ///
     /// Serialized to JSON as a hex-encoded string in the `finalRoot` field.
-    #[serde_as(as = "Option<serde_with::hex::Hex>")]
+    #[serde(default, with = "crate::hex_serde::option")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "finalRoot")]
     final_root: Option<Vec<u8>>,
     /// The raw bytes of the Orchard or Sapling serialized note commitment tree.
     ///
     /// Serialized to JSON as a hex-encoded string in the `finalState` field.
-    #[serde_as(as = "Option<serde_with::hex::Hex>")]
+    #[serde(default, with = "crate::hex_serde::option")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "finalState")]
     final_state: Option<Vec<u8>>,
@@ -229,5 +228,22 @@ impl Commitments {
     #[deprecated(note = "Use `final_state()` instead.")]
     pub fn inner(&self) -> &Option<Vec<u8>> {
         &self.final_state
+    }
+}
+
+#[cfg(test)]
+mod hex_field_tests {
+    use serde_json::json;
+
+    use super::Commitments;
+
+    #[test]
+    fn commitments_keep_optional_hex_fields() {
+        let empty: Commitments = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+
+        let json = json!({"finalRoot": "ab", "finalState": "cd"});
+        let commitments: Commitments = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&commitments).unwrap(), json);
     }
 }

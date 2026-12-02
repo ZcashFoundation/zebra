@@ -639,7 +639,6 @@ pub struct ScriptSig {
 
 /// A Sprout JoinSplit of a transaction.
 #[allow(clippy::too_many_arguments)]
-#[serde_with::serde_as]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
 pub struct JoinSplit {
     /// Public input value in ZEC.
@@ -659,10 +658,10 @@ pub struct JoinSplit {
     #[getter(copy)]
     anchor: [u8; 32],
     /// The nullifier of the input notes.
-    #[serde_as(as = "Vec<serde_with::hex::Hex>")]
+    #[serde(with = "crate::hex_serde::vec")]
     nullifiers: Vec<[u8; 32]>,
     /// The commitments of the output notes.
-    #[serde_as(as = "Vec<serde_with::hex::Hex>")]
+    #[serde(with = "crate::hex_serde::vec")]
     commitments: Vec<[u8; 32]>,
     /// The onetime public key used to encrypt the ciphertexts
     #[serde(rename = "onetimePubKey")]
@@ -675,13 +674,13 @@ pub struct JoinSplit {
     #[getter(copy)]
     random_seed: [u8; 32],
     /// The input notes MACs.
-    #[serde_as(as = "Vec<serde_with::hex::Hex>")]
+    #[serde(with = "crate::hex_serde::vec")]
     macs: Vec<[u8; 32]>,
     /// A zero-knowledge proof using the Sprout circuit.
     #[serde(with = "hex")]
     proof: Vec<u8>,
     /// The output notes ciphertexts.
-    #[serde_as(as = "Vec<serde_with::hex::Hex>")]
+    #[serde(with = "crate::hex_serde::vec")]
     ciphertexts: Vec<Vec<u8>>,
 }
 
@@ -755,7 +754,6 @@ impl ShieldedOutput {
 }
 
 /// Object with Orchard-specific information.
-#[serde_with::serde_as]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
 pub struct Orchard {
     /// Array of Orchard actions.
@@ -770,18 +768,18 @@ pub struct Orchard {
     #[serde(skip_serializing_if = "Option::is_none")]
     flags: Option<OrchardFlags>,
     /// A root of the Orchard note commitment tree at some block height in the past
-    #[serde_as(as = "Option<serde_with::hex::Hex>")]
+    #[serde(default, with = "crate::hex_serde::option")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getter(copy)]
     anchor: Option<[u8; 32]>,
     /// Encoding of aggregated zk-SNARK proofs for Orchard Actions
-    #[serde_as(as = "Option<serde_with::hex::Hex>")]
+    #[serde(default, with = "crate::hex_serde::option")]
     #[serde(skip_serializing_if = "Option::is_none")]
     proof: Option<Vec<u8>>,
     /// An Orchard binding signature on the SIGHASH transaction hash
     #[serde(rename = "bindingSig")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde_as(as = "Option<serde_with::hex::Hex>")]
+    #[serde(default, with = "crate::hex_serde::option")]
     #[getter(copy)]
     binding_sig: Option<[u8; 64]>,
 }
@@ -1501,5 +1499,58 @@ mod tests {
 
         assert!(object.joinsplits.is_empty());
         assert!(TransactionObject::default().joinsplits.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hex_field_tests {
+    use super::{JoinSplit, Orchard};
+
+    #[test]
+    fn joinsplit_hex_lists_round_trip() {
+        let joinsplit = JoinSplit::new(
+            0.0,
+            0,
+            0.0,
+            0,
+            [1; 32],
+            vec![[2; 32], [3; 32]],
+            vec![[4; 32]],
+            [5; 32],
+            [6; 32],
+            vec![[7; 32]],
+            vec![8; 4],
+            vec![vec![9; 3], vec![]],
+        );
+        let json = serde_json::to_value(&joinsplit).unwrap();
+        assert_eq!(json["nullifiers"][1], hex::encode([3; 32]));
+        assert_eq!(json["commitments"][0], hex::encode([4; 32]));
+        assert_eq!(json["macs"][0], hex::encode([7; 32]));
+        assert_eq!(json["ciphertexts"], serde_json::json!(["090909", ""]));
+        assert_eq!(
+            serde_json::from_value::<JoinSplit>(json).unwrap(),
+            joinsplit
+        );
+    }
+
+    #[test]
+    fn orchard_optional_hex_fields_round_trip() {
+        let orchard = Orchard::new(
+            vec![],
+            0.0,
+            0,
+            None,
+            Some([1; 32]),
+            Some(vec![2; 3]),
+            Some([3; 64]),
+        );
+        let json = serde_json::to_value(&orchard).unwrap();
+        assert_eq!(json["proof"], "020202");
+        assert_eq!(serde_json::from_value::<Orchard>(json).unwrap(), orchard);
+
+        let empty = Orchard::new(vec![], 0.0, 0, None, None, None, None);
+        let json = serde_json::to_value(&empty).unwrap();
+        assert!(json.get("anchor").is_none());
+        assert_eq!(serde_json::from_value::<Orchard>(json).unwrap(), empty);
     }
 }

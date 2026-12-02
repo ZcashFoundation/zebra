@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod config;
+mod hex_serde;
 pub mod indexer;
 pub mod lightwalletd;
 pub mod methods;
