@@ -39,7 +39,6 @@ bincode = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
-hex-literal = { workspace = true }
 humantime-serde = { workspace = true }
 human_bytes = { workspace = true }
 imbl = { workspace = true }

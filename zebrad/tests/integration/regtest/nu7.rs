@@ -144,7 +144,7 @@ async fn nu7_v4_mempool_activation() -> Result<()> {
         config.mining.miner_address = Some(
             transparent::Address::from_script_hash(
                 network.kind(),
-                hex_literal::hex!("da1745e9b549bd0bfa1a569971c77eba30cd5a4b"),
+                <[u8; 20] as hex::FromHex>::from_hex("da1745e9b549bd0bfa1a569971c77eba30cd5a4b")?,
             )
             .to_string()
             .parse()?,
@@ -268,7 +268,7 @@ async fn nu7_nsm_mining_reorg_and_restart() -> Result<()> {
         config.mining.miner_address = Some(
             transparent::Address::from_script_hash(
                 network.kind(),
-                hex_literal::hex!("da1745e9b549bd0bfa1a569971c77eba30cd5a4b"),
+                <[u8; 20] as hex::FromHex>::from_hex("da1745e9b549bd0bfa1a569971c77eba30cd5a4b")?,
             )
             .to_string()
             .parse()?,
@@ -1043,7 +1043,7 @@ async fn nu7_block_rules_at_activation() -> Result<()> {
         config.mining.miner_address = Some(
             transparent::Address::from_script_hash(
                 network.kind(),
-                hex_literal::hex!("da1745e9b549bd0bfa1a569971c77eba30cd5a4b"),
+                <[u8; 20] as hex::FromHex>::from_hex("da1745e9b549bd0bfa1a569971c77eba30cd5a4b")?,
             )
             .to_string()
             .parse()?,
@@ -1683,7 +1683,7 @@ async fn nu7_sync_from_peer_across_activation() -> Result<()> {
         // The spends below need the P2SH OP_TRUE miner address used by `spend()`.
         let miner = transparent::Address::from_script_hash(
             NetworkKind::Testnet,
-            hex_literal::hex!("da1745e9b549bd0bfa1a569971c77eba30cd5a4b"),
+            <[u8; 20] as hex::FromHex>::from_hex("da1745e9b549bd0bfa1a569971c77eba30cd5a4b")?,
         );
 
         // Node A mines; discover its bound P2P address before configuring node B.

@@ -143,7 +143,7 @@ async fn opted_in_nodes_use_compact_blocks_and_ordinary_peers_receive_full_block
         config.mining.miner_address = Some(
             transparent::Address::from_script_hash(
                 network.kind(),
-                hex_literal::hex!("da1745e9b549bd0bfa1a569971c77eba30cd5a4b"),
+                <[u8; 20] as hex::FromHex>::from_hex("da1745e9b549bd0bfa1a569971c77eba30cd5a4b")?,
             )
             .to_string()
             .parse()?,
