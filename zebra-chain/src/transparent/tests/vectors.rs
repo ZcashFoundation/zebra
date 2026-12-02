@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     block::{Block, Height},
-    parameters::Network,
+    parameters::{test_networks, Network},
     serialization::{SerializationError, ZcashDeserialize, ZcashDeserializeInto},
     transaction,
     transparent::Input,
@@ -221,7 +221,7 @@ fn get_transparent_output_address() -> Result<()> {
 #[test]
 fn get_transparent_output_address_with_blocks() {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         get_transparent_output_address_with_blocks_for_network(network);
     }
 }

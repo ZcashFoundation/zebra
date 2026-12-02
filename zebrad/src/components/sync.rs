@@ -264,12 +264,10 @@ const FINAL_CHECKPOINT_BLOCK_VERIFY_TIMEOUT_LIMIT: HeightDiff = 100;
 /// If this delay is removed (or set too low), the syncer will
 /// sometimes get stuck in a failure loop, due to leftover downloads from
 /// previous sync runs.
+///
+/// Networks can override this delay, see
+/// [`Network::sync_restart_delay`](zebra_chain::parameters::Network::sync_restart_delay).
 const SYNC_RESTART_DELAY: Duration = Duration::from_secs(67);
-
-/// In regtest, use a much shorter restart delay so that downstream nodes pick up
-/// newly-mined blocks quickly (e.g. after `generate(N)` in integration tests).
-/// The default 67-second delay exceeds the typical `sync_all` timeout of 60 seconds.
-const REGTEST_SYNC_RESTART_DELAY: Duration = Duration::from_secs(2);
 
 /// Controls how long we wait to retry a failed attempt to download
 /// and verify the genesis block.
@@ -414,8 +412,8 @@ where
     /// The configured full verification concurrency limit, after applying the minimum limit.
     full_verify_concurrency_limit: usize,
 
-    /// Whether the node is running on regtest. Used to apply a shorter sync restart delay.
-    is_regtest: bool,
+    /// Optional network override for the delay between sync restarts.
+    restart_delay: Option<Duration>,
 
     // Services
     //
@@ -629,7 +627,7 @@ where
             max_checkpoint_height,
             checkpoint_verify_concurrency_limit,
             full_verify_concurrency_limit,
-            is_regtest: config.network.network.is_regtest(),
+            restart_delay: config.network.network.sync_restart_delay(),
             tip_network,
             downloads,
             state,
@@ -666,11 +664,7 @@ where
 
             self.update_metrics();
 
-            let restart_delay = if self.is_regtest {
-                REGTEST_SYNC_RESTART_DELAY
-            } else {
-                SYNC_RESTART_DELAY
-            };
+            let restart_delay = self.restart_delay.unwrap_or(SYNC_RESTART_DELAY);
             let state_tip = self.latest_chain_tip.best_tip_height();
             let made_progress = state_tip > start_tip;
             let (reason, kind, error) = match result {

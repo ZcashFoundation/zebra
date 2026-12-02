@@ -10,7 +10,10 @@ use zebra_test::command::{ContextFrom, TestChild};
 
 use zebra_chain::{
     block::Height,
-    parameters::Network::{self, *},
+    parameters::{
+        test_networks,
+        Network::{self, *},
+    },
 };
 use zebra_state::{constants::LOCK_FILE_ERROR, state_database_format_version_in_code};
 use zebra_test::{args, prelude::*};
@@ -235,7 +238,7 @@ fn delete_old_databases() -> Result<()> {
 /// and that restarting `zebrad` doesn't change the format version.
 #[test]
 fn new_state_format() -> Result<()> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         state_format_test("new_state_format_test", &network, 2, None)?;
     }
 
@@ -253,7 +256,7 @@ fn update_state_format() -> Result<()> {
     fake_version.minor = 0;
     fake_version.patch = 0;
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         state_format_test("update_state_format_test", &network, 3, Some(&fake_version))?;
     }
 
@@ -270,7 +273,7 @@ fn downgrade_state_format() -> Result<()> {
     fake_version.minor = u16::MAX.into();
     fake_version.patch = 0;
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         state_format_test(
             "downgrade_state_format_test",
             &network,

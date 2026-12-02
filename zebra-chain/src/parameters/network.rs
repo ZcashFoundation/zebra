@@ -16,6 +16,9 @@ pub mod magic;
 pub mod subsidy;
 pub mod testnet;
 
+#[cfg(any(test, feature = "proptest-impl"))]
+pub mod test_networks;
+
 #[cfg(test)]
 mod tests;
 
@@ -225,7 +228,9 @@ impl Network {
         }
     }
 
-    /// Returns an iterator over [`Network`] variants.
+    /// Returns an iterator over Mainnet and the default public Testnet.
+    ///
+    /// Tests should use the `test_networks` helpers, which name the networks they cover.
     pub fn iter() -> impl Iterator<Item = Self> {
         [Self::Mainnet, Self::new_default_testnet()].into_iter()
     }

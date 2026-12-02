@@ -14,7 +14,7 @@ use zebra_chain::{
         },
         Block, Height,
     },
-    parameters::NetworkUpgrade,
+    parameters::{test_networks, NetworkUpgrade},
     serialization::{ZcashDeserialize, ZcashDeserializeInto},
     transaction::{arbitrary::transaction_to_fake_v5, LockTime, Transaction},
     work::difficulty::{ParameterDifficulty as _, INVALID_COMPACT_DIFFICULTY},
@@ -185,7 +185,7 @@ fn coinbase_is_first_for_historical_blocks() -> Result<(), Report> {
 #[test]
 fn difficulty_is_valid_for_historical_blocks() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         difficulty_is_valid_for_network(network)?;
     }
 
@@ -289,7 +289,7 @@ fn equihash_is_valid_for_historical_blocks() -> Result<(), Report> {
 #[test]
 fn subsidy_is_valid_for_historical_blocks() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         subsidy_is_valid_for_network(network)?;
     }
 
@@ -428,7 +428,7 @@ fn coinbase_validation_failure() -> Result<(), Report> {
 #[test]
 fn funding_stream_validation() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         funding_stream_validation_for_network(network)?;
     }
 
@@ -518,7 +518,7 @@ fn funding_stream_validation_failure() -> Result<(), Report> {
 #[test]
 fn miner_fees_validation_success() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         miner_fees_validation_for_network(network)?;
     }
 
@@ -718,12 +718,12 @@ fn merkle_root_is_valid() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
     // test all original blocks available, all blocks validate
-    for network in Network::iter() {
+    for network in test_networks::public() {
         merkle_root_is_valid_for_network(network)?;
     }
 
     // create and test fake blocks with v5 transactions, all blocks fail validation
-    for network in Network::iter() {
+    for network in test_networks::public() {
         merkle_root_fake_v5_for_network(network)?;
     }
 
@@ -887,7 +887,7 @@ fn legacy_sigops_count_for_historic_blocks() {
 fn transaction_expiration_height_validation() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         transaction_expiration_height_for_network(&network)?;
     }
 

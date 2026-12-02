@@ -13,6 +13,7 @@ use zebra_chain::{
     block::Height,
     parameters::{
         subsidy::FundingStreamReceiver::{Deferred, Ecc, MajorGrants, ZcashFoundation},
+        test_networks,
         testnet::{self, ConfiguredActivationHeights, ConfiguredFundingStreams},
         Network, NetworkUpgrade,
     },
@@ -249,7 +250,10 @@ fn coinbase() -> anyhow::Result<()> {
         ])
         .to_network()?;
 
-    for net in Network::iter().chain(iter::once(regtest)) {
+    for net in test_networks::public()
+        .into_iter()
+        .chain(iter::once(regtest))
+    {
         for nu in NetworkUpgrade::iter().filter(|nu| nu >= &NetworkUpgrade::Sapling) {
             if let Some(height) = nu.activation_height(&net) {
                 for addr_type in MinerAddressType::iter() {

@@ -82,8 +82,10 @@ jobs:
     timeout-minutes: 120
     env:
       JUNIT_REPORT: target/nextest/ci/junit.xml
+      JUNIT_UNIT_REPORT: target/nextest/ci/junit-unit.xml
+      JUNIT_INDEXER_REPORT: target/nextest/ci/junit-indexer.xml
       # Compile feature-gated tests so their selectors can be checked too.
-      TEST_FEATURES: default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints
+      TEST_FEATURES: default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -101,7 +103,8 @@ jobs:
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
           tool: cargo-nextest
-      - uses: ./.github/actions/setup-zebra-build
+      - id: setup
+        uses: ./.github/actions/setup-zebra-build
 
       - name: Run unit tests
         # Many of the slowest tests wait on timers or peers rather than the CPU, so run twice as many
@@ -111,9 +114,16 @@ jobs:
           # Up to two grouped proof-heavy test processes can run at once.
           export RAYON_NUM_THREADS=$((cpus > 4 ? cpus / 2 : cpus))
           echo "Running the tests on $cpus CPUs"
-          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features "$TEST_FEATURES" --run-ignored=all
+          rm -f "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
+          status=0
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features "$TEST_FEATURES" --run-ignored=all || status=$?
+          if [ -f "$JUNIT_REPORT" ]; then
+            mv "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
+          fi
+          exit "$status"
 
       - name: Check exact Nextest selectors
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           python3 - <<'PY'
           import json
@@ -144,6 +154,18 @@ jobs:
           print(f"Checked {len(selectors)} exact Nextest selectors.")
           PY
 
+      - name: Run zebra-state indexer tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          cpus=$(nproc)
+          rm -f "$JUNIT_REPORT" "$JUNIT_INDEXER_REPORT"
+          status=0
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked -p zebra-state --features indexer -E 'test(/indexer|intra_block_self_spend_chain/)' || status=$?
+          if [ -f "$JUNIT_REPORT" ]; then
+            mv "$JUNIT_REPORT" "$JUNIT_INDEXER_REPORT"
+          fi
+          exit "$status"
+
       - name: Summarize flaky and failed unit tests
         if: always()
         continue-on-error: true
@@ -152,22 +174,35 @@ jobs:
           import os
           import xml.etree.ElementTree as ET
 
+          reports = [
+              ("unit", os.environ["JUNIT_UNIT_REPORT"]),
+              ("indexer", os.environ["JUNIT_INDEXER_REPORT"]),
+          ]
+          found_reports = 0
           rows = []
-          for case in ET.parse(os.environ["JUNIT_REPORT"]).iter("testcase"):
-              tags = {child.tag for child in case}
-              if tags & {"failure", "error"}:
-                  status = "Failed"
-              elif tags & {"flakyFailure", "flakyError"}:
-                  status = "Flaky"
-              else:
+          for suite, path in reports:
+              if not os.path.isfile(path):
                   continue
-              # Each flaky or rerun element is one attempt before the final result.
-              attempts = 1 + sum(child.tag.startswith(("flaky", "rerun")) for child in case)
-              rows.append(f"| {status} | `{case.get('classname')} {case.get('name')}` | {attempts} |")
+              found_reports += 1
+              for case in ET.parse(path).iter("testcase"):
+                  tags = {child.tag for child in case}
+                  if tags & {"failure", "error"}:
+                      status = "Failed"
+                  elif tags & {"flakyFailure", "flakyError"}:
+                      status = "Flaky"
+                  else:
+                      continue
+                  # Each flaky or rerun element is one attempt before the final result.
+                  attempts = 1 + sum(child.tag.startswith(("flaky", "rerun")) for child in case)
+                  rows.append(
+                      f"| {status} | {suite} | `{case.get('classname')} {case.get('name')}` | {attempts} |"
+                  )
 
           print("## Unit test retries and failures\n")
-          if rows:
-              print("| Result | Test | Attempts |\n| --- | --- | ---: |")
+          if found_reports == 0:
+              print("No JUnit reports were generated.")
+          elif rows:
+              print("| Result | Suite | Test | Attempts |\n| --- | --- | --- | ---: |")
               print("\n".join(rows))
           else:
               print("No flaky or failed tests.")

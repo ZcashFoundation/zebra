@@ -35,13 +35,13 @@ path = "junit.xml"
 filter = 'test(=integration::network::disconnects_from_misbehaving_peers)'
 retries = 2
 
-# These tests sync Mainnet genesis from a local `GenesisPeer`. A failed initial
+# These tests sync Mainnet and Testnet genesis from a local `GenesisPeer`. A failed initial
 # localhost handshake is not retried by `zebrad` (#11504), so retry the whole
 # attempt once; nextest still reports it as FLAKY. Keep this in sync with the
 # 'profile.default' copy below. The profile backstop leaves room for the child
 # deadlines and cleanup, including both sequential phases of the restart test.
 [[profile.ci.overrides]]
-filter = 'test(=integration::sync::sync_one_checkpoint_mainnet) or test(=integration::sync::restart_stop_at_height)'
+filter = 'test(=integration::sync::sync_one_checkpoint_mainnet) or test(=integration::sync::sync_one_checkpoint_testnet) or test(=integration::sync::restart_stop_at_height)'
 retries = 1
 
 [[profile.ci.overrides]]
@@ -71,7 +71,7 @@ serial-zcashd-compat = { max-threads = 1 }
 # Keep local-peer sync retries in the coverage workflow's default profile as
 # well. See the 'profile.ci' copy above.
 [[profile.default.overrides]]
-filter = 'test(=integration::sync::sync_one_checkpoint_mainnet) or test(=integration::sync::restart_stop_at_height)'
+filter = 'test(=integration::sync::sync_one_checkpoint_mainnet) or test(=integration::sync::sync_one_checkpoint_testnet) or test(=integration::sync::restart_stop_at_height)'
 retries = 1
 
 # Force zcashd-compat integration tests serial in every profile, so an explicitly selected

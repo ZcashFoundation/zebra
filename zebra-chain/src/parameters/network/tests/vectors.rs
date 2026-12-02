@@ -8,6 +8,7 @@ use crate::{
     parameters::{
         network::error::ParametersBuilderError,
         subsidy::{self, block_subsidy, funding_stream_values, FundingStreamReceiver},
+        test_networks,
         testnet::{
             self, check_branch_id, ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
             ConfiguredFundingStreams, ConfiguredLockboxDisbursement, RegtestParameters,
@@ -584,7 +585,10 @@ fn sum_of_one_time_lockbox_disbursements_is_correct() {
         .to_network()
         .expect("failed to build configured network");
 
-    for network in Network::iter().chain(std::iter::once(custom_testnet)) {
+    for network in test_networks::public()
+        .into_iter()
+        .chain(std::iter::once(custom_testnet))
+    {
         let Some(nu6_1_activation_height) = NetworkUpgrade::Nu6_1.activation_height(&network)
         else {
             tracing::warn!(
