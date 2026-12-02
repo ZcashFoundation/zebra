@@ -98,9 +98,8 @@ newlines:
     beforeChangelogVersion: 1
 envPrefix: CHANGIE_
 
-# Optional zebrad operator metadata (`custom.Area` and `custom.Action`) may be
+# Optional zebrad operator metadata (`custom.Area` and `custom.Action`) is
 # stored directly under `custom:` inside `.changes/unreleased/zebrad-*.yaml`
-# fragments (currently unenforced by `validate-pr-changelogs.sh` until PR-gate
-# metadata validation is added), rather than declared here as global `changie`
-# prompts (which would prompt library crate invocations and split `-m` values
-# on commas).
+# fragments and validated by `.github/scripts/validate-pr-changelogs.sh`, rather
+# than declared here as global `changie` prompts (which would prompt library
+# crate invocations and split `-m` values on commas).

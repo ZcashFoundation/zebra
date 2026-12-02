@@ -27,6 +27,7 @@ hadolint:
 
 shellcheck:
   - "**/*.sh"
+  - ".github/scripts/*.py"
   - ".github/workflows/lint.yml"
   - ".github/path-filters.yml"
 

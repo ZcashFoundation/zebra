@@ -118,7 +118,7 @@ check_fragments() {
 
   while IFS= read -r fragment; do
     [[ "$fragment" == *.yaml ]] || continue
-    project="$(git show "${base_revision}:${fragment}" | sed -n 's/^project: *//p')"
+    project="$(git show "${base_revision}:${fragment}" | python3 "${scripts}/changie_yaml.py" --inspect "$fragment" 2>/dev/null | jq -r '.project // empty')"
     if [[ "$(package_version "$base_revision" "$project")" != "$(package_version "$release_revision" "$project")" ]] &&
       git cat-file -e "${release_revision}:${fragment}" 2>/dev/null; then
       echo "::error title=Unconsumed fragment::${project} is released, but ${fragment} is still unreleased. The next plan would count it again. Remove it in the Release PR." >&2

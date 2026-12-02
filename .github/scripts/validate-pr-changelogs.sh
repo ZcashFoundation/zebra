@@ -12,6 +12,7 @@ head_revision="$2"
 conventional="$3"
 declared_type="$4"
 breaking="$5"
+scripts_dir="$(cd "$(dirname "$0")" && pwd)"
 repository_root="$(git rev-parse --show-toplevel)"
 
 cd "$repository_root"
@@ -51,26 +52,6 @@ if [[ "$breaking" == "true" ]]; then
 	requires_changelog=true
 fi
 
-# Reads one top-level scalar field from a fragment, as of the PR head.
-fragment_field() {
-	local path="$1"
-	local field="$2"
-
-	git show "${head_revision}:${path}" | awk -v field="$field" '
-    index($0, field ": ") == 1 {
-      value = substr($0, length(field) + 3)
-      sub(/^[[:space:]]+/, "", value)
-      sub(/[[:space:]]+$/, "", value)
-      # Changie quotes bodies that need it; the quotes are not part of the value.
-      if (value ~ /^".*"$/ || value ~ /^'"'"'.*'"'"'$/) {
-        value = substr(value, 2, length(value) - 2)
-      }
-      print value
-      exit
-    }
-  '
-}
-
 # The fragments this PR adds or edits. Editing an existing fragment counts, the
 # same way rewording a bullet used to count.
 fragment_paths=()
@@ -83,11 +64,19 @@ done < <(git diff --name-only -z --diff-filter=AM "$base_revision" "$head_revisi
 failed=false
 fragment_projects=()
 breaking_fragment_projects=()
+zebrad_has_action=false
 
 for path in ${fragment_paths[@]+"${fragment_paths[@]}"}; do
-	project="$(fragment_field "$path" project)"
-	kind="$(fragment_field "$path" kind)"
-	body="$(fragment_field "$path" body)"
+	if ! fragment_json="$(git show "${head_revision}:${path}" | python3 "${scripts_dir}/changie_yaml.py" --inspect "$path")"; then
+		failed=true
+		continue
+	fi
+
+	project="$(jq -r '.project // empty' <<<"$fragment_json")"
+	kind="$(jq -r '.kind // empty' <<<"$fragment_json")"
+	body="$(jq -r '.body // empty' <<<"$fragment_json")"
+	valid_custom="$(jq -r '.valid_custom' <<<"$fragment_json")"
+	has_valid_action="$(jq -r '.has_valid_action' <<<"$fragment_json")"
 
 	if [[ -z "$project" || -z "$kind" || -z "$body" ]]; then
 		printf 'Malformed change fragment: %s\n' "$path" >&2
@@ -111,6 +100,14 @@ for path in ${fragment_paths[@]+"${fragment_paths[@]}"}; do
 		echo "::error title=Network upgrade outside zebrad::${path} uses the '${network_upgrade_kind}' kind, which only zebrad may use." >&2
 		failed=true
 		continue
+	fi
+
+	if [[ "$valid_custom" != "true" ]]; then
+		failed=true
+	fi
+
+	if [[ "$has_valid_action" == "true" ]]; then
+		zebrad_has_action=true
 	fi
 
 	fragment_projects+=("$project")
@@ -280,4 +277,24 @@ fi
 
 if [[ "$failed" == "true" ]]; then
 	exit 1
+fi
+
+if [[ "$zebrad_has_action" != "true" ]]; then
+	operator_surface_changed=false
+	while IFS= read -r -d '' path; do
+		case "$path" in
+		*/tests.rs | */tests/* | */tests_*.rs)
+			continue
+			;;
+		zebrad/src/config.rs | */src/config.rs | */src/config/* | zebra-rpc/src/methods.rs | zebra-rpc/src/methods/* | \
+			zebra-state/src/constants.rs | docker/observability/metrics-catalog.json | zebrad/Cargo.toml)
+			operator_surface_changed=true
+			break
+			;;
+		esac
+	done < <(git diff --name-only -z "$base_revision" "$head_revision")
+
+	if [[ "$operator_surface_changed" == "true" ]]; then
+		echo "::warning title=Consider operator Action metadata::This PR modifies operator-facing config, RPC, state constants, metrics catalog, or zebrad Cargo features without custom.Action in a zebrad fragment. Confirm whether affected operators need an 'If you ...' Action." >&2
+	fi
 fi

@@ -15,6 +15,8 @@
 
 set -euo pipefail
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 if [[ $# -ne 2 ]]; then
   echo "usage: $0 <base-revision> <releases-tsv>" >&2
   echo "  <releases-tsv>: tab separated '<package> <version>' lines, from plan-release-versions.sh" >&2
@@ -96,8 +98,17 @@ updated_local_packages() {
 
 has_pending_fragment() {
   local project="$1"
+  local f name inspect_json
 
-  grep -rEq --include='*.yaml' "^project:[[:space:]]*'?${project}'?[[:space:]]*\$" .changes/unreleased 2>/dev/null
+  for f in .changes/unreleased/*.yaml; do
+    [[ -f "$f" ]] || continue
+    name="$f"
+    inspect_json="$(python3 "${script_dir}/changie_yaml.py" --inspect "$name" < "$f" 2>/dev/null || true)"
+    if jq -e --arg p "$project" '.project == $p' >/dev/null 2>&1 <<< "$inspect_json"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 write_dependency_fragment() {

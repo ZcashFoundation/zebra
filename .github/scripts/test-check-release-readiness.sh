@@ -10,7 +10,7 @@ trap 'rm -rf "$temporary_root"' EXIT
 # The readiness check calls its sibling scripts, so the fixture carries copies.
 mkdir -p "${fixture}/.github/scripts"
 cp "${scripts}/check-release-readiness.sh" "${scripts}/plan-release-versions.sh" \
-  "${scripts}/validate-release-changelogs.sh" "${fixture}/.github/scripts/"
+  "${scripts}/changie_yaml.py" "${scripts}/validate-release-changelogs.sh" "${fixture}/.github/scripts/"
 checker="${fixture}/.github/scripts/check-release-readiness.sh"
 
 git -C "$fixture" init --quiet
