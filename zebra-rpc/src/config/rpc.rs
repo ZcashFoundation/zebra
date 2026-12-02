@@ -233,6 +233,10 @@ pub struct Config {
     /// `getblocktemplate` long polling at once, reserving the remaining capacity for
     /// `submitblock`, `getblockchaininfo`, and other RPCs. Excess long polls receive the
     /// retryable JSON-RPC error `-32009` (`Server is busy`).
+    ///
+    /// At `max_connections = 1`, no long poll may wait: a long poll for the current template
+    /// receives `-32009`, while plain requests and long polls with an outdated `longpollid` still
+    /// receive the current template.
     #[serde(deserialize_with = "deserialize_max_connections")]
     pub max_connections: u32,
 }
