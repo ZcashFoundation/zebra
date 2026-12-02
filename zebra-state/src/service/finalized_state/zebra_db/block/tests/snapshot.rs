@@ -439,13 +439,12 @@ fn snapshot_block_and_transaction_data(state: &FinalizedState) {
         // But we expect them to always have cached roots,
         // because those roots are used to populate the anchor column families.
         insta::assert_ron_snapshot!("sprout_tree_at_tip", sprout_tree_at_tip);
-        insta::assert_ron_snapshot!(
-            "sprout_trees",
-            stored_sprout_trees,
-            {
-                "." => insta::sorted_redaction()
-            }
-        );
+        // Sort the trees by root bytes, so the snapshot doesn't depend on `HashMap` order.
+        let mut sorted_sprout_trees: Vec<_> = stored_sprout_trees.iter().collect();
+        sorted_sprout_trees.sort_unstable_by_key(|(root, _)| <[u8; 32]>::from(*root));
+        let sorted_sprout_trees: indexmap::IndexMap<_, _> =
+            sorted_sprout_trees.into_iter().collect();
+        insta::assert_ron_snapshot!("sprout_trees", sorted_sprout_trees);
         insta::assert_ron_snapshot!("sapling_trees", stored_sapling_trees);
         insta::assert_ron_snapshot!("orchard_trees", stored_orchard_trees);
 

@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: 'Dropped insta''s `redactions` feature from the test dependencies.'
+time: 2026-12-02T20:00:50.000000000Z

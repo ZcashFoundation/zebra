@@ -277,7 +277,7 @@ tonic-prost-build = { workspace = true, optional = true }
 abscissa_core = { workspace = true, features = ["testing"] }
 jsonrpsee-types = { workspace = true }
 regex = { workspace = true }
-insta = { workspace = true, features = ["json", "redactions"] }
+insta = { workspace = true, features = ["json"] }
 criterion = { workspace = true, features = ["html_reports"] }
 strum = { workspace = true }
 

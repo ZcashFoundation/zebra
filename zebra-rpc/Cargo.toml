@@ -122,7 +122,9 @@ which = { workspace = true }
 [dev-dependencies]
 bytes = { workspace = true }
 http-body = { workspace = true }
-insta = { workspace = true, features = ["redactions", "json", "ron"] }
+insta = { workspace = true, features = ["json", "ron"] }
+# Keeps response field order when snapshot tests edit responses as JSON values.
+serde_json = { workspace = true, features = ["preserve_order"] }
 anyhow = { workspace = true }
 tempfile = { workspace = true }
 

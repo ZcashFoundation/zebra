@@ -83,7 +83,8 @@ color-eyre = { workspace = true }
 once_cell = { workspace = true }
 
 hex = { workspace = true, features = ["serde"] }
-insta = { workspace = true, features = ["ron", "redactions"] }
+insta = { workspace = true, features = ["ron"] }
+indexmap = { workspace = true, features = ["serde"] }
 
 proptest = { workspace = true }
 proptest-derive = { workspace = true }

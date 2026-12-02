@@ -19,7 +19,7 @@ use std::{
 
 use futures::FutureExt;
 use hex::FromHex;
-use insta::{dynamic_redaction, Settings};
+use insta::Settings;
 use jsonrpsee::core::RpcResult as Result;
 use tower::{buffer::Buffer, util::BoxService, Service};
 
@@ -715,26 +715,18 @@ fn snapshot_rpc_getinfo(
     minimum_peer_version: zebra_network::Version,
     settings: &insta::Settings,
 ) {
-    settings.bind(|| {
-        insta::assert_json_snapshot!("get_info", info, {
-            ".protocolversion" => dynamic_redaction(move |value, _path| {
-                assert!(
-                    value.as_u64().unwrap() >= u64::from(minimum_peer_version.0),
-                    "the advertised version must meet the minimum for the network and tip",
-                );
-                "[version]"
-            }),
-            ".subversion" => dynamic_redaction(|value, _path| {
-                // assert that the subversion value is user agent
-                assert_eq!(value.as_str().unwrap(), "RPC test".to_string());
-                // replace with:
-                "[SubVersion]"
-            }),
-            ".errorstimestamp" => dynamic_redaction(|_value, _path| {
-                "[LastErrorTimestamp]"
-            }),
-        })
-    });
+    let mut info = serde_json::to_value(info).expect("RPC response serializes to JSON");
+    assert!(
+        info["protocolversion"].as_u64().unwrap() >= u64::from(minimum_peer_version.0),
+        "the advertised version must meet the minimum for the network and tip",
+    );
+    // assert that the subversion value is user agent
+    assert_eq!(info["subversion"].as_str().unwrap(), "RPC test");
+    info["protocolversion"] = "[version]".into();
+    info["subversion"] = "[SubVersion]".into();
+    info["errorstimestamp"] = "[LastErrorTimestamp]".into();
+
+    settings.bind(|| insta::assert_json_snapshot!("get_info", info));
 }
 
 /// Snapshot `getblockchaininfo` response, using `cargo insta` and JSON serialization.
@@ -743,21 +735,15 @@ fn snapshot_rpc_getblockchaininfo(
     info: GetBlockchainInfoResponse,
     settings: &insta::Settings,
 ) {
+    let mut info = serde_json::to_value(info).expect("RPC response serializes to JSON");
+    // assert that the values look like a valid height and verification progress
+    assert!(u32::try_from(info["estimatedheight"].as_u64().unwrap()).unwrap() < Height::MAX_AS_U32);
+    assert!(info["verificationprogress"].as_f64().unwrap() <= 1.0);
+    info["estimatedheight"] = "[Height]".into();
+    info["verificationprogress"] = "[f64]".into();
+
     settings.bind(|| {
-        insta::assert_json_snapshot!(format!("get_blockchain_info{variant_suffix}"), info, {
-            ".estimatedheight" => dynamic_redaction(|value, _path| {
-                // assert that the value looks like a valid height here
-                assert!(u32::try_from(value.as_u64().unwrap()).unwrap() < Height::MAX_AS_U32);
-                // replace with:
-                "[Height]"
-            }),
-            ".verificationprogress" => dynamic_redaction(|value, _path| {
-                // assert that the value looks like a valid verification progress here
-                assert!(value.as_f64().unwrap() <= 1.0);
-                // replace with:
-                "[f64]"
-            }),
-        })
+        insta::assert_json_snapshot!(format!("get_blockchain_info{variant_suffix}"), info)
     });
 }
 
@@ -779,18 +765,12 @@ fn snapshot_rpc_getblock_data(
     expected_block_data: &[u8],
     settings: &insta::Settings,
 ) {
-    let expected_block_data = hex::encode(expected_block_data);
+    let block = serde_json::to_value(block).expect("RPC response serializes to JSON");
+    // assert that the block data matches, without creating a 1.5 kB snapshot file
+    assert_eq!(block.as_str().unwrap(), hex::encode(expected_block_data));
+    let block = serde_json::Value::from("[BlockData]");
 
-    settings.bind(|| {
-        insta::assert_json_snapshot!(format!("get_block_data_{variant}"), block, {
-            "." => dynamic_redaction(move |value, _path| {
-                // assert that the block data matches, without creating a 1.5 kB snapshot file
-                assert_eq!(value.as_str().unwrap(), expected_block_data);
-                // replace with:
-                "[BlockData]"
-            }),
-        })
-    });
+    settings.bind(|| insta::assert_json_snapshot!(format!("get_block_data_{variant}"), block));
 }
 
 /// Check valid `getblock` response with verbosity=1, using `cargo insta` and JSON serialization.
@@ -930,17 +910,15 @@ fn snapshot_rpc_getnetworkinfo(
     minimum_peer_version: zebra_network::Version,
     settings: &insta::Settings,
 ) {
-    settings.bind(|| {
-        insta::assert_json_snapshot!("get_network_info", get_network_info, {
-            ".protocolversion" => dynamic_redaction(move |value, _path| {
-                assert!(
-                    value.as_u64().unwrap() >= u64::from(minimum_peer_version.0),
-                    "the advertised version must meet the minimum for the network and tip",
-                );
-                "[version]"
-            }),
-        })
-    });
+    let mut get_network_info =
+        serde_json::to_value(get_network_info).expect("RPC response serializes to JSON");
+    assert!(
+        get_network_info["protocolversion"].as_u64().unwrap() >= u64::from(minimum_peer_version.0),
+        "the advertised version must meet the minimum for the network and tip",
+    );
+    get_network_info["protocolversion"] = "[version]".into();
+
+    settings.bind(|| insta::assert_json_snapshot!("get_network_info", get_network_info));
 }
 
 /// Snapshot `getpeerinfo` response, using `cargo insta` and JSON serialization.
@@ -949,21 +927,22 @@ fn snapshot_rpc_getpeerinfo(
     minimum_peer_version: zebra_network::Version,
     settings: &insta::Settings,
 ) {
-    settings.bind(|| {
-        insta::assert_json_snapshot!("get_peer_info", get_peer_info, {
-            "[].version" => dynamic_redaction(move |value, _path| {
-                assert!(
-                    value.as_u64().unwrap() >= u64::from(minimum_peer_version.0),
-                    "peer version must meet the minimum for the network and tip",
-                );
-                "[version]"
-            }),
-            "[].lastrecv" => dynamic_redaction(|value, _path| {
-                assert!(value.as_u64().unwrap() > 0, "lastrecv should be non-zero");
-                "[lastrecv]"
-            })
-        })
-    });
+    let mut get_peer_info =
+        serde_json::to_value(get_peer_info).expect("RPC response serializes to JSON");
+    for peer in get_peer_info.as_array_mut().unwrap() {
+        assert!(
+            peer["version"].as_u64().unwrap() >= u64::from(minimum_peer_version.0),
+            "peer version must meet the minimum for the network and tip",
+        );
+        assert!(
+            peer["lastrecv"].as_u64().unwrap() > 0,
+            "lastrecv should be non-zero"
+        );
+        peer["version"] = "[version]".into();
+        peer["lastrecv"] = "[lastrecv]".into();
+    }
+
+    settings.bind(|| insta::assert_json_snapshot!("get_peer_info", get_peer_info));
 }
 
 /// Snapshot `getnetworksolps` response, using `cargo insta` and JSON serialization.
