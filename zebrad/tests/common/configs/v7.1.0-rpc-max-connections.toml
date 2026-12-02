@@ -61,6 +61,7 @@ internal_miner = false
 
 [network]
 cache_dir = true
+compact_block_relay = false
 crawl_new_peer_interval = "1m 1s"
 initial_mainnet_peers = [
     "dnsseed.str4d.xyz:8233",
