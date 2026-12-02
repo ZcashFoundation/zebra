@@ -113,7 +113,7 @@ skip-tree = [
     # wait for zebra to update tower
     { name = "tower", version = "=0.4.13" },
 
-    # wait for zebra to update vergen
+    # wait for jsonrpsee and metrics-exporter-prometheus to update thiserror
     { name = "thiserror", version = "=1.0.69" },
     { name = "thiserror-impl", version = "=1.0.69" },
 
@@ -150,9 +150,6 @@ skip-tree = [
     { name = "rand", version = "0.9" },
     { name = "rand_core", version = "0.9" },
     { name = "rand_chacha", version = "0.9" },
-
-    # wait for derive_builder to update
-    { name = "darling", version = "0.20.11" },
 ]
 
 # This section is considered when running `cargo deny check sources`.

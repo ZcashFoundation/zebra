@@ -212,20 +212,8 @@ criteria = "safe-to-deploy"
 version = "0.1.13+1.0.8"
 criteria = "safe-to-deploy"
 
-[[exemptions.camino]]
-version = "1.2.2"
-criteria = "safe-to-deploy"
-
 [[exemptions.canonical-path]]
 version = "2.0.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.cargo-platform]]
-version = "0.3.3"
-criteria = "safe-to-deploy"
-
-[[exemptions.cargo_metadata]]
-version = "0.23.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.cbc]]
@@ -395,36 +383,12 @@ criteria = "safe-to-deploy"
 version = "0.13.4"
 criteria = "safe-to-deploy"
 
-[[exemptions.darling]]
-version = "0.20.11"
-criteria = "safe-to-deploy"
-
 [[exemptions.darling_core]]
 version = "0.13.4"
 criteria = "safe-to-deploy"
 
-[[exemptions.darling_core]]
-version = "0.20.11"
-criteria = "safe-to-deploy"
-
-[[exemptions.darling_macro]]
-version = "0.20.11"
-criteria = "safe-to-deploy"
-
 [[exemptions.derive-getters]]
 version = "0.5.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.derive_builder]]
-version = "0.20.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.derive_builder_core]]
-version = "0.20.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.derive_builder_macro]]
-version = "0.20.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.digest]]
@@ -579,10 +543,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.getset]]
 version = "0.1.6"
-criteria = "safe-to-deploy"
-
-[[exemptions.git2]]
-version = "0.20.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.group]]
@@ -829,10 +789,6 @@ criteria = "safe-to-deploy"
 version = "0.2.186"
 criteria = "safe-to-deploy"
 
-[[exemptions.libgit2-sys]]
-version = "0.18.3+1.9.2"
-criteria = "safe-to-deploy"
-
 [[exemptions.libloading]]
 version = "0.8.9"
 criteria = "safe-to-deploy"
@@ -935,10 +891,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.num_cpus]]
 version = "1.16.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.num_threads]]
-version = "0.1.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.objc2]]
@@ -1777,18 +1729,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.uuid]]
 version = "1.23.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.vergen]]
-version = "9.1.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.vergen-git2]]
-version = "9.1.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.vergen-lib]]
-version = "9.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.wait-timeout]]

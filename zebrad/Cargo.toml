@@ -269,7 +269,6 @@ derive-new.workspace = true
 metrics-process = { workspace = true }
 
 [build-dependencies]
-vergen-git2 = { workspace = true, features = ["cargo", "rustc"] }
 
 # test feature lightwalletd-grpc-tests
 tonic-prost-build = { workspace = true, optional = true }
