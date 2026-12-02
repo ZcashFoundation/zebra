@@ -1,0 +1,4 @@
+project: zebra-test
+kind: Changed
+body: 'Dropped the `spandoc` dependency; test logs no longer filter its spans.'
+time: 2026-12-02T20:00:33.000000000Z

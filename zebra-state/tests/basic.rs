@@ -68,7 +68,6 @@ async fn check_transcripts_testnet() -> Result<(), Report> {
     check_transcripts(Network::new_default_testnet()).await
 }
 
-#[spandoc::spandoc]
 async fn check_transcripts(network: Network) -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
@@ -86,7 +85,7 @@ async fn check_transcripts(network: Network) -> Result<(), Report> {
         let (service, _, _, _) =
             zebra_state::init(Config::ephemeral(), &network, Height::MAX, 0).await;
         let transcript = Transcript::from(transcript_data.iter().cloned());
-        /// SPANDOC: check the on disk service against the transcript
+        // check the on disk service against the transcript
         transcript.check(service).await?;
     }
 

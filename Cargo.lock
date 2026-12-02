@@ -5101,28 +5101,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spandoc"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25ed5a886d0234ac48bea41d450e4253cdd0642656249d6454e74c023d0f8821"
-dependencies = [
- "spandoc-attribute",
- "tracing",
- "tracing-futures",
-]
-
-[[package]]
-name = "spandoc-attribute"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bdfb59103e43a0f99a346b57860d50f2138a7008d08acd964e9ac0fef3ae9a5"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5830,16 +5808,6 @@ dependencies = [
  "lazy_static",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "tracing-futures"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97d095ae15e245a057c8e8451bab9b3ee1e1f68e9ba2b4fbc18d0ac5237835f2"
-dependencies = [
- "pin-project",
- "tracing",
 ]
 
 [[package]]
@@ -7110,7 +7078,6 @@ dependencies = [
  "serde_with",
  "sha2 0.10.9",
  "sinsemilla",
- "spandoc",
  "strum",
  "tempfile",
  "thiserror 2.0.18",
@@ -7158,7 +7125,6 @@ dependencies = [
  "sapling-crypto",
  "serde",
  "sinsemilla",
- "spandoc",
  "thiserror 2.0.18",
  "tokio",
  "tower 0.4.13",
@@ -7379,7 +7345,6 @@ dependencies = [
  "semver",
  "serde",
  "serde-big-array",
- "spandoc",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -7407,7 +7372,6 @@ dependencies = [
  "owo-colors",
  "proptest",
  "regex",
- "spandoc",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

@@ -897,7 +897,6 @@ impl<T> TestChild<T> {
     ///
     /// On Windows (and possibly macOS), this function can return `Ok` for
     /// processes that have panicked. See #1781.
-    #[spandoc::spandoc]
     pub fn kill(&mut self, ignore_exited: bool) -> Result<()> {
         let child = match self.child.as_mut() {
             Some(child) => child,
@@ -918,7 +917,7 @@ impl<T> TestChild<T> {
             }
         };
 
-        /// SPANDOC: Killing child process
+        // Killing child process
         let kill_result = self.process_group.kill(child).or_else(|error| {
             if ignore_exited && error.kind() == ErrorKind::InvalidInput {
                 Ok(())
@@ -1142,7 +1141,6 @@ impl<T> TestChild<T> {
     /// grace. On observation timeout or reader error the owned group is killed, with reaping and
     /// remaining drains bounded by that grace; errors include captured output.
     /// Output already consumed by matchers is not included.
-    #[spandoc::spandoc]
     pub fn wait_with_output(mut self) -> Result<TestOutput<T>> {
         self.apply_failure_regexes_to_outputs();
         let Some(mut child) = self.child.take() else {

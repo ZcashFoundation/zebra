@@ -91,7 +91,6 @@ hex = { workspace = true }
 nonempty = { workspace = true }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
-spandoc = { workspace = true }
 sinsemilla = { workspace = true, features = ["test-dependencies"] }
 
 tokio = { workspace = true, features = ["full", "tracing", "test-util"] }

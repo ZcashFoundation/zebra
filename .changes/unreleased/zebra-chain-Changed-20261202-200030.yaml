@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: 'Dropped the `spandoc` test dependency.'
+time: 2026-12-02T20:00:30.000000000Z

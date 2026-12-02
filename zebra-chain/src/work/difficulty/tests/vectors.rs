@@ -234,13 +234,12 @@ static COMPACT_DIFFICULTY_CASES: &[(u32, Option<u128>, Option<u128>)] = &[
 
 /// Test Bitcoin test vectors for CompactDifficulty.
 #[test]
-#[spandoc::spandoc]
 fn compact_bitcoin_test_vectors() {
     let _init_guard = zebra_test::init();
 
     // We use two spans, so we can diagnose conversion panics, and mismatching results
     for (compact, expected_expanded, expected_work) in COMPACT_DIFFICULTY_CASES.iter().cloned() {
-        /// SPANDOC: Convert compact to expanded and work {?compact, ?expected_expanded, ?expected_work}
+        // Convert compact to expanded and work
         {
             let expected_expanded = expected_expanded.map(U256::from).map(ExpandedDifficulty);
             let expected_work = expected_work.map(Work);
@@ -251,7 +250,7 @@ fn compact_bitcoin_test_vectors() {
             let canonical_compact = actual_expanded.map(|e| e.to_compact());
             let round_trip_expanded = canonical_compact.map(|c| c.to_expanded());
 
-            /// SPANDOC: Test that compact produces the expected expanded and work {?compact, ?expected_expanded, ?actual_expanded, ?expected_work, ?actual_work, ?canonical_compact, ?round_trip_expanded}
+            // Test that compact produces the expected expanded and work
             {
                 assert_eq!(actual_expanded, expected_expanded);
                 if expected_expanded.is_some() {
@@ -273,7 +272,6 @@ fn block_difficulty() -> Result<(), Report> {
     Ok(())
 }
 
-#[spandoc::spandoc]
 fn block_difficulty_for_network(network: Network) -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
@@ -293,15 +291,16 @@ fn block_difficulty_for_network(network: Network) -> Result<(), Report> {
         let block =
             Block::zcash_deserialize(&block[..]).expect("block test vector should deserialize");
         let hash = block.hash();
+        let _span = tracing::info_span!("block", ?height, ?network, ?hash).entered();
 
-        /// SPANDOC: Calculate the threshold for block {?height, ?network}
+        // Calculate the threshold for block
         let threshold = block
             .header
             .difficulty_threshold
             .to_expanded()
             .expect("Chain blocks have valid difficulty thresholds.");
 
-        /// SPANDOC: Check the difficulty for block {?height, ?network, ?threshold, ?hash}
+        // Check the difficulty for block
         {
             assert!(hash <= threshold);
             // also check the comparison operators work
@@ -310,7 +309,7 @@ fn block_difficulty_for_network(network: Network) -> Result<(), Report> {
             assert!(hash < diff_max);
         }
 
-        /// SPANDOC: Check the PoWLimit for block {?height, ?network, ?threshold, ?hash}
+        // Check the PoWLimit for block
         {
             // the consensus rule
             assert!(threshold <= network.target_difficulty_limit());
@@ -318,14 +317,14 @@ fn block_difficulty_for_network(network: Network) -> Result<(), Report> {
             assert!(hash <= network.target_difficulty_limit());
         }
 
-        /// SPANDOC: Check compact round-trip for block {?height, ?network}
+        // Check compact round-trip for block
         {
             let canonical_compact = threshold.to_compact();
 
             assert_eq!(block.header.difficulty_threshold, canonical_compact);
         }
 
-        /// SPANDOC: Check the work for block {?height, ?network}
+        // Check the work for block
         {
             let work = block
                 .header
@@ -360,7 +359,6 @@ fn genesis_block_difficulty() -> Result<(), Report> {
     Ok(())
 }
 
-#[spandoc::spandoc]
 fn genesis_block_difficulty_for_network(network: Network) -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
@@ -369,15 +367,16 @@ fn genesis_block_difficulty_for_network(network: Network) -> Result<(), Report> 
     let block = block.expect("test vectors contain the genesis block");
     let block = Block::zcash_deserialize(&block[..]).expect("block test vector should deserialize");
     let hash = block.hash();
+    let _span = tracing::info_span!("genesis", ?network, ?hash).entered();
 
-    /// SPANDOC: Calculate the threshold for the genesis block {?network}
+    // Calculate the threshold for the genesis block
     let threshold = block
         .header
         .difficulty_threshold
         .to_expanded()
         .expect("Chain blocks have valid difficulty thresholds.");
 
-    /// SPANDOC: Check the genesis PoWLimit {?network, ?threshold, ?hash}
+    // Check the genesis PoWLimit
     {
         assert_eq!(
             threshold,
@@ -391,7 +390,6 @@ fn genesis_block_difficulty_for_network(network: Network) -> Result<(), Report> 
 
 /// Test that testnet minimum-difficulty blocks are valid
 #[test]
-#[spandoc::spandoc]
 fn testnet_minimum_difficulty() -> Result<(), Report> {
     const MINIMUM_DIFFICULTY_HEIGHTS: &[block::Height] = &[
         // block time gaps greater than 15 minutes (pre-Blossom)
@@ -409,7 +407,7 @@ fn testnet_minimum_difficulty() -> Result<(), Report> {
     for &height in zebra_test::vectors::TESTNET_BLOCKS.keys() {
         let height = block::Height(height);
 
-        /// SPANDOC: Do minimum difficulty checks for testnet block {?height}
+        // Do minimum difficulty checks for testnet block
         if MINIMUM_DIFFICULTY_HEIGHTS.contains(&height) {
             check_testnet_minimum_difficulty_block(height)?;
         } else {
@@ -423,7 +421,6 @@ fn testnet_minimum_difficulty() -> Result<(), Report> {
 
 /// Check that the testnet block at `height` is a testnet minimum difficulty
 /// block.
-#[spandoc::spandoc]
 fn check_testnet_minimum_difficulty_block(height: block::Height) -> Result<(), Report> {
     let block = zebra_test::vectors::TESTNET_BLOCKS
         .get(&height.0)
@@ -431,14 +428,14 @@ fn check_testnet_minimum_difficulty_block(height: block::Height) -> Result<(), R
     let block = Block::zcash_deserialize(&block[..]).expect("block test vector should deserialize");
     let hash = block.hash();
 
-    /// SPANDOC: Check the testnet minimum difficulty start height {?height, ?hash}
+    // Check the testnet minimum difficulty start height
     if height < block::Height(299_188) {
         Err(eyre!(
             "the testnet minimum difficulty rule starts at block 299188"
         ))?;
     }
 
-    /// SPANDOC: Make sure testnet minimum difficulty blocks have large time gaps {?height, ?hash}
+    // Make sure testnet minimum difficulty blocks have large time gaps
     {
         let previous_block = zebra_test::vectors::TESTNET_BLOCKS.get(&(height.0 - 1));
         if previous_block.is_none() {
@@ -476,14 +473,14 @@ fn check_testnet_minimum_difficulty_block(height: block::Height) -> Result<(), R
     // *required* to be one. But at the moment, all test vectors with large gaps are minimum-difficulty
     // blocks.
 
-    /// SPANDOC: Calculate the threshold for testnet block {?height, ?hash}
+    // Calculate the threshold for testnet block
     let threshold = block
         .header
         .difficulty_threshold
         .to_expanded()
         .expect("Chain blocks have valid difficulty thresholds.");
 
-    /// SPANDOC: Check that the testnet minimum difficulty is the PoWLimit {?height, ?threshold, ?hash}
+    // Check that the testnet minimum difficulty is the PoWLimit
     {
         assert_eq!(threshold, Network::new_default_testnet().target_difficulty_limit(),
                    "testnet minimum difficulty thresholds should be equal to the PoWLimit. Hint: Blocks with large gaps are allowed to have the minimum difficulty, but it's not required.");
@@ -500,7 +497,6 @@ fn check_testnet_minimum_difficulty_block(height: block::Height) -> Result<(), R
 
 /// Test ExpandedDifficulty ordering
 #[test]
-#[spandoc::spandoc]
 #[allow(clippy::eq_op)]
 fn expanded_order() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
@@ -523,7 +519,6 @@ fn expanded_order() -> Result<(), Report> {
 
 /// Test ExpandedDifficulty and block::Hash ordering
 #[test]
-#[spandoc::spandoc]
 fn expanded_hash_order() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 

@@ -127,7 +127,6 @@ pub fn init() -> impl Drop {
                     "<T as futures_util",
                     "<tracing::instrument::Instrumented",
                     "test::assert_test_result",
-                    "spandoc::",
                 ];
 
                 frames.retain(|frame| {

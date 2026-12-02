@@ -34,7 +34,6 @@ color-eyre = { workspace = true }
 
 humantime = { workspace = true }
 owo-colors = { workspace = true }
-spandoc = { workspace = true }
 thiserror = { workspace = true }
 
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

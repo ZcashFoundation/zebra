@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Changed
+body: 'Dropped the `spandoc` test dependency.'
+time: 2026-12-02T20:00:32.000000000Z
