@@ -274,6 +274,15 @@ cargo nextest run -p zebrad
   refactorings).
 - See the [Changelog Guidelines](book/src/dev/changelog-guidelines.md) for detailed formatting rules
 
+### Operator Impact in Change Fragments
+
+- Reserve `-j zebrad` fragments strictly for operator-visible binary, config, CLI, environment variable, RPC/gRPC, metric, consensus, container, or packaging effects. Put library API changes in `<crate>/CHANGELOG.md` (and leave `CHANGELOG.md` / `.changes/zebrad/v*.md` generated, never hand-edited).
+- For `-j zebrad` fragments, apply the _Drop-in Test_ (_Start_, _Serve_, _Recover_) and optionally record operator metadata directly under `custom:` in `.changes/unreleased/zebrad-*.yaml`:
+  - `Area`: primary operator area — one of `node`, `mining`, `rpc-grpc`, `state`, `observability`, `network-mempool`, or `build-packaging`.
+  - `Action`: single-line instruction `<= 300` characters starting with `"If you "`, `"If your "`, `"Before upgrading, "`, or `"After upgrading, "`. Recommended by policy whenever `kind` is `breaking` or `Removed` (unenforced by CI until PR-gate metadata checks are enabled); also add on non-breaking kinds when setups affected by _this release_ must act before or during upgrade (omit for standing behaviors or zero-action improvements).
+  - Run `changie new -j zebrad -k ... -b "..."` as usual, then append `custom:` (`Area` / `Action`) in the generated YAML (or edit it directly), because global `.changie.yaml` custom prompts are intentionally omitted so crate PRs are never prompted.
+- Never embed end-of-support dates, release summaries, `#anchor` TOC links, Mermaid code blocks, or GFM alerts (`[!CAUTION]`, `[!IMPORTANT]`) inside fragment files.
+
 ## Configuration
 
 ```rust

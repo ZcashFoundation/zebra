@@ -179,4 +179,38 @@ if (cd "$fixture" && "$batcher" HEAD "$releases" >/dev/null 2>&1); then
   exit 1
 fi
 
+# A fragment with custom operator metadata (Area and Action) batches with only
+# `- {{.Body}}` in CHANGELOG.md and remains idempotent when `.changie.yaml`
+# leaves custom prompts undeclared.
+# shellcheck disable=SC2016 # backticks in YAML literals are Markdown, not command substitution
+write_file .changes/unreleased/zebrad-breaking-1.yaml 'project: zebrad
+kind: breaking
+body: '"'"'Removed obsolete `--legacy-flag` CLI option.'"'"'
+custom:
+  Area: node
+  Action: '"'"'If you pass `--legacy-flag`, remove it before starting `zebrad`.'"'"''
+commit_fixture 'custom metadata base'
+
+write_file zebrad/Cargo.toml '[package]
+name = "zebrad"
+version = "2.0.0"
+
+[dependencies]
+zebra-example = { path = "../zebra-example", version = "3.0.0" }'
+commit_fixture 'chore: release zebrad 2.0.0'
+
+printf 'zebrad\t2.0.0\n' > "$releases"
+(cd "$fixture" && "$batcher" HEAD^ "$releases")
+# shellcheck disable=SC2016 # backticks in expected Markdown line
+assert_contains .changes/zebrad/v2.0.0.md '- Removed obsolete `--legacy-flag` CLI option.'
+# shellcheck disable=SC2016 # backticks in grep pattern
+if grep -qF 'If you pass `--legacy-flag`' "${fixture}/CHANGELOG.md"; then
+  echo "expected custom.Action not to leak into CHANGELOG.md" >&2
+  exit 1
+fi
+cp "${fixture}/CHANGELOG.md" "${temporary_root}/custom-first-changelog.md"
+commit_fixture 'chore: batch custom metadata changelog'
+(cd "$fixture" && "$batcher" HEAD^^ "$releases")
+diff -u "${temporary_root}/custom-first-changelog.md" "${fixture}/CHANGELOG.md"
+
 echo "All release changelog batching tests passed."

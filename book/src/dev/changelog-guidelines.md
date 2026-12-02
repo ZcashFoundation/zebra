@@ -67,18 +67,20 @@ These serve different purposes:
 | Content | Change entries with PR links | Changelog plus operational context |
 | Audience focus | What is different | What to do about it |
 
-The GitHub release wraps `CHANGELOG.md` content with operational context:
+The GitHub release wraps `CHANGELOG.md` content with operator-focused context:
 
 ```text
 GitHub Release
-  - Update Priority (who should upgrade)
-  - Highlights (TL;DR)
-  - CHANGELOG.md content (Breaking Changes, Added, etc.)
-  - How to Upgrade (per-platform steps)
-  - Compatibility (OS, protocol, MSRV)
+  - Concise 1-2 sentence summary + verified links bar
+  - Top urgency alert ([!CAUTION] / [!WARNING] / [!NOTE], if warranted)
+  - What Changes by Role (4 operator roles)
+  - Action Required ([!IMPORTANT] bullets) or verified drop-in statement
+  - Upgrade Facts & Recovery (support window, DB & rollback, recovery check)
+  - Behavior Changes to Review (optional silent policy/telemetry/install shifts)
+  - Grouped collapsible <details> entries from `.changes/`
 ```
 
-See [Part 4: GitHub Release Format](#part-4-github-release-format) for templates.
+See [Part 4: GitHub Release Format](#part-4-github-release-format) for templates and rules.
 
 ## Part 1: Common Guidelines
 
@@ -276,6 +278,40 @@ Breaking change format:
 - Environment variables now use `ZEBRA_SECTION__KEY` format (double underscore).
   Update scripts: `ZEBRA_RPC_PORT` to `ZEBRA_RPC__LISTEN_ADDR` ([#9768](link))
 ```
+
+### Operator metadata fields (Area and Action)
+
+Optional metadata under `custom:` in `.changes/unreleased/zebrad-*.yaml` lets
+the release pipeline group entries by operator role and surface required actions
+without duplicating entries or leaking internal labels into `CHANGELOG.md`:
+
+```yaml
+project: zebrad
+kind: breaking
+body: 'Removed `--old-flag` ([#12345](https://github.com/ZcashFoundation/zebra/pull/12345)).'
+custom:
+  Area: node
+  Action: 'If you pass `--old-flag`, remove it before starting the node.'
+```
+
+Create the fragment with `changie new -j zebrad -k ... -b "..."` as usual and
+append `custom:` in the generated `.changes/unreleased/*.yaml` file (or use
+`/changelog` on a PR to draft the complete YAML). These keys live in fragment
+YAML rather than global `.changie.yaml` prompts so crate PRs are never prompted
+interactively and commas inside `Action` never collide with CLI slice parsing.
+
+- `Area` (optional on `zebrad`): one of `node`, `mining`, `rpc-grpc`, `state`,
+  `observability`, `network-mempool`, or `build-packaging`.
+- `Action` (target policy: required on `zebrad` `breaking` or `Removed`
+  fragments, optional on other `zebrad` kinds when operators must act): single
+  line, at most `300` characters, starting with `"If you "`, `"If your "`,
+  `"Before upgrading, "`, or `"After upgrading, "`. Do not include HTML tags, GFM
+  alert syntax, or headings.
+
+_Note:_ While PR-gate metadata validation is being rolled out,
+`.github/scripts/validate-pr-changelogs.sh` still checks only `project`, `kind`,
+and `body`, so `Area` and `Action` are currently advisory conventions rather than
+CI-enforced fields.
 
 ### Network upgrade releases
 
@@ -527,194 +563,116 @@ If unsure, ask "Who needs to take action?":
 
 ## Part 4: GitHub Release Format
 
-GitHub releases wrap `CHANGELOG.md` content with operational context. Do not just copy `CHANGELOG.md`: add the information operators need to decide whether and how to upgrade.
+> **Rollout status:** This section defines the target operator GitHub Release contract and manual template. Until the release-notes automation workflows land, `.github/cargo-release.yml` continues to publish `CHANGELOG.md` and maintainers apply this structure manually when editing a published GitHub Release (`gh release edit`) or drafting a `zfnd.org` post.
 
-### Update priority
+GitHub releases wrap `CHANGELOG.md` content in a compact, operator-first structure so every deployment role can see _whether_ they must act, _what_ they must change before upgrading, _how_ to check recovery, and _where_ full details live without scrolling past long entry lists.
 
-Add an Update Priority section for releases with varying urgency:
+### Operator personas and area mapping
 
-```text
-## Update Priority
+Zebra consumers fall into four binary operator roles plus one routed-out Rust API audience. Every `zebrad` fragment maps deterministically through its optional `custom.Area` tag to a primary role row (when `custom.Area` is omitted, untagged fragments are routed by keyword and interface classification with **Validators & Managed Fleets** as the fallback, subject to maintainer confirmation before publishing):
 
-| User Type | Priority | Reason |
-|-----------|----------|--------|
-| Mining pools | **High** | Mempool policy changes affect block templates |
-| Exchanges | Medium | New RPC fields available |
-| General operators | Medium | Performance improvements |
-```
+| `Area` value | Primary Operator Role | Scope and Interfaces |
+| --- | --- | --- |
+| `node`, `observability`, `network-mempool`, `build-packaging` | **Validators & Managed Fleets** | `zebrad` binary/image (`--user`), `zebrad.toml` (`deny_unknown_fields`), `ZEBRA_*` / `OTEL_*`, P2P, `/healthy`, `/ready`, Prometheus/OTEL/Sentry/JSON logs, EOS halt, builds/packaging |
+| `mining` | **Miners & Mining Pools** | `[mining]` TOML, `getblocktemplate`, `submitblock`, mempool fee/selection policy, network upgrade coinbase rules |
+| `rpc-grpc` | **Network RPC, gRPC & Gateways** (`lightwalletd`, `Zinder`, exchanges) | JSON-RPC methods/errors, cookie vs. `rpc.rpc_user` authentication, `indexer` gRPC (`indexer_listen_addr`), `lightwalletd_listen_addr`, `--zcashd-compat` |
+| `state` | **Direct-State & Co-Versioned Stacks** (`Zallet`, `Zaino Direct`, `lightwalletd-rs` `readstate`) | Direct read-only RocksDB secondary (`state/vN` on same host), `ReadStateService`, database migrations/downgrade compatibility, cross-component rollout order |
 
-Priority levels:
+Rust crate APIs and experimental library internals (`<crate>/CHANGELOG.md` and `zebrad-api`) are documented as unstable/unsupported interfaces for node releases and routed to one footer link rather than inline operator actions.
 
-- Critical: security fix, upgrade immediately
-- High: breaking changes or consensus updates
-- Medium: new features or notable fixes
-- Low: minor improvements, upgrade at convenience
+### Operator breaking-change contract (The Drop-in Test)
 
-### How to upgrade
+Classify every `zebrad` change by the _Drop-in Test_ (_Start_, _Serve_, _Recover_, and _Deadline_):
 
-Include platform-specific upgrade instructions:
+| Tier | Name | Trigger Criteria | Placement | Fragment Rule |
+| --- | --- | --- | --- | --- |
+| **T0** | **Deadline / Mandatory** | Security advisories (`GHSA-*`), Network Upgrade activation, or earlier supported release halting soon | Top `[!CAUTION]` + Upgrade Facts + `Security Advisories` `<details>` | `Security`, `network-upgrade`, or release EOS metadata |
+| **T1** | **Breaking (Operator)** | Fails _Start_, _Serve_, or _Recover_ on a supported interface: removed/renamed/retyped TOML, env var, CLI, JSON-RPC/gRPC contract, blocking RPC return, forward-only DB migration, removed/retyped Prometheus series/label, or removed operator Cargo feature | `[!IMPORTANT]` (`**[Breaking]** If you ...`) + `Breaking Operator Changes` `<details>` | `kind: breaking` or `Removed` with `custom.Action` |
+| **T2** | **Action Required** | Node starts for most setups, _but_ specific affected deployments must act or verify around _this release_ (for example beta TOML keys, edge-case field omissions, or rollout ordering) | `[!IMPORTANT]` (`**[Action Required]** If you ...`) + grouped `<details>` | Non-breaking `kind` with `custom.Action` |
+| **T3** | **Review (Silent Shift)** | Passes _Start_, _Serve_, and _Recover_ checks without failure, while silently shifting a default, policy, or install fallback (for example a policy-compatible fee floor shift, template interval, telemetry scope, or QuickInstall fallback removal; any policy shift that fails a supported interface belongs in **T1**) | Concise `Behavior Changes to Review` (`<= 5` one-liners, omitted when empty) | Optional release-record `notices` |
+| **T4** | **Notable / Fix / Perf** | Purely additive options, fixes for already-failing paths, optimizations, cleared dependency advisories | Grouped `<details>` only | Standard fragment (`Body` only) |
 
-````text
-## How to Upgrade
+Standing pre-existing behaviors (such as normal RPC cookie rotation across restarts) belong in operator documentation rather than release `[!IMPORTANT]` callouts.
 
-### Binary/Package
+### Progressive disclosure and GFM rules
 
-1. Stop zebrad: `systemctl stop zebrad` or `Ctrl+C`
-2. Wait for clean shutdown (check logs for "shutdown complete")
-3. Replace binary or update via package manager
-4. Start zebrad: `systemctl start zebrad`
+Target `zebrad` GitHub Release bodies (manual edits today; generated from `.github/release-notes/zebrad/vX.Y.Z.json` into `.github/release-notes/zebrad.md` once release automation is enabled) follow these hard constraints:
 
-### Docker
+- **Top-fold budget:** `<= 42` lines and `<= 4,800` bytes before the first `<details>` block (excluding the `# Zebra <version>` heading line that `cargo-release` strips on publish).
+- **At most one top urgency alert:** Emit `> [!CAUTION]` for security advisories, network upgrades, or urgent EOS halts; `> [!WARNING]` for routine support windows; omit if none apply. Do not repeat raw paragraphs above `<details>`.
+- **Compact role table:** List only rows with distinct checks; when all roles share urgency/deadline, state that urgency once in `[!CAUTION]` and use 2 columns (`Operator Role | What to Check in X.Y.Z`), `<= 14` words per cell.
+- **Explicit drop-in proof (`drop_in_verified`):** Emit `> [!IMPORTANT]` with deduplicated conditional `[Breaking]` / `[Action Required]` bullets (`<= 300` chars, single line each) when actions exist. Only emit `Confirmed drop-in` when `drop_in_verified: true` is explicitly set in the release record; never infer drop-in safety from absent metadata.
+- **Verified GFM constraints:** No `#anchor` TOC links (GitHub Releases strip heading `id`s), no `mermaid` code blocks, no nested `[!...]` alerts inside lists or `<details>`, a mandatory blank line after every `</summary>`, omit empty `<details>` groups, and include no additional H1 headings (`# ...` after line 1, so `cargo-release` extracts the full body cleanly).
 
-```bash
-docker pull zfnd/zebra:X.Y.Z
-# or update your compose file and:
-docker compose pull && docker compose up -d
-```
+### Upgrade facts and recovery
+
+Every `zebrad` release includes an `Upgrade Facts & Recovery` table:
+
+- **Support window:** Warn and halt heights/dates from `zebrad/src/components/sync/end_of_support.rs`, plus any still-supported earlier release whose halt date falls near the window.
+- **Database & rollback:** Current `zebra-state` `DATABASE_FORMAT_VERSION`, honest downgrade caveats (never assert untested downgrade safety), newly added `zebrad.toml` keys rejected under `#[serde(deny_unknown_fields)]` on rollback, and any `ZEBRA_*` environment changes.
+- **Verify recovery:** Concrete readiness and sync health checks (`/ready` OK, `zebrad_build_info` `commit`, and rising `zcash_chain_verified_block_height` — noting `/healthy` alone stays OK during a silent resync).
+
+### Security releases and embargo handling
+
+While security fixes are under embargo (`embargoed: true` in the target release record), keep `GHSA-*` identifiers and vulnerability specifics out of public Release PRs and render a safe placeholder alert. After coordinated disclosure publishes the advisories, update the GitHub Release body (currently via `gh release edit`; via the planned amendment workflow once enabled).
+
+### Release blog alignment (`zfnd.org`)
+
+Use the same approved operator facts (or the planned `.github/release-notes/zebrad/vX.Y.Z.blog.md` skeleton once enabled, with GFM alerts and `<details>` expanded) to draft the `zfnd.org` announcement asynchronously so urgent security/EOS releases are never delayed. If editorial review discovers a missing upgrade caveat, update the GitHub Release notes alongside the blog post so both stay in sync.
+
+### Release template
+
+````markdown
+# Zebra X.Y.Z
+
+<!-- zebra-release-notes:v1 version=X.Y.Z record_sha=0123456789ab -->
+Concise 1-2 sentence summary naming headline changes and new config keys.
+
+**Links:** [Full changelog](https://github.com/ZcashFoundation/zebra/blob/vX.Y.Z/CHANGELOG.md) · [All commits (`vPREV...vX.Y.Z`)](https://github.com/ZcashFoundation/zebra/compare/vPREV...vX.Y.Z) · **Rust crates:** per-crate `CHANGELOG.md` files
+
+> [!CAUTION]
+> **Critical security fixes & NN-day Mainnet support — upgrade every node promptly**
+>
+> - **EOS deadlines:** ...
+> - **Security fixes:** ...
+
+## What Changes by Role
+
+| Operator Role | What to Check in `X.Y.Z` |
+| --- | --- |
+| **Validators & Managed Fleets** | ... |
+| **Miners & Mining Pools** | ... |
+| **Network RPC, gRPC & Gateways** (`lightwalletd`, `Zinder`, exchanges) | ... |
+| **Direct-State & Co-Versioned Stacks** (`Zallet`, `Zaino Direct`, `lightwalletd-rs`) | ... |
+
+> [!IMPORTANT]
+> **Action required before or during upgrade**
+>
+> - **[Breaking]** If you ..., update ...
+
+## Upgrade Facts & Recovery
+
+| Check | Zebra X.Y.Z |
+| --- | --- |
+| **Support window** | ... |
+| **Database & rollback** | ... |
+| **Verify recovery** | ... |
+
+## Behavior Changes to Review
+
+- ...
+
+<details>
+<summary><strong>Breaking Operator Changes (1)</strong></summary>
+
+- ...
+
+</details>
 ````
-
-Building from source:
-
-```bash
-git fetch && git checkout vX.Y.Z
-cargo build --release
-```
-
-### Compatibility
-
-Document what this release works with:
-
-```text
-## Compatibility
-
-| Component | Supported |
-|-----------|-----------|
-| Operating Systems | Linux (glibc 2.31+), macOS 13+ |
-| Zcash Protocol | All upgrades through NU6.3 |
-| zcashd RPC Compatibility | 5.x compatible |
-| Minimum Rust (source builds) | 1.91 for `zebrad`, 1.88 for the library crates |
-```
-
-Take these values from the release you are documenting instead of copying them:
-the Rust versions are the `rust-version` fields in `zebrad/Cargo.toml` and in
-the workspace `Cargo.toml`, and an MSRV bump is itself a breaking change.
-
-### Release templates
-
-Standard release:
-
-```text
-## Zebra X.Y.Z
-
-[2-4 sentence summary from CHANGELOG]
-
-## Update Priority
-
-| User Type | Priority | Reason |
-|-----------|----------|--------|
-| ... | ... | ... |
-
----
-
-[CHANGELOG.md content: Breaking Changes, Added, Changed, Fixed sections]
-
----
-
-## How to Upgrade
-
-[Platform-specific instructions]
-
-## Compatibility
-
-[Compatibility table]
-
-## Contributors
-
-[From CHANGELOG]
-```
-
-Network upgrade release:
-
-```text
-## Zebra X.Y.Z - [NU Name] Activation
-
-**This release activates [NU Name] on Zcash mainnet at block X,XXX,XXX (~YYYY-MM-DD).**
-
-⚠️ **All node operators must upgrade before the activation height.**
-
-## Update Priority
-
-| User Type | Priority |
-|-----------|----------|
-| All operators | **Critical** |
-
-## Network Upgrade Details
-
-| | |
-|-|-|
-| Activation Height | X,XXX,XXX |
-| Expected Date | ~YYYY-MM-DD |
-| Testnet Activation | Block Y,YYY,YYY (active since vA.B.C) |
-
-### Implemented ZIPs
-
-- [ZIP XXX: Title](https://zips.z.cash/zip-0xxx)
-- [ZIP YYY: Title](https://zips.z.cash/zip-0yyy)
-
----
-
-[CHANGELOG.md content]
-
----
-
-## How to Upgrade
-
-[Platform-specific instructions]
-
-## Compatibility
-
-[Compatibility table]
-```
-
-Security release:
-
-```text
-## Zebra X.Y.Z - Security Release
-
-⚠️ **This is a security release. Immediate upgrade is recommended for all users.**
-
-## Update Priority
-
-| User Type | Priority |
-|-----------|----------|
-| All operators | **Critical** |
-
-## Security
-
-This release addresses [N] security issue(s) reported through our security
-disclosure process.
-
-| Issue | Severity | Affected Versions |
-|-------|----------|-------------------|
-| [Brief description] | High/Medium/Low | < X.Y.Z |
-
-Full details will be published in a security advisory after sufficient upgrade
-adoption.
-
----
-
-[Other CHANGELOG.md content if any]
-
----
-
-## How to Upgrade
-
-[Platform-specific instructions, emphasize urgency]
-```
 
 ### What NOT to include in a GitHub release
 
 - Raw git log or commit lists
 - Internal implementation details
-- Entries that only matter to contributors
-- Duplicate content (link to docs instead of repeating)
+- Entries that only matter to contributors (internal refactors, CI, or crate-only API changes)
+- Redundant prose duplicating the collapsed entries above `<details>`
