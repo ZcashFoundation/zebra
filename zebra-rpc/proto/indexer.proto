@@ -68,6 +68,13 @@ message MempoolChangeMessage {
 
 service Indexer {
   // Notifies listeners of chain tip changes
+  //
+  // The server buffers a bounded number of messages for each subscriber. If the
+  // client does not accept the next message within 60 seconds, the server ends
+  // the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+  // server stops tracking the chain tip, for example during shutdown, the stream
+  // ends with `UNAVAILABLE`. When the client cancels the call or disconnects,
+  // the server stops the subscription promptly and releases its resources.
   rpc ChainTipChange(Empty) returns (stream BlockHashAndHeight);
 
   // Notifies listeners of new blocks in the non-finalized state.
@@ -75,9 +82,31 @@ service Indexer {
   // Callers may provide the hashes of the chain tips they already have so the
   // server only streams blocks after those tips. An empty request streams every
   // block currently in the non-finalized state.
+  //
+  // The server buffers a bounded number of messages for each subscriber. If the
+  // client does not accept the next message within 60 seconds, the server ends
+  // the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+  // server cannot subscribe to, or stops publishing, non-finalized state
+  // changes, for example during shutdown, the stream ends with `UNAVAILABLE`.
+  // When the client cancels the call or disconnects, the server stops the
+  // subscription promptly and releases its resources.
   rpc NonFinalizedStateChange(NonFinalizedStateChangeRequest) returns (stream BlockAndHash);
 
   // Notifies listeners of mempool changes
+  //
+  // If the subscriber falls behind the server's mempool change queue and misses
+  // updates, the stream ends with `ABORTED`. The missed changes are not
+  // replayed, so the client must resubscribe and rebuild its view of the
+  // mempool from a fresh snapshot.
+  //
+  // If the server stops publishing mempool changes, for example during
+  // shutdown, the stream ends with `UNAVAILABLE`. If the client does not accept
+  // the next message within 60 seconds, the server drops the subscription as a
+  // slow consumer and the stream ends with `DEADLINE_EXCEEDED`. In each case,
+  // the client receives the status after any messages already buffered for it.
+  //
+  // When the client cancels the call or disconnects, the server stops the
+  // subscription promptly and releases its resources.
   rpc MempoolChange(Empty) returns (stream MempoolChangeMessage);
 
   // Returns the block with the given hash or height from the best chain.
