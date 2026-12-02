@@ -15,9 +15,15 @@ use crate::{indexer::indexer_server::IndexerServer, server::OPENED_RPC_ENDPOINT_
 ///
 /// Matches hyper's HTTP/2 default so single-connection indexers can pipeline
 /// concurrent `GetBlock` requests alongside long-lived change streams.
-/// Paired with [`MAX_DECODING_MESSAGE_SIZE`], worst-case per-connection request
-/// receive memory is bounded at `200 * 16 KiB = 3.125 MiB` (down from
-/// `20 * 4 MiB = 80 MiB` under tonic's default 4 MiB decode cap).
+///
+/// Paired with [`MAX_DECODING_MESSAGE_SIZE`], this bounds the encoded request
+/// messages one connection can have buffered for decoding at
+/// `200 * 16 KiB = 3.125 MiB`, down from `20 * 4 MiB = 80 MiB` under tonic's
+/// default 4 MiB decode cap. The bound covers incoming request payloads only. It
+/// excludes decoded request objects, state reads, and outgoing response buffers,
+/// such as unary `GetBlock` responses held while the client's HTTP/2 receive
+/// window is zero. It is also per connection, and the server does not limit the
+/// number of connections.
 pub(super) const MAX_CONCURRENT_STREAMS: u32 = 200;
 
 /// Maximum active streaming subscriptions (`ChainTipChange`, `NonFinalizedStateChange`,
@@ -26,6 +32,13 @@ pub(super) const MAX_CONCURRENT_STREAMS: u32 = 200;
 /// Kept separate from [`MAX_CONCURRENT_STREAMS`] so raising HTTP/2 stream concurrency
 /// for unary `GetBlock` pipelining does not multiply long-lived subscription tasks and
 /// their replay/response buffers.
+///
+/// The limit is shared by all clients, so a single connection can hold every slot.
+/// A subscription keeps its slot until both its listener task and its response
+/// stream are dropped. A client that stops reading loses its listener task after
+/// the send timeout, but the response stream, and therefore the slot, is only
+/// released when the client reads to the end of the stream, cancels the call, or
+/// the connection closes, for example when HTTP/2 keepalive detects a dead peer.
 pub(super) const MAX_ACTIVE_SUBSCRIPTIONS: usize = 20;
 
 /// Maximum encoded size of an incoming indexer or reflection gRPC request, in bytes.
