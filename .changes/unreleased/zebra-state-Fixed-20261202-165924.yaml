@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Fixed
+body: Bounded state database format upgrades and detailed format validation to the running database version
+time: 2026-12-02T16:59:24.638509718Z

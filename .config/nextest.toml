@@ -172,6 +172,23 @@ slow-timeout = { period = "15m", terminate-after = 2 }
 failure-output = "immediate"
 default-filter = 'package(zebrad) and test(~zcashd_compat)'
 
+[profile.zcashd-compat-smoke]
+# Fast PR smoke subset: startup, chain agreement, wallet, and depth-1 reorg.
+test-threads = 1
+slow-timeout = { period = "5m", terminate-after = 2 }
+failure-output = "immediate"
+default-filter = '''
+    package(zebrad) and (
+        test(=integration::zcashd_compat::zcashd_compat_both_processes_start)
+        or test(=integration::zcashd_compat::zcashd_compat_sidecar_follows_tip)
+        or test(=integration::zcashd_compat::zcashd_compat_miner_rpcs_disabled)
+        or test(=integration::zcashd_compat::zcashd_compat_height_and_hash_agree)
+        or test(=integration::zcashd_compat::zcashd_compat_getblock_hash_consistent)
+        or test(=integration::zcashd_compat::zcashd_compat_wallet_address_generation)
+        or test(=integration::zcashd_compat::zcashd_compat_reorg_basic_depth1)
+    )
+'''
+
 [profile.zcashd-compat-soak]
 # Long-running local soak for the reorg churn stress test.
 test-threads = 1

@@ -6,16 +6,29 @@ name: zcashd-compat Regtest
 # external infrastructure is required. The sidecar zcashd binary is the
 # SHA256-pinned build from zebrad/zcashd-compat-manifest.json.
 #
-# Manual and scheduled only for now: the suite is new and not yet required.
-# Add a pull_request paths trigger once it has a green track record.
+# Pull requests touching zcashd-compat files run the fast smoke subset
+# (`make compat-test-smoke`); weekly scheduled runs and manual dispatches run
+# the full regtest suite (`make compat-test-regtest`).
 on:
+  pull_request:
+    branches: [main, next]
+    paths:
+      - zebrad/src/components/zcashd_compat.rs
+      - zebrad/src/components/zcashd_compat/**
+      - zebrad/tests/common/zcashd_compat.rs
+      - zebrad/tests/common/zcashd_compat/**
+      - zebrad/tests/integration/zcashd_compat.rs
+      - zebrad/zcashd-compat-manifest.json
+      - make/zcashd-compat.mk
+      - .config/nextest.toml
+      - .github/workflows/zcashd-compat-regtest.yml
   workflow_dispatch:
   schedule:
     # Weekly, Monday 04:00 UTC.
     - cron: "0 4 * * 1"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -43,16 +56,24 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
         with:
-          toolchain: stable
-          cache-key: zcashd-compat-regtest
+          toolchain: 1.100.0
+          cache-key: zcashd-compat-regtest-1.100.0-ci-test
           cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
           tool: cargo-nextest
 
+      - uses: ./.github/actions/setup-zebra-build
+
       - name: Fetch the pinned sidecar zcashd
         run: make compat-zcashd-prepare
 
+      - name: Run zcashd-compat smoke suite
+        if: github.event_name == 'pull_request'
+        run: make compat-test-smoke TEST_ZCASHD_PATH="$PWD/target/zcashd-compat/extracted/bin/zcashd"
+
       - name: Run zcashd-compat regtest suite
+        if: github.event_name != 'pull_request'
         run: make compat-test-regtest TEST_ZCASHD_PATH="$PWD/target/zcashd-compat/extracted/bin/zcashd"
