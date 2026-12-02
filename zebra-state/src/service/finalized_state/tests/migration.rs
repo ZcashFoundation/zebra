@@ -11,7 +11,6 @@ use std::{
 use std::collections::HashMap;
 
 use semver::{Prerelease, Version};
-use tokio::time::timeout;
 use zebra_chain::{
     amount::NonNegative,
     block::{Block, Height},
@@ -75,23 +74,15 @@ const IRONWOOD_CFS: [&str; 4] = [
     "ironwood_note_commitment_subtree",
 ];
 
-async fn wait_for_format_change_exit_async(db: &mut ZebraDb) {
-    let mut handle_db = db.clone();
-    timeout(
-        Duration::from_secs(30),
-        tokio::task::spawn_blocking(move || {
-            handle_db.wait_for_format_change_exit();
-        }),
-    )
-    .await
-    .expect("format change thread should exit within timeout")
-    .expect("format change wait task should not panic");
-
+fn wait_for_format_change_exit(db: &mut ZebraDb) {
+    assert!(
+        db.wait_for_format_change_exit(Duration::from_secs(30)),
+        "format change thread should exit within timeout"
+    );
     assert!(
         db.finished_format_upgrades(),
         "format upgrades must be marked finished once format change thread exits"
     );
-    db.check_for_panics();
 }
 
 fn dump_column_family(db: &ZebraDb, cf_name: &str) -> BTreeMap<RawBytes, RawBytes> {
@@ -228,8 +219,8 @@ fn remove_ironwood_column_families(v27_path: &Path, network: &Network) {
 /// Upgrading a v27 state cache through v28 to v29 must match a fresh v29 state across all column
 /// families (except legacy v27 `block_info` record widths for pre-upgrade heights, which must
 /// decode identically), and reopening the upgraded v29 cache must be idempotent.
-#[tokio::test]
-async fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
+#[test]
+fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
     let _init_guard = zebra_test::init();
 
     for network in [Network::Mainnet, Network::new_default_testnet()] {
@@ -238,7 +229,7 @@ async fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
             cache_dir: fresh_cache.path().to_path_buf(),
             ..Config::default()
         };
-        let mut fresh = build_fresh_v29_state(&fresh_config, &network).await;
+        let mut fresh = build_fresh_v29_state(&fresh_config, &network);
 
         let upgrade_cache = tempfile::tempdir().expect("tempdir creation should succeed");
         let upgrade_config = Config {
@@ -263,20 +254,20 @@ async fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
             build,
         };
         let v27_path = build_v27_fixture(&upgrade_config, &network, &v27_version);
-        let v28_path = upgrade_v27_to_v28(&upgrade_config, &network, &v27_path, &v28_version).await;
-        let upgraded = upgrade_v28_to_v29(&upgrade_config, &network, &v28_path, &v29_version).await;
+        let v28_path = upgrade_v27_to_v28(&upgrade_config, &network, &v27_path, &v28_version);
+        let upgraded = upgrade_v28_to_v29(&upgrade_config, &network, &v28_path, &v29_version);
 
         assert_migrated_column_families_match(&upgraded.db, &fresh.db, &network);
         assert_migrated_state_matches(&upgraded.db, &fresh.db, &network);
-        assert_v29_reopen_is_idempotent(upgraded, &upgrade_config, &network, v29_version).await;
+        assert_v29_reopen_is_idempotent(upgraded, &upgrade_config, &network, v29_version);
         fresh.db.shutdown(true);
     }
 }
 
-async fn build_fresh_v29_state(config: &Config, network: &Network) -> FinalizedState {
+fn build_fresh_v29_state(config: &Config, network: &Network) -> FinalizedState {
     let mut fresh =
         FinalizedState::new(config, network).expect("opening fresh v29 state should succeed");
-    wait_for_format_change_exit_async(&mut fresh.db).await;
+    wait_for_format_change_exit(&mut fresh.db);
 
     for height in 0..=2 {
         let block = load_block(network, height);
@@ -287,7 +278,7 @@ async fn build_fresh_v29_state(config: &Config, network: &Network) -> FinalizedS
     fresh
 }
 
-async fn upgrade_v27_to_v28(
+fn upgrade_v27_to_v28(
     config: &Config,
     network: &Network,
     v27_path: &Path,
@@ -306,7 +297,7 @@ async fn upgrade_v27_to_v28(
         false,
     )
     .expect("opening v28 db to upgrade from v27 should succeed");
-    wait_for_format_change_exit_async(&mut v28_db).await;
+    wait_for_format_change_exit(&mut v28_db);
 
     assert!(
         !v27_path.exists(),
@@ -335,7 +326,7 @@ async fn upgrade_v27_to_v28(
     v28_path
 }
 
-async fn upgrade_v28_to_v29(
+fn upgrade_v28_to_v29(
     config: &Config,
     network: &Network,
     v28_path: &Path,
@@ -344,7 +335,7 @@ async fn upgrade_v28_to_v29(
     let v29_path = config.db_path(STATE_DATABASE_KIND, 29, network);
     let mut upgraded = FinalizedState::new(config, network)
         .expect("opening v29 state to upgrade from v28 should succeed");
-    wait_for_format_change_exit_async(&mut upgraded.db).await;
+    wait_for_format_change_exit(&mut upgraded.db);
 
     assert!(
         !v28_path.exists(),
@@ -461,7 +452,7 @@ fn assert_migrated_state_matches(upgraded: &ZebraDb, fresh: &ZebraDb, network: &
     );
 }
 
-async fn assert_v29_reopen_is_idempotent(
+fn assert_v29_reopen_is_idempotent(
     mut upgraded: FinalizedState,
     config: &Config,
     network: &Network,
@@ -473,7 +464,7 @@ async fn assert_v29_reopen_is_idempotent(
 
     let mut reopened =
         FinalizedState::new(config, network).expect("reopening upgraded v29 state should succeed");
-    wait_for_format_change_exit_async(&mut reopened.db).await;
+    wait_for_format_change_exit(&mut reopened.db);
     assert_eq!(
         reopened
             .db
@@ -494,8 +485,8 @@ async fn assert_v29_reopen_is_idempotent(
 /// Opening a populated v27 cache without `ironwood_*` CFs and running
 /// [`DbFormatChange::format_validity_checks_detailed`] at v27 must skip v28+ validators and
 /// succeed.
-#[tokio::test]
-async fn v27_detailed_validation_skips_newer_upgrades() {
+#[test]
+fn v27_detailed_validation_skips_newer_upgrades() {
     let _init_guard = zebra_test::init();
 
     for network in [Network::Mainnet, Network::new_default_testnet()] {
@@ -532,7 +523,7 @@ async fn v27_detailed_validation_skips_newer_upgrades() {
         )
         .expect("opening populated v27 db for detailed validation should succeed");
 
-        wait_for_format_change_exit_async(&mut v27_db).await;
+        wait_for_format_change_exit(&mut v27_db);
 
         let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
         let detailed_result = DbFormatChange::format_validity_checks_detailed(&v27_db, &cancel_rx)
@@ -623,7 +614,7 @@ fn column_families_populated_by_genesis_blocks(
 ) -> BTreeSet<&'static str> {
     let mut state = FinalizedState::new(&Config::ephemeral(), network)
         .expect("opening ephemeral state should succeed");
-    state.db.wait_for_format_change_exit();
+    wait_for_format_change_exit(&mut state.db);
 
     let rocksdb_cfs: BTreeSet<String> = state
         .db

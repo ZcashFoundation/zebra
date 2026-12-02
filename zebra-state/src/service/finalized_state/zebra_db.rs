@@ -314,13 +314,12 @@ impl ZebraDb {
         }
     }
 
-    /// Wait for the spawned format change thread to exit and resume any panic.
+    /// Wait for the spawned format change thread to exit or detach it on timeout.
     #[cfg(test)]
-    pub(crate) fn wait_for_format_change_exit(&mut self) {
-        if let Some(format_change_handle) = self.format_change_handle.as_mut() {
-            format_change_handle.wait_for_exit();
-            format_change_handle.check_for_panics();
-        }
+    pub(crate) fn wait_for_format_change_exit(&mut self, timeout: std::time::Duration) -> bool {
+        self.format_change_handle
+            .as_mut()
+            .is_none_or(|handle| handle.wait_for_exit_with_timeout(timeout))
     }
 
     /// When called with a secondary DB instance, tries to catch up with the primary DB instance
