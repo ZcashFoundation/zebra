@@ -106,6 +106,11 @@ proptest! {
             prop_assert_eq!(latest_chain_tip.best_tip_hash(), chain_tip_hash);
             prop_assert_eq!(latest_chain_tip.best_tip_hash(), expected_hash);
 
+            prop_assert_eq!(
+                latest_chain_tip.best_tip_block(),
+                expected_tip.as_ref().map(|(chain_tip, _block)| chain_tip.clone())
+            );
+
             let chain_tip_transaction_ids = expected_tip
                 .as_ref()
                 .map(|(chain_tip, _block)| chain_tip.transaction_hashes.clone())

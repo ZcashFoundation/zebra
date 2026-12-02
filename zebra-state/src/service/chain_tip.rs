@@ -342,6 +342,13 @@ impl LatestChainTip {
         }
     }
 
+    /// Returns the best chain tip block, including its parent's hash.
+    ///
+    /// Does not mark the best tip as seen.
+    pub fn best_tip_block(&self) -> Option<ChainTipBlock> {
+        self.with_chain_tip_block(ChainTipBlock::clone)
+    }
+
     /// Maps the current data `ChainTipData` to `Option<U>`
     /// by applying a function to the watched value,
     /// while holding the receiver lock as briefly as possible.
