@@ -49,6 +49,11 @@ impl<S> Layer<S> for HttpMetricsLayer {
 
 /// Tower middleware that records JSON-RPC server connection permit usage and HTTP 429 rejections.
 ///
+/// This middleware enforces the permit limit itself, ahead of `jsonrpsee`'s identical limit. Like
+/// `jsonrpsee`, it acquires a permit per HTTP request in `call` and holds it only until the response
+/// future completes, so idle keep-alive connections hold no permit. A request that finds no permit
+/// gets an HTTP 429 without reaching `jsonrpsee`.
+///
 /// Layered inside [`HttpRequestMiddleware`](super::http_request_compatibility::HttpRequestMiddleware)
 /// so unauthenticated 401s and oversized request body errors never touch connection permits.
 #[derive(Clone, Debug)]
