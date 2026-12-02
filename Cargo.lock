@@ -3580,7 +3580,8 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "orchard"
 version = "0.16.0"
-source = "git+https://github.com/upbqdn/orchard?rev=2ea5fef78e9642636d9c8b033f61476093f42e6e#2ea5fef78e9642636d9c8b033f61476093f42e6e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae7ceb7b5387bd76cf3c0712f57708795c925cecf097036cedb60b5c3706e8f"
 dependencies = [
  "aes",
  "bitvec",
@@ -3601,7 +3602,6 @@ dependencies = [
  "pasta_curves",
  "rand 0.10.2",
  "rand_core 0.10.1",
- "rayon",
  "reddsa",
  "serde",
  "sinsemilla",
