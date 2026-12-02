@@ -236,11 +236,15 @@ where
     // Check if the finalized and non-finalized states match or overlap.
     let required_min_non_finalized_root = start_tip.0 .0 + 1;
 
+    // Finalized blocks are only appended above `start_tip`, so they can't change results for
+    // a query range that ends at or below it. Those results match the `end_tip` snapshot.
+    let query_below_start_tip = *query_height_range.end() <= start_tip.0;
+
     // Work out if we need to compensate for finalized query results from multiple heights:
     // - Ok contains the consistent finalized tip (no need to compensate)
     // - Err contains the required non-finalized chain overlap
     let finalized_tip_status = required_min_non_finalized_root..=end_tip.0 .0;
-    let finalized_tip_status = if finalized_tip_status.is_empty() {
+    let finalized_tip_status = if finalized_tip_status.is_empty() || query_below_start_tip {
         Ok(end_tip)
     } else {
         Err(finalized_tip_status)
@@ -337,8 +341,8 @@ where
 
     // Verify that `chain` extends `end_tip` on the same fork before merging its tx IDs.
     // Because `non_finalized_root.0 <= start_tip.0.0 + 1 <= end_tip.0.0 + 1` and we already
-    // returned above when `end_tip.0 >= non_finalized_tip.0` (with `start_tip == end_tip`)
-    // or `end_tip.0 > non_finalized_tip.0` (with `start_tip < end_tip`), either `end_tip` is
+    // returned above when `end_tip.0 >= non_finalized_tip.0` (with a consistent finalized read)
+    // or `end_tip.0 > non_finalized_tip.0` (with an inconsistent one), either `end_tip` is
     // the immediate parent of `non_finalized_root`, or `end_tip` itself is in `chain.blocks`.
     let chain_matches_finalized_tip = if end_tip.0 < non_finalized_root {
         debug_assert_eq!(end_tip.0 .0 + 1, non_finalized_root.0);
@@ -849,5 +853,71 @@ mod tests {
         )
         .expect("single address with covering matching chain should succeed");
         assert_eq!(tip, Some(tip_5));
+    }
+
+    #[test]
+    fn historical_query_tolerates_finalized_tip_advancing_on_every_retry() {
+        let _init_guard = zebra_test::init();
+
+        let (mut finalized_state, mut non_finalized_state, _genesis) =
+            new_state_with_mainnet_genesis();
+        commit_finalized_mainnet_blocks(&mut finalized_state, 1..=3);
+
+        let block_4 = mainnet_block(4);
+        let addresses = HashSet::from([block_4.transactions[0].outputs()[1]
+            .address(&Mainnet)
+            .expect("coinbase output 1 should have an address")]);
+        non_finalized_state
+            .commit_new_chain(block_4.prepare(), &finalized_state.db)
+            .expect("block 4 commit should succeed");
+        let stale_chain_4 = non_finalized_state
+            .best_chain()
+            .cloned()
+            .expect("chain 4 should exist");
+
+        let tip_at = |height: u32| (Height(height), mainnet_block(height).hash());
+        let historical_range = Height(1)..=Height(4);
+
+        // Each attempt sees the finalized tip advance by one block during its read,
+        // as it does while Zebra is committing checkpointed blocks.
+        for attempt in 0..=FINALIZED_STATE_QUERY_RETRIES {
+            let start_height = 4 + u32::try_from(attempt).expect("retry count fits in u32");
+            let bounds = || {
+                Some(FinalizedTipBounds {
+                    start: tip_at(start_height),
+                    end: tip_at(start_height + 1),
+                })
+            };
+            let end_tip = tip_at(start_height + 1);
+
+            for chain in [None, Some(&stale_chain_4)] {
+                let (changes, tip) = chain_transparent_tx_id_changes(
+                    chain,
+                    &addresses,
+                    bounds(),
+                    historical_range.clone(),
+                    None,
+                )
+                .expect("a range at or below the start tip can't change while the tip advances");
+                assert!(changes.is_empty());
+                assert_eq!(tip, Some(end_tip));
+            }
+
+            // Ranges that reach above the start tip keep requiring a consistent snapshot.
+            for open_range in [
+                ADDRESS_HEIGHTS_FULL_RANGE,
+                Height(1)..=Height(start_height + 1),
+            ] {
+                let err = chain_transparent_tx_id_changes(
+                    None::<Arc<Chain>>,
+                    &addresses,
+                    bounds(),
+                    open_range,
+                    None,
+                )
+                .expect_err("a range above the start tip must not use an inconsistent read");
+                assert!(err.to_string().contains("non-finalized chain is empty"));
+            }
+        }
     }
 }
