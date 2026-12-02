@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -44,7 +45,9 @@ use crate::{
     constants::{state_database_format_version_in_code, STATE_DATABASE_KIND},
     service::finalized_state::{
         disk_db::{DiskDb, DiskWriteBatch, ReadDisk, WriteDisk},
-        disk_format::{IntoDisk, OutputLocation, RawBytes, TransactionLocation},
+        disk_format::{
+            upgrade::DbFormatChange, IntoDisk, OutputLocation, RawBytes, TransactionLocation,
+        },
         zebra_db::chain::{BLOCK_INFO, CHAIN_VALUE_POOLS},
         FinalizedState, ZebraDb, STATE_COLUMN_FAMILIES_IN_CODE,
     },
@@ -127,6 +130,105 @@ fn load_block(network: &Network, height: u32) -> Arc<Block> {
         .expect("test vector block should deserialize")
 }
 
+/// Builds a populated closed v27 fixture at `state/v27/<network>` without `ironwood_*` CFs.
+fn build_v27_fixture(config: &Config, network: &Network, v27_version: &Version) -> PathBuf {
+    let v27_path = config.db_path(STATE_DATABASE_KIND, 27, network);
+
+    let mut v27_state = FinalizedState {
+        db: ZebraDb::new(
+            config,
+            STATE_DATABASE_KIND,
+            v27_version,
+            network,
+            true,
+            STATE_COLUMN_FAMILIES_IN_CODE
+                .iter()
+                .map(ToString::to_string),
+            false,
+        )
+        .expect("opening v27 db should succeed"),
+        debug_stop_at_height: None,
+    };
+    v27_state
+        .db
+        .update_format_version_on_disk(v27_version)
+        .expect("writing v27 version file should succeed");
+    v27_state.db.mark_finished_format_upgrades();
+
+    for height in 0..=1 {
+        let block = load_block(network, height);
+        v27_state
+            .commit_finalized_direct(block.into(), None, "v27 migration fixture")
+            .expect("committing v27 fixture block should succeed");
+    }
+
+    {
+        let block_info_cf = v27_state
+            .db
+            .cf_handle(BLOCK_INFO)
+            .expect("block_info CF must exist");
+        for height in 0..=1 {
+            let height = Height(height);
+            let info = v27_state
+                .db
+                .block_info(height.into())
+                .expect("committed block must have block_info");
+            v27_state
+                .db
+                .put_cf(
+                    &block_info_cf,
+                    height.as_bytes(),
+                    encode_v27_block_info(&info),
+                )
+                .expect("rewriting v27 block_info should succeed");
+        }
+
+        let expected_pools = v27_state.db.finalized_value_pool();
+        let pools_cf = v27_state
+            .db
+            .cf_handle(CHAIN_VALUE_POOLS)
+            .expect("tip_chain_value_pool CF must exist");
+        v27_state
+            .db
+            .put_cf(&pools_cf, [], encode_v27_value_pools(&expected_pools))
+            .expect("rewriting v27 tip_chain_value_pool should succeed");
+    }
+
+    v27_state
+        .db
+        .update_format_version_on_disk(v27_version)
+        .expect("writing v27 version file should succeed");
+    v27_state.db.shutdown(true);
+    drop(v27_state);
+    assert!(
+        v27_path.exists(),
+        "v27 cache directory must exist ({network})"
+    );
+
+    let rocksdb_opts = DiskDb::options();
+    let v27_cfs =
+        rocksdb::DB::list_cf(&rocksdb_opts, &v27_path).expect("listing v27 CFs should succeed");
+    let mut raw_v27_db = rocksdb::DB::open_cf(&rocksdb_opts, &v27_path, v27_cfs)
+        .expect("opening closed v27 RocksDB to drop Ironwood CFs should succeed");
+    for cf_name in IRONWOOD_CFS {
+        raw_v27_db
+            .drop_cf(cf_name)
+            .unwrap_or_else(|e| panic!("dropping `{cf_name}` from v27 fixture failed: {e}"));
+    }
+    drop(raw_v27_db);
+
+    let remaining_v27_cfs = rocksdb::DB::list_cf(&rocksdb_opts, &v27_path)
+        .expect("listing v27 CFs after dropping Ironwood CFs should succeed");
+    assert!(
+        IRONWOOD_CFS
+            .iter()
+            .all(|cf| !remaining_v27_cfs.iter().any(|existing| existing == cf)),
+        "closed v27 fixture must have zero ironwood_* CFs ({network}): {remaining_v27_cfs:?}"
+    );
+
+    v27_path
+}
+
 /// Upgrading a v27 state cache through v28 to v29 must match a fresh v29 state across all column
 /// families (except legacy v27 `block_info` record widths for pre-upgrade heights, which must
 /// decode identically), and reopening the upgraded v29 cache must be idempotent.
@@ -176,103 +278,9 @@ async fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
             pre: Prerelease::EMPTY,
             build,
         };
-        let v27_path = upgrade_config.db_path(STATE_DATABASE_KIND, 27, &network);
+        let v27_path = build_v27_fixture(&upgrade_config, &network, &v27_version);
         let v28_path = upgrade_config.db_path(STATE_DATABASE_KIND, 28, &network);
         let v29_path = upgrade_config.db_path(STATE_DATABASE_KIND, 29, &network);
-
-        let mut v27_state = FinalizedState {
-            db: ZebraDb::new(
-                &upgrade_config,
-                STATE_DATABASE_KIND,
-                &v27_version,
-                &network,
-                true,
-                STATE_COLUMN_FAMILIES_IN_CODE
-                    .iter()
-                    .map(ToString::to_string),
-                false,
-            )
-            .expect("opening v27 db should succeed"),
-            debug_stop_at_height: None,
-        };
-        v27_state
-            .db
-            .update_format_version_on_disk(&v27_version)
-            .expect("writing v27 version file should succeed");
-        v27_state.db.mark_finished_format_upgrades();
-
-        for height in 0..=1 {
-            let block = load_block(&network, height);
-            v27_state
-                .commit_finalized_direct(block.into(), None, "v27 migration fixture")
-                .expect("committing v27 fixture block should succeed");
-        }
-
-        {
-            let block_info_cf = v27_state
-                .db
-                .cf_handle(BLOCK_INFO)
-                .expect("block_info CF must exist");
-            for height in 0..=1 {
-                let height = Height(height);
-                let info = v27_state
-                    .db
-                    .block_info(height.into())
-                    .expect("committed block must have block_info");
-                v27_state
-                    .db
-                    .put_cf(
-                        &block_info_cf,
-                        height.as_bytes(),
-                        encode_v27_block_info(&info),
-                    )
-                    .expect("rewriting v27 block_info should succeed");
-            }
-
-            let expected_pools = v27_state.db.finalized_value_pool();
-            let pools_cf = v27_state
-                .db
-                .cf_handle(CHAIN_VALUE_POOLS)
-                .expect("tip_chain_value_pool CF must exist");
-            v27_state
-                .db
-                .put_cf(&pools_cf, [], encode_v27_value_pools(&expected_pools))
-                .expect("rewriting v27 tip_chain_value_pool should succeed");
-        }
-
-        v27_state
-            .db
-            .update_format_version_on_disk(&v27_version)
-            .expect("writing v27 version file should succeed");
-        v27_state.db.shutdown(true);
-        drop(v27_state);
-        assert!(
-            v27_path.exists(),
-            "v27 cache directory must exist before v27 -> v28 upgrade ({network})"
-        );
-
-        // Drop all 4 Ironwood CFs from the closed v27 RocksDB fixture so v27 -> v28 exercises
-        // real column-family creation on top of a pre-Ironwood database.
-        let rocksdb_opts = DiskDb::options();
-        let v27_cfs =
-            rocksdb::DB::list_cf(&rocksdb_opts, &v27_path).expect("listing v27 CFs should succeed");
-        let mut raw_v27_db = rocksdb::DB::open_cf(&rocksdb_opts, &v27_path, v27_cfs)
-            .expect("opening closed v27 RocksDB to drop Ironwood CFs should succeed");
-        for cf_name in IRONWOOD_CFS {
-            raw_v27_db
-                .drop_cf(cf_name)
-                .unwrap_or_else(|e| panic!("dropping `{cf_name}` from v27 fixture failed: {e}"));
-        }
-        drop(raw_v27_db);
-
-        let remaining_v27_cfs = rocksdb::DB::list_cf(&rocksdb_opts, &v27_path)
-            .expect("listing v27 CFs after dropping Ironwood CFs should succeed");
-        assert!(
-            IRONWOOD_CFS
-                .iter()
-                .all(|cf| !remaining_v27_cfs.iter().any(|existing| existing == cf)),
-            "closed v27 fixture must have zero ironwood_* CFs before v28 upgrade ({network}): {remaining_v27_cfs:?}"
-        );
 
         // 3. Step v27 -> v28: open with v28 format version and run upgrade task.
         let mut v28_db = ZebraDb::new(
@@ -455,6 +463,69 @@ async fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
 
         reopened.db.shutdown(true);
         fresh.db.shutdown(true);
+    }
+}
+
+/// Opening a populated v27 cache without `ironwood_*` CFs and running
+/// [`DbFormatChange::format_validity_checks_detailed`] at v27 must skip v28+ validators and
+/// succeed.
+#[tokio::test]
+async fn v27_detailed_validation_skips_newer_upgrades() {
+    let _init_guard = zebra_test::init();
+
+    for network in [Network::Mainnet, Network::new_default_testnet()] {
+        let cache = tempfile::tempdir().expect("tempdir creation should succeed");
+        let config = Config {
+            cache_dir: cache.path().to_path_buf(),
+            delete_old_database: false,
+            ..Config::default()
+        };
+        let build = state_database_format_version_in_code().build;
+        let v27_version = Version {
+            major: 27,
+            minor: 0,
+            patch: 0,
+            pre: Prerelease::EMPTY,
+            build,
+        };
+
+        let _v27_path = build_v27_fixture(&config, &network, &v27_version);
+
+        // Open at v27 without debug_skip_format_upgrades so `CheckOpenCurrent` runs detailed
+        // validation against the v27 database (which still has no ironwood_* CFs).
+        let mut v27_db = ZebraDb::new(
+            &config,
+            STATE_DATABASE_KIND,
+            &v27_version,
+            &network,
+            false,
+            STATE_COLUMN_FAMILIES_IN_CODE
+                .iter()
+                .filter(|&&cf| !IRONWOOD_CFS.contains(&cf))
+                .map(ToString::to_string),
+            false,
+        )
+        .expect("opening populated v27 db for detailed validation should succeed");
+
+        wait_for_format_change_exit_async(&mut v27_db).await;
+
+        let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
+        let detailed_result = DbFormatChange::format_validity_checks_detailed(&v27_db, &cancel_rx)
+            .expect("detailed validation should not be cancelled");
+        assert_eq!(
+            detailed_result,
+            Ok(()),
+            "detailed validation at v27 must ignore v28+ upgrade validators ({network})"
+        );
+        assert_eq!(
+            v27_db
+                .format_version_on_disk()
+                .expect("reading v27 disk version should succeed"),
+            Some(v27_version),
+            "v27 disk version must remain unchanged ({network})"
+        );
+
+        v27_db.shutdown(true);
     }
 }
 
