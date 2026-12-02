@@ -26,6 +26,8 @@ Example configuration for Mainnet on loopback:
 [rpc]
 listen_addr = '127.0.0.1:8232'
 indexer_listen_addr = '127.0.0.1:8230'
+# Maximum concurrent in-flight HTTP JSON-RPC requests on listen_addr (default: 100).
+max_connections = 100
 ```
 
 If your indexer reads Zebra's spending-transaction index directly from disk,
@@ -69,6 +71,19 @@ transit.
 
 ## Concurrency and open file limits
 
+### JSON-RPC connection limits
+
+`[rpc] max_connections` sets the maximum number of concurrent in-flight HTTP
+JSON-RPC requests on `listen_addr` (default `100`, minimum `1`). Requests beyond
+this limit receive HTTP 429 Too Many Requests. This setting does not apply to
+`indexer_listen_addr` or `lightwalletd_listen_addr`.
+
+At most `max_connections / 2` requests (`50` at the default `100`) may wait in
+`getblocktemplate` long polling at once. Excess long polls receive the retryable
+JSON-RPC error `-32009` (`Server is busy`). This reserves the remaining
+JSON-RPC capacity for `submitblock`, `getblockchaininfo`, and wallet or indexer
+RPCs.
+
 ### Indexer gRPC streams
 
 The indexer gRPC server allows up to `20` concurrent HTTP/2 streams per
@@ -84,9 +99,10 @@ peer connections and RPC sockets.
 
 The shipped
 [systemd unit](https://github.com/ZcashFoundation/zebra/blob/main/zebrad/systemd/zebrad.service)
-sets `LimitNOFILE=65536`. If you run many concurrent clients against `zebrad`,
-raise your service, shell, or container `nofile` limit so RocksDB and incoming
-sockets do not exhaust the process file descriptor limit.
+sets `LimitNOFILE=65536`. If you raise `max_connections` or run many concurrent
+clients against `zebrad`, raise your service, shell, or container `nofile` limit
+so RocksDB and incoming sockets do not exhaust the process file descriptor
+limit.
 
 ## Direct database access
 
@@ -101,7 +117,8 @@ upgrade direct readers together with `zebrad` as described in
 ## Observability and health checks
 
 - Enable [Zebra Metrics](./metrics.md) to monitor RPC latency
-  (`rpc.request.duration_seconds`) and file descriptor headroom
+  (`rpc.request.duration_seconds`), parked long polls
+  (`rpc.getblocktemplate.active_long_polls`), and file descriptor headroom
   (`process_open_fds` against `process_max_fds`).
 - Enable [Zebra Health Endpoints](./health.md) (`/healthy` and `/ready`) for
   load balancers, container probes, and waiting until `zebrad` is synced to the
