@@ -11,7 +11,7 @@
 
 <Optional 1–2 sentences: required for `one-way` (what remains and how to recover), or for `two-way` when merging immediately exposes live `main` scripts/docs or non-obvious rollout constraints.>
 
-**After release:** <Optional: delete unless changing consensus, P2P wire, crate API (`!`), RPC, config, CLI, or metrics; name the exact release boundary and callers.>
+**After release:** <Optional: delete unless changing consensus, P2P wire, crate API (breaking `!` or new `pub` items), RPC, config, CLI, metrics, or release-triggered `prod` deploys; name the exact release boundary and callers.>
 
 **Blast radius:** <Affected runtime surface, callers, or environment in a few words, plus 1 sentence only for a non-obvious security or performance tradeoff.>
 ```
@@ -21,22 +21,24 @@
 Write `**Door:**` with exactly one bare lowercase value alone on its line and no trailing period (`^\*\*Door:\*\* (two-way|one-way)$`):
 
 - **`two-way`:** Merging a `git revert` (plus ordinary CD redeploy) leaves nothing from this PR behind. Routine rolling container redeploys on `stage` or `next` are `two-way`.
-- **`one-way`:** Merging mutates state or artifacts outside git that a revert commit cannot undo on its own.
+- **`one-way`:** Merging mutates state or artifacts outside git that a revert commit cannot undo on its own. `one-way` tracks _deterministic_ merge-time external mutations, not hypothetical runtime bugs (put failure modes in `**Blast radius:**`).
 
 Never write `"two-way until the next release"` or add inline prose on the `**Door:**` line.
 
 ## Zebra Merge-Time Trigger Lookup
 
-Per `book/src/dev/continuous-delivery.md` and `book/src/dev/next-branch.md`:
+Per `book/src/dev/continuous-delivery.md`, `book/src/dev/next-branch.md`, `.github/workflows/zfnd-deploy-nodes-gcp.yml`, `.github/workflows/book.yml`, and `.github/workflows/book-next.yml`:
 
-| Base branch | Changed paths | Immediate effect on merge |
+| Base branch | Changed paths / trigger | Immediate effect on merge |
 |---|---|---|
-| `main` | Rust, `Cargo.toml`, `Cargo.lock`, `docker/**`, or deploy workflows | Rolls the 6 `stage` MIGs (persistent disks `zebrad-cache-main-*`). |
-| `next` | Rust, `Cargo.toml`, `Cargo.lock`, `docker/**`, or deploy workflows | Rolls the 6 `next` MIGs (persistent disks `zebrad-cache-next-*`). |
-| `main` or `next` | `book/**` | Publishes `zebra.zfnd.org` (`main`) or `zebra.zfnd.org/next/` (`next`). |
+| `main` | `**/*.rs` (including Rust tests), `**/*.txt`, `**/Cargo.toml`, `**/Cargo.lock`, `.cargo/config.toml`, `**/clippy.toml`, `docker/**`, `.dockerignore`, or GCP deploy/build workflows | Rolls the 6 `stage` MIGs (persistent disks `zebrad-cache-main-*`). |
+| `next` | Same paths as above | Rolls the 6 `next` MIGs (persistent disks `zebrad-cache-next-*`). |
+| `main` | Any push (`book.yml` has no push path filter) | Publishes `zebra.zfnd.org`. |
+| `next` | `book/**`, `README.md`, or `CONTRIBUTING.md` (`book-next.yml`) | Builds and publishes `zebra.zfnd.org/next/`. |
 | `main` | Files users fetch directly from `main` (such as installer scripts) | Live to external users immediately on merge. |
-| Feature stack branch | Any | Nothing deploys until the stack lands on `main` or `next`, so classify `Door` for landing on its target trunk (`main` or `next`). |
-| Any | Tests only, `.changes/`, or internal docs | Nothing deploys. |
+| Feature stack branch (`gh stack`) | Any | Nothing deploys until the stack lands on `main` or `next`; evaluate `Door` for landing on its target trunk (`main` or `next`). |
+
+Check each workflow's `on.push.paths` filter rather than assuming a PR category skips deployment — for example, Rust test-only changes match `**/*.rs` in `zfnd-deploy-nodes-gcp.yml` and trigger a node rollout, whereas `.changes/` or non-deploy `.github/` edits trigger no node rollout.
 
 What counts as **`one-way` at merge time** in Zebra:
 
@@ -46,11 +48,12 @@ What counts as **`one-way` at merge time** in Zebra:
 
 ## Canonical `After release:` Boundaries
 
-Include `**After release:**` only when the PR changes a public or protocol contract, naming **which** Zebra release locks it in and who is affected:
+Include `**After release:**` only when the PR changes a public, protocol, or production-deployment contract, naming **which** Zebra release locks it in and who is affected:
 
-- **Crate public API (`!`):** `` `<crate>` publish to `crates.io` via `main` Release PR `` (`next` pre-releases never publish crates).
+- **Crate public API (breaking `!` or new `pub` items):** `` `<crate>` publish to `crates.io` via `main` Release PR `` (`next` pre-releases never publish crates).
 - **`zebrad` RPC, CLI, `zebrad.toml`, metrics:** `` `main` stable `zebrad` release `` (or `main` `-rc` if production operators rely on it).
 - **Consensus or P2P wire protocol:** `` `next` pre-release (`edge`) and `main` `-rc` / stable `zebrad` releases ``.
+- **Release-triggered `prod` deployments:** `` `main` `-rc` and stable `zebrad` releases `` rolling container or startup changes to `zfnd-prod-zebra`.
 
 ## Seven Worked Examples
 

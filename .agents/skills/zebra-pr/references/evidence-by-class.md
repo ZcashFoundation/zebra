@@ -4,12 +4,14 @@ Evidence is an observed result from this PR's head commit, not a test plan or a 
 
 ## Required Evidence Before Ready
 
+When a PR spans multiple classes (for example, `perf!` changing a public crate API), satisfy every applicable row.
+
 | PR class | Minimum evidence required |
 |---|---|
 | Bug fix (`fix`) | Triggering condition, observed failure on the base commit or with the fix reverted (revert-falsification), and passing result on head from a named regression test or reproduction. |
 | Performance (`perf`) | Workload or benchmark, network or state height, hardware, baseline commit, and isolated Before vs. After numbers for this PR alone (name any stacked PRs if included). |
-| New RPC, config, CLI, or crate API (`feat`) | Real request and response, config parse output, or type contract through the public entrypoint, plus the old-client, default, or rejection case; include `zcashd` comparison where parity applies. |
-| Consensus or P2P wire protocol | Named test vectors with their source (`ZIP`, `Zcash Protocol Spec`, or `zcashd`) and boundary checks (such as `activation_height - 1` and `activation_height`), or observed peer interop. |
+| New or changed RPC, config, CLI, or crate API (`feat` or `!`) | Real request and response, config parse output, or type contract through the public entrypoint, plus the old-client, default, or rejection case; include `zcashd` comparison where parity applies. |
+| Consensus or P2P wire protocol | Named test vectors with their source (`ZIP`, `Zcash Protocol Spec`, or `zcashd`) and boundary checks (such as `activation_height - 1` and `activation_height`), observed peer interop, or differential and mutation checks demonstrating equivalence for consensus-preserving optimizations. |
 | State DB format (`zebra-state`) | Upgrade run from prior cached state plus fresh-sync equivalence and restart verification (see `book/src/dev/state-db-upgrades.md`), and behavior when an older binary opens the upgraded state. |
 | Refactor (`refactor`) | Named existing tests that continue to cover the moved or rewritten behavior without weakening assertions. |
 | New or changed tests only (`test`) | Target behavior plus a mutation check showing the new test fails when the guarded production check breaks; state the invocation command if ignored, stateful, or regtest. |

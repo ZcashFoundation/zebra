@@ -18,13 +18,14 @@ Pick the smallest representation that answers the reviewer's question faster tha
 ### Placement and Standalone Prose
 
 - Place each visual directly beside the sentence it supports and delete the prose that narrated those same steps or branches.
-- One visual per concern is enough; rarely use more than one.
+- One visual per concern is enough (for example, a control-flow `diff` in `Summary` plus a benchmark table in `Evidence` is fine when each serves a distinct concern).
+- For all Mermaid diagrams (`sequenceDiagram`, `stateDiagram-v2`, `flowchart`), quote labels containing `()`, `[]`, or `:`, avoid HTML tags, and avoid unescaped semicolons.
 - Because Mermaid diagrams do not render in email notifications or `gh pr view`, the adjacent sentence must still state the core takeaway on its own.
 
 ## Citation and Reference Rules
 
 1. **Stable specs inline without URLs.** Cite `Zcash Protocol Spec §...`, `ZIP ...`, `BIP ...`, `RFC ...`, and `RUSTSEC-...` inline by exact section where the body relies on them. Explicitly distinguish consensus mandates, `zcashd` compatibility behavior, and Zebra local policy.
 2. **Compact `Sources:` footer only when needed.** Add a `Sources:` line or list (at most 5 entries) at the end of `## Summary` only when the change depends on external code (`zcashd`, `librustzcash`, `zaino`, `zallet`, `rocksdb`), moving draft ZIP PRs, vendor or tool changelogs, or conflicting documentation.
-3. **Pin external code to immutable commit SHAs.** Use 40-character commit SHA permalinks with `#Lstart-Lend` line ranges rather than mutable `main` or `master` links. When two sources disagree, link both and state which one Zebra follows.
+3. **Pin external code to immutable commit SHAs.** Use 40-character commit SHA permalinks with `#Lstart-Lend` line ranges for pinned external code rather than mutable `main` or `master` links; moving draft PRs (such as `zcash/zips#1344`, which rebase and force-push) may use `owner/repo#N` shorthand. When two sources disagree, link both and state which one Zebra follows.
 4. **Verify and keep public.** Open every external URL before publishing, omit `"checked on <date>"` notes (the PR timestamp dates the citation), and cite only sources every reader can access. Omit `Sources:` on routine internal PRs.
 5. **Reference Zebra files without URLs.** Use backticked repo paths and symbol names (for example `` `zebra-state/src/service/read.rs` `` or `` `ReadStateService` ``), and `#123` or short commit SHAs for same-repo history. Never URL-link files in the PR's own diff.
