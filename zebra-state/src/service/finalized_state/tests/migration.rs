@@ -383,12 +383,11 @@ fn assert_migrated_column_families_match(upgraded: &ZebraDb, fresh: &ZebraDb, ne
     );
 
     for &cf_name in STATE_COLUMN_FAMILIES_IN_CODE {
-        let upgraded_cf = dump_column_family(upgraded, cf_name);
-        let fresh_cf = dump_column_family(fresh, cf_name);
-
         if cf_name == BLOCK_INFO {
-            assert_migrated_block_info_matches(upgraded, fresh, network, upgraded_cf, fresh_cf);
+            assert_migrated_block_info_matches(upgraded, fresh, network);
         } else {
+            let upgraded_cf = dump_column_family(upgraded, cf_name);
+            let fresh_cf = dump_column_family(fresh, cf_name);
             assert_eq!(
                 upgraded_cf, fresh_cf,
                 "column family `{cf_name}` must match byte-for-byte between upgraded and fresh v29 ({network})"
@@ -397,13 +396,9 @@ fn assert_migrated_column_families_match(upgraded: &ZebraDb, fresh: &ZebraDb, ne
     }
 }
 
-fn assert_migrated_block_info_matches(
-    upgraded: &ZebraDb,
-    fresh: &ZebraDb,
-    network: &Network,
-    upgraded_cf: BTreeMap<RawBytes, RawBytes>,
-    fresh_cf: BTreeMap<RawBytes, RawBytes>,
-) {
+fn assert_migrated_block_info_matches(upgraded: &ZebraDb, fresh: &ZebraDb, network: &Network) {
+    let upgraded_cf = dump_column_family(upgraded, BLOCK_INFO);
+    let fresh_cf = dump_column_family(fresh, BLOCK_INFO);
     let upgraded_keys: Vec<_> = upgraded_cf.keys().cloned().collect();
     let fresh_keys: Vec<_> = fresh_cf.keys().cloned().collect();
     assert_eq!(
