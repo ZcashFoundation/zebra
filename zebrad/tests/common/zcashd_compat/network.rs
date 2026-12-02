@@ -15,9 +15,7 @@ use super::setup_zcashd_compat;
 /// Skipped in managed (regtest) mode — regtest nodes do not connect to external
 /// peers.
 pub async fn peer_connectivity() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if setup.can_mutate() {
         return setup.teardown();
@@ -44,9 +42,7 @@ pub async fn peer_connectivity() -> Result<()> {
 /// non-empty; on regtest it will be empty but the response shape is still
 /// validated.
 pub async fn mempool_info_valid() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     let info: serde_json::Value = setup
         .zebra_client
@@ -78,9 +74,7 @@ pub async fn mempool_info_valid() -> Result<()> {
 /// operations.  Skipped in managed (regtest) mode because there is no pre-existing
 /// history — the chain starts empty and we do not mine in this test.
 pub async fn historical_block_consistent() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if setup.can_mutate() {
         return setup.teardown();

@@ -72,7 +72,7 @@ zebrad/tests/
   stateful/               # Requires cached blockchain state or runtime lightwalletd (30 min - days)
     sync.rs, rpc.rs, lightwalletd.rs, indexer.rs
   e2e/                    # Full-system public-network flows (hours - days)
-    sync.rs, rpc.rs, trusted_chain.rs, checkpoints.rs, lightwalletd.rs
+    sync.rs, network.rs, trusted_chain.rs, checkpoints.rs, lightwalletd.rs
   common/                 # Shared test helpers (not test functions)
 ```
 
@@ -108,7 +108,9 @@ runtime requirements (30 min to 20 days) without one profile per test.
 
 The scheduling-gate env vars (`TEST_LARGE_CHECKPOINTS`, `TEST_SYNC_TO_CHECKPOINT`, `TEST_SYNC_PAST_CHECKPOINT`) were removed. Tests are now selected structurally: stateful tests live in `stateful::` modules, E2E tests live in `e2e::` modules, and both are excluded by the nextest `default-filter`. The `#[ignore]` attribute remains as a safety net for `cargo test` (without nextest).
 
-`TEST_LIGHTWALLETD` was preserved in helper functions because it checks runtime binary availability (whether `lightwalletd` is installed), not scheduling — a fundamentally different concern.
+Nextest profiles select the lightwalletd and zcashd-compat tests. Selected tests
+report a failure when required binaries, cached state, or external RPC
+configuration are missing.
 
 ### Feature flags
 
@@ -139,6 +141,11 @@ module mixes runtime-only checks with feature-dependent gRPC or binary checks.
 ### Helpers stay in `zebrad/tests/common/`
 
 The shared test helpers (`failure_messages.rs`, `cached_state.rs`, `test_type.rs`, `launch.rs`, etc.) remain in `zebrad/tests/common/` rather than moving to the `zebra-test` crate. `failure_messages.rs` imports `zebrad::components::sync::end_of_support::EOS_PANIC_MESSAGE_HEADER`, so moving it to `zebra-test` would create a circular dependency. `cached_state.rs` imports from `crate::common::{launch, sync, test_type}`, making it zebrad-specific integration test infrastructure. The `TestType` enum encodes infrastructure requirements (needs cached state, launches lightwalletd, needs RPC server), not scheduling concerns; the scheduling gates removed in this refactor were in the test functions themselves, not in `TestType`.
+
+## Revision History
+
+- 2026-12-02. Removed the lightwalletd and zcashd-compat suite enable flags and
+  moved the live Mainnet handshake to scheduled advisory CI.
 
 ## More Information
 

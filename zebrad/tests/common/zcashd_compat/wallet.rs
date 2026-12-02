@@ -20,13 +20,18 @@ async fn exit_initial_block_download(setup: &ZcashdCompatSetup) -> Result<()> {
 /// Verifies that zcashd can create a wallet account and derive a unified
 /// address for it.
 ///
+/// Only runs in managed (regtest) mode because it creates a new wallet account
+/// and address; external mainnet/testnet targets promise read-only checks.
+///
 /// The sidecar zcashd build is shielded-first and disables the legacy
 /// transparent `getnewaddress`, so address generation goes through the
-/// account / unified-address flow.  Works on all networks.
+/// account / unified-address flow.
 pub async fn address_generation() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
+
+    if !setup.can_mutate() {
+        return setup.teardown();
+    }
 
     exit_initial_block_download(&setup).await?;
 
@@ -64,9 +69,7 @@ pub async fn address_generation() -> Result<()> {
 /// Only meaningful in managed (regtest) mode where the wallet starts fresh.
 /// Skipped on external mode because the wallet may already hold funds.
 pub async fn initial_balance_zero() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -93,9 +96,7 @@ pub async fn initial_balance_zero() -> Result<()> {
 ///
 /// Works on all networks.
 pub async fn getwalletinfo_fields_present() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     exit_initial_block_download(&setup).await?;
 

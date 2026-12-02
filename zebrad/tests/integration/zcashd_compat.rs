@@ -4,17 +4,16 @@
 //! sidecar on Regtest, and verify startup, chain agreement, wallet RPCs,
 //! transaction flow, resilience, and reorg handling across the pair.
 //!
-//! They require a sidecar zcashd binary and are skipped unless
-//! `TEST_ZCASHD_COMPAT=1` is set. Run the full suite with:
+//! They require a sidecar zcashd binary. Select the Regtest suite with:
 //!
 //! ```console
-//! TEST_ZCASHD_COMPAT=1 cargo nextest run --profile zcashd-compat-integration --run-ignored=only
+//! cargo nextest run --profile zcashd-compat-integration --run-ignored=only
 //! ```
 //!
 //! Or with an explicit binary:
 //!
 //! ```console
-//! TEST_ZCASHD_COMPAT=1 TEST_ZCASHD_PATH=/path/to/zcashd \
+//! TEST_ZCASHD_PATH=/path/to/zcashd \
 //!   cargo nextest run --profile zcashd-compat-integration --run-ignored=only
 //! ```
 
