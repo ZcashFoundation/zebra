@@ -29,7 +29,11 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use zebra_chain::{block::Block, parameters::Network, serialization::ZcashDeserializeInto};
+use zebra_chain::{
+    block::Block,
+    parameters::{test_networks, Network},
+    serialization::ZcashDeserializeInto,
+};
 
 use crate::{
     service::finalized_state::{
@@ -46,7 +50,7 @@ use crate::{
 #[test]
 fn test_raw_rocksdb_column_families() {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         test_raw_rocksdb_column_families_with_network(network);
     }
 }

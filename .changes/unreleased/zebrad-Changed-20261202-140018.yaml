@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: Changed the first peer cache update attempt to happen after `network.crawl_new_peer_interval` when that interval is shorter than 20 seconds. Nodes with the default interval, and retries before the first write, still wait 20 seconds.
+time: 2026-12-02T14:00:18.424213733Z

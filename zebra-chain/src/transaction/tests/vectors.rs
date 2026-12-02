@@ -14,7 +14,7 @@ use crate::{
     amount::MAX_MONEY,
     block::{Block, Height, MAX_BLOCK_BYTES},
     orchard,
-    parameters::Network,
+    parameters::{test_networks, Network},
     primitives::{x25519, zcash_primitives::PrecomputedTxData, Groth16Proof},
     serialization::{
         SerializationError, ZcashDeserialize, ZcashDeserializeInto, ZcashDeserializeWithContext,
@@ -592,7 +592,7 @@ fn invalid_orchard_nullifier() {
 #[test]
 fn fake_v5_librustzcash_round_trip() {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         fake_v5_librustzcash_round_trip_for_network(network);
     }
 }
@@ -1073,7 +1073,7 @@ fn zip244_sighash() -> Result<()> {
 fn orchard_proof_size_is_canonical() {
     let mut checked = 0;
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         for tx in v5_transactions(net.block_iter()) {
             let Some(bundle) = tx.orchard_bundle() else {
                 continue;
@@ -1107,7 +1107,7 @@ fn orchard_proof_size_is_canonical() {
 
 #[test]
 fn consensus_branch_id() {
-    for net in Network::iter() {
+    for net in test_networks::public() {
         for tx in v5_transactions(net.block_iter()).filter(|tx| {
             !tx.has_transparent_inputs() && tx.has_shielded_data() && tx.network_upgrade().is_some()
         }) {
@@ -1158,7 +1158,7 @@ fn consensus_branch_id() {
 fn binding_signatures() {
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let sapling_activation_height = NetworkUpgrade::Sapling
             .activation_height(&net)
             .expect("a valid height")

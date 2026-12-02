@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt,
     sync::{Arc, LazyLock},
+    time::Duration,
 };
 
 use crate::{
@@ -62,6 +63,12 @@ const TESTNET_GENESIS_HASH: &str =
 /// The halving height interval in the regtest is 6 hours.
 /// [zcashd regtest halving interval](https://github.com/zcash/zcash/blob/v5.10.0/src/consensus/params.h#L252)
 const PRE_BLOSSOM_REGTEST_HALVING_INTERVAL: HeightDiff = 144;
+
+/// The sync restart delay on Regtest.
+///
+/// Downstream nodes pick up newly mined blocks quickly, for example after `generate(N)` in
+/// integration tests. The default delay exceeds the typical `sync_all` timeout of 60 seconds.
+const REGTEST_SYNC_RESTART_DELAY: Duration = Duration::from_secs(2);
 
 /// Configurable funding stream recipient for configured Testnets.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1101,6 +1108,10 @@ impl ParametersBuilder {
             lockbox_disbursements,
             checkpoints,
             temporary_orchard_disabling_soft_fork_height,
+            local_initial_peers_only: false,
+            broadcast_to_all_peers: false,
+            always_close_to_tip: false,
+            sync_restart_delay: None,
         }
     }
 
@@ -1259,6 +1270,16 @@ pub struct Parameters {
     checkpoints: Arc<CheckpointList>,
     /// Height at which the soft-fork to temporarily disable Orchard in transactions activates
     temporary_orchard_disabling_soft_fork_height: Option<Height>,
+    /// Whether initial and re-added seed peers are filtered to localhost and the disk peer cache
+    /// is skipped, see [`Parameters::local_initial_peers_only`].
+    local_initial_peers_only: bool,
+    /// Whether the node broadcasts to every ready peer, see [`Parameters::broadcast_to_all_peers`].
+    broadcast_to_all_peers: bool,
+    /// Whether the node always reports it is close to the chain tip,
+    /// see [`Parameters::always_close_to_tip`].
+    always_close_to_tip: bool,
+    /// The sync restart delay override, see [`Parameters::sync_restart_delay`].
+    sync_restart_delay: Option<Duration>,
 }
 
 /// Build directly from the uncached builder so initialization never re-enters this cache.
@@ -1338,6 +1359,10 @@ impl Parameters {
         Self {
             network_name: "Regtest".to_string(),
             network_magic: magics::REGTEST,
+            local_initial_peers_only: true,
+            broadcast_to_all_peers: true,
+            always_close_to_tip: true,
+            sync_restart_delay: Some(REGTEST_SYNC_RESTART_DELAY),
             ..parameters.finish()
         }
         .with_calculated_reissuance_height()
@@ -1378,6 +1403,11 @@ impl Parameters {
             lockbox_disbursements: _,
             checkpoints: _,
             temporary_orchard_disabling_soft_fork_height: _,
+            // Node policies, which don't identify a network
+            local_initial_peers_only: _,
+            broadcast_to_all_peers: _,
+            always_close_to_tip: _,
+            sync_restart_delay: _,
         } = Self::new_regtest(Default::default()).expect("default regtest parameters are valid");
 
         self.network_name == network_name
@@ -1556,6 +1586,41 @@ impl Parameters {
     pub fn temporary_orchard_disabling_soft_fork_height(&self) -> Option<Height> {
         self.temporary_orchard_disabling_soft_fork_height
     }
+
+    /// Returns true if initial and re-added seed peers are filtered to localhost and the disk peer
+    /// cache is skipped.
+    ///
+    /// When true, the node ignores the default DNS seeders, filters configured initial peers to
+    /// localhost addresses, and skips loading the peer cache from disk. This does not restrict
+    /// peer addresses learned through ordinary peer discovery. True on Regtest, and false on other
+    /// networks.
+    pub fn local_initial_peers_only(&self) -> bool {
+        self.local_initial_peers_only
+    }
+
+    /// Returns true if the node should broadcast gossiped blocks and transactions to every
+    /// ready peer, rather than to a third of them.
+    ///
+    /// True on Regtest, where networks are small, and false on other networks.
+    pub fn broadcast_to_all_peers(&self) -> bool {
+        self.broadcast_to_all_peers
+    }
+
+    /// Returns true if the node should always report that its syncer is close to the chain tip.
+    ///
+    /// True on Regtest, where nodes mine their own blocks, and false on other networks.
+    pub fn always_close_to_tip(&self) -> bool {
+        self.always_close_to_tip
+    }
+
+    /// Returns the delay between syncer restarts on this network, if it overrides the
+    /// node's default delay.
+    ///
+    /// Regtest uses a short delay so blocks propagate quickly between local nodes.
+    /// Other networks return `None`.
+    pub fn sync_restart_delay(&self) -> Option<Duration> {
+        self.sync_restart_delay
+    }
 }
 
 impl Network {
@@ -1618,6 +1683,33 @@ impl Network {
             params.should_allow_unshielded_coinbase_spends()
         } else {
             false
+        }
+    }
+
+    /// Returns true if initial and re-added seed peers are filtered to localhost and the disk peer
+    /// cache is skipped, see [`Parameters::local_initial_peers_only`]. Always false on Mainnet.
+    pub fn local_initial_peers_only(&self) -> bool {
+        matches!(self, Self::Testnet(params) if params.local_initial_peers_only())
+    }
+
+    /// Returns true if the node should broadcast to every ready peer,
+    /// see [`Parameters::broadcast_to_all_peers`]. Always false on Mainnet.
+    pub fn broadcast_to_all_peers(&self) -> bool {
+        matches!(self, Self::Testnet(params) if params.broadcast_to_all_peers())
+    }
+
+    /// Returns true if the node should always report that it is close to the chain tip,
+    /// see [`Parameters::always_close_to_tip`]. Always false on Mainnet.
+    pub fn always_close_to_tip(&self) -> bool {
+        matches!(self, Self::Testnet(params) if params.always_close_to_tip())
+    }
+
+    /// Returns this network's sync restart delay override,
+    /// see [`Parameters::sync_restart_delay`]. Always `None` on Mainnet.
+    pub fn sync_restart_delay(&self) -> Option<Duration> {
+        match self {
+            Self::Mainnet => None,
+            Self::Testnet(params) => params.sync_restart_delay(),
         }
     }
 

@@ -1,6 +1,6 @@
 //! An async task that regularly updates the peer cache on disk from the current address book.
 
-use std::io;
+use std::{io, time::Duration};
 
 use futures::FutureExt;
 use tokio::time::sleep;
@@ -19,12 +19,10 @@ pub async fn peer_cache_updater(
     config: Config,
     mut address_book_service: AddressBookService,
 ) -> Result<(), BoxError> {
+    let initial_interval = initial_update_interval(&config);
+
     // Wait until we've queried DNS and (hopefully) sent peers to the address book.
-    // Ideally we'd wait for at least one peer crawl, but that makes tests very slow.
-    //
-    // TODO: turn the initial sleep time into a parameter of this function,
-    //       and allow it to be set in tests
-    sleep(DNS_LOOKUP_TIMEOUT * 4).await;
+    sleep(initial_interval).await;
 
     let mut wrote_cache = false;
 
@@ -36,8 +34,8 @@ pub async fn peer_cache_updater(
             .unwrap_or(false);
 
         // Right after a cold start, the address book can still be empty at the first attempt,
-        // and the cache is only written once there are cacheable peers. Retry soon until the
-        // first write, so the cache exists shortly after the node finds its first peers.
+        // and the cache is only written once there are cacheable peers. Unsuccessful retries
+        // keep the fixed `DNS_LOOKUP_TIMEOUT * 4` delay so short crawl intervals don't spin.
         let interval = if wrote_cache {
             PEER_DISK_CACHE_UPDATE_INTERVAL
         } else {
@@ -46,6 +44,15 @@ pub async fn peer_cache_updater(
 
         sleep(interval).await;
     }
+}
+
+/// Returns how long to wait before the first peer cache update attempt.
+///
+/// This leaves time for the DNS seeders to respond, but is never longer than one peer crawl,
+/// so the address book can receive the initial crawl's peers sooner when configured with a short
+/// crawl interval. Unsuccessful retries still wait `DNS_LOOKUP_TIMEOUT * 4`.
+fn initial_update_interval(config: &Config) -> Duration {
+    (DNS_LOOKUP_TIMEOUT * 4).min(config.crawl_new_peer_interval)
 }
 
 /// Caches the current cacheable peers to disk, based on `config`.

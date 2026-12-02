@@ -718,7 +718,7 @@ impl StartCmd {
         // download, which requires a connected peer). Then run the syncer normally so
         // that multi-hop block propagation works: gossiped blocks that arrive out of
         // order (e.g. only the latest tip hash was gossiped) will be recovered by the
-        // syncer using block locators within REGTEST_SYNC_RESTART_DELAY (2 seconds).
+        // syncer using block locators within Regtest's sync restart delay (2 seconds).
         if is_regtest
             && !syncer
                 .state_contains(config.network.network.genesis_hash())

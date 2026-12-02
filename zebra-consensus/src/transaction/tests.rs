@@ -17,6 +17,7 @@ use zebra_chain::{
     amount::{Amount, NonNegative},
     block::{self, Block, Height},
     parameters::{
+        test_networks,
         testnet::{ConfiguredActivationHeights, Parameters},
         Network, NetworkUpgrade,
     },
@@ -70,7 +71,7 @@ fn test_timeout() -> std::time::Duration {
 fn v5_transactions_basic_check() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         for transaction in v5_transactions(network.block_iter()) {
             match check::has_inputs_and_outputs(&transaction) {
                 Ok(()) => (),
@@ -88,7 +89,7 @@ fn v5_transactions_basic_check() -> Result<(), Report> {
 
 #[test]
 fn v5_transaction_with_orchard_actions_has_inputs_and_outputs() {
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let tx = v5_transactions(net.block_iter())
             .find(|transaction| {
                 transaction.inputs().is_empty()
@@ -147,7 +148,7 @@ fn v5_transaction_with_orchard_actions_has_inputs_and_outputs() {
 
 #[test]
 fn v5_transaction_with_orchard_actions_has_flags() {
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let tx = v5_transactions(net.block_iter())
             .find(|transaction| {
                 transaction.inputs().is_empty()
@@ -461,7 +462,7 @@ fn v5_transaction_with_no_inputs_fails_verification() {
         Amount::try_from(1).expect("valid value"),
     );
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let transaction = Transaction::test_v5(
             NetworkUpgrade::Nu5,
             vec![],
@@ -486,7 +487,7 @@ fn v5_transaction_with_no_outputs_fails_verification() {
         Amount::try_from(1).expect("valid value"),
     );
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let transaction = Transaction::test_v5(
             NetworkUpgrade::Nu5,
             vec![input.clone()],
@@ -506,7 +507,7 @@ fn v5_transaction_with_no_outputs_fails_verification() {
 async fn mempool_request_with_missing_input_is_rejected() {
     let mut state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let verifier = MempoolTxVerifier::new_for_tests(&net, state.clone());
 
         let (height, tx) = transactions_from_blocks(net.block_iter())
@@ -1577,7 +1578,7 @@ async fn state_error_converted_correctly() {
 
 #[test]
 fn v5_coinbase_transaction_without_enable_spends_flag_passes_validation() {
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let coinbase_tx = v5_transactions(net.block_iter())
             .find(|transaction| transaction.is_coinbase())
             .expect("V5 coinbase tx");
@@ -1591,7 +1592,7 @@ fn v5_coinbase_transaction_without_enable_spends_flag_passes_validation() {
 
 #[test]
 fn v5_coinbase_transaction_with_enable_spends_flag_fails_validation() {
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let coinbase_tx = v5_transactions(net.block_iter())
             .find(|transaction| transaction.is_coinbase())
             .expect("V5 coinbase tx");
@@ -1610,7 +1611,7 @@ fn v5_coinbase_transaction_with_enable_spends_flag_fails_validation() {
 async fn v5_transaction_is_rejected_before_nu5_activation() {
     let sapling = NetworkUpgrade::Sapling;
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let verifier = BlockTxVerifier::new(
             &net,
             service_fn(|_| async { unreachable!("Service should not be called") }),
@@ -1637,7 +1638,7 @@ async fn v5_transaction_is_rejected_before_nu5_activation() {
 async fn v5_transaction_is_accepted_after_nu5_activation() {
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let state = service_fn(|_| async { unreachable!("Service should not be called") });
         let tx = v5_transactions(net.block_iter()).next().expect("V5 tx");
         let tx_height = tx.expiry_height().expect("V5 must have expiry_height");
@@ -2831,7 +2832,7 @@ async fn v5_transaction_with_transparent_transfer_is_rejected_by_the_script() {
 /// Test if V5 transaction with an internal double spend of transparent funds is rejected.
 #[tokio::test]
 async fn v5_transaction_with_conflicting_transparent_spend_is_rejected() {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         let canopy_activation_height = NetworkUpgrade::Canopy
             .activation_height(&network)
             .expect("Canopy activation height is specified");
@@ -3226,7 +3227,7 @@ fn v4_with_small_order_epk_sapling_output() {
 async fn v5_with_sapling_spends() {
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let nu5_activation = NetworkUpgrade::Nu5.activation_height(&net);
 
         let tx = v5_transactions(net.block_iter())
@@ -3269,7 +3270,7 @@ async fn v5_with_sapling_spends() {
 async fn v5_with_duplicate_sapling_spends() {
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let mut tx = v5_transactions(net.block_iter())
             .filter(|tx| !tx.is_coinbase() && tx.inputs().is_empty())
             .find(|tx| tx.sapling_spends_count() > 0)
@@ -3395,7 +3396,7 @@ async fn v5_with_duplicate_orchard_action() {
 
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let tx = v5_transactions(net.block_iter())
             .rev()
             .find(|tx| {
@@ -3819,7 +3820,7 @@ async fn v5_consensus_branch_ids() {
         transparent::Input::Coinbase { .. } => panic!("requires a non-coinbase transaction"),
     };
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         let block_verifier = Buffer::new(BlockTxVerifier::new(&network, state.clone()), 10);
         let mempool_verifier = Buffer::new(
             MempoolTxVerifier::new_for_tests(&network, state.clone()),
@@ -5006,7 +5007,7 @@ fn add_to_sprout_pool_after_nu() {
 fn coinbase_outputs_are_decryptable() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let mut tested_post_heartwood_shielded_coinbase_tx = false;
         let mut tested_pre_heartwood_shielded_coinbase_tx = false;
 
@@ -5135,7 +5136,7 @@ fn coinbase_outputs_are_decryptable_for_fake_v5_blocks() {
     let _init_guard = zebra_test::init();
 
     for v in zebra_test::vectors::ORCHARD_NOTE_ENCRYPTION_ZERO_VECTOR.iter() {
-        for net in Network::iter() {
+        for net in test_networks::public() {
             let tx = v5_transactions(net.block_iter())
                 .find(|tx| tx.is_coinbase())
                 .expect("coinbase V5 tx");
@@ -5164,7 +5165,7 @@ fn shielded_outputs_are_not_decryptable_for_fake_v5_blocks() {
     let _init_guard = zebra_test::init();
 
     for v in zebra_test::vectors::ORCHARD_NOTE_ENCRYPTION_VECTOR.iter() {
-        for net in Network::iter() {
+        for net in test_networks::public() {
             let tx = v5_transactions(net.block_iter())
                 .find(|tx| tx.is_coinbase())
                 .expect("V5 coinbase tx");

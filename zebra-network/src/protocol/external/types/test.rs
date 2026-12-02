@@ -1,11 +1,13 @@
 //! Network protocol version boundary tests.
 
+use zebra_chain::parameters::test_networks;
+
 use super::*;
 
 #[test]
 fn version_metric_labels_only_include_known_versions() {
     let mut known = std::collections::BTreeSet::from([CURRENT_NETWORK_PROTOCOL_VERSION]);
-    for network in Network::iter().chain([Network::new_regtest(Default::default())]) {
+    for network in test_networks::all_kinds() {
         for upgrade in NetworkUpgrade::iter() {
             #[cfg(zcash_unstable = "zfuture")]
             if upgrade == ZFuture {
@@ -46,14 +48,11 @@ fn version_extremes_testnet() {
 
 #[test]
 fn nu7_peer_versions_support_public_and_configured_activation() {
-    use zebra_chain::parameters::testnet::{ConfiguredActivationHeights, RegtestParameters};
+    use zebra_chain::parameters::{test_networks, testnet::ConfiguredActivationHeights};
 
     let activation_height = block::Height(10);
-    let regtest = Network::new_regtest(RegtestParameters {
-        activation_heights: ConfiguredActivationHeights {
-            nu7: Some(activation_height.0),
-            ..Default::default()
-        },
+    let regtest = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(activation_height.0),
         ..Default::default()
     });
 
