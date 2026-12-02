@@ -99,6 +99,7 @@ Give plain, readable outcomes observed on the current head commit that prove the
 - Keep a line only when it tells the reviewer something the diff, the `Summary`, and the CI checks do not: a reproduced failure, a measurement, or a run of something CI does not run. Cut any line that repeats the `Summary` or narrates the diff.
 
 - Write short, plain sentences leading with `- **Before:** ...` and `- **After:** ...` behavioral contrasts, isolated benchmark comparisons, or screenshots and dry-runs.
+- State the size of every measured change so the reader does not do the math: put a `Change` column in the comparison table, or a figure in the sentence, next to the raw numbers. Use a ratio for a large change (`3.8x fewer runner minutes`), a percentage for a small one (`12% faster`), and add the absolute difference when it matters on its own (`88 ms sooner`). Say the direction in words (faster, slower, fewer, more), and say `no significant change` when the measurement cannot tell the two apart.
 - Split distinct checks across short bullets instead of stuffing many items into one parenthetical or slash-packed sentence, and do not dump lists of internal unit-test function names (name a test only when needed to locate a specific regression test or run an ignored or stateful command).
 - Keep `- **Not tested:** <what and why>` only for material gaps a reviewer might assume were covered, never for evidence the PR did not need.
 - Skip `cargo fmt`, `clippy`, and routine CI suite counts; ban `"should pass"` or `"expected to"`.

@@ -57,7 +57,9 @@ checks cannot cover it, mark ready only to run it before requesting review and
 update Evidence with the result):
 - Bug fix: `- **Before:** ...` and `- **After:** ...` showing the failure without
   the fix and passing outcome on head.
-- Performance: workload, network or hardware, and isolated Before vs. After numbers.
+- Performance: workload, network or hardware, and isolated Before vs. After numbers,
+  with the change stated beside them (`2.6x faster`, `41% less time`, `88 ms sooner`)
+  so the reader does not do the math.
 - Workflow, Docker, script, or DB upgrade: how it ran (local `docker build`/`docker run`,
   dry-run, `dev` dispatch, or an upgrade and fresh-sync check); name the first
   live trigger if unrunnable on PRs.
