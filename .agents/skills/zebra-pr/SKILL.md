@@ -55,7 +55,13 @@ Use conventional commit format: `type(scope): description`, in at most **72 char
 
 ## 4. Write the description
 
-Build the body from `.github/pull_request_template.md` and remove all HTML comments. Write for a reviewer deciding whether to approve without having opened the diff yet. Keep the visible prose **under 400 words** (target **under 300 words**), counted as whitespace-separated words outside fenced code blocks (including headings and table cells, excluding HTML comments), regardless of diff size. If a PR cannot fit inside this budget, split the PR or move durable architecture/design prose into the issue, an ADR in `docs/decisions/`, or `book/` and link it.
+Build the body from `.github/pull_request_template.md` and remove all HTML comments. Keep the visible prose **under 400 words** (target **under 300 words**), counted as whitespace-separated words outside fenced code blocks (including headings and table cells, excluding HTML comments), regardless of diff size. If a PR cannot fit inside this budget, split the PR or move durable architecture/design prose into the issue, an ADR in `docs/decisions/`, or `book/` and link it.
+
+**Plain English throughout:** Apply the same clear, readable style across **every section** (`Summary`, `Evidence`, and `Merge Danger`), not just `Summary`:
+
+- Write for a reviewer who has not opened **Files changed**.
+- Use short, natural sentences — avoid slash-packed shorthand (such as `"prod/operator upgrades"` or `"upgrade/restart/equivalence"`), nested parenthetical lists, internal file paths, internal struct/method/test-function catalogs, and internal cloud resource names (`zebrad-cache-next-*`, `MIGs`, `zfnd-prod-zebra` — say `"stage nodes"`, `"next nodes' disks"`, or `"production nodes"`).
+- Name a technical identifier only when callers or operators directly interact with it (an RPC method, config key, environment variable, CLI flag, metric, or breaking public API type).
 
 ### Links
 
@@ -76,35 +82,35 @@ A maintainer PR with no issue omits the link block.
 
 ### Summary
 
-Write for a reviewer who has not opened **Files changed** yet — explain **why** the PR exists and what outcome changes in plain domain language:
+Explain **why** the PR exists and what outcome changes in plain domain language:
 
 1. **Why before What (2–3 sentences, required on EVERY PR):**
-   - Sentence 1 **must** explain **why** we are making this change — what is broken, slow, unsafe, or missing today and why it matters — in plain domain language. This applies to **every** PR, whether `Fixes #N` is linked or not (linking an issue skips its investigation timeline and discussion thread, _never_ the concise reason the PR exists).
+   - Sentence 1 **must** explain **why** we are making this change — what is broken, slow, unsafe, or missing today and why it matters. This applies to **every** PR, whether `Fixes #N` is linked or not (linking an issue skips its investigation timeline and discussion thread, _never_ the concise reason the PR exists).
    - Sentence 2 states **what** changes as an observable outcome (not which files or functions were edited). If covering only part of an umbrella issue with no sub-issue, state what remains out of scope.
-2. **No file or symbol soup:** Keep file paths, internal struct/method/field names, and helper names out of prose — reviewers use **Files changed** to read the code. Name an identifier in prose only when callers or operators directly interact with it (an RPC method, config key, env var, CLI flag, metric, or breaking public API type).
-3. **Optional visual (at most 1 per concern):** Replace prose when control flow, message ordering, state transitions, file splits, or multi-option comparisons are clearer visually. Use plain domain labels inside `diff` and Mermaid visuals rather than Rust signatures or internal module paths ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
-4. **Restraint on bullets (0–3 bold-lead bullets, <=2 sentences each):** Include only high-level tradeoffs, out-of-scope boundaries, or required caller/operator actions. Do **not** add bullets explaining low-level implementation details (why an internal field is separated or why a guard checks a specific condition) — put those in code comments. Delete all bullets when the diff is self-explanatory.
-5. **Citations & `Sources:`:** Cite stable specs inline (`ZIP 317 §Fee calculation`, `Zcash Protocol Spec §7.1.2`, `RFC ...`) without URLs, distinguishing consensus rules from `zcashd` parity and Zebra policy. Add a `Sources:` footer only for pinned external code (40-char commit SHA permalinks), moving draft ZIP PRs (`owner/repo#N` shorthand), advisories, or conflicting docs ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
+2. **Optional visual (at most 1 per concern):** Replace prose when control flow, message ordering, state transitions, file splits, or multi-option comparisons are clearer visually. Use plain domain labels inside `diff` and Mermaid visuals rather than Rust signatures or internal module paths ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
+3. **Restraint on bullets (0–3 bold-lead bullets, <=2 sentences each):** Include only high-level tradeoffs, out-of-scope boundaries, or required caller/operator actions. Do **not** add bullets explaining low-level implementation details (why an internal field is separated or why a guard checks a specific condition) — put those in code comments. Delete all bullets when the diff is self-explanatory.
+4. **Citations & `Sources:`:** Cite stable specs inline (`ZIP 317 §Fee calculation`, `Zcash Protocol Spec §7.1.2`, `RFC ...`) without URLs, distinguishing consensus rules from `zcashd` parity and Zebra policy. Add a `Sources:` footer only for pinned external code (40-char commit SHA permalinks), moving draft ZIP PRs (`owner/repo#N` shorthand), advisories, or conflicting docs ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
 
 ### Evidence
 
-Give plain observed outcomes from the current head commit matching the PR class ([`references/evidence-by-class.md`](references/evidence-by-class.md)):
+Give plain, readable outcomes observed on the current head commit matching the PR class ([`references/evidence-by-class.md`](references/evidence-by-class.md)):
 
-- Lead with `- **Before:** ...` / `- **After:** ...` behavioral contrasts, isolated benchmark comparisons, or screenshots/dry-runs rather than dumping lists of internal unit-test function names (name a test only when needed to locate a specific regression test or run an ignored/stateful command).
-- Keep `- **Not tested:** <what and why>` beside the result only for material gaps a reviewer might assume were covered.
+- Write short, plain sentences leading with `- **Before:** ...` and `- **After:** ...` behavioral contrasts, isolated benchmark comparisons, or screenshots and dry-runs.
+- Split distinct checks across short bullets instead of stuffing many items into one parenthetical or slash-packed sentence, and do not dump lists of internal unit-test function names (name a test only when needed to locate a specific regression test or run an ignored or stateful command).
+- Keep `- **Not tested:** <what and why>` only for material gaps a reviewer might assume were covered.
 - Skip `cargo fmt`, `clippy`, and routine CI suite counts; ban `"should pass"` or `"expected to"`.
 - Delete `## Evidence` only when nothing changes at runtime (prose-only docs or version bumps).
 
 ### Merge Danger
 
-Evaluate reversibility **at merge time** for the PR's actual target branch (`main` or `next`, or target trunk when stacked), keeping `**Door:**` machine-parseable and separate from post-release contract lock-in ([`references/merge-danger.md`](references/merge-danger.md)):
+Evaluate reversibility **at merge time** for the PR's actual target branch (or target trunk when stacked), keeping `**Door:**` machine-parseable and writing the explanation in plain English rather than cloud infrastructure or slash-piled shorthand ([`references/merge-danger.md`](references/merge-danger.md)):
 
 - **`Door:`** — write bare lowercase `two-way` or `one-way` alone on its line with no period:
   - `two-way`: reverting the PR (plus ordinary CD redeploy on `stage` or `next`) leaves nothing behind.
-  - `one-way`: merging mutates persistent node disks (`stage`/`next` DB format upgrades), deletes/renames infrastructure, runs a `main` release publish, or mutates secrets/permissions/required checks that a revert cannot undo.
-- Add 1–2 sentences below `**Door:**` only when `one-way` (naming what remains and recovery steps), when merging immediately exposes live `main` assets (such as `curl` installer scripts or `book/` docs for unreleased flags), or for non-obvious rollout constraints.
-- **`After release:`** _(optional — delete when internal-only)_ — when changing consensus, P2P wire protocol, published crate API (breaking `!` or new `pub` items), RPC, config, CLI, metrics, or release-triggered `prod` deployments, name the exact release boundary (`<crate>` on `crates.io` via `main` Release PR, `main` stable `zebrad` release, `main` `-rc`, or `next` pre-release) and affected callers.
-- **`Blast radius:`** — what a defect would affect in a few words (`sync`, `mempool`, `RPC clients`, `state on disk`, `CI only`), plus 1 sentence only for a non-obvious security or performance tradeoff.
+  - `one-way`: merging mutates persistent node disks (database format upgrades on `stage` or `next` nodes), deletes or renames infrastructure, runs a `main` release publish, or mutates secrets, permissions, or required checks that a revert cannot undo.
+- Add 1–2 plain sentences below `**Door:**` only when `one-way` (what remains and how to recover), when merging immediately exposes live `main` assets (such as `curl` installer scripts or `book/` docs for unreleased flags), or for non-obvious rollout constraints.
+- **`After release:`** _(optional — delete when internal-only)_ — when changing consensus, peer protocol, published crate API (breaking `!` or new `pub` items), RPC, config, CLI, metrics, or release-triggered production deployments, explain in one plain sentence which release locks it in (`crates.io` release from `main`, next stable `zebrad` release, release candidate, or `next` pre-release) and who is affected.
+- **`Blast radius:`** — affected feature, callers, or environment in plain words, plus 1 sentence only for a non-obvious security or performance tradeoff.
 
 ### AI Disclosure
 
@@ -114,7 +120,7 @@ One sentence naming the tool and what it did (plus human review), for example `"
 
 Before opening or updating, apply these cuts to every sentence:
 
-- **Internal code, file, and test-name soup:** cut file paths, internal struct/method/helper names, test-function catalogs, and low-level implementation rationales — those belong in **Files changed** and inline code comments.
+- **Jargon, code soup, and dense prose:** across `Summary`, `Evidence`, and `Merge Danger`, cut internal file paths, internal struct/method/helper names, test-function catalogs, cloud resource names, low-level implementation rationales, and slash-packed or overloaded sentences — code details belong in **Files changed** and inline code comments.
 - **Restates the diff or linked issue:** cut file-by-file narration and repeated issue investigation history (keep Sentence 1's concise _why_).
 - **Duplicates a visual or CI:** cut prose that narrates a `diff`/diagram/table beside it, or recites CI checks.
 - **Session history or future plans:** cut drafting history, review-round logs, and follow-up plans (put follow-ups in an issue).

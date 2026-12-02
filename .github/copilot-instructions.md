@@ -9,10 +9,10 @@ If the diff or PR description is incomplete, ask questions before making strong 
 Before reviewing code quality, verify:
 
 - [ ] PR links to a pre-discussed issue that a Zebra team member acknowledged
-- [ ] PR description explains why the change is needed and what changes in plain domain language (even when an issue is linked — not file, internal-symbol, or test-name narration), matches the current head diff, removes template HTML comments, and stays concise (under 400 whitespace-separated words outside code blocks)
-- [ ] Behavior and performance changes include observed `Evidence` from the head commit (not just CI commands or speculative claims like "should pass"); if central evidence is missing, the PR should remain a Draft
+- [ ] PR description explains why the change is needed and what changes in plain, readable English across all sections (even when an issue is linked — avoid internal file, symbol, test-name, or cloud-resource jargon and dense slash-packed lists), matches the current head diff, removes template HTML comments, and stays under 400 whitespace-separated words outside code blocks
+- [ ] Behavior and performance changes include observed `Evidence` from the head commit in plain outcomes (not CI commands or speculative claims like "should pass"); if central evidence is missing, the PR should remain a Draft
 - [ ] AI disclosure is present (or states no AI tools were used), with no `Generated with` footers or AI `Co-Authored-By` trailers
-- [ ] `Merge Danger` matches the diff and target branch (or target trunk when stacked): `**Door:**` is bare lowercase `two-way` or `one-way` evaluated at merge time (database format bumps affecting `stage`/`next` disks, publishes, and deleted or renamed infrastructure are `one-way`; live `main` scripts/docs or non-obvious rollouts are noted; breaking `!`, new `pub` crate APIs, public RPC/config/protocol changes, or release-triggered `prod` deploy changes include `**After release:**` naming the release boundary)
+- [ ] `Merge Danger` matches the diff and target branch (or target trunk when stacked) in plain English: `**Door:**` is bare lowercase `two-way` or `one-way` evaluated at merge time (database format upgrades on stage or next disks, publishes, and deleted or renamed infrastructure are `one-way`; live `main` scripts/docs or non-obvious rollouts are noted; breaking `!`, new `pub` crate APIs, public RPC/config/protocol changes, or release-triggered production deploys include `**After release:**` naming the release boundary)
 
 If these are missing, note it in the review.
 
