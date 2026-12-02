@@ -331,18 +331,30 @@ debug = false
 
 [profile.ci-test]
 inherits = "release"
-opt-level = 1
 lto = false
 codegen-units = 16
 
-[profile.ci-test.package."*"]
-# Keep dependencies optimized for tests that exercise crypto and storage.
-# The release profile's dependency debug setting is inherited.
-opt-level = 3
-
 [profile.ci-test.build-override]
-# Keep build scripts and proc-macros fast to compile on cold builds.
+# Keep external build scripts and proc-macros fast to compile on cold builds.
 opt-level = 0
+
+# Build workspace crates at opt-level 1 while external runtime dependencies inherit
+# opt-level 3 (and debug = false) from `release`, avoiding a `package."*"` override
+# that would take precedence over `build-override`.
+[profile.ci-test.package]
+zebrad = { opt-level = 1 }
+zebra-chain = { opt-level = 1 }
+zebra-network = { opt-level = 1 }
+zebra-state = { opt-level = 1 }
+zebra-script = { opt-level = 1 }
+zebra-consensus = { opt-level = 1 }
+zebra-rpc = { opt-level = 1 }
+zebra-node-services = { opt-level = 1 }
+zebra-test = { opt-level = 1 }
+zebra-utils = { opt-level = 1 }
+tower-batch-control = { opt-level = 1 }
+tower-fallback = { opt-level = 1 }
+zebra-fuzz-targets = { opt-level = 1 }
 
 [workspace.lints.rust]
 # The linter should ignore these expected config flags/values
