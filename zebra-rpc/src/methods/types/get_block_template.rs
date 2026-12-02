@@ -755,11 +755,6 @@ impl LongPollLimiter {
         }
     }
 
-    /// Returns `true` if all long-poll permits are held.
-    pub(crate) fn is_full(&self) -> bool {
-        self.permits.available_permits() == 0
-    }
-
     /// Returns `true` if a permit holder is parked on `long_poll_id`.
     pub(crate) fn is_currently_parked(&self, long_poll_id: LongPollId) -> bool {
         lock_parked_ids(&self.parked_ids).contains_key(&long_poll_id)

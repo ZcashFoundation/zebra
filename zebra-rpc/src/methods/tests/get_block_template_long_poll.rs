@@ -36,6 +36,7 @@ use crate::{
         types::{
             get_block_template::{
                 constants::{MAX_LONG_POLL_DURATION, MEMPOOL_LONG_POLL_INTERVAL},
+                precompute::NEW_TIP_TIMEOUT,
                 BlockTemplateResponse, GetBlockTemplateParameters, GetBlockTemplateResponse,
             },
             long_poll::{LongPollId, LongPollInput},
@@ -188,6 +189,49 @@ fn test_chain_info(net: &Network, max_time_offset_secs: i64) -> GetBlockTemplate
     }
 }
 
+fn build_test_rpc(
+    net: &Network,
+    read_state: TestReadState,
+    mempool: TestMempool,
+    chain_info: &GetBlockTemplateChainInfo,
+    max_long_polls: usize,
+) -> (TestRpc, tokio::task::JoinHandle<()>, MockChainTipSender) {
+    let (mock_tip, mock_tip_sender) = MockChainTip::new();
+    mock_tip_sender.send_best_tip_height(chain_info.tip_height);
+    mock_tip_sender.send_best_tip_hash(chain_info.tip_hash);
+    mock_tip_sender.send_best_tip_block_time(chrono::Utc::now());
+    let mut sync = MockSyncStatus::default();
+    sync.set_is_close_to_tip(true);
+    let (_tx, rx) = watch::channel(None);
+
+    let (mut rpc, queue) = RpcImpl::new(
+        net.clone(),
+        mining::Config {
+            miner_address: Some(ZcashAddress::from_transparent_p2pkh(
+                NetworkType::Main,
+                [0x7e; 20],
+            )),
+            ..Default::default()
+        },
+        false,
+        "0.0.1",
+        "RPC test",
+        mempool,
+        MockService::build().for_unit_tests(),
+        read_state,
+        MockService::build().for_unit_tests(),
+        sync,
+        mock_tip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+    rpc = rpc.with_max_long_polls(max_long_polls);
+    rpc.template_clock = Some(Arc::new(AtomicU32::new(chain_info.cur_time.timestamp())));
+
+    (rpc, queue, mock_tip_sender)
+}
+
 impl LongPollHarness {
     fn new(max_long_polls: usize, max_time_offset_secs: i64) -> Self {
         let net = Network::Mainnet;
@@ -215,39 +259,8 @@ impl LongPollHarness {
             tip_rx: mempool_tip_rx,
             stall: stall_mempool.clone(),
         };
-
-        let (mock_tip, mock_tip_sender) = MockChainTip::new();
-        mock_tip_sender.send_best_tip_height(chain_info.tip_height);
-        mock_tip_sender.send_best_tip_hash(chain_info.tip_hash);
-        mock_tip_sender.send_best_tip_block_time(chrono::Utc::now());
-        let mut sync = MockSyncStatus::default();
-        sync.set_is_close_to_tip(true);
-        let (_tx, rx) = watch::channel(None);
-
-        let (mut rpc, queue) = RpcImpl::new(
-            net.clone(),
-            mining::Config {
-                miner_address: Some(ZcashAddress::from_transparent_p2pkh(
-                    NetworkType::Main,
-                    [0x7e; 20],
-                )),
-                ..Default::default()
-            },
-            false,
-            "0.0.1",
-            "RPC test",
-            mempool,
-            MockService::build().for_unit_tests(),
-            read_state,
-            MockService::build().for_unit_tests(),
-            sync,
-            mock_tip,
-            MockAddressBookPeers::default(),
-            rx,
-            None,
-        );
-        rpc = rpc.with_max_long_polls(max_long_polls);
-        rpc.template_clock = Some(Arc::new(AtomicU32::new(chain_info.cur_time.timestamp())));
+        let (rpc, queue, mock_tip_sender) =
+            build_test_rpc(&net, read_state, mempool, &chain_info, max_long_polls);
 
         Self {
             rpc,
@@ -618,11 +631,16 @@ async fn getblocktemplate_on_demand_long_poll_times_out_on_repeated_tip_mismatch
     assert_eq!(harness.rpc.gbt.active_long_polls(), 0);
 }
 
-async fn assert_excess_long_poll_fails_fast_when_stalled(stall_mempool: bool) {
+async fn assert_stalled_unadmitted_reads_time_out(park_limit: usize, stall_mempool: bool) {
     let harness = LongPollHarness::new(2, 120);
     let template = harness.make_template(&harness.chain_info);
 
-    let (_lp1, _lp2) = park_two_long_polls(&harness, template.long_poll_id).await;
+    let mut parked = Vec::new();
+    if park_limit > 0 {
+        let (lp1, lp2) = park_two_long_polls(&harness, template.long_poll_id).await;
+        parked.push(lp1);
+        parked.push(lp2);
+    }
 
     if stall_mempool {
         harness.stall_mempool.store(true, Ordering::SeqCst);
@@ -630,17 +648,56 @@ async fn assert_excess_long_poll_fails_fast_when_stalled(stall_mempool: bool) {
         harness.stall_state_chain_info.store(true, Ordering::SeqCst);
     }
 
-    assert_excess_long_poll_rejected_immediately(&harness, template.long_poll_id, 2).await;
+    let incoming_count = if park_limit == 0 { 4 } else { 1 };
+    let mut incoming: Vec<ParkedLongPollFuture<'_>> = (0..incoming_count)
+        .map(|_| {
+            Box::pin(
+                harness
+                    .rpc
+                    .get_block_template(long_poll_params(template.long_poll_id)),
+            ) as ParkedLongPollFuture<'_>
+        })
+        .collect();
+    for fut in &mut incoming {
+        assert!(futures::poll!(fut).is_pending());
+    }
+    assert_eq!(harness.rpc.gbt.active_long_polls(), park_limit);
+
+    tokio::time::advance(NEW_TIP_TIMEOUT - Duration::from_millis(1)).await;
+    for fut in &mut incoming {
+        assert!(futures::poll!(fut).is_pending());
+    }
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for fut in incoming {
+        let err = tokio::time::timeout(Duration::from_millis(100), fut)
+            .await
+            .expect("unadmitted stalled initial read must time out at NEW_TIP_TIMEOUT")
+            .expect_err("stalled initial read must return ServerIsBusy");
+        assert_eq!(err.code(), ErrorCode::ServerIsBusy.code());
+    }
+    assert_eq!(harness.rpc.gbt.active_long_polls(), park_limit);
 }
 
-/// When long-poll capacity is already exhausted, an incoming on-demand long poll whose ID
-/// matches the current tip must fail fast even when initial state or mempool reads stall.
+/// Concurrent stalled initial reads before any long poll parks share the short `NEW_TIP_TIMEOUT`
+/// budget instead of waiting `MAX_LONG_POLL_DURATION` while holding HTTP permits.
 #[tokio::test(start_paused = true)]
-async fn getblocktemplate_excess_long_poll_fails_fast_when_initial_read_stalls() {
+async fn getblocktemplate_concurrent_stalled_initial_reads_time_out_before_parking() {
     let _init_guard = zebra_test::init();
 
     for stall_mempool in [false, true] {
-        assert_excess_long_poll_fails_fast_when_stalled(stall_mempool).await;
+        assert_stalled_unadmitted_reads_time_out(0, stall_mempool).await;
+    }
+}
+
+/// When long-poll capacity is exhausted and initial state or mempool reads stall, an incoming
+/// unadmitted long poll terminates with `ServerIsBusy` at `NEW_TIP_TIMEOUT`.
+#[tokio::test(start_paused = true)]
+async fn getblocktemplate_unadmitted_long_poll_times_out_when_initial_read_stalls() {
+    let _init_guard = zebra_test::init();
+
+    for stall_mempool in [false, true] {
+        assert_stalled_unadmitted_reads_time_out(2, stall_mempool).await;
     }
 }
 
@@ -883,4 +940,193 @@ async fn getblocktemplate_superseded_long_poll_returns_fresh_template_at_capacit
     for cached in [false, true] {
         assert_superseded_long_poll_returns_fresh_template(cached).await;
     }
+}
+
+async fn assert_stale_same_tip_falls_back_when_cache_unusable(max_long_polls: usize) {
+    let harness = LongPollHarness::new(max_long_polls, 120);
+    let template = harness.make_template(&harness.chain_info);
+    harness.publish_template(&template);
+
+    let _parked: Vec<ParkedLongPollFuture<'_>> = if max_long_polls == 2 {
+        let (lp1, lp2) = park_two_long_polls(&harness, template.long_poll_id).await;
+        vec![lp1, lp2]
+    } else {
+        vec![]
+    };
+
+    // Roll the wall clock and subsequent `ReadRequest::ChainInfo` responses back 3 hours while
+    // leaving the stale pre-rollback template in `TemplateCache`, so `template_for_tip` rejects the
+    // cached entry as unusable (`max_time > now + 2h`) while on-demand fallback builds fresh work.
+    let rollback_secs = 3 * 3600;
+    let rolled_back_now = harness
+        .chain_info
+        .cur_time
+        .timestamp()
+        .saturating_sub(rollback_secs);
+    harness
+        .rpc
+        .template_clock
+        .as_ref()
+        .unwrap()
+        .store(rolled_back_now, Ordering::SeqCst);
+    let mut rolled_back_info = harness.chain_info.clone();
+    let rolled_back_time = DateTime32::from(rolled_back_now);
+    rolled_back_info.cur_time = rolled_back_time;
+    rolled_back_info.min_time = rolled_back_time;
+    rolled_back_info.max_time = DateTime32::from(rolled_back_now + 120);
+    let fresh_template = harness.make_template(&rolled_back_info);
+    harness.chain_info_tx.send_replace(rolled_back_info);
+
+    for stale_id in [
+        stale_mempool_id(template.long_poll_id),
+        stale_max_time_id(template.long_poll_id),
+    ] {
+        let calls_before = harness.chain_info_calls.load(Ordering::SeqCst);
+        let mut fut: ParkedLongPollFuture<'_> =
+            Box::pin(harness.rpc.get_block_template(long_poll_params(stale_id)));
+        assert!(futures::poll!(&mut fut).is_pending());
+        tokio::time::advance(NEW_TIP_TIMEOUT).await;
+
+        let response = tokio::time::timeout(Duration::from_millis(100), fut)
+            .await
+            .expect("stale same-tip poll must fall back to on-demand after NEW_TIP_TIMEOUT")
+            .expect("unusable cache fallback must return fresh work instead of ServerIsBusy")
+            .try_into_template()
+            .expect("template-mode response");
+        assert_eq!(response.long_poll_id, fresh_template.long_poll_id);
+        assert!(harness.chain_info_calls.load(Ordering::SeqCst) > calls_before);
+        assert_eq!(harness.rpc.gbt.active_long_polls(), max_long_polls);
+    }
+}
+
+/// When the cached template becomes unusable on the current tip (for example after a clock
+/// rollback), outdated same-tip requests still reach on-demand fallback without a parked slot,
+/// including at `max_connections = 1` or when all parked slots are occupied.
+#[tokio::test(start_paused = true)]
+async fn getblocktemplate_stale_same_tip_long_poll_falls_back_when_cache_unusable() {
+    let _init_guard = zebra_test::init();
+
+    for max_long_polls in [2, 0] {
+        assert_stale_same_tip_falls_back_when_cache_unusable(max_long_polls).await;
+    }
+}
+
+async fn assert_superseded_waits_for_lagging_mempool(cached: bool) {
+    let harness = LongPollHarness::new(2, 120);
+    let old_template = harness.make_template(&harness.chain_info);
+    if cached {
+        harness.publish_template(&old_template);
+    }
+
+    let (_lp1, _lp2) = park_two_long_polls(&harness, old_template.long_poll_id).await;
+
+    // Advance state and chain tip to B while keeping mempool on tip A.
+    let next_info = harness.next_chain_info();
+    let next_template = harness.make_template(&next_info);
+    harness
+        .mock_tip_sender
+        .send_best_tip_height(next_info.tip_height);
+    harness
+        .mock_tip_sender
+        .send_best_tip_hash(next_info.tip_hash);
+    harness.chain_info_tx.send_replace(next_info.clone());
+
+    let mut lp3: ParkedLongPollFuture<'_> = Box::pin(
+        harness
+            .rpc
+            .get_block_template(long_poll_params(old_template.long_poll_id)),
+    );
+    assert!(futures::poll!(&mut lp3).is_pending());
+    if cached {
+        tokio::time::advance(NEW_TIP_TIMEOUT).await;
+        assert!(futures::poll!(&mut lp3).is_pending());
+    }
+    assert_eq!(harness.rpc.gbt.active_long_polls(), 2);
+
+    // Mempool is still lagging on tip A across a retry without requiring a parked slot.
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(&mut lp3).is_pending());
+    assert_eq!(harness.rpc.gbt.active_long_polls(), 2);
+
+    // Once mempool catches up to tip B, lp3 returns fresh work for tip B.
+    harness.mempool_tip_tx.send_replace(next_info.tip_hash);
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let response = tokio::time::timeout(Duration::from_millis(100), lp3)
+        .await
+        .expect("superseded poll must succeed once lagging mempool catches up")
+        .expect("superseded poll must not fail with ServerIsBusy during short mempool lag")
+        .try_into_template()
+        .expect("template-mode response");
+    assert_eq!(response.long_poll_id, next_template.long_poll_id);
+    assert_eq!(response.submit_old, Some(false));
+    assert_eq!(harness.rpc.gbt.active_long_polls(), 2);
+
+    // If mempool remains lagging past NEW_TIP_TIMEOUT, an unadmitted poll times out cleanly.
+    harness
+        .mempool_tip_tx
+        .send_replace(harness.chain_info.tip_hash);
+    let mut lp_timeout: ParkedLongPollFuture<'_> = Box::pin(
+        harness
+            .rpc
+            .get_block_template(long_poll_params(old_template.long_poll_id)),
+    );
+    assert!(futures::poll!(&mut lp_timeout).is_pending());
+    if cached {
+        tokio::time::advance(NEW_TIP_TIMEOUT).await;
+        assert!(futures::poll!(&mut lp_timeout).is_pending());
+    }
+    tokio::time::advance(NEW_TIP_TIMEOUT).await;
+    let err = tokio::time::timeout(Duration::from_millis(100), lp_timeout)
+        .await
+        .expect("unadmitted poll must time out when mempool stays lagging")
+        .expect_err("persistent mempool lag past NEW_TIP_TIMEOUT must return ServerIsBusy");
+    assert_eq!(err.code(), ErrorCode::ServerIsBusy.code());
+    assert_eq!(harness.rpc.gbt.active_long_polls(), 2);
+}
+
+/// At full long-poll capacity, a superseded-tip poll can resynchronize briefly while the mempool
+/// catches up to the new tip without taking a parked slot, and times out after `NEW_TIP_TIMEOUT`
+/// if lag persists.
+#[tokio::test(start_paused = true)]
+async fn getblocktemplate_superseded_long_poll_waits_for_lagging_mempool_at_capacity() {
+    let _init_guard = zebra_test::init();
+
+    for cached in [false, true] {
+        assert_superseded_waits_for_lagging_mempool(cached).await;
+    }
+}
+
+/// After parked on-demand polls fill capacity on ID A, a same-tip `max_time` change makes ID A
+/// stale before those polls wake for their periodic refresh; an incoming request carrying ID A
+/// reads current inputs and returns fresh work instead of failing fast with `ServerIsBusy`.
+#[tokio::test(start_paused = true)]
+async fn getblocktemplate_on_demand_admits_parked_id_after_same_tip_max_time_change() {
+    let _init_guard = zebra_test::init();
+
+    let harness = LongPollHarness::new(2, 120);
+    let template_a = harness.make_template(&harness.chain_info);
+    let (_lp1, _lp2) = park_two_long_polls(&harness, template_a.long_poll_id).await;
+    assert_eq!(harness.rpc.gbt.active_long_polls(), 2);
+
+    let mut updated_info = harness.chain_info.clone();
+    updated_info.max_time = updated_info
+        .max_time
+        .saturating_add(Duration32::from_seconds(10));
+    let template_b = harness.make_template(&updated_info);
+    assert_ne!(template_b.long_poll_id, template_a.long_poll_id);
+    harness.chain_info_tx.send_replace(updated_info);
+
+    let response = tokio::time::timeout(
+        Duration::from_millis(100),
+        harness
+            .rpc
+            .get_block_template(long_poll_params(template_a.long_poll_id)),
+    )
+    .await
+    .expect("incoming poll with stale parked ID must return immediately")
+    .expect("stale parked ID must receive fresh work at capacity")
+    .try_into_template()
+    .expect("template-mode response");
+    assert_eq!(response.long_poll_id, template_b.long_poll_id);
+    assert_eq!(harness.rpc.gbt.active_long_polls(), 2);
 }
