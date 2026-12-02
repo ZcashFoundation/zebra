@@ -7,8 +7,8 @@ fenced code blocks and Markdown tables — never drop a helpful diagram, `diff`,
 table for word count unless it is excessive and hurts readability. Remove all
 HTML comments before opening.
 
-First lines above Summary, one per line (omit if standalone or stacked on a parent PR's branch):
-  Fixes #123                                  # issue, or sub-issue for partial work
+First lines above Summary, one per line (include only relationships that apply):
+  Fixes #123                                  # issue or sub-issue this PR closes (keep on stacked PRs too)
   Closes #456: <why this PR replaces PR #456> # superseding PR only
   Depends on #789: <why>                      # unstacked or cross-repo prerequisites only; omit when base is the parent PR's branch
 -->

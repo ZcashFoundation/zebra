@@ -78,7 +78,7 @@ Depends on #789: deploys the new API field before this client change
 - `Depends on` is **only** for unstacked prerequisites (targeting `main` or `next`) or cross-repo prerequisites. Whenever a PR is stacked on its parent PR's branch — whether managed with `gh stack` or stacked manually — omit `Depends on` and `"review all commits"`, because GitHub already shows the base branch and isolates that layer's diff.
 - Omit `Part of` and `Related to` as top-banner lines. If a PR delivers only part of an umbrella issue with no sub-issue, state the slice and what remains out of scope concisely in `## Summary` (for example, `- **Out of scope for #11281:** ...`). Inline `#N` mentions in prose are allowed for historical precedent or merged baselines.
 
-A maintainer PR with no issue omits the link block.
+A maintainer PR with no applicable link omits the link block.
 
 ### Summary
 
