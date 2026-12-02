@@ -65,6 +65,52 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+      # Preserve maintainer-curated `.github/release-notes/zebrad/v*.json` commits from
+      # open Release PRs before release-plz runs, in case release-plz resets the branch.
+      - name: Snapshot open Release PR release-notes records
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          RELEASE_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          REMOTE="https://x-access-token:${RELEASE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          snapshot_root="${RUNNER_TEMP}/release-notes-snapshot"
+          by_branch="${snapshot_root}/by-branch"
+          by_version="${snapshot_root}/by-version"
+          mkdir -p "${by_branch}" "${by_version}"
+
+          pr_rows="$(
+            gh pr list --repo "${GITHUB_REPOSITORY}" --state open --base main --label release \
+              --json number,headRefName \
+              --jq '.[] | select(.headRefName | startswith("release-plz-")) | "\(.number)\t\(.headRefName)"'
+          )"
+          while IFS= read -r row; do
+            [[ -n "${row}" ]] || continue
+            IFS=$'\t' read -r pr_num branch <<< "${row}"
+            safe_branch="${branch//[^A-Za-z0-9._-]/_}"
+            pr_dir="${by_branch}/${safe_branch}"
+            mkdir -p "${pr_dir}"
+            git fetch --quiet "${REMOTE}" "refs/pull/${pr_num}/head"
+            tree_paths="$(git ls-tree --name-only -r FETCH_HEAD -- .github/release-notes/zebrad/)"
+            while IFS= read -r path; do
+              [[ "${path}" == .github/release-notes/zebrad/v*.json ]] || continue
+              fname="$(basename "${path}")"
+              git show "FETCH_HEAD:${path}" > "${pr_dir}/${fname}"
+              if [[ -f "${by_version}/${fname}.ambiguous" ]]; then
+                continue
+              fi
+              if [[ -f "${by_version}/${fname}" ]]; then
+                if ! cmp -s "${pr_dir}/${fname}" "${by_version}/${fname}"; then
+                  rm -f "${by_version}/${fname}"
+                  printf '%s\n' "Multiple open release-plz PRs hold conflicting ${fname} records." > "${by_version}/${fname}.ambiguous"
+                fi
+              else
+                cp "${pr_dir}/${fname}" "${by_version}/${fname}"
+              fi
+            done <<< "${tree_paths}"
+            echo "Snapshotted release-notes records for PR #${pr_num} (${branch})."
+          done <<< "${pr_rows}"
       - name: Create or update Release PR
         id: release-plz-pr
         uses: release-plz/action@2eb1d8bcb770b4c48ccfaad919734b38b51958c9 #v0.5.131
@@ -132,6 +178,9 @@ jobs:
             .github/scripts/plan-release-versions.sh "${BASE_REVISION}" > "${RUNNER_TEMP}/releases.tsv"
             gh pr view "${NUMBER}" --repo "${GITHUB_REPOSITORY}" \
               --json body --jq .body > "${RUNNER_TEMP}/release-pr-body.md"
+            safe_branch="${BRANCH//[^A-Za-z0-9._-]/_}"
+            export ZEBRA_RELEASE_NOTES_SNAPSHOT_DIR="${RUNNER_TEMP}/release-notes-snapshot/by-branch/${safe_branch}"
+            export ZEBRA_RELEASE_NOTES_SNAPSHOT_FALLBACK_DIR="${RUNNER_TEMP}/release-notes-snapshot/by-version"
             TITLE="$(.github/scripts/apply-release-plan.sh "${BASE_REVISION}" \
               "${RUNNER_TEMP}/releases.tsv" "${RUNNER_TEMP}/release-pr-body.md")"
 
@@ -368,6 +417,27 @@ jobs:
           done
           echo "::error::zebrad ${VERSION} did not install from crates.io after 3 attempts."
           exit 1
+      - name: Check out main for post-release release-notes amendments
+        if: steps.zebrad-release.outputs.required == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        with:
+          fetch-depth: 0
+          path: main-source
+          persist-credentials: false
+          ref: main
+      - name: Check for amended zebrad release notes on main
+        id: amended-notes
+        if: steps.zebrad-release.outputs.required == 'true'
+        env:
+          TARGET_SHA: ${{ needs.release-target.outputs.target_sha }}
+          VERSION: ${{ steps.zebrad-release.outputs.version }}
+        run: |
+          main-source/.github/scripts/sync-amended-release-notes.sh \
+            release-source \
+            main-source \
+            "${TARGET_SHA}" \
+            "${VERSION}" \
+            "${RUNNER_TEMP}/amended-release-body.md"
       - name: Create missing tags and GitHub Release
         id: cargo-release-finalize
         uses: ZcashFoundation/cargo-release@f212e2569995d569baeb6cdeb7ed99b7602303a4 # v0.1.1
@@ -378,6 +448,19 @@ jobs:
           target-sha: ${{ needs.release-target.outputs.target_sha }}
           config-path: release-source/.github/cargo-release.yml
           github-token: ${{ steps.app-token.outputs.token }}
+      - name: Reapply amended GitHub Release notes from main
+        if: >-
+          steps.zebrad-release.outputs.required == 'true' &&
+          steps.amended-notes.outputs.amended == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ steps.zebrad-release.outputs.version }}
+          BODY_PATH: ${{ steps.amended-notes.outputs.body_path }}
+        run: |
+          set -euo pipefail
+          gh release view "v${VERSION}" --repo "${REPOSITORY}" >/dev/null
+          gh release edit "v${VERSION}" --repo "${REPOSITORY}" --notes-file "${BODY_PATH}"
       - name: Summarize release
         if: always()
         env:

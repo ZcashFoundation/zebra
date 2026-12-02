@@ -304,6 +304,8 @@ jobs:
       # Builds a throwaway cargo workspace, so it also needs the runner image's cargo.
       - name: Test release plan application
         run: .github/scripts/test-apply-release-plan.sh
+      - name: Test resumed release amended notes sync
+        run: .github/scripts/test-sync-amended-release-notes.sh
 
   lint:
     runs-on: ubuntu-26.04

@@ -129,6 +129,48 @@ check_fragments() {
   [[ "$failed" == "false" ]]
 }
 
+check_release_notes() {
+  local base_ver actual_ver record github_md blog_md path missing tmpdir rc
+  base_ver="$(package_version "$base_revision" zebrad)"
+  actual_ver="$(package_version "$release_revision" zebrad)"
+  if [[ -z "$actual_ver" || "$actual_ver" == "$base_ver" ]]; then
+    return 0
+  fi
+
+  record=".github/release-notes/zebrad/v${actual_ver}.json"
+  github_md=".github/release-notes/zebrad.md"
+  blog_md=".github/release-notes/zebrad/v${actual_ver}.blog.md"
+  missing=false
+
+  for path in "$record" "$github_md" "$blog_md"; do
+    if ! git cat-file -e "${release_revision}:${path}" 2>/dev/null; then
+      echo "::error title=Missing release notes artifact::zebrad ${actual_ver} requires ${path}. Run apply-release-plan.sh or the release-notes scripts on the Release PR." >&2
+      missing=true
+    fi
+  done
+  if [[ "$missing" == "true" ]]; then
+    return 1
+  fi
+
+  tmpdir="$(mktemp -d)"
+  git show "${release_revision}:${record}" > "${tmpdir}/record.json"
+  git show "${release_revision}:${github_md}" > "${tmpdir}/zebrad.md"
+  git show "${release_revision}:${blog_md}" > "${tmpdir}/blog.md"
+
+  rc=0
+  if ! python3 "${scripts}/render-release-notes.py" \
+    --record "${tmpdir}/record.json" \
+    --expected-version "$actual_ver" \
+    --github-out "${tmpdir}/zebrad.md" \
+    --blog-out "${tmpdir}/blog.md" \
+    --check \
+    --strict; then
+    rc=1
+  fi
+  rm -rf "$tmpdir"
+  return "$rc"
+}
+
 rows=()
 failed=false
 
@@ -150,6 +192,7 @@ run_check Changelogs "${scripts}/validate-release-changelogs.sh" "$base_revision
 run_check Versions check_versions
 run_check Manifests check_manifests
 run_check Fragments check_fragments
+run_check "Release notes" check_release_notes
 
 {
   echo "| Validation | Result |"

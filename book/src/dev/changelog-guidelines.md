@@ -558,7 +558,7 @@ If unsure, ask "Who needs to take action?":
 
 ## Part 4: GitHub Release Format
 
-> **Rollout status:** This section defines the target operator GitHub Release contract and manual template. Until the release-notes automation workflows land, `.github/cargo-release.yml` continues to publish `CHANGELOG.md` and maintainers apply this structure manually when editing a published GitHub Release (`gh release edit`) or drafting a `zfnd.org` post.
+> **Rollout status:** `zebrad` operator release notes are extracted from unreleased fragments into `.github/release-notes/zebrad/vX.Y.Z.json`, deterministically rendered to `.github/release-notes/zebrad.md` (`cargo-release` `notesFile`) and `.github/release-notes/zebrad/vX.Y.Z.blog.md`, gated by `check-release-readiness.sh`, previewed/approved with `/release-notes`, and post-release amendable via `release-notes-amend.yml`.
 
 GitHub releases wrap `CHANGELOG.md` content in a compact, operator-first structure so every deployment role can see _whether_ they must act, _what_ they must change before upgrading, _how_ to check recovery, and _where_ full details live without scrolling past long entry lists.
 
@@ -591,7 +591,7 @@ Standing pre-existing behaviors (such as normal RPC cookie rotation across resta
 
 ### Progressive disclosure and GFM rules
 
-Target `zebrad` GitHub Release bodies (manual edits today; generated from `.github/release-notes/zebrad/vX.Y.Z.json` into `.github/release-notes/zebrad.md` once release automation is enabled) follow these hard constraints:
+`zebrad` GitHub Release bodies (generated from `.github/release-notes/zebrad/vX.Y.Z.json` into `.github/release-notes/zebrad.md`) follow these hard constraints:
 
 - **Top-fold budget:** `<= 42` lines and `<= 4,800` bytes before the first `<details>` block (excluding the `# Zebra <version>` heading line that `cargo-release` strips on publish).
 - **At most one top urgency alert:** Emit `> [!CAUTION]` for security advisories, network upgrades, or urgent EOS halts; `> [!WARNING]` for routine support windows; omit if none apply. Do not repeat raw paragraphs above `<details>`.
@@ -609,11 +609,11 @@ Every `zebrad` release includes an `Upgrade Facts & Recovery` table:
 
 ### Security releases and embargo handling
 
-While security fixes are under embargo (`embargoed: true` in the target release record), keep `GHSA-*` identifiers and vulnerability specifics out of public Release PRs and render a safe placeholder alert. After coordinated disclosure publishes the advisories, update the GitHub Release body (currently via `gh release edit`; via the planned amendment workflow once enabled).
+While security fixes are under embargo (`embargoed: true` in the target release record), keep `GHSA-*` identifiers and vulnerability specifics out of public Release PRs and render a safe placeholder alert. After coordinated disclosure publishes the advisories, update the GitHub Release body via `workflow_dispatch` on `.github/workflows/release-notes-amend.yml`; re-running `release.yml` with `operation=resume` preserves approved post-release amendments committed to `main`.
 
 ### Release blog alignment (`zfnd.org`)
 
-Use the same approved operator facts (or the planned `.github/release-notes/zebrad/vX.Y.Z.blog.md` skeleton once enabled, with GFM alerts and `<details>` expanded) to draft the `zfnd.org` announcement asynchronously so urgent security/EOS releases are never delayed. If editorial review discovers a missing upgrade caveat, update the GitHub Release notes alongside the blog post so both stay in sync.
+Use the same approved operator facts (rendered to `.github/release-notes/zebrad/vX.Y.Z.blog.md` with GFM alerts and `<details>` expanded) to draft the `zfnd.org` announcement asynchronously so urgent security/EOS releases are never delayed. If editorial review discovers a missing upgrade caveat, update the GitHub Release notes alongside the blog post so both stay in sync.
 
 ### Release template
 
