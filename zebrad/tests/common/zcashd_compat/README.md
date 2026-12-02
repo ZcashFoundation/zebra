@@ -13,7 +13,7 @@ the full test suite including block mining and wallet sends, then tears
 everything down.  No external infrastructure is required.
 
 ```
-TEST_ZCASHD_PATH=/path/to/zcashd        (optional — uses embedded download if unset)
+TEST_ZCASHD_PATH=/path/to/zcashd        (optional — uses embedded download if unset, needs --features zcashd-download)
 ```
 
 Run:
@@ -127,7 +127,7 @@ mode is missing an RPC address or authentication configuration.
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `TEST_ZCASHD_PATH` | No | Path to a zcashd binary; uses embedded download if absent |
+| `TEST_ZCASHD_PATH` | No | Path to a zcashd binary; uses embedded download if absent (needs `--features zcashd-download`) |
 | `TEST_ZCASHD_COMPAT_NETWORK` | External only | `Mainnet` or `Testnet`; absent = Regtest/managed |
 | `TEST_ZEBRAD_RPC_ADDR` | External only | zebrad main RPC (`host:port`) |
 | `TEST_ZCASHD_RPC_ADDR` | External only | zcashd own RPC (`host:port`) |

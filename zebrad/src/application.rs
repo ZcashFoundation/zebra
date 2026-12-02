@@ -15,18 +15,11 @@ use abscissa_core::{
 use semver::{BuildMetadata, Version};
 
 use tokio::sync::watch;
-use zebra_network::constants::PORT_IN_USE_ERROR;
-use zebra_state::{
-    constants::LOCK_FILE_ERROR, state_database_format_version_in_code,
-    state_database_format_version_on_disk,
-};
+use zebra_state::{state_database_format_version_in_code, state_database_format_version_on_disk};
 
 use crate::{
     commands::EntryPoint,
-    components::{
-        sync::end_of_support::EOS_PANIC_MESSAGE_HEADER,
-        tracing::{json_panic_line, LogFormat, Tracing},
-    },
+    components::tracing::{json_panic_line, LogFormat, Tracing},
     config::ZebradConfig,
 };
 
@@ -294,7 +287,7 @@ impl Application for ZebradApp {
             color_eyre::config::Theme::new()
         };
 
-        // collect the common metadata for the issue URL and panic report,
+        // collect the common metadata for the panic report,
         // skipping any env vars that aren't present
 
         // reads state disk version file, doesn't open RocksDB database
@@ -363,60 +356,11 @@ impl Application for ZebradApp {
         let mut builder = color_eyre::config::HookBuilder::default();
         let mut metadata_section = "Diagnostic metadata:".to_string();
         for (k, v) in panic_metadata {
-            builder = builder.add_issue_metadata(k, v.clone());
             write!(&mut metadata_section, "\n{k}: {v}")
                 .expect("unexpected failure writing to string");
         }
 
-        builder = builder
-            .theme(theme)
-            .panic_section(metadata_section.clone())
-            .issue_url(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new"))
-            .issue_filter(|kind| match kind {
-                color_eyre::ErrorKind::NonRecoverable(error) => {
-                    let error_str = match error.downcast_ref::<String>() {
-                        Some(as_string) => as_string,
-                        None => return true,
-                    };
-                    // listener port conflicts
-                    if PORT_IN_USE_ERROR.is_match(error_str) {
-                        return false;
-                    }
-                    // RocksDB lock file conflicts
-                    if LOCK_FILE_ERROR.is_match(error_str) {
-                        return false;
-                    }
-                    // Don't ask users to report old version panics.
-                    if error_str.to_string().contains(EOS_PANIC_MESSAGE_HEADER) {
-                        return false;
-                    }
-                    true
-                }
-                color_eyre::ErrorKind::Recoverable(error) => {
-                    // Type checks should be faster than string conversions.
-                    //
-                    // Don't ask users to create bug reports for timeouts, peer errors, or
-                    // RPC credential configuration errors.
-                    if error.is::<tower::timeout::error::Elapsed>()
-                        || error.is::<tokio::time::error::Elapsed>()
-                        || error.is::<zebra_network::PeerError>()
-                        || error.is::<zebra_network::SharedPeerError>()
-                        || error.is::<zebra_network::HandshakeError>()
-                        || error.is::<zebra_rpc::config::rpc::StaticCredentialsError>()
-                    {
-                        return false;
-                    }
-
-                    // Don't ask users to create bug reports for known timeouts, duplicate blocks,
-                    // full disks, or updated binaries.
-                    let error_str = error.to_string();
-                    !error_str.contains("timed out")
-                        && !error_str.contains("duplicate hash")
-                        && !error_str.contains("No space left on device")
-                        // abscissa panics like this when the running zebrad binary has been updated
-                        && !error_str.contains("error canonicalizing application path")
-                }
-            });
+        builder = builder.theme(theme).panic_section(metadata_section.clone());
 
         // This MUST happen after `Terminal::new` to ensure our preferred panic
         // handler is the last one installed

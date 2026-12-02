@@ -1,15 +1,21 @@
 use std::{
     fs::{self, OpenOptions},
-    io::{BufReader, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     thread::sleep,
     time::{Duration, Instant},
 };
 
 use color_eyre::eyre::{eyre, Report};
+#[cfg(feature = "zcashd-download")]
+use std::io::BufReader;
+
+#[cfg(feature = "zcashd-download")]
 use flate2::read::GzDecoder;
+#[cfg(feature = "zcashd-download")]
 use reqwest::{blocking::Client, redirect::Policy, Url};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "zcashd-download")]
 use tar::Archive;
 use tempfile::NamedTempFile;
 
@@ -19,6 +25,7 @@ use super::{
 use crate::components::zcashd_compat::supervisor::is_command_resolvable;
 
 /// Maximum time a managed archive download is allowed to take.
+#[cfg(feature = "zcashd-download")]
 const MANAGED_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Upper bound on a managed zcashd archive download, in bytes.
@@ -29,6 +36,7 @@ const MANAGED_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// state filesystem before verification runs and take the node down. Pinned
 /// release archives are far smaller than this; the bound exists only to fail
 /// fast on a runaway transfer.
+#[cfg(feature = "zcashd-download")]
 const MANAGED_DOWNLOAD_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum time a process waits for another live process to finish a managed install.
 const INSTALL_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -64,7 +72,13 @@ pub fn effective_zcashd_source(config: &Config) -> Result<ZcashdBinarySource, Re
     }
 
     match config.zcashd_source {
+        #[cfg(feature = "zcashd-download")]
         ConfigZcashdBinarySource::Embedded => Ok(ZcashdBinarySource::Embedded),
+        #[cfg(not(feature = "zcashd-download"))]
+        ConfigZcashdBinarySource::Embedded => Err(eyre!(
+            "zcashd_compat.zcashd_source=embedded downloads zcashd, but zebrad was compiled \
+             without the 'zcashd-download' feature: set zcashd_compat.zcashd_path instead"
+        )),
         ConfigZcashdBinarySource::Path => Err(eyre!(
             "zcashd_compat.zcashd_source=path requires zcashd_compat.zcashd_path to be set"
         )),
@@ -240,12 +254,21 @@ fn managed_zcashd_cache_dir(state_cache_dir: &Path, release_tag: &str, target: &
         .join(target)
 }
 
+/// Stands in for [`download_archive`] when downloads aren't compiled in.
+#[cfg(not(feature = "zcashd-download"))]
+fn download_archive(url: &str, _out: &mut fs::File) -> Result<(), Report> {
+    Err(eyre!(
+        "can't download {url}: zebrad was compiled without the 'zcashd-download' feature"
+    ))
+}
+
 /// Downloads one managed release archive to `out`.
 ///
 /// Security constraints:
 /// - production code requires HTTPS URLs only;
 /// - redirects must remain HTTPS;
 /// - tests may use localhost HTTP endpoints.
+#[cfg(feature = "zcashd-download")]
 fn download_archive(url: &str, out: &mut fs::File) -> Result<(), Report> {
     let parsed =
         Url::parse(url).map_err(|err| eyre!("invalid managed zcashd URL '{url}': {err}"))?;
@@ -333,6 +356,19 @@ fn download_archive(url: &str, out: &mut fs::File) -> Result<(), Report> {
 ///
 /// This is used to pull only the configured `zcashd` binary from a release
 /// archive, rather than unpacking all members.
+#[cfg(not(feature = "zcashd-download"))]
+fn extract_archive_member_to_path(
+    archive_path: &Path,
+    _member_path: &str,
+    _destination: &Path,
+) -> Result<(), Report> {
+    Err(eyre!(
+        "can't extract {}: zebrad was compiled without the 'zcashd-download' feature",
+        archive_path.display()
+    ))
+}
+
+#[cfg(feature = "zcashd-download")]
 fn extract_archive_member_to_path(
     archive_path: &Path,
     member_path: &str,
@@ -366,6 +402,7 @@ fn extract_archive_member_to_path(
 ///
 /// Tar archives can contain either `./bin/zcashd` or `bin/zcashd`; this helper
 /// canonicalizes both into the same form.
+#[cfg(feature = "zcashd-download")]
 fn normalize_member_path(path: &str) -> String {
     path.trim_start_matches("./").to_string()
 }
@@ -607,26 +644,35 @@ fn process_is_running(_pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+    #[cfg(feature = "zcashd-download")]
     use std::{
         io::{Read, Write},
         net::TcpListener,
         thread,
-        time::Duration,
     };
 
+    #[cfg(feature = "zcashd-download")]
     use flate2::{write::GzEncoder, Compression};
+    #[cfg(feature = "zcashd-download")]
     use tar::Builder;
+
+    #[cfg(feature = "zcashd-download")]
+    use super::resolve_managed_zcashd_binary_from_manifest;
     use tempfile::tempdir;
 
     use super::{
-        acquire_lock, effective_zcashd_source, normalize_member_path, provenance_content,
-        provenance_matches, resolve_managed_zcashd_binary_from_manifest, sha256_hex_file,
-        zcashd_target_triple, Config, ZcashdBinarySource,
+        acquire_lock, effective_zcashd_source, provenance_content, provenance_matches,
+        sha256_hex_file, zcashd_target_triple, Config, ZcashdBinarySource,
     };
     use crate::components::zcashd_compat::{
-        ConfigZcashdBinarySource, ZcashdReleaseArtifact, ZcashdReleaseManifest,
-        EMBEDDED_ZCASHD_RELEASE_MANIFEST,
+        ConfigZcashdBinarySource, EMBEDDED_ZCASHD_RELEASE_MANIFEST,
     };
+
+    #[cfg(feature = "zcashd-download")]
+    use super::normalize_member_path;
+    #[cfg(feature = "zcashd-download")]
+    use crate::components::zcashd_compat::{ZcashdReleaseArtifact, ZcashdReleaseManifest};
 
     #[test]
     fn explicit_zcashd_path_overrides_embedded_source() {
@@ -671,6 +717,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "zcashd-download")]
     fn normalize_member_path_strips_dot_prefix() {
         assert_eq!(normalize_member_path("./bin/zcashd"), "bin/zcashd");
         assert_eq!(normalize_member_path("bin/zcashd"), "bin/zcashd");
@@ -792,6 +839,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "zcashd-download")]
     fn managed_download_rejects_non_https_non_localhost_urls() {
         let Some(target) = zcashd_target_triple() else {
             return;
@@ -818,6 +866,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "zcashd-download")]
     fn managed_resolver_downloads_and_installs_from_http_archive() {
         let Some(target) = zcashd_target_triple() else {
             return;

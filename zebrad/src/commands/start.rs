@@ -1198,6 +1198,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "zcashd-download")]
     fn zcashd_compat_embedded_source_allows_missing_local_path() {
         let cmd = StartCmd {
             filters: Vec::new(),
@@ -1211,6 +1212,28 @@ mod tests {
 
         cmd.override_config(config)
             .expect("embedded source should be validated at runtime, not override-time");
+    }
+
+    #[test]
+    #[cfg(not(feature = "zcashd-download"))]
+    fn zcashd_compat_embedded_source_requires_download_feature() {
+        let cmd = StartCmd {
+            filters: Vec::new(),
+            zcashd_compat: true,
+            unsafe_low_specs: false,
+        };
+        let mut config = ZebradConfig::default();
+        config.zcashd_compat.manage_zcashd = true;
+        config.zcashd_compat.zcashd_source = zcashd_compat::ConfigZcashdBinarySource::Embedded;
+        config.zcashd_compat.zcashd_path = None;
+
+        let error = cmd
+            .override_config(config)
+            .expect_err("embedded source needs the zcashd-download feature");
+        assert!(
+            error.to_string().contains("zcashd-download"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

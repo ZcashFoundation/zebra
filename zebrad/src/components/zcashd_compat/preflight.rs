@@ -872,8 +872,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     use tempfile::TempDir;
 
+    #[cfg(all(target_os = "linux", feature = "zcashd-download"))]
+    use crate::components::zcashd_compat::zcashd_target_triple;
     #[cfg(target_os = "linux")]
-    use crate::components::zcashd_compat::{zcashd_target_triple, ConfigZcashdBinarySource};
+    use crate::components::zcashd_compat::ConfigZcashdBinarySource;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1319,7 +1321,7 @@ mod tests {
         assert_eq!(summary.errors, Vec::<String>::new());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "zcashd-download"))]
     #[test]
     fn embedded_source_checks_cache_dir_writability() {
         if running_as_root() {
@@ -1360,7 +1362,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "zcashd-download"))]
     #[test]
     fn stale_embedded_cache_checks_cache_dir_writability() {
         if running_as_root() {

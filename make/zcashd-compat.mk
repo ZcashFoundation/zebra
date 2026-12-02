@@ -58,6 +58,7 @@ compat-zcashd-prepare:
 		test -x "$(ZCASHD_COMPAT_EXTRACT_DIR)/bin/zcashd"; \
 	fi
 
+# Needs a zebrad built with `--features zcashd-download`.
 compat-zebrad-start-supervised-managed:
 	@echo "Starting zebrad in zcashd-compat mode with embedded zcashd download..."
 	ZEBRA_NETWORK__NETWORK="$(NETWORK)" \
@@ -179,8 +180,8 @@ TEST_ZCASHD_RPC_PASSWORD ?=
 # Run the full zcashd-compat integration test suite against a fresh regtest
 # environment.  zebrad and zcashd are spawned automatically by the test harness.
 #
-# Prerequisites: a zcashd binary (set TEST_ZCASHD_PATH) or let the
-#   embedded download provide one.
+# Prerequisites: a zcashd binary (set TEST_ZCASHD_PATH), or the embedded
+#   download, which needs `--features zcashd-download`.
 # When to use: CI smoke-testing and developer local verification after code changes.
 compat-test-regtest:
 	TEST_ZCASHD_PATH="$(TEST_ZCASHD_PATH)" \

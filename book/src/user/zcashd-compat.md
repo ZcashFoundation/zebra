@@ -166,7 +166,9 @@ zcashd_extra_args = ["-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1"]
 
 (`zcashd_source = "embedded"` downloads the SHA256-pinned sidecar build from
 Zebra's embedded release manifest; use `zcashd_source = "path"` plus
-`zcashd_path` to run a binary you provide.)
+`zcashd_path` to run a binary you provide. The download needs a `zebrad` built
+with the `zcashd-download` feature, which official release builds leave out:
+`cargo install --features zcashd-download zebrad`.)
 
 > [!WARNING]
 > The `embedded` source is **experimental**: it downloads a pinned `zcashd`
@@ -363,8 +365,8 @@ enabled = true
 manage_zcashd = true
 
 # "path" (default; use zcashd_path) or "embedded" (SHA256-pinned sidecar
-# download from the embedded release manifest). An explicit zcashd_path
-# always wins over this setting.
+# download from the embedded release manifest, needs the `zcashd-download`
+# build feature). An explicit zcashd_path always wins over this setting.
 zcashd_source = "embedded"
 # zcashd_path = "/usr/local/bin/zcashd"
 

@@ -30,7 +30,8 @@ pub mod wallet;
 // make every spawned zebrad child abort at startup.
 
 /// Optional explicit path to a P2P-sidecar zcashd binary.
-/// If unset, the embedded download is used in regtest mode.
+/// If unset, the embedded download is used in regtest mode, which needs the
+/// `zcashd-download` feature.
 pub const TEST_ZCASHD_PATH: &str = "TEST_ZCASHD_PATH";
 
 /// Network for external mode: `Mainnet` or `Testnet`.

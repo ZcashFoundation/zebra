@@ -1,0 +1,4 @@
+project: zebrad
+kind: breaking
+body: 'Release builds no longer include the zcashd-compat download of a pinned `zcashd` (`zcashd_source = "embedded"`). Build with `--features zcashd-download` to use it, or point `zcashd_path` at a `zcashd` binary. Panic reports no longer include a pre-filled issue link.'
+time: 2026-12-02T13:05:21.000000000Z
