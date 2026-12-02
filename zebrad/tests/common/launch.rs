@@ -12,12 +12,13 @@ use std::{
     time::Duration,
 };
 
-use color_eyre::eyre::eyre;
+use color_eyre::eyre::{eyre, WrapErr};
 use tempfile::TempDir;
 
-use zebra_chain::parameters::Network::{self, *};
+use zebra_chain::parameters::Network;
 use zebra_network::CacheDir;
 use zebra_node_services::rpc_client::RpcRequestClient;
+use zebra_rpc::client::PeerInfo;
 use zebra_test::{
     args,
     command::{Arguments, TestDirExt},
@@ -25,10 +26,7 @@ use zebra_test::{
 };
 use zebrad::config::ZebradConfig;
 
-use crate::common::{
-    config::testdir, lightwalletd::zebra_skip_lightwalletd_tests,
-    sync::FINISH_PARTIAL_SYNC_TIMEOUT, test_type::TestType,
-};
+use crate::common::{config::testdir, sync::FINISH_PARTIAL_SYNC_TIMEOUT, test_type::TestType};
 
 /// After we launch `zebrad`, wait this long for the command to start up,
 /// take the actions expected by the tests, and log the expected logs.
@@ -238,7 +236,7 @@ pub fn spawn_zebrad_for_rpc<S: AsRef<str> + Debug>(
     test_name: S,
     test_type: TestType,
     use_internet_connection: bool,
-) -> Result<Option<TestChild<TempDir>>> {
+) -> Result<TestChild<TempDir>> {
     spawn_zebrad_for_rpc_with_opts(network, test_name, test_type, use_internet_connection, true)
 }
 
@@ -251,10 +249,7 @@ pub fn spawn_zebrad_for_rpc<S: AsRef<str> + Debug>(
 /// If `use_non_finalized_backup` is `false` then configure the spawned zebrad instance
 /// not to cache a backup of its non-finalized state on disk.
 ///
-/// Returns:
-/// - `Ok(Some(zebrad))` on success,
-/// - `Ok(None)` if the test doesn't have the required network or cached state, and
-/// - `Err(_)` if spawning zebrad fails.
+/// Returns an error if a prerequisite is missing or spawning zebrad fails.
 ///
 /// Callers read the bound RPC address from the startup logs after checking earlier startup messages.
 #[tracing::instrument]
@@ -264,18 +259,11 @@ pub fn spawn_zebrad_for_rpc_with_opts<S: AsRef<str> + Debug>(
     test_type: TestType,
     use_internet_connection: bool,
     use_non_finalized_backup: bool,
-) -> Result<Option<TestChild<TempDir>>> {
+) -> Result<TestChild<TempDir>> {
     let test_name = test_name.as_ref();
 
-    // Skip the test unless the user specifically asked for it
-    if !can_spawn_zebrad_for_test_type(test_name, test_type, use_internet_connection) {
-        return Ok(None);
-    }
-
     // Get the zebrad config
-    let mut config = test_type
-        .zebrad_config(test_name, use_internet_connection, None, &network)
-        .expect("already checked config")?;
+    let mut config = test_type.zebrad_config(test_name, use_internet_connection, None, &network)?;
     config.state.should_backup_non_finalized_state = use_non_finalized_backup;
 
     let (zebrad_failure_messages, zebrad_ignore_messages) = test_type.zebrad_failure_messages();
@@ -289,7 +277,7 @@ pub fn spawn_zebrad_for_rpc_with_opts<S: AsRef<str> + Debug>(
         .with_timeout(test_type.zebrad_timeout())?
         .with_failure_regex_iter(zebrad_failure_messages, zebrad_ignore_messages);
 
-    Ok(Some(zebrad))
+    Ok(zebrad)
 }
 
 /// Spawns a zebrad instance on `network` without RPCs or `lightwalletd`.
@@ -304,10 +292,7 @@ pub fn spawn_zebrad_for_rpc_with_opts<S: AsRef<str> + Debug>(
 /// This prevents it from downloading blocks. Instead, set `ZEBRA_STATE__CACHE_DIR`
 /// to provide an initial state to the zebrad instance.
 ///
-/// Returns:
-/// - `Ok(Some(zebrad))` on success,
-/// - `Ok(None)` if the test doesn't have the required network or cached state, and
-/// - `Err(_)` if spawning zebrad fails.
+/// Returns an error if a prerequisite is missing or spawning zebrad fails.
 #[tracing::instrument]
 pub fn spawn_zebrad_without_rpc<Str, Dir>(
     network: Network,
@@ -316,7 +301,7 @@ pub fn spawn_zebrad_without_rpc<Str, Dir>(
     ephemeral: bool,
     reuse_state_path: Dir,
     use_internet_connection: bool,
-) -> Result<Option<TestChild<TempDir>>>
+) -> Result<TestChild<TempDir>>
 where
     Str: AsRef<str> + Debug,
     Dir: Into<Option<TempDir>> + Debug,
@@ -342,20 +327,13 @@ where
         (UseAnyState, Some(testdir.path()))
     };
 
-    // Skip the test unless the user specifically asked for it
-    if !can_spawn_zebrad_for_test_type(test_name, test_type, use_internet_connection) {
-        return Ok(None);
-    }
-
     // Get the zebrad config
-    let config = test_type
-        .zebrad_config(
-            test_name,
-            use_internet_connection,
-            replace_cache_dir,
-            &network,
-        )
-        .expect("already checked config")?;
+    let config = test_type.zebrad_config(
+        test_name,
+        use_internet_connection,
+        replace_cache_dir,
+        &network,
+    )?;
 
     let (zebrad_failure_messages, zebrad_ignore_messages) = test_type.zebrad_failure_messages();
 
@@ -368,32 +346,33 @@ where
         .with_timeout(test_type.zebrad_timeout())?
         .with_failure_regex_iter(zebrad_failure_messages, zebrad_ignore_messages);
 
-    Ok(Some(zebrad))
+    Ok(zebrad)
 }
 
-/// Returns `true` if a zebrad test for `test_type` has everything it needs to run.
-#[tracing::instrument]
-pub fn can_spawn_zebrad_for_test_type<S: AsRef<str> + Debug>(
-    test_name: S,
-    test_type: TestType,
-    use_internet_connection: bool,
-) -> bool {
-    if use_internet_connection && zebra_test::net::zebra_skip_network_tests() {
-        return false;
-    }
+/// Waits for the RPC endpoint to report a peer connection.
+pub async fn wait_for_outbound_peer(rpc_client: &RpcRequestClient) -> Result<Vec<PeerInfo>> {
+    tokio::time::timeout(Duration::from_secs(2 * 60), async {
+        loop {
+            match rpc_client
+                .json_result_from_call::<Vec<PeerInfo>>("getpeerinfo", "[]")
+                .await
+            {
+                Ok(peer_info) if !peer_info.is_empty() => {
+                    return Ok::<Vec<PeerInfo>, color_eyre::eyre::Report>(peer_info);
+                }
+                Ok(_) => {
+                    tracing::info!("waiting for outbound peer");
+                }
+                Err(err) => {
+                    tracing::info!(?err, "waiting for RPC endpoint and outbound peer");
+                }
+            }
 
-    // Skip the test unless the user specifically asked for it
-    //
-    // TODO: pass test_type to zebra_skip_lightwalletd_tests() and check for lightwalletd launch in there
-    if test_type.launches_lightwalletd() && zebra_skip_lightwalletd_tests() {
-        return false;
-    }
-
-    // Check if we have any necessary cached states for the zebrad config.
-    // The cache_dir and network values don't matter here.
-    test_type
-        .zebrad_config(test_name, true, None, &Mainnet)
-        .is_some()
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .wrap_err("timed out waiting for outbound peer")?
 }
 
 /// Panics if `$pred` is false, with an error report containing:

@@ -13,8 +13,7 @@ status-level = "pass"
 # Keep this 20-minute backstop in sync with profile.ci. In-test deadlines,
 # sequential phases, and cleanup need time to report failures before termination.
 slow-timeout = { period = "5m", terminate-after = 4 }
-# The zcashd-compat suite needs a zcashd sidecar and passes without testing anything when
-# `TEST_ZCASHD_COMPAT` is unset, so it runs only under its own profiles.
+# The zcashd-compat suite needs a zcashd sidecar and runs under its own profiles.
 default-filter = 'not test(/^stateful::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/) and not test(=unit::end_of_support::check_no_git_dependencies)'
 
 # --- CI Unit Test Profile ---
@@ -45,13 +44,6 @@ retries = 2
 filter = 'test(=integration::sync::sync_one_checkpoint_mainnet) or test(=integration::sync::restart_stop_at_height)'
 retries = 1
 
-# The live handshake smoke test depends on public peers. Retry it, so it only fails
-# when every attempt finds no responsive peer, and nextest still reports a retry as
-# FLAKY.
-[[profile.ci.overrides]]
-filter = 'test(=integration::network::live_mainnet_peer_handshake)'
-retries = 2
-
 [[profile.ci.overrides]]
 filter = "test(=peer_set::set::tests::vectors::peer_set_ready_multiple_connections) or test(=peer_set::set::tests::vectors::peer_set_ready_single_connection) or test(=peer_set::set::tests::vectors::peer_set_rejects_connections_past_per_ip_limit) or test(=peer_set::set::tests::vectors::peer_set_route_inv_advertised_registry)"
 retries = 2
@@ -71,12 +63,6 @@ slow-timeout = { period = "30m", terminate-after = 2 }
 [test-groups]
 serial-state = { max-threads = 1 }
 heavy-proving = { max-threads = 2 }
-# Live Mainnet tests compete for the same limited set of usable peers when they
-# connect concurrently from one public IP.
-serial-live-mainnet = { max-threads = 1 }
-# Live Testnet tests have the same per-IP connection limit, but use a separate
-# peer set from Mainnet, so they can run concurrently with Mainnet tests.
-serial-live-testnet = { max-threads = 1 }
 # zcashd-compat integration tests each spawn a zebrad + zcashd on
 # bind-probed-then-released ports, so they must never run concurrently, even
 # under a parallel profile invoked with --run-ignored=all.
@@ -88,26 +74,6 @@ serial-zcashd-compat = { max-threads = 1 }
 filter = 'test(=integration::sync::sync_one_checkpoint_mainnet) or test(=integration::sync::restart_stop_at_height)'
 retries = 1
 
-# Force live Testnet peer-limit tests to run serially with each other, while
-# allowing them to run concurrently with live Mainnet tests.
-#
-# This split is only safe while no other running test dials live Testnet peers.
-# `integration::sync::sync_one_checkpoint_testnet` and the Testnet half of
-# `integration::sync::restart_stop_at_height` are currently disabled. They sync
-# from a local `GenesisPeer` like the Mainnet tests, so re-enabling them doesn't
-# add any live Testnet connections.
-#
-# Keep the 'profile.default' and 'profile.ci' copies of each filter below in
-# sync: nextest is invoked with '--profile ci' by the test workflows, and with
-# the default profile by the coverage workflow.
-[[profile.default.overrides]]
-filter = 'test(/^peer_set::initialize::tests::vectors::peer_limit_(one|two)_testnet$/)'
-test-group = 'serial-live-testnet'
-
-[[profile.ci.overrides]]
-filter = 'test(/^peer_set::initialize::tests::vectors::peer_limit_(one|two)_testnet$/)'
-test-group = 'serial-live-testnet'
-
 # Force zcashd-compat integration tests serial in every profile, so an explicitly selected
 # parallel run cannot collide on their released RPC/P2P ports.
 [[profile.default.overrides]]
@@ -118,26 +84,9 @@ test-group = 'serial-zcashd-compat'
 filter = 'test(~integration::zcashd_compat::)'
 test-group = 'serial-zcashd-compat'
 
-# The other tests that dial live Mainnet peers: zebra-network's Mainnet peer-limit
-# tests, `config_tests`, which starts zebrad with the generated default config, and
-# the `live_mainnet_peer_handshake` smoke test.
-# Remote Zebra peers accept then drop any second connection from the same IP within
-# ~2 minutes (max_connections_per_ip is 1 by default), so concurrent live tests on
-# one runner reject each other's handshakes. Other zebrad tests only dial live peers
-# if they call `use_live_peers()`, and those tests must join this group too. These
-# overrides set only the test-group; retries and timeouts fall through to earlier
-# overrides or profile defaults.
-[[profile.default.overrides]]
-filter = 'test(/^peer_set::initialize::tests::vectors::peer_limit_(one|two)_mainnet$/) or test(=unit::config::config_tests) or test(=integration::network::live_mainnet_peer_handshake)'
-test-group = 'serial-live-mainnet'
-
-[[profile.ci.overrides]]
-filter = 'test(/^peer_set::initialize::tests::vectors::peer_limit_(one|two)_mainnet$/) or test(=unit::config::config_tests) or test(=integration::network::live_mainnet_peer_handshake)'
-test-group = 'serial-live-mainnet'
-
 # Start the slowest tests first, so they overlap the rest of the run instead of extending it.
 [[profile.ci.overrides]]
-filter = 'test(=integration::network::disconnects_from_misbehaving_peers) or test(=integration::network::synced_node_keeps_upstream_peer_connected) or test(=unit::config::persistent_mode_peer_cache) or test(=methods::types::get_block_template::tests::coinbase) or test(/^peer_set::initialize::tests::vectors::peer_limit_(one|two)_(mainnet|testnet)$/)'
+filter = 'test(=integration::network::disconnects_from_misbehaving_peers) or test(=integration::network::synced_node_keeps_upstream_peer_connected) or test(=unit::config::persistent_mode_peer_cache) or test(=methods::types::get_block_template::tests::coinbase)'
 priority = 100
 
 # Limit concurrent proving and verifier-key generation while other tests run.
@@ -170,10 +119,10 @@ filter = 'test(=stateful::sync::sync_update_mainnet) or test(=stateful::lightwal
 slow-timeout = { period = "60m", terminate-after = 2 }
 
 [[profile.ci-stateful.overrides]]
-filter = 'test(=stateful::sync::sync_past_mandatory_checkpoint_mainnet) or test(=stateful::sync::sync_past_mandatory_checkpoint_testnet) or test(=stateful::rpc::rpc_get_block_from_cached_state) or test(=stateful::lightwalletd::lightwalletd_test_suite) or test(=stateful::lightwalletd::lwd_grpc_wallet)'
+filter = 'test(=stateful::sync::sync_past_mandatory_checkpoint_mainnet) or test(=stateful::sync::sync_past_mandatory_checkpoint_testnet) or test(=stateful::rpc::rpc_get_block_from_cached_state) or test(=stateful::lightwalletd::lwd_grpc_wallet)'
 slow-timeout = { period = "60m", terminate-after = 2 }
 
-# --- CI E2E Profile (GCP VMs) ---
+# --- CI E2E Profile (GCP VMs and advisory checks) ---
 # CI selects specific tests via --filter-expr / NEXTEST_FILTER. The scoped
 # default filter prevents accidental whole-workspace runs in manual invocations.
 
@@ -191,6 +140,11 @@ slow-timeout = { period = "60m", terminate-after = 2 }
 [[profile.ci-e2e.overrides]]
 filter = 'test(/^e2e::/)'
 test-group = 'serial-state'
+
+# Retry the public-peer smoke test when no responsive peer is available.
+[[profile.ci-e2e.overrides]]
+filter = 'test(=e2e::network::live_mainnet_peer_handshake)'
+retries = 2
 
 [[profile.ci-e2e.overrides]]
 filter = 'test(=e2e::sync::sync_full_mainnet) or test(=e2e::lightwalletd::lwd_sync_full)'

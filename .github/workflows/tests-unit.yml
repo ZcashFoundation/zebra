@@ -82,6 +82,8 @@ jobs:
     timeout-minutes: 120
     env:
       JUNIT_REPORT: target/nextest/ci/junit.xml
+      # Compile feature-gated tests so their selectors can be checked too.
+      TEST_FEATURES: default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -90,7 +92,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
         with:
           toolchain: 1.100.0
-          cache-key: unit-tests-1.100.0-ci-test-default-release-binaries
+          cache-key: unit-tests-1.100.0-ci-test
           cache-on-failure: true
           # Restore on every ref, but only write from main. This is the longest
           # job in CI, so it is the one that suffers most when PR-scoped caches
@@ -109,7 +111,38 @@ jobs:
           # Up to two grouped proof-heavy test processes can run at once.
           export RAYON_NUM_THREADS=$((cpus > 4 ? cpus / 2 : cpus))
           echo "Running the tests on $cpus CPUs"
-          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features default-release-binaries --run-ignored=all
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features "$TEST_FEATURES" --run-ignored=all
+
+      - name: Check exact Nextest selectors
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+
+          with open(".config/nextest.toml", "rb") as config_file:
+              profiles = tomllib.load(config_file)["profile"]
+
+          selectors = set()
+          for profile in profiles.values():
+              filters = [profile.get("default-filter", "")]
+              filters.extend(override.get("filter", "") for override in profile.get("overrides", []))
+              for expression in filters:
+                  selectors.update(re.findall(r"\btest\(\s*=\s*([^\s)]+)\s*\)", expression))
+
+          inventory = json.loads(subprocess.check_output([
+              "cargo", "nextest", "list", "--profile", "ci", "--cargo-profile", "ci-test",
+              "--locked", "--features", os.environ["TEST_FEATURES"], "--run-ignored=all",
+              "--ignore-default-filter", "--message-format", "json",
+          ]))
+          tests = {name for suite in inventory["rust-suites"].values() for name in suite["testcases"]}
+          missing = sorted(selectors - tests)
+          if missing:
+              raise SystemExit("Exact Nextest selectors missing from the test inventory:\n" + "\n".join(missing))
+          print(f"Checked {len(selectors)} exact Nextest selectors.")
+          PY
 
       - name: Summarize flaky and failed unit tests
         if: always()
