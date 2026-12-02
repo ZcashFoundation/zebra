@@ -73,7 +73,7 @@ jobs:
     permissions:
       contents: read
       statuses: write
-    # Most of this job is the release build of the workspace crates, which a 4-CPU runner limits.
+    # Most of this job is building the workspace crates, which a 4-CPU runner limits.
     # The organisation's larger runner is billed, so only the merge queue and pushes to `main` use
     # it. Pull requests and forks use the standard runner, which is free for this public repository.
     runs-on: >-
@@ -81,11 +81,6 @@ jobs:
       && 'ubuntu-latest-xl' || 'ubuntu-26.04' }}
     timeout-minutes: 120
     env:
-      # Thin LTO roughly doubles the time to link the release test binaries and
-      # makes no difference to what the tests check, so it stays on only for the
-      # binaries Zebra ships. This is job-level so the Rust cache key includes
-      # it, and dependencies built with and without LTO are never mixed.
-      CARGO_PROFILE_RELEASE_LTO: "false"
       JUNIT_REPORT: target/nextest/ci/junit.xml
 
     steps:
@@ -95,7 +90,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
         with:
           toolchain: 1.100.0
-          cache-key: unit-tests-1.100.0-default-release-binaries
+          cache-key: unit-tests-1.100.0-ci-test-default-release-binaries
           cache-on-failure: true
           # Restore on every ref, but only write from main. This is the longest
           # job in CI, so it is the one that suffers most when PR-scoped caches
@@ -110,18 +105,11 @@ jobs:
         # Many of the slowest tests wait on timers or peers rather than the CPU, so run twice as many
         # tests as the runner has CPUs.
         run: |
-          profile_args=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request &&
-                "$GITHUB_REPOSITORY" == ZcashFoundation/zebra ]]; then
-            metadata=$(cargo metadata --locked --no-deps --format-version=1)
-            packages=$(jq -er '.packages[].name' <<< "$metadata")
-            while IFS= read -r package; do
-              profile_args+=(--config "profile.release.package.\"$package\".opt-level=0")
-            done <<< "$packages"
-            echo "Using opt-level=0 for workspace tests; dependency profiles are unchanged"
-          fi
-          echo "Running the tests on $(nproc) CPUs"
-          NEXTEST_TEST_THREADS=$((2 * $(nproc))) cargo nextest run --profile ci --locked --release --features default-release-binaries --run-ignored=all "${profile_args[@]}"
+          cpus=$(nproc)
+          # Up to two grouped proof-heavy test processes can run at once.
+          export RAYON_NUM_THREADS=$((cpus > 4 ? cpus / 2 : cpus))
+          echo "Running the tests on $cpus CPUs"
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features default-release-binaries --run-ignored=all
 
       - name: Summarize flaky and failed unit tests
         if: always()

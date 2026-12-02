@@ -329,6 +329,21 @@ debug = "line-tables-only"
 # Disable debug info for dependencies to reduce binary size.
 debug = false
 
+[profile.ci-test]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+
+[profile.ci-test.package."*"]
+# Keep dependencies optimized for tests that exercise crypto and storage.
+# The release profile's dependency debug setting is inherited.
+opt-level = 3
+
+[profile.ci-test.build-override]
+# Keep build scripts and proc-macros fast to compile on cold builds.
+opt-level = 0
+
 [workspace.lints.rust]
 # The linter should ignore these expected config flags/values
 unexpected_cfgs = { level = "warn", check-cfg = [
