@@ -1,4 +1,4 @@
 project: zebra-network
 kind: Changed
-body: Changed the peer cache updater to make its first update attempt after at most one `crawl_new_peer_interval`, rather than always waiting 20 seconds. The default crawl interval and retries before the first write keep the existing 20 second delay.
+body: Changed the peer cache updater to make its first update attempt after at most one `crawl_new_peer_interval` when no peer cache file exists on disk yet, rather than always waiting 20 seconds. Existing cache files, default crawl intervals, and retries before the first write keep the 20 second delay.
 time: 2026-12-02T14:00:18.422381763Z

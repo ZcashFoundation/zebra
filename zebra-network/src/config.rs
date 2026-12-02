@@ -209,9 +209,9 @@ pub struct Config {
     /// - if the peer set is busy, and there aren't any peer addresses for the
     ///   next connection attempt.
     ///
-    /// If this interval is shorter than 20 seconds, Zebra also makes its first peer cache update
-    /// attempt after this interval, rather than after 20 seconds. Unsuccessful retries still wait
-    /// 20 seconds.
+    /// When no peer cache file exists on disk yet and this interval is shorter than 20 seconds,
+    /// Zebra makes its first peer cache update attempt after this interval, rather than after
+    /// 20 seconds. Existing cache files and unsuccessful retries still wait 20 seconds.
     #[serde(with = "humantime_serde")]
     pub crawl_new_peer_interval: Duration,
 
