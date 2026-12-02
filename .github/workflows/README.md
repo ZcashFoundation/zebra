@@ -162,14 +162,11 @@ Three rules keep the quota usable:
 
 1. **Only main writes.** The main building jobs set
    `cache-save-if: ${{ github.ref == 'refs/heads/main' }}`. PRs restore from main and write nothing. (There are some minor exceptions to this rule.)
-2. **Wide matrices share keys.** The `test-crates.yml` matrices use
-   `cache-shared-key`: one key for each half of the build matrix, and one for
-   the MSRV matrix. Each is seeded from a single build (`zebrad`, which has the
-   widest dependency closure; `zebra-rpc` for the MSRV build since it does not
-   build `zebrad` and `zebra-rpc` is second widest option).
-3. **Jobs that don't build don't cache.** `fmt`, `no-test-deps`, and the crate-matrix generator
-   in `test-crates.yml` set `cache: false`.
-   The matrix generator also skips native build dependencies: `cargo tree` does not compile code.
+2. **Jobs that run the same build share keys.** The `test-crates.yml` clippy
+   job uses `cache-shared-key`: one key for each feature set, written by the
+   single job that checks the whole workspace under it. The MSRV job has a key
+   of its own.
+3. **Jobs that don't build don't cache.** `fmt` and `no-test-deps` set `cache: false`.
 
 Release jobs never cache. The `zebrad` binary build in `zfnd-release-binaries.yml` and the crate
 publishing job in `release.yml` set `cache: false`, and the release Docker build sets
@@ -237,8 +234,7 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Coverage** (`coverage.yml`): llvm-cov with nextest, uploads to Codecov
 - **Test Docker Config** (`test-docker.yml`): Validates zebrad configs against built test image
   The local builder is cleaned up on self-hosted runners; hosted VMs discard it with the job.
-- **Test Crate Build** (`test-crates.yml`): Builds each crate under various feature sets
-  The library MSRV matrix excludes `zebrad`; the lint workflow checks the binary's own MSRV.
+- **Test Crate Build** (`test-crates.yml`): Runs Clippy on each crate on its own under the default, no default, and all feature sets with `cargo hack`, so one crate's features cannot hide another's missing feature gate, and links binary crates not covered by other workflows (`zebra-fuzz-targets`, feature-gated `zebra-utils` binaries, and `zebrad` under non-default feature sets). A separate job checks every library crate with the workspace MSRV; it excludes `zebrad`, whose own MSRV the lint workflow checks.
 - **PR Gate** (`pr-gate.yml`): Validates PR declarations, changelog policy, public API and dependency compatibility with [zc](https://github.com/ZcashFoundation/zc), and complete generated Release PR readiness
 - **Merge Policy** (`merge-policy.yml`): Fast required check for the `do-not-merge` label
 - **Docs (Book + internal)** (`book.yml`): Builds mdBook and internal rustdoc, adds the newest [`next` branch](../../book/src/dev/next-branch.md#read-the-next-book) book at `/next`, and publishes them to Pages
