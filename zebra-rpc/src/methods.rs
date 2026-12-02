@@ -232,7 +232,7 @@ pub trait Rpc {
     #[method(name = "getblockchaininfo")]
     async fn get_blockchain_info(&self) -> Result<GetBlockchainInfoResponse>;
 
-    /// Returns the total balance of a provided `addresses` in an [`AddressBalance`] instance.
+    /// Returns the total balance of the provided `addresses` in a [`GetAddressBalanceResponse`] instance.
     ///
     /// zcashd reference: [`getaddressbalance`](https://zcash.github.io/rpc/getaddressbalance.html)
     /// method: post
@@ -247,11 +247,11 @@ pub trait Rpc {
     ///
     /// # Notes
     ///
-    /// zcashd also accepts a single string parameter instead of an array of strings, but Zebra
-    /// doesn't because lightwalletd always calls this RPC with an array of addresses.
-    ///
-    /// zcashd also returns the total amount of Zatoshis received by the addresses, but Zebra
-    /// doesn't because lightwalletd doesn't use that information.
+    /// Like zcashd, Zebra accepts either an object with an `addresses` array (and optional
+    /// `chainInfo` flag) or a single transparent address string (with `chainInfo` defaulting to
+    /// `false`), and returns both `balance` and `received` as integer Zatoshis. When `chainInfo`
+    /// is `true`, Zebra also includes the chain tip `hash` and `height` from the same state
+    /// snapshot.
     ///
     /// The RPC documentation says that the returned object has a string `balance` field, but
     /// zcashd actually [returns an

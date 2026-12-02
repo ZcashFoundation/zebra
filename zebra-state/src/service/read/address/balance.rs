@@ -359,8 +359,12 @@ mod tests {
             .commit_block(block_7.prepare(), &finalized_state.db)
             .expect("block 7 commit should succeed");
 
+        let sampled_chain = non_finalized_state
+            .best_chain()
+            .expect("non-finalized chain should exist");
+
         let ((balance, received), tip) = transparent_balance(
-            non_finalized_state.best_chain(),
+            Some(sampled_chain.clone()),
             &finalized_state.db,
             HashSet::from([addr]),
         )
@@ -372,6 +376,21 @@ mod tests {
         assert_eq!(u64::from(balance), expected);
         assert_eq!(received, expected);
         assert_eq!(tip, Some(tip_7));
+
+        // Finalize block 6 on the same fork without refreshing `sampled_chain` so block 6
+        // appears in both finalized storage and the published non-finalized chain.
+        commit_finalized_mainnet_blocks(&mut finalized_state, 6..=6);
+
+        let ((overlap_balance, overlap_received), overlap_tip) = transparent_balance(
+            Some(sampled_chain),
+            &finalized_state.db,
+            HashSet::from([addr]),
+        )
+        .expect("same-fork overlap query should succeed");
+
+        assert_eq!(u64::from(overlap_balance), expected);
+        assert_eq!(overlap_received, expected);
+        assert_eq!(overlap_tip, Some(tip_7));
     }
 
     #[test]
