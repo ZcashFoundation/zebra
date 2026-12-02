@@ -46,7 +46,7 @@ After the contribution gate above is satisfied, use this pre-PR checklist:
 2. Keep the change focused: avoid unsolicited refactors or broad "improvement" PRs without team alignment.
 3. Verify quality and gather evidence locally: run formatting, linting, relevant tests, and capture the before-and-after evidence `zebra-pr` requires (open as a Draft if central evidence is still missing).
 4. Update the docs and add the change fragments the change needs (see [Commit & Pull Request Guidelines](#commit--pull-request-guidelines) and [Changelog](#changelog)).
-5. Write the PR title and description with the `zebra-pr` skill (see [Opening a PR](#opening-a-pr)), keeping visible prose under 400 words and including the AI disclosure.
+5. Write the PR title and description with the `zebra-pr` skill (see [Opening a PR](#opening-a-pr)), keeping prose under 400 words (outside code blocks and tables) and including the AI disclosure.
 
 This applies regardless of code quality: maintainer review time is limited, so low-signal or unrequested work is likely to be closed.
 
@@ -136,7 +136,7 @@ cargo nextest run --profile ci --locked --release --features default-release-bin
 
 ### Opening a PR
 
-Before opening or updating a PR, follow the `zebra-pr` skill in [`.agents/skills/zebra-pr/SKILL.md`](.agents/skills/zebra-pr/SKILL.md). It covers the title, the description in `.github/pull_request_template.md`, and how to open the PR. Gather observed evidence during implementation (open as a Draft if the central claim lacks evidence), evaluate Merge Danger's `Door` (`two-way` or `one-way`) at merge time, and keep the description under 400 words outside code blocks. Tools that support skills load it from `.agents/skills/`, and Claude Code loads it through the `.claude/skills` link.
+Before opening or updating a PR, follow the `zebra-pr` skill in [`.agents/skills/zebra-pr/SKILL.md`](.agents/skills/zebra-pr/SKILL.md). It covers the title, the description in `.github/pull_request_template.md`, and how to open the PR. Gather observed evidence during implementation (open as a Draft if the central claim lacks evidence), evaluate Merge Danger's `Door` (`two-way` or `one-way`) at merge time, and keep prose under 400 words outside code blocks and tables (prefer helpful visuals, diagrams, and tables). Tools that support skills load it from `.agents/skills/`, and Claude Code loads it through the `.claude/skills` link.
 
 ## Project Overview
 

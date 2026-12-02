@@ -3,13 +3,14 @@ Write every section (Summary, Evidence, and Merge Danger) in plain English for a
 reviewer who has not opened Files changed. Use short, normal sentences — avoid
 internal file paths, internal type/method/test names, cloud resource names, and
 slash-packed shorthand. Keep prose under 400 words (target under 300) outside
-fenced code blocks (including headings and table cells). Remove all HTML comments
-before opening.
+fenced code blocks and Markdown tables — never drop a helpful diagram, `diff`, or
+table for word count unless it is excessive and hurts readability. Remove all
+HTML comments before opening.
 
-First lines above Summary, one per line (omit if standalone or `gh stack`):
+First lines above Summary, one per line (omit if standalone or stacked on a parent PR's branch):
   Fixes #123                                  # issue, or sub-issue for partial work
   Closes #456: <why this PR replaces PR #456> # superseding PR only
-  Depends on #789: <why>                      # unstacked or cross-repo prerequisites only; omit on gh stack PRs
+  Depends on #789: <why>                      # unstacked or cross-repo prerequisites only; omit when base is the parent PR's branch
 -->
 
 ## Summary
@@ -25,9 +26,12 @@ If covering only part of an umbrella issue with no sub-issue, note what remains.
 Name a technical identifier only when callers or operators interact with it
 directly (RPC, config key, env var, CLI flag, metric, or breaking public type).
 
-Add below only when it helps review:
-- One compact visual (4–12 line plain-domain `diff`, Mermaid diagram, shallow
-  tree, or table) that replaces prose.
+Prefer a visual whenever it helps visualize the change, and add bullets or
+sources only when needed:
+- Preferred visual (excluded from the prose word budget): a compact diagram,
+  plain-domain `diff` (4–12 lines), shallow tree, or Markdown table. Never drop a
+  helpful visual for word count; skip only on trivial changes or if it is
+  excessive and hurts readability.
 - 0–3 short bullets for high-level tradeoffs, out-of-scope boundaries, or
   caller/operator actions. Put low-level implementation reasons in code comments.
 - A `Sources:` footer only for pinned external code (40-char SHA permalinks),

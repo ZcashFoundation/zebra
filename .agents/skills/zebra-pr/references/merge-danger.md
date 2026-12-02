@@ -36,7 +36,7 @@ Per `book/src/dev/continuous-delivery.md`, `book/src/dev/next-branch.md`, `.gith
 | `main` | Any push (`book.yml` has no push path filter) | Publishes the book at `zebra.zfnd.org`. |
 | `next` | `book/**`, `README.md`, or `CONTRIBUTING.md` (`book-next.yml`) | Builds and publishes the preview book at `zebra.zfnd.org/next/`. |
 | `main` | Files users fetch directly from `main` (such as installer scripts) | Live to external users immediately on merge. |
-| Feature stack branch (`gh stack`) | Any | Nothing deploys until the stack lands on `main` or `next`; evaluate `Door` for landing on its target trunk (`main` or `next`). |
+| Feature stack branch (`gh stack` or stacked base branch) | Any | Nothing deploys until the stack lands on `main` or `next`; evaluate `Door` for landing on its target trunk (`main` or `next`). |
 
 Check each workflow's `on.push.paths` filter rather than assuming a PR category skips deployment — for example, Rust test-only changes match `**/*.rs` in `zfnd-deploy-nodes-gcp.yml` and trigger a node rollout, whereas `.changes/` or non-deploy `.github/` edits trigger no node rollout.
 

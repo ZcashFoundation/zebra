@@ -55,7 +55,7 @@ Use conventional commit format: `type(scope): description`, in at most **72 char
 
 ## 4. Write the description
 
-Build the body from `.github/pull_request_template.md` and remove all HTML comments. Keep the visible prose **under 400 words** (target **under 300 words**), counted as whitespace-separated words outside fenced code blocks (including headings and table cells, excluding HTML comments), regardless of diff size. If a PR cannot fit inside this budget, split the PR or move durable architecture/design prose into the issue, an ADR in `docs/decisions/`, or `book/` and link it.
+Build the body from `.github/pull_request_template.md` and remove all HTML comments. Keep prose **under 400 words** (target **under 300 words**), counted outside fenced code blocks, Markdown tables, and HTML comments, regardless of diff size. Never remove a helpful diagram, `diff`, or table to fit the word budget — only omit or trim a visual or table if it is so large or noisy that it makes the PR harder to understand. If prose still cannot fit inside this budget, split the PR or move durable architecture/design prose into the issue, an ADR in `docs/decisions/`, or `book/` and link it.
 
 **Plain English throughout:** Apply the same clear, readable style across **every section** (`Summary`, `Evidence`, and `Merge Danger`), not just `Summary`:
 
@@ -75,7 +75,7 @@ Depends on #789: deploys the new API field before this client change
 
 - `Fixes` links and closes an issue. For partial work on an umbrella issue, prefer creating and linking a GitHub **sub-issue** (`Fixes #<sub-issue>`) instead of prose tags. Note that GitHub ignores closing keywords when the PR merges into `next` instead of the default branch `main`; close the issue when promoting `next` to `main`.
 - `Closes` supersedes another PR, with a one-line reason (GitHub has no native PR-supersedes-PR link, so close the replaced PR manually once this one merges).
-- `Depends on` is **only** for unstacked or cross-repo prerequisites. When PRs are stacked with `gh stack`, omit `Depends on` and `"review all commits"` — GitHub's stack UI already shows the parent layer and isolates each layer's diff.
+- `Depends on` is **only** for unstacked prerequisites (targeting `main` or `next`) or cross-repo prerequisites. Whenever a PR is stacked on its parent PR's branch — whether managed with `gh stack` or stacked manually — omit `Depends on` and `"review all commits"`, because GitHub already shows the base branch and isolates that layer's diff.
 - Omit `Part of` and `Related to` as top-banner lines. If a PR delivers only part of an umbrella issue with no sub-issue, state the slice and what remains out of scope concisely in `## Summary` (for example, `- **Out of scope for #11281:** ...`). Inline `#N` mentions in prose are allowed for historical precedent or merged baselines.
 
 A maintainer PR with no issue omits the link block.
@@ -87,7 +87,7 @@ Explain **why** the PR exists and what outcome changes in plain domain language:
 1. **Why before What (2–3 sentences, required on EVERY PR):**
    - Sentence 1 **must** explain **why** we are making this change — what is broken, slow, unsafe, or missing today and why it matters. This applies to **every** PR, whether `Fixes #N` is linked or not (linking an issue skips its investigation timeline and discussion thread, _never_ the concise reason the PR exists).
    - Sentence 2 states **what** changes as an observable outcome (not which files or functions were edited). If covering only part of an umbrella issue with no sub-issue, state what remains out of scope.
-2. **Optional visual (at most 1 per concern):** Replace prose when control flow, message ordering, state transitions, file splits, or multi-option comparisons are clearer visually. Use plain domain labels inside `diff` and Mermaid visuals rather than Rust signatures or internal module paths ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
+2. **Prefer a visual when it helps visualize the change (at most 1 per concern):** A plain-domain `diff`, Mermaid diagram, shallow tree, or Markdown table is preferred over prose alone whenever it clarifies behavior, flow, structure, or comparisons, and must never be cut to fit the prose word budget unless it is excessive enough to hurt readability; skip visuals only on trivial or mechanical changes where they add noise. Use plain domain labels inside `diff` and Mermaid visuals rather than Rust signatures or internal module paths ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
 3. **Restraint on bullets (0–3 bold-lead bullets, <=2 sentences each):** Include only high-level tradeoffs, out-of-scope boundaries, or required caller/operator actions. Do **not** add bullets explaining low-level implementation details (why an internal field is separated or why a guard checks a specific condition) — put those in code comments. Delete all bullets when the diff is self-explanatory.
 4. **Citations & `Sources:`:** Cite stable specs inline (`ZIP 317 §Fee calculation`, `Zcash Protocol Spec §7.1.2`, `RFC ...`) without URLs, distinguishing consensus rules from `zcashd` parity and Zebra policy. Add a `Sources:` footer only for pinned external code (40-char commit SHA permalinks), moving draft ZIP PRs (`owner/repo#N` shorthand), advisories, or conflicting docs ([`references/visuals-and-citations.md`](references/visuals-and-citations.md)).
 
@@ -136,6 +136,6 @@ gh pr create --repo ZcashFoundation/zebra --base main --title "fix(network): ...
 
 Use `--base next` for changes targeting `next`, and `--draft` whenever required evidence is not yet observed.
 
-**Stacked PRs (`gh stack`):** When splitting multi-part work into dependent layers, use `gh stack` (`gh stack init`, `gh stack add`, `gh stack submit --auto`, then `gh pr edit --title "..." --body-file pr-body.md` per layer). GitHub's stacked-PR UI displays the parent chain and isolates each PR's diff automatically, avoiding manual `Depends on` lines.
+**Stacked PRs (`gh stack`):** When splitting multi-part work into dependent layers, prefer `gh stack` (`gh stack init`, `gh stack add`, `gh stack submit --auto`, then `gh pr edit --title "..." --body-file pr-body.md` per layer). GitHub shows the parent branch and isolates each layer's diff automatically for both `gh stack` PRs and manually stacked base branches, so omit manual `Depends on` lines on any stacked PR.
 
 After pushing changes that alter the scope, base branch, or behavior, re-verify the evidence and `Merge Danger` against the final head diff and rewrite the affected sections in place — never append a `## Update after review` section. Explain review-comment fixes in replies on the review thread; update the PR body only when the PR's behavior, evidence, or risk changes. Remove any unstacked `Depends on` line once its prerequisite merges.

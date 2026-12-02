@@ -1,6 +1,6 @@
 # Visuals and Citations Playbook
 
-Pick the smallest representation that answers the reviewer's question faster than prose. Default to **no visual** when the diff is small and obvious, mechanical (renames, version bumps), or prose-only documentation. Never paste raw git hunks into the PR body.
+Prefer a visual (compact plain-domain `diff`, Mermaid diagram, shallow tree, or Markdown table) whenever it helps a reviewer visualize the change. Fenced visuals and Markdown tables do not count toward the prose word budget, so never drop a helpful diagram or table to save words — only trim or omit a visual or table if it is excessive enough to make the PR harder to understand, or on trivial/mechanical diffs (renames, version bumps, prose-only docs) where a visual adds noise. Never paste raw git hunks into the PR body.
 
 ## Visual Decision Matrix
 
@@ -12,7 +12,7 @@ Pick the smallest representation that answers the reviewer's question faster tha
 | Lifecycle or FSM with 3+ states (peer connection, sync phase, DB upgrade stages) | Mermaid `stateDiagram-v2` | At most 8 states with plain domain labels; use a `diff` block instead when only one transition changes. |
 | Multi-branch verification pipeline or CI job graph | Mermaid `flowchart LR` or `TD` | At most 10 nodes with plain domain labels; quote labels containing `()`, `[]`, or `:`; avoid HTML tags. |
 | Crate or module split, file move, or synchronous call order | Shallow file or call tree (`diff` or `text`) | At most 12 lines with 3–6 word ownership comments on new or moved entries. |
-| Comparing 3+ options, versions, column families, or benchmark workloads | Markdown table | At most 6 columns and 10 rows; contrast two items on one property in one sentence instead. |
+| Comparing options, versions, column families, or Before vs. After benchmark workloads | Markdown table | Keep it scannable (avoid excessive tables that obscure the takeaway); contrast a single scalar pair in one sentence when a table adds no clarity. |
 | Grafana dashboard, `book/` rendering, or `zebra-tui` appearance | Screenshot (or Before/After table) | Pair with one sentence stating what visual delta to inspect. |
 
 ### Placement and Standalone Prose
