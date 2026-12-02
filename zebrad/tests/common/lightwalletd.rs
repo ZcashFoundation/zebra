@@ -485,9 +485,9 @@ pub fn lwd_integration_test(test_type: TestType) -> Result<()> {
             )?;
         } else {
             // Timeout the test if we're somehow accidentally using a cached state in our temp dir
-            lightwalletd.expect_stdout_line_matches(regex::escape(
+            lightwalletd.expect_stdout_line_matches(
                 "Got sapling height 419200 block height [0-9]{1,6} chain main branchID 00000000",
-            ))?;
+            )?;
         }
 
         // Restore the full timeout: reading a cached lightwalletd state from disk, and waiting
@@ -502,33 +502,11 @@ pub fn lwd_integration_test(test_type: TestType) -> Result<()> {
             lightwalletd.expect_stdout_line_matches("Done reading 0 blocks from disk cache")?;
         }
 
-        // getblock with the first Sapling block in Zebra's state
-        //
-        // zcash/lightwalletd calls getbestblockhash here, but
-        // adityapk00/lightwalletd calls getblock
-        //
-        // The log also depends on what is in Zebra's state:
-        //
-        // # Cached Zebra State
-        //
-        // lightwalletd ingests blocks into its cache.
-        //
-        // # Empty Zebra State
-        //
-        // lightwalletd tries to download the Sapling activation block, but it's not in the state.
-        //
-        // Until the Sapling activation block has been downloaded,
-        // lightwalletd will keep retrying getblock.
+        // getblock from genesis (lightwalletd v0.5+ indexes blocks starting at height 0):
+        // lightwalletd either ingests blocks already in Zebra's state or waits for the next block.
         if !test_type.allow_lightwalletd_cached_state() {
-            if test_type.needs_zebra_cached_state() {
-                lightwalletd.expect_stdout_line_matches(
-                    "([Aa]dding block to cache)|([Ww]aiting for block)",
-                )?;
-            } else {
-                lightwalletd.expect_stdout_line_matches(regex::escape(
-                    "Waiting for zcashd height to reach Sapling activation height (419200)",
-                ))?;
-            }
+            lightwalletd
+                .expect_stdout_line_matches("([Aa]dding block to cache)|([Ww]aiting for block)")?;
         }
 
         Some((lightwalletd, lightwalletd_rpc_port))
