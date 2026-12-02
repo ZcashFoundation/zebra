@@ -302,16 +302,11 @@ interactively and commas inside `Action` never collide with CLI slice parsing.
 
 - `Area` (optional on `zebrad`): one of `node`, `mining`, `rpc-grpc`, `state`,
   `observability`, `network-mempool`, or `build-packaging`.
-- `Action` (target policy: required on `zebrad` `breaking` or `Removed`
-  fragments, optional on other `zebrad` kinds when operators must act): single
-  line, at most `300` characters, starting with `"If you "`, `"If your "`,
-  `"Before upgrading, "`, or `"After upgrading, "`. Do not include HTML tags, GFM
-  alert syntax, or headings.
-
-_Note:_ While PR-gate metadata validation is being rolled out,
-`.github/scripts/validate-pr-changelogs.sh` still checks only `project`, `kind`,
-and `body`, so `Area` and `Action` are currently advisory conventions rather than
-CI-enforced fields.
+- `Action` (required on `zebrad` `breaking` or `Removed` fragments; optional on
+  other `zebrad` kinds when operators must act): single line, at most `300`
+  characters, starting with `"If you "`, `"If your "`, `"Before upgrading, "`,
+  or `"After upgrading, "`. Do not include HTML tags, GFM alert syntax, or
+  headings. Validated by `.github/scripts/validate-pr-changelogs.sh` on PRs.
 
 ### Network upgrade releases
 
