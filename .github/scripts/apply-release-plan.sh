@@ -130,6 +130,57 @@ fi
 
 "${scripts}/batch-release-changelogs.sh" "$base_revision" "$releases_tsv" >&2
 
+# Keep operator release notes synchronized cleanly with the planned zebrad version.
+# Clean up any temporary version files created on this Release PR branch that no longer match.
+if [[ -d .github/release-notes/zebrad ]]; then
+  for existing_file in .github/release-notes/zebrad/v*.json .github/release-notes/zebrad/v*.blog.md; do
+    [[ -e "$existing_file" ]] || continue
+    if [[ -n "${planned[zebrad]:-}" ]] && {
+      [[ "$existing_file" == ".github/release-notes/zebrad/v${planned[zebrad]}.json" ]] ||
+      [[ "$existing_file" == ".github/release-notes/zebrad/v${planned[zebrad]}.blog.md" ]];
+    }; then
+      continue
+    fi
+    if ! git cat-file -e "${base_revision}:${existing_file}" 2>/dev/null; then
+      rm -f "$existing_file"
+    fi
+  done
+fi
+
+if [[ -n "${planned[zebrad]:-}" ]]; then
+  zebrad_version="${planned[zebrad]}"
+  zebrad_release_date="$(sed -nE '1s/.* - ([0-9]{4}-[0-9]{2}-[0-9]{2})$/\1/p' ".changes/zebrad/v${zebrad_version}.md" 2>/dev/null || true)"
+  if [[ -z "$zebrad_release_date" ]]; then
+    zebrad_release_date="$(git show -s --format=%cs "$base_revision")"
+  fi
+  zebrad_record=".github/release-notes/zebrad/v${zebrad_version}.json"
+  zebrad_github_md=".github/release-notes/zebrad.md"
+  zebrad_blog_md=".github/release-notes/zebrad/v${zebrad_version}.blog.md"
+
+  python3 "${scripts}/extract-release-record.py" \
+    --base-rev "$base_revision" \
+    --target-rev WORKTREE \
+    --version "$zebrad_version" \
+    --releases-tsv "$releases_tsv" \
+    --release-date "$zebrad_release_date" \
+    --output "$zebrad_record" >&2
+  render_args=(--record "$zebrad_record" --github-out "$zebrad_github_md")
+  if [[ -f "$zebrad_blog_md" ]]; then
+    render_args+=(--blog-out "$zebrad_blog_md")
+  fi
+  if python3 "${scripts}/render-release-notes.py" "${render_args[@]}" >&2; then
+    printf 'Rendered operator release notes for zebrad %s.\n' "$zebrad_version" >&2
+  else
+    printf '::warning::Initial draft release notes for zebrad %s could not be rendered cleanly; curate %s and re-render before merge.\n' "$zebrad_version" "$zebrad_record" >&2
+  fi
+elif [[ -e .github/release-notes/zebrad.md ]]; then
+  if git cat-file -e "${base_revision}:.github/release-notes/zebrad.md" 2>/dev/null; then
+    git checkout "$base_revision" -- .github/release-notes/zebrad.md
+  else
+    rm -f .github/release-notes/zebrad.md
+  fi
+fi
+
 summary=""
 for package in "${packages[@]}"; do
   summary+="- \`${package}\`: ${previous[$package]} → ${planned[$package]}"$'\n'

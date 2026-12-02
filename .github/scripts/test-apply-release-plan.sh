@@ -21,9 +21,11 @@ done
 # The apply script calls its sibling scripts, so the fixture carries copies.
 mkdir -p "${fixture}/.github/scripts"
 cp "${scripts}/apply-release-plan.sh" "${scripts}/batch-release-changelogs.sh" \
-  "${scripts}/plan-release-versions.sh" "${scripts}/changie_yaml.py" \
-  "${scripts}/check-release-readiness.sh" \
-  "${scripts}/validate-release-changelogs.sh" "${fixture}/.github/scripts/"
+  "${scripts}/plan-release-versions.sh" "${scripts}/check-release-readiness.sh" \
+  "${scripts}/validate-release-changelogs.sh" "${scripts}/changie_yaml.py" \
+  "${scripts}/release_notes_model.py" "${scripts}/release_notes_lint.py" \
+  "${scripts}/extract-release-record.py" "${scripts}/render-release-notes.py" \
+  "${fixture}/.github/scripts/"
 
 git -C "$fixture" init --quiet
 git -C "$fixture" config user.email release-plan@example.com
@@ -239,6 +241,34 @@ expect_ready() {
     fail "$1: expected release readiness to pass" "$(cat "${temporary_root}/readiness")"
 }
 
+expect_not_ready() {
+  local description="$1" expected="$2" output
+  if output="$(cd "$fixture" && GITHUB_STEP_SUMMARY='' .github/scripts/check-release-readiness.sh base HEAD 2>&1)"; then
+    fail "${description}: expected release readiness to fail"
+  fi
+  if [[ "$output" != *"$expected"* ]]; then
+    fail "${description}: expected failure mentioning '${expected}'" "$output"
+  fi
+}
+
+approve_zebrad_notes() {
+  local version="$1"
+  local record="${fixture}/.github/release-notes/zebrad/v${version}.json"
+  python3 - "$record" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rec = json.loads(p.read_text())
+rec["drop_in_verified"] = True
+rec["open_checks"] = []
+p.write_text(json.dumps(rec, indent=2) + "\n")
+PY
+  (cd "$fixture" && python3 .github/scripts/render-release-notes.py \
+    --record ".github/release-notes/zebrad/v${version}.json" \
+    --github-out ".github/release-notes/zebrad.md")
+  git -C "$fixture" add --all
+  git -C "$fixture" commit --quiet --amend --no-edit
+}
+
 expect_rerun_is_a_no_op() {
   local rerun_title
   rerun_title="$(cd "$fixture" && .github/scripts/apply-release-plan.sh base "$plan" 2> /dev/null)" ||
@@ -285,6 +315,10 @@ expect_line .changes/zebra-utils/v10.0.3.md '- Updated the following local packa
 expect_title "chore: release v6.4.2" "$case"
 expect_summary '- `zebrad`: 6.4.1 → 6.4.2' '- `zebra-chain`: 13.0.0 → 14.0.0' \
   '- `zebra-node-services`: 11.0.0 → 12.0.0' '- `zebra-utils`: 10.0.2 → 10.0.3'
+[[ -e "${fixture}/.github/release-notes/zebrad/v6.4.2.json" ]] || fail "$case: missing v6.4.2.json"
+[[ -e "${fixture}/.github/release-notes/zebrad.md" ]] || fail "$case: missing zebrad.md"
+expect_not_ready "$case (before approval)" "| Release notes | \`failure\` |"
+approve_zebrad_notes 6.4.2
 expect_ready "$case"
 expect_rerun_is_a_no_op "$case"
 reset_fixture
@@ -307,6 +341,7 @@ apply_plan zebrad@7.0.0-rc.1
 expect_version zebrad 7.0.0 "$case"
 expect_locked zebrad 7.0.0 "$case"
 expect_title "chore: release v7.0.0" "$case"
+approve_zebrad_notes 7.0.0
 expect_ready "$case"
 reset_fixture
 
@@ -315,6 +350,7 @@ fragment zebrad network-upgrade 1
 apply_plan zebrad@7.0.0-rc.0
 expect_version zebrad 7.0.0 "$case"
 expect_title "chore: release v7.0.0" "$case"
+approve_zebrad_notes 7.0.0
 expect_ready "$case"
 reset_fixture
 
@@ -330,7 +366,10 @@ expect_version zebrad 7.0.0-rc.1 "$case"
 expect_locked zebrad 7.0.0-rc.1 "$case"
 [[ -e "${fixture}/.changes/zebrad/v7.0.0-rc.1.md" && ! -e "${fixture}/.changes/zebrad/v7.0.0.md" ]] ||
   fail "$case: expected zebrad to be batched as 7.0.0-rc.1 only"
+[[ -e "${fixture}/.github/release-notes/zebrad/v7.0.0-rc.1.json" && ! -e "${fixture}/.github/release-notes/zebrad/v7.0.0.json" ]] ||
+  fail "$case: expected stale v7.0.0.json to be replaced by v7.0.0-rc.1.json"
 expect_title "chore: release v7.0.0-rc.1" "$case"
+approve_zebrad_notes 7.0.0-rc.1
 expect_ready "$case"
 reset_fixture
 
@@ -380,6 +419,31 @@ if (cd "$fixture" && .github/scripts/apply-release-plan.sh base "$plan" > /dev/n
 fi
 grep -qF "zebra-missing is in the release plan, but not in the Cargo workspace" "${temporary_root}/log" ||
   fail "$case: unexpected error" "$(cat "${temporary_root}/log")"
+reset_fixture
+
+case="over-budget draft release notes warn instead of aborting plan application"
+for i in $(seq 1 45); do
+  cat <<EOF > "${fixture}/.changes/unreleased/zebrad-Changed-20261201-0000$(printf '%02d' "$i").yaml"
+project: zebrad
+kind: Changed
+body: Changed option ${i} behavior.
+time: 2026-12-01T00:00:$(printf '%02d' "$i")Z
+custom:
+  Area: node
+  Action: If you use option ${i}, update your configuration before restarting.
+EOF
+done
+git -C "$fixture" add .changes/unreleased
+git -C "$fixture" commit --quiet --message "add 45 action fragments"
+git -C "$fixture" update-ref refs/tags/base HEAD
+release_plz zebrad@6.5.0
+(cd "$fixture" && .github/scripts/plan-release-versions.sh base > "$plan")
+(cd "$fixture" && .github/scripts/apply-release-plan.sh base "$plan" > /dev/null 2> "${temporary_root}/log") ||
+  fail "$case: expected apply-release-plan.sh to succeed on over-budget draft" "$(cat "${temporary_root}/log")"
+[[ -f "${fixture}/.github/release-notes/zebrad/v6.5.0.json" ]] ||
+  fail "$case: expected draft release record to be written"
+grep -qF "Initial draft release notes for zebrad 6.5.0 could not be rendered cleanly" "${temporary_root}/log" ||
+  fail "$case: expected draft render warning" "$(cat "${temporary_root}/log")"
 reset_fixture
 
 echo "Release plan application tests passed."

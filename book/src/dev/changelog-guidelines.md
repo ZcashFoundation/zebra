@@ -557,13 +557,13 @@ If unsure, ask "Who needs to take action?":
 
 ## Part 4: GitHub Release Format
 
-> **Rollout status:** This section defines the target operator GitHub Release contract and manual template. Until the release-notes automation workflows land, `.github/cargo-release.yml` continues to publish `CHANGELOG.md` and maintainers apply this structure manually when editing a published GitHub Release (`gh release edit`) or drafting a `zfnd.org` post.
+> **Rollout status:** `zebrad` operator release notes are extracted from unreleased fragments into `.github/release-notes/zebrad/vX.Y.Z.json`, deterministically rendered to `.github/release-notes/zebrad.md` (`cargo-release` `notesFile`), gated by `check-release-readiness.sh`, previewed with `/release-notes`, and post-release amendable via `release-notes-amend.yml`. An optional blog skeleton can be rendered with `--blog-out`.
 
 GitHub releases wrap `CHANGELOG.md` content in a compact, operator-first structure so every deployment can see at a glance _whether_ they can replace the binary or Docker image in place, _what_ they must change before starting or in their integrations, and _where_ full details live without scrolling past long entry lists.
 
 ### Operator roles and area mapping
 
-Every `zebrad` fragment maps deterministically through its optional `custom.Area` tag to a generic operator role (when `custom.Area` is omitted, untagged fragments are routed by keyword and interface classification with **Fleet and observability** as the fallback, subject to maintainer confirmation before publishing):
+Every `zebrad` fragment maps deterministically through its optional `custom.Area` tag to a generic operator role (when `custom.Area` is omitted, `Security`, `network-upgrade`, `breaking`, and `Removed` route by `kind`, and other untagged fragments default to `state` until `custom.Area` or `entry_overrides` is set):
 
 | `Area` value | Operator role | Scope and interfaces |
 | --- | --- | --- |
@@ -590,18 +590,44 @@ Standing pre-existing behaviors (such as normal RPC cookie rotation across resta
 
 ### Progressive disclosure and GFM rules
 
-Target `zebrad` GitHub Release bodies (manual edits today; generated from `.github/release-notes/zebrad/vX.Y.Z.json` into `.github/release-notes/zebrad.md` once release automation is enabled) follow these hard constraints:
+`zebrad` GitHub Release bodies (generated from `.github/release-notes/zebrad/vX.Y.Z.json` into `.github/release-notes/zebrad.md`) follow these hard constraints:
 
 - **Top-fold budget:** `<= 52` lines and `<= 5,200` visible bytes (excluding hidden Markdown URL targets) before `## Full changelog` and the first `<details>` block, excluding the `# Zebra <version>` heading line that `cargo-release` strips on publish.
 - **At most one top urgency alert:** Emit `> [!CAUTION]` for security advisories, network upgrades, or urgent EOS halts; `> [!WARNING]` for routine support windows; omit if none apply. Group large advisory sets by operator impact rather than listing raw GHSA hashes alone.
-- **Scannable `Impact by role` table:** List only setups with changes beyond replacing the binary or Docker image, using three columns (`Setup | Replace and restart? | Summary`) with two verdict values (`No, change setup first` and `Yes, then update integrations`), sorted `No` first. Follow the table with a one-line default (`Everyone else: replace your zebrad binary or Docker image and restart.`) and a 2-bullet legend. Omit the table entirely on a pure drop-in release.
-- **Actionable `What you need to do` section:** Mirror the table with `### Change setup first` and `### Update integrations` subsections (omitting empty subsections), using bold topic lead-ins and concise conditional instructions (`<= 300` chars per bullet). Only emit `Confirmed drop-in` when `drop_in_verified: true` is explicitly set in the release record and zero actions apply; never infer drop-in safety from absent metadata.
+- **Scannable `Impact by role` table:** List only setups with changes beyond replacing the binary or Docker image, using three columns (`Setup | Replace and restart? | Summary`) with two verdict values (`No, change setup first` and `Yes, then update integrations`), sorted `No` first. Follow the table with a one-line default (`Everyone else: replace your zebrad binary or Docker image and restart.`). Omit the table entirely on a pure drop-in release.
+- **Actionable `What you need to do` section:** Mirror the table with `### Change setup first` and `### Update integrations` subsections (omitting empty subsections), using bold topic lead-ins and concise conditional instructions (`<= 300` chars per action text, matching `custom.Action`). Only emit `Confirmed drop-in` when `drop_in_verified: true` is explicitly set in the release record and zero actions apply; never infer drop-in safety from absent metadata.
 - **Plain, scannable prose:** Write short, single-idea sentences that non-native English readers follow on the first pass. Avoid em dashes, semicolon-chained lists, and backticking plain version numbers or counts.
 - **Verified GFM constraints:** No `#anchor` TOC links (GitHub Releases strip heading `id`s), no `mermaid` code blocks, no nested `[!...]` alerts inside lists or `<details>`, a mandatory blank line after every `</summary>`, omit empty `<details>` groups, and include no additional H1 headings (`# ...` after line 1, so `cargo-release` extracts the full body cleanly).
 
+### Release record and overlay schema
+
+Curate `.github/release-notes/zebrad/vX.Y.Z.json` directly (or via `extract-release-record.py --overlay`) using these editorial keys:
+
+- `summary`: 1-2 plain sentences naming the headline changes.
+- `upgrade_path`: optional sentence shown under the top alert for multi-hop upgrades (for example upgrading from an older major release).
+- `top_alert`: optional `{ "kind": "CAUTION" | "WARNING" | "NOTE", "title": "...", "bullets": ["..."] }` overriding the auto-generated urgency alert (`CAUTION` is required on security, network-upgrade, and urgent EOS releases).
+- `eos` / `eos_summary`: optional EOS height metadata (`{ "warn_height": N, "halt_height": N }`, merged into extracted `eos`) and/or a one-line `eos_summary` string.
+- `impact_rows`: optional list of `{ "setup": "...", "replace_and_restart": "no" | "yes_integrations", "summary": "..." }` (when omitted, rows are auto-generated from actions).
+- `release_actions`: optional list of `{ "timing": "before" | "alongside", "title": "...", "text": "..." }` for release-wide actions not tied to a single fragment.
+- `notices`: optional list of up to 5 single-idea bullets rendered under `## Notable changes`.
+- `entry_overrides`: optional map of `<entry-id>` to `{ "area", "group", "kind", "title", "action", "timing", "omit_from_details" }` (`group` is one of `security`, `network-upgrade`, `breaking`, `mining`, `rpc-grpc`, `network-mempool`, `observability`, `state`, `build-packaging`; `timing` is `"before"` or `"alongside"`).
+- `crate_links_label` / `blog`: optional custom crate-links Markdown and `{ "url": "..." }` for the top `Links:` line.
+- `drop_in_verified` / `open_checks`: set `drop_in_verified: true` only when zero actions apply and drop-in safety is verified; clear `open_checks: []` before merge.
+
+Render and strictly validate after editing (add `--blog-out .github/release-notes/zebrad/vX.Y.Z.blog.md` to both commands when an optional blog skeleton exists on the Release PR so `check-release-readiness.sh` stays in sync):
+
+```bash
+python3 .github/scripts/render-release-notes.py --record .github/release-notes/zebrad/vX.Y.Z.json --expected-version X.Y.Z --github-out .github/release-notes/zebrad.md
+python3 .github/scripts/render-release-notes.py --record .github/release-notes/zebrad/vX.Y.Z.json --expected-version X.Y.Z --github-out .github/release-notes/zebrad.md --check --strict --print-metrics
+```
+
+### Post-release amendments
+
+To attach `blog.url` or correct factual operator guidance after a release is published, update the release record on `main` and run `workflow_dispatch` on `.github/workflows/release-notes-amend.yml`.
+
 ### Release blog alignment (`zfnd.org`)
 
-Use the same approved operator facts (or the planned `.github/release-notes/zebrad/vX.Y.Z.blog.md` skeleton once enabled, with GFM alerts and `<details>` expanded) to draft the `zfnd.org` announcement asynchronously so urgent security/EOS releases are never delayed. If editorial review discovers a missing upgrade caveat, update the GitHub Release notes alongside the blog post so both stay in sync.
+Use the same approved operator facts (optionally rendered with `--blog-out` so GFM alerts and `<details>` are expanded) to draft the `zfnd.org` announcement asynchronously so urgent security/EOS releases are never delayed. If editorial review discovers a missing upgrade caveat, update the GitHub Release notes alongside the blog post so both stay in sync.
 
 ### Release template
 
@@ -611,7 +637,7 @@ Use the same approved operator facts (or the planned `.github/release-notes/zebr
 <!-- zebra-release-notes:v1 version=X.Y.Z record_sha=0123456789ab -->
 Concise 1-2 plain sentences naming headline changes and new config keys.
 
-**Links:** [Full changelog](https://github.com/ZcashFoundation/zebra/blob/vX.Y.Z/CHANGELOG.md) · [All commits (`vPREV...vX.Y.Z`)](https://github.com/ZcashFoundation/zebra/compare/vPREV...vX.Y.Z) · [Crate changelogs](https://github.com/ZcashFoundation/zebra/tree/vX.Y.Z)
+**Links:** [Full changelog](https://github.com/ZcashFoundation/zebra/blob/vX.Y.Z/CHANGELOG.md) · [All commits (`vPREV...vX.Y.Z`)](https://github.com/ZcashFoundation/zebra/compare/vPREV...vX.Y.Z)
 
 > [!CAUTION]
 > **Upgrade every node promptly for security fixes and an NN-day support window.**
@@ -627,9 +653,6 @@ Concise 1-2 plain sentences naming headline changes and new config keys.
 | **Miners and pools** | **Yes, then update integrations** | ... |
 
 Everyone else: replace your `zebrad` binary or Docker image and restart.
-
-- **No, change setup first:** `zebrad` fails to start, build, or stay on the network (or loses rollback) until you make the change under **What you need to do**.
-- **Yes, then update integrations:** `zebrad` starts and syncs as usual; update the listed clients, dashboards, or alerts so they keep working cleanly.
 
 ## What you need to do
 
