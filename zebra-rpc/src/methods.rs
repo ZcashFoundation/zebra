@@ -1097,50 +1097,60 @@ fn is_initial_block_download_complete(
 }
 
 /// Computes `(estimated_height, verification_progress)` for `getblockchaininfo`.
+///
+/// `verification_progress` always compares `latest_tip` with the wall-clock network height
+/// estimate, so it drops below `1.0` again if the node falls behind after initial block
+/// download completes. It is `0.0` when `tip_pool_values_found` is `false`, because the
+/// response then reports the genesis fallback as `blocks`.
 fn estimated_height_and_progress(
     initial_block_download_complete: bool,
+    tip_pool_values_found: bool,
     tip_height: Height,
     latest_tip: Option<(Height, chrono::DateTime<Utc>)>,
     network: &Network,
     now: chrono::DateTime<Utc>,
 ) -> (Height, f64) {
-    let (estimated_height, verification_progress) = if initial_block_download_complete {
-        // Match `zcashd` (`src/rpc/blockchain.cpp`): stop wall-clock extrapolation once
-        // initial block download completes, and report this response's `blocks` height.
-        (tip_height, 1.0)
+    let (network_height, tip_progress) = latest_tip
+        .map(|(chain_tip_height, tip_block_time)| {
+            let height =
+                NetworkChainTipHeightEstimator::new(tip_block_time, chain_tip_height, network)
+                    .estimate_height_at(now);
+
+            // Check if the estimated height is below Zebra's latest tip height, or if the
+            // latest tip's block time is later than the current time on the local clock.
+            let height = if tip_block_time > now || height < chain_tip_height {
+                chain_tip_height
+            } else {
+                height
+            };
+
+            // Guard against `0.0 / 0.0 = NaN` at genesis (`Height(0)`) when no time has
+            // elapsed or the block timestamp is ahead of the local clock.
+            let progress = if height.0 == 0 {
+                0.0
+            } else {
+                (f64::from(chain_tip_height.0) / f64::from(height.0)).min(1.0)
+            };
+
+            (height, progress)
+        })
+        // TODO: Add a `genesis_block_time()` method on `Network` to use here.
+        .unwrap_or((Height::MIN, 0.0));
+
+    // Match `zcashd` (`src/rpc/blockchain.cpp`): stop wall-clock extrapolation once initial
+    // block download completes, and report this response's `blocks` height.
+    let estimated_height = if initial_block_download_complete && tip_pool_values_found {
+        tip_height
     } else {
-        latest_tip
-            .map(|(chain_tip_height, tip_block_time)| {
-                let height =
-                    NetworkChainTipHeightEstimator::new(tip_block_time, chain_tip_height, network)
-                        .estimate_height_at(now);
-
-                // Check if the estimated height is below Zebra's latest tip height, or if the
-                // latest tip's block time is later than the current time on the local clock.
-                let height = if tip_block_time > now || height < chain_tip_height {
-                    chain_tip_height
-                } else {
-                    height
-                };
-
-                // Guard against `0.0 / 0.0 = NaN` at genesis (`Height(0)`) when no time has
-                // elapsed or the block timestamp is ahead of the local clock.
-                let progress = if height.0 == 0 {
-                    0.0
-                } else {
-                    (f64::from(chain_tip_height.0) / f64::from(height.0)).min(1.0)
-                };
-
-                (height, progress)
-            })
-            // TODO: Add a `genesis_block_time()` method on `Network` to use here.
-            .unwrap_or((Height::MIN, 0.0))
+        network_height
     };
 
     let verification_progress = if network.is_regtest() {
         1.0
+    } else if tip_pool_values_found {
+        tip_progress
     } else {
-        verification_progress
+        0.0
     };
 
     (estimated_height, verification_progress)
@@ -1693,6 +1703,7 @@ where
             self.evaluate_initial_block_download_complete(tip_pool_values_found, latest_tip, now);
         let (estimated_height, verification_progress) = estimated_height_and_progress(
             initial_block_download_complete,
+            tip_pool_values_found,
             tip_height,
             latest_tip,
             network,
