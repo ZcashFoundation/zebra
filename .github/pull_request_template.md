@@ -45,12 +45,15 @@ Observed outcomes in plain English using short, clear sentences (never "should
 pass", dense slash-packed lists, or catalogs of internal test names; name a test
 only when helpful to locate a specific regression test or run an ignored/stateful
 command). Keep the PR in Draft with `- **Missing before ready:** <what>` until
-required evidence exists:
+required evidence exists (if a required hosted check skips Draft PRs and local
+checks cannot cover it, mark ready only to run it before requesting review and
+update Evidence with the result):
 - Bug fix: `- **Before:** ...` and `- **After:** ...` showing the failure without
   the fix and passing outcome on head.
 - Performance: workload, network or hardware, and isolated Before vs. After numbers.
-- Workflow, script, or DB upgrade: how it ran (dry-run, `dev` dispatch, or an
-  upgrade and fresh-sync check); name the first live trigger if unrunnable on PRs.
+- Workflow, Docker, script, or DB upgrade: how it ran (local `docker build`/`docker run`,
+  dry-run, `dev` dispatch, or an upgrade and fresh-sync check); name the first
+  live trigger if unrunnable on PRs.
 - Visual (`book/`, dashboard, TUI): screenshot plus a one-sentence caption.
 - `- **Not tested:** <what and why>` only when a reviewer might assume coverage.
 

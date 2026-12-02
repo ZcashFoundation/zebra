@@ -24,7 +24,7 @@ If the change fixes a vulnerability that affects a tagged release, follow `SECUR
 Gather the observed evidence required for the PR class ([`references/evidence-by-class.md`](references/evidence-by-class.md)) _before_ opening the PR as ready for review.
 
 - Capture pre-fix failures (or revert-falsification) and isolated performance baselines during implementation rather than writing post-hoc assertions.
-- If central evidence cannot be gathered yet (for example, it needs a hosted dispatch run or a cluster comparison), keep work local or open as a Draft (`gh pr create --draft`) with `- **Missing before ready:** <what>` at the top of `## Evidence`. Never mark the PR ready until that evidence is observed on the head commit.
+- If central evidence cannot be gathered yet (for example, it needs a hosted dispatch run or a cluster comparison), keep work local or open as a Draft (`gh pr create --draft`) with `- **Missing before ready:** <what>` at the top of `## Evidence`. Do not request review until that evidence is observed on the head commit. If a required hosted check skips Draft PRs (such as `Test Docker Config` in `.github/workflows/test-docker.yml` or `Build CD Docker` in `.github/workflows/zfnd-deploy-nodes-gcp.yml`), validate locally first (`docker build`/`docker run` or `workflow_dispatch` on `dev`); if local or dispatch validation is unavailable, mark the PR ready solely to trigger that job without requesting review, then update `## Evidence` with the observed result (or return to Draft if it fails) before requesting review.
 
 Run the local quality checks for what the PR changes (CI runs them too, and a failure costs a review round):
 
@@ -32,6 +32,7 @@ Run the local quality checks for what the PR changes (CI runs them too, and a fa
 |---|---|
 | Rust code | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo nextest run` for the affected crates |
 | Workflows and actions | `actionlint` and `zizmor`, comparing findings before and after the change |
+| Dockerfiles and container scripts | `hadolint`, plus local `docker build --target runtime -f docker/Dockerfile .` and `docker run` checks when Docker is available |
 | Shell scripts | `shellcheck`, and the script's tests under `.github/scripts/` if it has them |
 | Markdown and the book | `markdownlint` with `.trunk/configs/.markdownlint.yaml`, `codespell`, and `mdbook build book` for book changes |
 | Dependencies | `cargo deny check` |
