@@ -94,13 +94,15 @@ Explain **why** the PR exists and what outcome changes in plain domain language:
 
 ### Evidence
 
-Give plain, readable outcomes observed on the current head commit matching the PR class ([`references/evidence-by-class.md`](references/evidence-by-class.md)):
+Give plain, readable outcomes observed on the current head commit that prove the PR's claims ([`references/evidence-by-class.md`](references/evidence-by-class.md)):
+
+- Keep a line only when it tells the reviewer something the diff, the `Summary`, and the CI checks do not: a reproduced failure, a measurement, or a run of something CI does not run. Cut any line that repeats the `Summary` or narrates the diff.
 
 - Write short, plain sentences leading with `- **Before:** ...` and `- **After:** ...` behavioral contrasts, isolated benchmark comparisons, or screenshots and dry-runs.
 - Split distinct checks across short bullets instead of stuffing many items into one parenthetical or slash-packed sentence, and do not dump lists of internal unit-test function names (name a test only when needed to locate a specific regression test or run an ignored or stateful command).
-- Keep `- **Not tested:** <what and why>` only for material gaps a reviewer might assume were covered.
+- Keep `- **Not tested:** <what and why>` only for material gaps a reviewer might assume were covered, never for evidence the PR did not need.
 - Skip `cargo fmt`, `clippy`, and routine CI suite counts; ban `"should pass"` or `"expected to"`.
-- Delete `## Evidence` only when nothing changes at runtime (prose-only docs or version bumps).
+- Delete `## Evidence` when no line passes that test: prose-only docs, routine dependency updates and version bumps, and mechanical changes that the diff and CI already show. A claim the diff cannot prove, such as a speedup or a fixed failure, still needs its evidence.
 
 ### Merge Danger
 
@@ -123,7 +125,7 @@ Before opening or updating, apply these cuts to every sentence:
 
 - **Jargon, code soup, and dense prose:** across `Summary`, `Evidence`, and `Merge Danger`, cut internal file paths, internal struct/method/helper names, test-function catalogs, cloud resource names, low-level implementation rationales, and slash-packed or overloaded sentences — code details belong in **Files changed** and inline code comments.
 - **Restates the diff or linked issue:** cut file-by-file narration and repeated issue investigation history (keep Sentence 1's concise _why_).
-- **Duplicates a visual or CI:** cut prose that narrates a `diff`/diagram/table beside it, or recites CI checks.
+- **Duplicates a visual, the `Summary`, or CI:** cut prose that narrates a `diff`/diagram/table beside it, Evidence lines that repeat the `Summary` or the diff, and recited CI checks.
 - **Session history or future plans:** cut drafting history, review-round logs, and follow-up plans (put follow-ups in an issue).
 - **Zero-impact sentence or empty section:** delete any sentence whose removal leaves the approval decision intact, and delete sections with nothing to add rather than writing `"None"` or `"N/A"`.
 

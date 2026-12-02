@@ -41,6 +41,13 @@ sources only when needed:
 ## Evidence
 
 <!--
+Keep a line only when it tells the reviewer something the diff, the Summary,
+and the CI checks do not: a reproduced failure, a measurement, or a run of
+something CI does not run. Delete this section when no line does that
+(prose-only docs, routine dependency updates, version bumps, and mechanical
+changes). A claim the diff cannot prove, such as a speedup or a fixed failure,
+still needs its evidence.
+
 Observed outcomes in plain English using short, clear sentences (never "should
 pass", dense slash-packed lists, or catalogs of internal test names; name a test
 only when helpful to locate a specific regression test or run an ignored/stateful
@@ -57,8 +64,7 @@ update Evidence with the result):
 - Visual (`book/`, dashboard, TUI): screenshot plus a one-sentence caption.
 - `- **Not tested:** <what and why>` only when a reviewer might assume coverage.
 
-Skip `cargo fmt`, `clippy`, and routine CI suite runs. Delete this section only
-when nothing changes at runtime (prose-only docs or version bumps).
+Skip `cargo fmt`, `clippy`, lint results, and routine CI suite runs.
 -->
 
 ## Merge Danger
