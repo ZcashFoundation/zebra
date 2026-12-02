@@ -68,7 +68,7 @@ zebrad/tests/
   main.rs                 # mod common; mod unit; mod integration; mod stateful; mod e2e;
   unit/                   # Fast: CLI, config, end-of-support (<1 min)
   integration/            # Zebrad process, regtest, and bounded sync behavior; no cached state
-    sync.rs, rpc.rs, database.rs, regtest.rs, network.rs
+    sync.rs, rpc.rs, database.rs, regtest.rs, network.rs, trusted_chain.rs
   stateful/               # Requires cached blockchain state or runtime lightwalletd (30 min - days)
     sync.rs, rpc.rs, lightwalletd.rs, indexer.rs
   e2e/                    # Full-system public-network flows (hours - days)

@@ -206,6 +206,17 @@ where
     }
 }
 
+/// Kills a running test child process and asserts that it stopped with a killed failure status.
+pub fn kill_and_assert_stopped<T>(mut child: TestChild<T>) -> Result<()> {
+    child.kill(false)?;
+    let output = child.wait_with_output()?;
+
+    output.assert_was_killed()?;
+    output.assert_failure()?;
+
+    Ok(())
+}
+
 /// Waits until the mempool of a launched `zebrad` is active, failing after [`LAUNCH_DELAY`].
 ///
 /// Verbose `getrawmempool` fails until the mempool is active, which needs a chain tip. On Regtest,
