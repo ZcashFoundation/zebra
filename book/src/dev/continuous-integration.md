@@ -158,7 +158,7 @@ To add a new gated job to an existing required check, add it to the producing wo
 2. Build the workflow with a `changes` job that reads the filter, gated workers, and an aggregator job whose ID matches the workflow basename.
 3. Ask `#devops` to add the aggregator job ID to the GitHub ruleset.
 
-Adding a new Zebra crate automatically extends the `build` matrix in [test-crates.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/test-crates.yml); no manual step is required.
+Adding a new Zebra crate automatically extends the `cargo hack --workspace` checks in [test-crates.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/test-crates.yml); no manual step is required.
 
 #### Admin: Changing the Ruleset
 
