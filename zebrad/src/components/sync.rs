@@ -412,8 +412,8 @@ where
     /// The configured full verification concurrency limit, after applying the minimum limit.
     full_verify_concurrency_limit: usize,
 
-    /// The delay between sync restarts on the configured network.
-    restart_delay: Duration,
+    /// Optional network override for the delay between sync restarts.
+    restart_delay: Option<Duration>,
 
     // Services
     //
@@ -627,11 +627,7 @@ where
             max_checkpoint_height,
             checkpoint_verify_concurrency_limit,
             full_verify_concurrency_limit,
-            restart_delay: config
-                .network
-                .network
-                .sync_restart_delay()
-                .unwrap_or(SYNC_RESTART_DELAY),
+            restart_delay: config.network.network.sync_restart_delay(),
             tip_network,
             downloads,
             state,
@@ -668,7 +664,7 @@ where
 
             self.update_metrics();
 
-            let restart_delay = self.restart_delay;
+            let restart_delay = self.restart_delay.unwrap_or(SYNC_RESTART_DELAY);
             let state_tip = self.latest_chain_tip.best_tip_height();
             let made_progress = state_tip > start_tip;
             let (reason, kind, error) = match result {

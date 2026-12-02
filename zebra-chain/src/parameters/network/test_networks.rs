@@ -37,3 +37,51 @@ pub fn all_kinds() -> [Network; 3] {
 pub fn with_activations(activation_heights: ConfiguredActivationHeights) -> Network {
     Network::new_regtest(activation_heights.into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        block::Height,
+        parameters::{NetworkKind, NetworkUpgrade},
+    };
+
+    /// Check that `test_networks` covers the expected network kinds, and that
+    /// `with_activations` fills in unset upgrades.
+    #[test]
+    fn check_test_networks() {
+        let kinds = |networks: &[Network]| networks.iter().map(Network::kind).collect::<Vec<_>>();
+        assert_eq!(
+            kinds(&public()),
+            [NetworkKind::Mainnet, NetworkKind::Testnet]
+        );
+        assert!(public()[1].is_default_testnet());
+        assert_eq!(
+            kinds(&all_kinds()),
+            [
+                NetworkKind::Mainnet,
+                NetworkKind::Testnet,
+                NetworkKind::Regtest
+            ]
+        );
+
+        let network = with_activations(ConfiguredActivationHeights {
+            nu6: Some(10),
+            ..Default::default()
+        });
+        assert!(network.is_regtest());
+        assert_eq!(
+            NetworkUpgrade::Canopy.activation_height(&network),
+            Some(Height(1))
+        );
+        assert_eq!(
+            NetworkUpgrade::Nu5.activation_height(&network),
+            Some(Height(10))
+        );
+        assert_eq!(
+            NetworkUpgrade::Nu6.activation_height(&network),
+            Some(Height(10))
+        );
+        assert_eq!(NetworkUpgrade::Nu6_1.activation_height(&network), None);
+    }
+}
