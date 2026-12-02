@@ -1349,7 +1349,7 @@ where
             let Some(template) = self
                 .precomputed_template_for_state_tip_with_limit(
                     cache,
-                    client_long_poll_id.is_some(),
+                    client_long_poll_id,
                     long_poll_deadline,
                     long_poll_permit,
                 )
@@ -1375,7 +1375,7 @@ where
             }
 
             // Acquire a parked long-poll permit only once we know this call is about to wait.
-            self.acquire_long_poll_permit(long_poll_permit)?;
+            self.acquire_long_poll_permit(client_long_poll_id, long_poll_permit)?;
 
             match Self::wait_for_precomputed_template_change(
                 &mut tip_change,
@@ -1411,18 +1411,32 @@ where
         response
     }
 
-    /// Acquires a parked long-poll permit before awaiting a state tip read when `client_long_poll_id`
-    /// matches the currently cached template.
+    /// Acquires a parked long-poll permit before awaiting a state tip read, when
+    /// `client_long_poll_id` is the cached template's ID and other long polls are already parked
+    /// on it at the latest chain tip.
+    ///
+    /// A cached template on a tip the node has moved past, or an ID that differs from it, is not
+    /// waiting for anything, so those requests get fresh work instead of `ServerIsBusy`.
     fn acquire_long_poll_permit_for_cached_id(
         &self,
         cache: &precompute::TemplateCache,
         client_long_poll_id: Option<LongPollId>,
         long_poll_permit: &mut Option<LongPollPermit>,
     ) -> Result<()> {
-        if client_long_poll_id.is_some_and(|client_id| cache.holds_long_poll_id(client_id)) {
-            self.acquire_long_poll_permit(long_poll_permit)?;
-        }
-        Ok(())
+        let parks_on_cache = client_long_poll_id.filter(|&client_id| {
+            cache.holds_long_poll_id(client_id) && self.is_parked_on_latest_tip(client_id)
+        });
+        self.acquire_long_poll_permit(parks_on_cache, long_poll_permit)
+    }
+
+    /// Returns `true` if long polls are already parked on `client_id`, and the latest chain tip
+    /// is still its tip, so a request with this ID would park on the same work.
+    fn is_parked_on_latest_tip(&self, client_id: LongPollId) -> bool {
+        self.gbt.long_poll_limiter().is_currently_parked(client_id)
+            && self
+                .latest_chain_tip
+                .best_tip_height_and_hash()
+                .is_some_and(|(tip_height, tip_hash)| client_id.matches_tip(tip_height, tip_hash))
     }
 
     /// Returns the bounded deadline for validating a template against the committed state tip when
@@ -1442,8 +1456,8 @@ where
         cache: &precompute::TemplateCache,
         client_long_poll_id: Option<LongPollId>,
     ) -> Result<Option<BlockTemplateResponse>> {
-        let Some(tip_hash) = self
-            .read_state_tip_hash_before(self.expiry_validation_deadline())
+        let Some((_, tip_hash)) = self
+            .read_state_tip_before(self.expiry_validation_deadline())
             .await
         else {
             return Err(Self::long_poll_timeout_error());
@@ -1466,8 +1480,8 @@ where
         client_long_poll_id: Option<LongPollId>,
         inputs: OnDemandTemplateInputs,
     ) -> Result<OnDemandTemplatePoll> {
-        let Some(tip_hash) = self
-            .read_state_tip_hash_before(self.expiry_validation_deadline())
+        let Some((_, tip_hash)) = self
+            .read_state_tip_before(self.expiry_validation_deadline())
             .await
         else {
             return Err(Self::long_poll_timeout_error());
@@ -1544,10 +1558,15 @@ where
         }
     }
 
-    /// Acquires a parked long-poll permit if this request does not hold one yet.
-    fn acquire_long_poll_permit(&self, permit: &mut Option<LongPollPermit>) -> Result<()> {
-        if permit.is_none() {
-            *permit = Some(self.gbt.try_acquire_long_poll_permit()?);
+    /// Acquires a permit to park on `client_long_poll_id`, if this request is a long poll that
+    /// does not hold one yet.
+    fn acquire_long_poll_permit(
+        &self,
+        client_long_poll_id: Option<LongPollId>,
+        permit: &mut Option<LongPollPermit>,
+    ) -> Result<()> {
+        if let (None, Some(client_id)) = (&permit, client_long_poll_id) {
+            *permit = Some(self.gbt.try_acquire_long_poll_permit(client_id)?);
         }
         Ok(())
     }
@@ -1580,19 +1599,19 @@ where
         })
     }
 
-    /// Reads the committed state tip hash before `deadline`, returning `None` on timeout or error.
-    async fn read_state_tip_hash_before(
+    /// Reads the committed state tip before `deadline`, returning `None` on timeout or error.
+    async fn read_state_tip_before(
         &self,
         deadline: tokio::time::Instant,
-    ) -> Option<block::Hash> {
-        let Ok(Ok(ReadResponse::Tip(Some((_, tip_hash))))) =
+    ) -> Option<(Height, block::Hash)> {
+        let Ok(Ok(ReadResponse::Tip(Some(tip)))) =
             tokio::time::timeout_at(deadline, self.read_state.clone().oneshot(ReadRequest::Tip))
                 .await
         else {
             return None;
         };
 
-        Some(tip_hash)
+        Some(tip)
     }
 
     /// Returns the precomputed template, if it extends the tip the state has committed.
@@ -1606,7 +1625,7 @@ where
     ) -> Option<Arc<BlockTemplateResponse>> {
         self.precomputed_template_for_state_tip_with_limit(
             cache,
-            false,
+            None,
             tokio::time::Instant::now() + MAX_LONG_POLL_DURATION,
             &mut None,
         )
@@ -1619,11 +1638,12 @@ where
     ///
     /// Waits up to [`precompute::new_tip_timeout()`] (bounded by `long_poll_deadline` for long
     /// polls) for the updater task to catch up with a recent tip change, re-reading the tip every
-    /// time it publishes. Long-poll callers acquire a permit before waiting on cache catch-up.
+    /// time it publishes. Long polls for the state tip acquire a permit before waiting on cache
+    /// catch-up.
     async fn precomputed_template_for_state_tip_with_limit(
         &self,
         cache: &precompute::TemplateCache,
-        is_long_poll: bool,
+        client_long_poll_id: Option<LongPollId>,
         long_poll_deadline: tokio::time::Instant,
         long_poll_permit: &mut Option<LongPollPermit>,
     ) -> Result<Option<Arc<BlockTemplateResponse>>> {
@@ -1631,7 +1651,8 @@ where
         // deciding what to do with the previous one still wakes it.
         let mut template_changes = cache.subscribe();
 
-        let Some(wait_deadline) = self.cache_catch_up_deadline(is_long_poll, long_poll_deadline)
+        let Some(wait_deadline) =
+            self.cache_catch_up_deadline(client_long_poll_id.is_some(), long_poll_deadline)
         else {
             return Ok(None);
         };
@@ -1640,7 +1661,8 @@ where
             // The state publishes committed blocks before updating `latest_chain_tip`.
             // Read its tip on every cache publication, including after a wait, so neither
             // a lagging tip channel nor a tip snapshot from before the wait admits stale work.
-            let Some(tip_hash) = self.read_state_tip_hash_before(wait_deadline).await else {
+            let Some((tip_height, tip_hash)) = self.read_state_tip_before(wait_deadline).await
+            else {
                 return Ok(None);
             };
 
@@ -1650,10 +1672,12 @@ where
                 return Ok(Some(template));
             }
 
-            // Count long-poll requests against the cap before parking on cache catch-up.
-            if is_long_poll {
-                self.acquire_long_poll_permit(long_poll_permit)?;
-            }
+            // Count long polls for the state tip against the cap before parking on cache
+            // catch-up. A long poll for an earlier tip is waiting for fresh work, like a plain
+            // request, so it waits without a permit.
+            let for_state_tip =
+                client_long_poll_id.filter(|id| id.matches_tip(tip_height, tip_hash));
+            self.acquire_long_poll_permit(for_state_tip, long_poll_permit)?;
 
             if tokio::time::timeout_at(wait_deadline, template_changes.changed())
                 .await
@@ -1661,6 +1685,22 @@ where
             {
                 return Ok(None);
             }
+        }
+    }
+
+    /// Returns the deadline for an on-demand long poll's state and mempool reads.
+    ///
+    /// A long poll without a parked slot while every slot is taken is about to return fresh work
+    /// or be rejected, so it only waits [`precompute::NEW_TIP_TIMEOUT`] for a stalled read.
+    fn on_demand_read_deadline(
+        &self,
+        long_poll_deadline: tokio::time::Instant,
+        long_poll_permit: &Option<LongPollPermit>,
+    ) -> tokio::time::Instant {
+        if long_poll_permit.is_none() && self.gbt.long_poll_limiter().is_full() {
+            long_poll_deadline.min(tokio::time::Instant::now() + precompute::NEW_TIP_TIMEOUT)
+        } else {
+            long_poll_deadline
         }
     }
 
@@ -1714,6 +1754,7 @@ where
     /// cap and `long_poll_deadline`.
     async fn wait_for_mempool_tip_sync(
         &self,
+        client_long_poll_id: Option<LongPollId>,
         long_poll_deadline: tokio::time::Instant,
         long_poll_permit: &mut Option<LongPollPermit>,
     ) -> Result<()> {
@@ -1721,7 +1762,7 @@ where
             return Err(Self::long_poll_timeout_error());
         }
 
-        self.acquire_long_poll_permit(long_poll_permit)?;
+        self.acquire_long_poll_permit(client_long_poll_id, long_poll_permit)?;
 
         tokio::time::timeout_at(
             long_poll_deadline,
@@ -1803,10 +1844,11 @@ where
         &self,
         latest_chain_tip: &mut Tip,
         sync_status: &SyncStatus,
-        is_long_poll: bool,
+        client_long_poll_id: Option<LongPollId>,
         long_poll_deadline: tokio::time::Instant,
         long_poll_permit: &mut Option<LongPollPermit>,
     ) -> Result<OnDemandTemplateInputs> {
+        let is_long_poll = client_long_poll_id.is_some();
         loop {
             types::get_block_template::check_synced_to_tip(
                 &self.network,
@@ -1815,15 +1857,20 @@ where
             )?;
             latest_chain_tip.mark_best_tip_seen();
 
+            let read_deadline = self.on_demand_read_deadline(long_poll_deadline, long_poll_permit);
             let chain_info = self
-                .fetch_chain_info_for_template(is_long_poll, long_poll_deadline)
+                .fetch_chain_info_for_template(is_long_poll, read_deadline)
                 .await?;
             let Some((mempool_txs, mempool_tx_deps)) = self
-                .fetch_mempool_for_template(chain_info.tip_hash, is_long_poll, long_poll_deadline)
+                .fetch_mempool_for_template(chain_info.tip_hash, is_long_poll, read_deadline)
                 .await?
             else {
-                self.wait_for_mempool_tip_sync(long_poll_deadline, long_poll_permit)
-                    .await?;
+                self.wait_for_mempool_tip_sync(
+                    client_long_poll_id,
+                    long_poll_deadline,
+                    long_poll_permit,
+                )
+                .await?;
                 continue;
             };
 
@@ -1854,24 +1901,20 @@ where
     ) -> Result<OnDemandTemplatePoll> {
         let mut latest_chain_tip = self.latest_chain_tip.clone();
         let sync_status = self.gbt.sync_status();
-        let is_long_poll = client_long_poll_id.is_some();
 
-        // Bound long polls whose ID matches the currently published tip before potentially
-        // blocking on state or mempool reads, while keeping plain and stale-tip calls unblocked.
-        if client_long_poll_id.is_some_and(|client_id| {
-            latest_chain_tip
-                .best_tip_height_and_hash()
-                .is_some_and(|(tip_height, tip_hash)| client_id.matches_tip(tip_height, tip_hash))
-        }) {
-            self.acquire_long_poll_permit(long_poll_permit)?;
-        }
+        // Bound long polls that would park on the same work as already parked ones before
+        // potentially blocking on state or mempool reads. Plain calls and long polls with stale
+        // IDs only read briefly at capacity, then return fresh work without a permit.
+        let parks_on_latest_tip =
+            client_long_poll_id.filter(|&client_id| self.is_parked_on_latest_tip(client_id));
+        self.acquire_long_poll_permit(parks_on_latest_tip, long_poll_permit)?;
 
         loop {
             let inputs = self
                 .fetch_on_demand_template_inputs(
                     &mut latest_chain_tip,
                     &sync_status,
-                    is_long_poll,
+                    client_long_poll_id,
                     long_poll_deadline,
                     long_poll_permit,
                 )
@@ -1888,7 +1931,7 @@ where
                 return Ok(Self::on_demand_snapshot(client_long_poll_id, inputs, now));
             }
 
-            self.acquire_long_poll_permit(long_poll_permit)?;
+            self.acquire_long_poll_permit(client_long_poll_id, long_poll_permit)?;
             match self
                 .wait_for_on_demand_long_poll_wake(
                     &latest_chain_tip,

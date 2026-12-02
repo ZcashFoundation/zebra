@@ -824,10 +824,16 @@ impl CoinbaseCache {
     }
 }
 
+/// The number of permits held for each long poll ID.
+type ParkedLongPollIds = Arc<Mutex<HashMap<LongPollId, usize>>>;
+
 /// Bounds the number of concurrent parked `getblocktemplate` long-poll requests.
 #[derive(Clone, Debug)]
 pub(crate) struct LongPollLimiter {
     permits: Arc<Semaphore>,
+    /// The long poll IDs that permit holders are waiting on, so a request can tell whether it
+    /// would park on the same work before it reads the state.
+    parked_ids: ParkedLongPollIds,
     #[cfg(test)]
     max_permits: usize,
 }
@@ -843,18 +849,26 @@ impl LongPollLimiter {
     pub(crate) fn new(max_permits: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(max_permits)),
+            parked_ids: ParkedLongPollIds::default(),
             #[cfg(test)]
             max_permits,
         }
     }
 
-    /// Acquires a permit to park a `getblocktemplate` long poll, or returns
+    /// Acquires a permit to park a `getblocktemplate` long poll on `long_poll_id`, or returns
     /// `ErrorCode::ServerIsBusy` (`-32009`) if the cap is reached.
-    pub(crate) fn try_acquire(&self) -> RpcResult<LongPollPermit> {
+    pub(crate) fn try_acquire(&self, long_poll_id: LongPollId) -> RpcResult<LongPollPermit> {
         match Arc::clone(&self.permits).try_acquire_owned() {
             Ok(permit) => {
                 metrics::gauge!("rpc.getblocktemplate.active_long_polls").increment(1.0);
-                Ok(LongPollPermit { _permit: permit })
+                *lock_parked_ids(&self.parked_ids)
+                    .entry(long_poll_id)
+                    .or_default() += 1;
+                Ok(LongPollPermit {
+                    _permit: permit,
+                    long_poll_id,
+                    parked_ids: Arc::clone(&self.parked_ids),
+                })
             }
             Err(TryAcquireError::NoPermits) => Err(ErrorObject::owned(
                 ErrorCode::ServerIsBusy.code(),
@@ -867,6 +881,16 @@ impl LongPollLimiter {
         }
     }
 
+    /// Returns `true` if all long-poll permits are held.
+    pub(crate) fn is_full(&self) -> bool {
+        self.permits.available_permits() == 0
+    }
+
+    /// Returns `true` if a permit holder is parked on `long_poll_id`.
+    pub(crate) fn is_currently_parked(&self, long_poll_id: LongPollId) -> bool {
+        lock_parked_ids(&self.parked_ids).contains_key(&long_poll_id)
+    }
+
     /// Returns the number of currently active parked long-poll permits.
     #[cfg(test)]
     pub(crate) fn active(&self) -> usize {
@@ -875,15 +899,35 @@ impl LongPollLimiter {
     }
 }
 
+/// Locks `parked_ids`, recovering the map if a previous holder panicked.
+///
+/// Every update leaves the map consistent, so a poisoned lock holds valid counts.
+fn lock_parked_ids(
+    parked_ids: &ParkedLongPollIds,
+) -> std::sync::MutexGuard<'_, HashMap<LongPollId, usize>> {
+    parked_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// RAII guard for a parked `getblocktemplate` long-poll slot.
 #[derive(Debug)]
 pub(crate) struct LongPollPermit {
     _permit: OwnedSemaphorePermit,
+    long_poll_id: LongPollId,
+    parked_ids: ParkedLongPollIds,
 }
 
 impl Drop for LongPollPermit {
     fn drop(&mut self) {
         metrics::gauge!("rpc.getblocktemplate.active_long_polls").decrement(1.0);
+        let mut parked_ids = lock_parked_ids(&self.parked_ids);
+        if let Some(count) = parked_ids.get_mut(&self.long_poll_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                parked_ids.remove(&self.long_poll_id);
+            }
+        }
     }
 }
 
@@ -967,9 +1011,17 @@ where
         self.long_poll_limiter = LongPollLimiter::new(max_long_polls);
     }
 
-    /// Attempts to acquire a permit to park a `getblocktemplate` long poll.
-    pub(crate) fn try_acquire_long_poll_permit(&self) -> RpcResult<LongPollPermit> {
-        self.long_poll_limiter.try_acquire()
+    /// Attempts to acquire a permit to park a `getblocktemplate` long poll on `long_poll_id`.
+    pub(crate) fn try_acquire_long_poll_permit(
+        &self,
+        long_poll_id: LongPollId,
+    ) -> RpcResult<LongPollPermit> {
+        self.long_poll_limiter.try_acquire(long_poll_id)
+    }
+
+    /// Returns the parked `getblocktemplate` long-poll limiter.
+    pub(crate) fn long_poll_limiter(&self) -> &LongPollLimiter {
+        &self.long_poll_limiter
     }
 
     /// Returns the number of currently parked `getblocktemplate` long polls.

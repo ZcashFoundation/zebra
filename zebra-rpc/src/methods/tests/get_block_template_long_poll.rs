@@ -500,15 +500,17 @@ async fn getblocktemplate_long_poll_returns_after_max_duration() {
     }
 }
 
-/// Concurrent long-poll requests waiting on precomputed template cache catch-up after a tip
-/// advance must still respect the parked long-poll cap and release permits once served.
+/// Long polls for a tip the state has moved past wait on precomputed template cache catch-up like
+/// plain requests, without taking parked long-poll slots, and get the new tip's template once it
+/// is published.
 #[tokio::test(start_paused = true)]
-async fn getblocktemplate_long_poll_cache_catchup_respects_limit() {
+async fn getblocktemplate_long_poll_cache_catchup_skips_limit_for_superseded_ids() {
     let _init_guard = zebra_test::init();
 
     let harness = LongPollHarness::new(2, 120);
     let old_template = harness.make_template(&harness.chain_info);
     harness.publish_template(&old_template);
+    let (lp1, lp2) = park_two_long_polls(&harness, old_template.long_poll_id).await;
 
     // Advance the committed state tip without publishing a new precomputed template yet so
     // `precomputed_template_for_state_tip_with_limit` waits on cache catch-up.
@@ -516,19 +518,20 @@ async fn getblocktemplate_long_poll_cache_catchup_respects_limit() {
     let next_template = harness.make_template(&next_info);
     harness.advance_tip(&next_info);
 
-    let (lp1, lp2) = park_two_long_polls(&harness, old_template.long_poll_id).await;
-
-    // A third long poll during cache catch-up must fail fast with ServerIsBusy (-32009).
-    assert_excess_long_poll_rejected_immediately(&harness, old_template.long_poll_id, 2).await;
-
-    // Non-long-poll calls still wait on cache catch-up without being blocked by the long-poll cap.
+    // A third long poll with the superseded ID waits for fresh work instead of failing fast.
+    let mut lp3: ParkedLongPollFuture<'_> = Box::pin(
+        harness
+            .rpc
+            .get_block_template(long_poll_params(old_template.long_poll_id)),
+    );
+    assert!(futures::poll!(&mut lp3).is_pending());
     let mut plain: ParkedLongPollFuture<'_> = Box::pin(harness.rpc.get_block_template(None));
     assert!(futures::poll!(&mut plain).is_pending());
     assert_eq!(harness.rpc.gbt.active_long_polls(), 2);
 
     // Publishing the new tip's template unblocks all waiters and releases both long-poll permits.
     harness.publish_template(&next_template);
-    for fut in [lp1, lp2, plain] {
+    for fut in [lp1, lp2, lp3, plain] {
         let response = tokio::time::timeout(Duration::from_secs(1), fut)
             .await
             .expect("cache catch-up publish must unblock waiters")
@@ -768,5 +771,117 @@ async fn getblocktemplate_long_poll_handles_yielding_tip_read_at_deadline() {
 
     for cached in [false, true] {
         assert_long_poll_handles_yielding_tip_read_at_deadline(cached).await;
+    }
+}
+
+/// Returns `id` with a different mempool checksum, as a miner holding work from before the last
+/// mempool change would send.
+fn stale_mempool_id(id: LongPollId) -> LongPollId {
+    let mut stale = id;
+    stale.mempool_transaction_content_checksum ^= 1;
+    stale
+}
+
+/// Returns `id` with an earlier `max_timestamp`, as a miner holding work from before the last
+/// time-range refresh on the same tip would send.
+fn stale_max_time_id(id: LongPollId) -> LongPollId {
+    let mut stale = id;
+    stale.max_timestamp -= 1;
+    stale
+}
+
+async fn assert_same_tip_stale_ids_return_at_capacity(max_long_polls: usize, cached: bool) {
+    let harness = LongPollHarness::new(max_long_polls, 120);
+    let template = harness.make_template(&harness.chain_info);
+    if cached {
+        harness.publish_template(&template);
+    }
+
+    let _parked: Vec<ParkedLongPollFuture<'_>> = if max_long_polls == 2 {
+        let (lp1, lp2) = park_two_long_polls(&harness, template.long_poll_id).await;
+        vec![lp1, lp2]
+    } else {
+        vec![]
+    };
+
+    for stale_id in [
+        stale_mempool_id(template.long_poll_id),
+        stale_max_time_id(template.long_poll_id),
+    ] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            harness.rpc.get_block_template(long_poll_params(stale_id)),
+        )
+        .await
+        .expect("same-tip stale longpollid must return immediately at capacity")
+        .expect("same-tip stale longpollid must not be rejected as busy")
+        .try_into_template()
+        .expect("template-mode response");
+        assert_eq!(
+            response.long_poll_id, template.long_poll_id,
+            "cached: {cached}, max_long_polls: {max_long_polls}"
+        );
+        assert_eq!(harness.rpc.gbt.active_long_polls(), max_long_polls);
+    }
+
+    assert_excess_long_poll_rejected_immediately(&harness, template.long_poll_id, max_long_polls)
+        .await;
+}
+
+/// At full long-poll capacity, including `max_connections = 1` where no long poll may park, a
+/// long poll whose ID only differs from the current template by its mempool checksum or
+/// `max_timestamp` is not waiting for anything: it gets the current template immediately.
+#[tokio::test(start_paused = true)]
+async fn getblocktemplate_same_tip_stale_long_poll_returns_at_capacity() {
+    let _init_guard = zebra_test::init();
+
+    for max_long_polls in [2, 0] {
+        for cached in [false, true] {
+            assert_same_tip_stale_ids_return_at_capacity(max_long_polls, cached).await;
+        }
+    }
+}
+
+async fn assert_superseded_long_poll_returns_fresh_template(cached: bool) {
+    let harness = LongPollHarness::new(2, 120);
+    let old_template = harness.make_template(&harness.chain_info);
+    if cached {
+        harness.publish_template(&old_template);
+    }
+
+    let (_lp1, _lp2) = park_two_long_polls(&harness, old_template.long_poll_id).await;
+
+    // Advance the tip without publishing its template, so the cache still holds the old ID.
+    let next_info = harness.next_chain_info();
+    let next_template = harness.make_template(&next_info);
+    harness.advance_tip(&next_info);
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        harness
+            .rpc
+            .get_block_template(long_poll_params(old_template.long_poll_id)),
+    )
+    .await
+    .expect("superseded longpollid must not wait for a parked slot")
+    .expect("superseded longpollid must not be rejected as busy")
+    .try_into_template()
+    .expect("template-mode response");
+    assert_eq!(
+        response.long_poll_id, next_template.long_poll_id,
+        "cached: {cached}"
+    );
+    assert_eq!(response.submit_old, Some(false), "cached: {cached}");
+}
+
+/// At full long-poll capacity, a long poll for a tip the node has already moved past gets a fresh
+/// template on the new tip, even while the template cache and the parked long polls still hold its
+/// ID because the updater hasn't published the new tip's template yet.
+#[tokio::test(start_paused = true)]
+async fn getblocktemplate_superseded_long_poll_returns_fresh_template_at_capacity() {
+    let _init_guard = zebra_test::init();
+
+    for cached in [false, true] {
+        assert_superseded_long_poll_returns_fresh_template(cached).await;
     }
 }
