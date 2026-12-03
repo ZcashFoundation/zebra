@@ -267,7 +267,6 @@ when the corresponding server is enabled:
 
 | Metric | Type | Unit | Labels | Description |
 |---|---|---|---|---|
-| `rpc.connections.active` | gauge | count | | JSON-RPC HTTP requests currently holding a server connection permit. |
 | `rpc.connections.rejected.total` | counter | count | | JSON-RPC HTTP requests rejected with HTTP 429 because all connection permits were in use. |
 | `rpc.request.size_bytes` | histogram | bytes | | HTTP request body size of accepted JSON-RPC requests, in bytes. |
 | `rpc.response.size_bytes` | histogram | bytes | | HTTP response body size of completed JSON-RPC responses, in bytes. |
