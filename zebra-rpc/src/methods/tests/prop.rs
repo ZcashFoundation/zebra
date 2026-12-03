@@ -944,6 +944,97 @@ fn check_err_code<T>(
     Ok(())
 }
 
+/// `getblockchaininfo` lists a configured NU8 activation and switches the next block's branch ID
+/// to NU8 at its activation height.
+#[test]
+fn get_blockchain_info_reports_configured_nu8() {
+    use zebra_chain::parameters::{test_networks, testnet::ConfiguredActivationHeights};
+
+    let (runtime, _init_guard) = zebra_test::init_async();
+    let _guard = runtime.enter();
+
+    let nu8_height = Height(10);
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(5),
+        nu8: Some(nu8_height.0),
+        ..Default::default()
+    });
+    let tip_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let genesis_hash = network.genesis_hash();
+
+    let (mut mempool, mut state, rpc, _mempool_tx_queue) =
+        mock_services(network.clone(), NoChainTip);
+
+    // CORRECTNESS: Nothing in this test depends on real time, so we can speed it up.
+    tokio::time::pause();
+
+    runtime.block_on(async move {
+        let response_fut = rpc.get_blockchain_info();
+        let mock_state_handler = {
+            let mut state = state.clone();
+            async move {
+                state
+                    .expect_request(zebra_state::ReadRequest::UsageInfo)
+                    .await
+                    .expect("getblockchaininfo should request usage info")
+                    .respond(zebra_state::ReadResponse::UsageInfo(0));
+
+                state
+                    .expect_request(zebra_state::ReadRequest::TipPoolValues)
+                    .await
+                    .expect("getblockchaininfo should request the tip pool values")
+                    .respond(zebra_state::ReadResponse::TipPoolValues {
+                        tip_height,
+                        tip_hash: genesis_hash,
+                        value_balance: ValueBalance::zero(),
+                    });
+
+                state
+                    .expect_request(zebra_state::ReadRequest::ChainInfo)
+                    .await
+                    .expect("getblockchaininfo should request the chain info")
+                    .respond(zebra_state::ReadResponse::ChainInfo(
+                        GetBlockTemplateChainInfo {
+                            tip_hash: genesis_hash,
+                            tip_height,
+                            chain_history_root: HistoryTree::default().hash(),
+                            expected_difficulty: Default::default(),
+                            cur_time: DateTime32::now(),
+                            min_time: DateTime32::now(),
+                            max_time: DateTime32::now(),
+                            chain_value_pools: Default::default(),
+                        },
+                    ));
+            }
+        };
+
+        let (response, _) = tokio::join!(response_fut, mock_state_handler);
+        let response = serde_json::to_value(response.expect("getblockchaininfo succeeds"))
+            .expect("getblockchaininfo responses serialize");
+
+        assert_eq!(
+            response["upgrades"]["42e13092"],
+            serde_json::json!({
+                "name": "NU8",
+                "activationheight": nu8_height.0,
+                "status": "pending",
+            }),
+        );
+        assert_eq!(response["upgrades"]["77190ad9"]["status"], "active");
+        assert_eq!(response["consensus"]["chaintip"], "77190ad9");
+        assert_eq!(response["consensus"]["nextblock"], "42e13092");
+
+        mempool
+            .expect_no_requests()
+            .await
+            .expect("getblockchaininfo does not use the mempool");
+        state
+            .expect_no_requests()
+            .await
+            .expect("getblockchaininfo makes no other state requests");
+    });
+}
+
 /// Creates mocked:
 ///
 /// 1. mempool service,

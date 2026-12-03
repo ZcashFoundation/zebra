@@ -156,6 +156,11 @@ impl Version {
             // ZIP 204 assigns distinct Testnet and Mainnet versions from NU7 onward.
             (Testnet(params), Nu7) if params.is_default_testnet() || params.is_regtest() => 170_180,
             (Mainnet, Nu7) => 170_190,
+            // TODO(NU8): use the NU8 versions once they are specified. Until then NU8 keeps NU7's
+            // minimums: anything above `CURRENT_NETWORK_PROTOCOL_VERSION` would make
+            // `min_remote_for_height` panic on networks that configure an NU8 activation height.
+            (Testnet(params), Nu8) if params.is_default_testnet() || params.is_regtest() => 170_180,
+            (Mainnet, Nu8) => 170_190,
 
             // It should be fine to reject peers with earlier network protocol versions on custom testnets for now.
             (Testnet(_), _) => CURRENT_NETWORK_PROTOCOL_VERSION.0,
