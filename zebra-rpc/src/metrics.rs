@@ -39,11 +39,6 @@ pub fn describe() {
         Unit::Count,
         "JSON-RPC requests currently being handled."
     );
-    describe_gauge!(
-        "rpc.connections.active",
-        Unit::Count,
-        "JSON-RPC HTTP requests currently holding a server connection permit."
-    );
     describe_counter!(
         "rpc.connections.rejected.total",
         Unit::Count,

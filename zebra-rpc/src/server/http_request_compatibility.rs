@@ -567,10 +567,15 @@ where
         async move {
             let parsed = Self::request_to_json_rpc_2(request, max_request_body_size).await?;
             let response = service.call(parsed.request).await.map_err(Into::into)?;
+            if response.status() == hyper::StatusCode::TOO_MANY_REQUESTS {
+                metrics::counter!("rpc.connections.rejected.total").increment(1);
+                return Ok(response);
+            }
+
             let (response, response_wire_bytes) =
                 Self::response_from_json_rpc_2(parsed.version, response).await?;
 
-            // Skip transport rejections (such as HTTP 400, 405, 413, 415, and 429) so small
+            // Skip transport rejections (such as HTTP 400, 405, 413, and 415) so small
             // error bodies don't skew RPC payload-size distributions and rejected batches skip
             // metrics-only array traversal.
             if response.status() == hyper::StatusCode::OK {

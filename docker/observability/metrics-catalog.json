@@ -1020,19 +1020,6 @@
       }
     },
     {
-      "name": "rpc.connections.active",
-      "kind": "gauge",
-      "unit": "count",
-      "description": "JSON-RPC HTTP requests currently holding a server connection permit.",
-      "labels": [],
-      "prometheus": {
-        "type": "gauge",
-        "series": [
-          "rpc_connections_active"
-        ]
-      }
-    },
-    {
       "name": "rpc.connections.rejected.total",
       "kind": "counter",
       "unit": "count",

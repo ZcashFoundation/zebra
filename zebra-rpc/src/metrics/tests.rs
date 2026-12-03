@@ -59,7 +59,6 @@ impl CounterFn for CounterState {
 #[derive(Default)]
 struct GaugeState {
     value: Mutex<f64>,
-    max: Mutex<Option<f64>>,
     updates: AtomicU64,
 }
 
@@ -70,14 +69,6 @@ impl GaugeState {
             .lock()
             .expect("recording never panics while holding the gauge lock");
         apply(&mut guard);
-        let updated = *guard;
-        drop(guard);
-
-        let mut max = self
-            .max
-            .lock()
-            .expect("recording never panics while holding the gauge max lock");
-        *max = Some(max.map_or(updated, |prev| prev.max(updated)));
         self.updates.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -139,12 +130,6 @@ impl TestMetricsRecorder {
                 .lock()
                 .expect("gauge value lock is never poisoned")
         })
-    }
-
-    /// Returns the maximum observed gauge value for `name` with `labels`.
-    pub(crate) fn gauge_max(&self, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
-        lookup(&self.gauges, name, labels)
-            .and_then(|state| *state.max.lock().expect("gauge max lock is never poisoned"))
     }
 
     /// Returns how many times the gauge for `name` with `labels` was updated.
