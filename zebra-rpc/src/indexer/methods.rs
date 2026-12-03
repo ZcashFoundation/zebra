@@ -24,8 +24,10 @@ use zebra_state::{
 };
 
 use super::{
-    indexer_server::Indexer, server::IndexerRPC, BlockAndHash, BlockHashAndHeight, BlockRequest,
-    Empty, MempoolChangeMessage, NonFinalizedStateChangeRequest,
+    indexer_server::Indexer,
+    server::{IndexerRPC, SubscriptionLimit},
+    BlockAndHash, BlockHashAndHeight, BlockRequest, Empty, MempoolChangeMessage,
+    NonFinalizedStateChangeRequest,
 };
 
 /// The maximum number of messages that can be queued to be streamed to a client.
@@ -39,21 +41,20 @@ const RESPONSE_BUFFER_SIZE: usize = 64;
 /// block the listener task indefinitely.
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
-impl<ReadStateService, Tip> IndexerRPC<ReadStateService, Tip>
-where
-    ReadStateService: ReadState,
-    Tip: ChainTip + Clone + Send + Sync + 'static,
-{
-    /// Acquires a server-wide permit for an active streaming subscription.
-    fn acquire_subscription_permit(&self) -> Result<Arc<OwnedSemaphorePermit>, Status> {
-        self.subscription_permits
-            .clone()
-            .try_acquire_owned()
-            .map(Arc::new)
-            .map_err(|_| {
-                Status::resource_exhausted("too many active indexer streaming subscriptions")
-            })
-    }
+fn acquire_subscription_permit(
+    extensions: &tonic::Extensions,
+) -> Result<Arc<OwnedSemaphorePermit>, Status> {
+    let limit = extensions
+        .get::<SubscriptionLimit>()
+        .ok_or_else(|| Status::internal("missing indexer connection subscription limit"))?;
+    limit
+        .0
+        .clone()
+        .try_acquire_owned()
+        .map(Arc::new)
+        .map_err(|_| {
+            Status::resource_exhausted("too many active indexer subscriptions on this connection")
+        })
 }
 
 /// Server-streaming method names exposed by [`Indexer`].
@@ -118,10 +119,10 @@ where
 
     async fn chain_tip_change(
         &self,
-        _: tonic::Request<Empty>,
+        request: tonic::Request<Empty>,
     ) -> Result<Response<Self::ChainTipChangeStream>, Status> {
         record_method_duration("ChainTipChange", async move {
-            let subscription_permit = self.acquire_subscription_permit()?;
+            let subscription_permit = acquire_subscription_permit(request.extensions())?;
             let span = Span::current();
             let (mut response_sender, response_stream) =
                 indexer_stream_channel(subscription_permit);
@@ -189,8 +190,9 @@ where
             // streams blocks after those tips. Malformed hashes (wrong length) are rejected up front.
             // Construct `TrackedStream` only after validation and permit acquisition so rejected calls
             // don't touch the gauge.
-            let known_chain_tips = decode_known_chain_tips(request.into_inner().chain_tip_hashes)?;
-            let subscription_permit = self.acquire_subscription_permit()?;
+            let (_, extensions, body) = request.into_parts();
+            let known_chain_tips = decode_known_chain_tips(body.chain_tip_hashes)?;
+            let subscription_permit = acquire_subscription_permit(&extensions)?;
 
             let span = Span::current();
             let read_state = self.read_state.clone();
@@ -281,10 +283,10 @@ where
 
     async fn mempool_change(
         &self,
-        _: tonic::Request<Empty>,
+        request: tonic::Request<Empty>,
     ) -> Result<Response<Self::MempoolChangeStream>, Status> {
         record_method_duration("MempoolChange", async move {
-            let subscription_permit = self.acquire_subscription_permit()?;
+            let subscription_permit = acquire_subscription_permit(request.extensions())?;
             let span = Span::current();
             let (mut response_sender, response_stream) =
                 indexer_stream_channel(subscription_permit);
@@ -767,16 +769,23 @@ mod tests {
             .is_ok()
         }
 
+        fn subscription_request<T>(message: T, limit: &SubscriptionLimit) -> tonic::Request<T> {
+            let mut request = tonic::Request::new(message);
+            request.extensions_mut().insert(limit.clone());
+            request
+        }
+
         #[tokio::test]
         async fn chain_tip_change_stops_promptly_on_disconnect_without_events() {
             let (tip, _tip_sender, weak) = TrackedChainTip::new();
             let (mempool_tx, _) = broadcast::channel(4);
             let read_state = MockService::build().for_unit_tests();
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(read_state, tip, MempoolTxSubscriber::new(mempool_tx));
 
             let stream = rpc
-                .chain_tip_change(tonic::Request::new(Empty {}))
+                .chain_tip_change(subscription_request(Empty {}, &limit))
                 .await
                 .expect("chain_tip_change should return a stream")
                 .into_inner();
@@ -803,6 +812,7 @@ mod tests {
                 .with_max_request_delay(Duration::from_secs(2))
                 .for_unit_tests();
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(
                 read_state.clone(),
                 tip,
@@ -811,9 +821,12 @@ mod tests {
 
             let (blocks_tx, blocks_rx) = mpsc::channel(4);
             let stream = rpc
-                .non_finalized_state_change(tonic::Request::new(NonFinalizedStateChangeRequest {
-                    chain_tip_hashes: Vec::new(),
-                }))
+                .non_finalized_state_change(subscription_request(
+                    NonFinalizedStateChangeRequest {
+                        chain_tip_hashes: Vec::new(),
+                    },
+                    &limit,
+                ))
                 .await
                 .expect("non_finalized_state_change should return a stream")
                 .into_inner();
@@ -850,12 +863,16 @@ mod tests {
                 dropped: Arc::new(std::sync::Mutex::new(Some(dropped_tx))),
             };
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(read_state, tip, MempoolTxSubscriber::new(mempool_tx));
 
             let stream = rpc
-                .non_finalized_state_change(tonic::Request::new(NonFinalizedStateChangeRequest {
-                    chain_tip_hashes: Vec::new(),
-                }))
+                .non_finalized_state_change(subscription_request(
+                    NonFinalizedStateChangeRequest {
+                        chain_tip_hashes: Vec::new(),
+                    },
+                    &limit,
+                ))
                 .await
                 .expect("non_finalized_state_change should return a stream")
                 .into_inner();
@@ -877,6 +894,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(4);
             let read_state = MockService::build().for_unit_tests();
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -884,7 +902,7 @@ mod tests {
             );
 
             let stream = rpc
-                .mempool_change(tonic::Request::new(Empty {}))
+                .mempool_change(subscription_request(Empty {}, &limit))
                 .await
                 .expect("mempool_change should return a stream")
                 .into_inner();
@@ -905,6 +923,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -912,7 +931,7 @@ mod tests {
             );
 
             let mut stream = rpc
-                .mempool_change(tonic::Request::new(Empty {}))
+                .mempool_change(subscription_request(Empty {}, &limit))
                 .await
                 .expect("mempool_change should return a stream")
                 .into_inner();
@@ -948,6 +967,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -955,7 +975,7 @@ mod tests {
             );
 
             let mut stream = rpc
-                .mempool_change(tonic::Request::new(Empty {}))
+                .mempool_change(subscription_request(Empty {}, &limit))
                 .await
                 .expect("mempool_change should return a stream")
                 .into_inner();
@@ -985,6 +1005,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -992,7 +1013,7 @@ mod tests {
             );
 
             let mut stream = rpc
-                .mempool_change(tonic::Request::new(Empty {}))
+                .mempool_change(subscription_request(Empty {}, &limit))
                 .await
                 .expect("mempool_change should return a stream")
                 .into_inner();
@@ -1058,6 +1079,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -1065,7 +1087,7 @@ mod tests {
             );
 
             let mut stream = rpc
-                .mempool_change(tonic::Request::new(Empty {}))
+                .mempool_change(subscription_request(Empty {}, &limit))
                 .await
                 .expect("mempool_change should return a stream")
                 .into_inner();
@@ -1118,6 +1140,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(4);
             let read_state = MockService::build().for_unit_tests();
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -1125,7 +1148,7 @@ mod tests {
             );
 
             let mut stream = rpc
-                .mempool_change(tonic::Request::new(Empty {}))
+                .mempool_change(subscription_request(Empty {}, &limit))
                 .await
                 .expect("mempool_change should return a stream")
                 .into_inner();
@@ -1194,6 +1217,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
+            let limit = SubscriptionLimit::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -1204,7 +1228,7 @@ mod tests {
                 Vec::with_capacity(crate::indexer::server::MAX_ACTIVE_SUBSCRIPTIONS - 1);
             for _ in 0..crate::indexer::server::MAX_ACTIVE_SUBSCRIPTIONS - 1 {
                 other_streams.push(
-                    rpc.chain_tip_change(tonic::Request::new(Empty {}))
+                    rpc.chain_tip_change(subscription_request(Empty {}, &limit))
                         .await
                         .expect("stream within subscription cap should succeed")
                         .into_inner(),
@@ -1212,7 +1236,7 @@ mod tests {
             }
 
             let mut slow_stream = rpc
-                .mempool_change(tonic::Request::new(Empty {}))
+                .mempool_change(subscription_request(Empty {}, &limit))
                 .await
                 .expect("final slot mempool_change should succeed")
                 .into_inner();
@@ -1241,7 +1265,10 @@ mod tests {
                 "timed-out mempool_change producer task should have exited"
             );
 
-            let err = match rpc.chain_tip_change(tonic::Request::new(Empty {})).await {
+            let err = match rpc
+                .chain_tip_change(subscription_request(Empty {}, &limit))
+                .await
+            {
                 Ok(_) => {
                     panic!("timed-out buffered stream must still occupy its subscription permit")
                 }
@@ -1261,7 +1288,7 @@ mod tests {
             drop(slow_stream);
 
             let replacement = rpc
-                .chain_tip_change(tonic::Request::new(Empty {}))
+                .chain_tip_change(subscription_request(Empty {}, &limit))
                 .await
                 .expect("dropping buffered stream must release its subscription permit")
                 .into_inner();

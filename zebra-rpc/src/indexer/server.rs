@@ -1,9 +1,25 @@
 //! A tonic RPC server for Zebra's indexer API.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
-use tokio::{sync::Semaphore, task::JoinHandle};
-use tonic::transport::{server::TcpIncoming, Server};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+    sync::Semaphore,
+    task::JoinHandle,
+};
+use tokio_stream::StreamExt;
+use tonic::transport::{
+    server::{Connected, TcpIncoming},
+    Server,
+};
 use tower::BoxError;
 use zebra_chain::chain_tip::ChainTip;
 use zebra_node_services::mempool::MempoolTxSubscriber;
@@ -27,13 +43,12 @@ use crate::{indexer::indexer_server::IndexerServer, server::OPENED_RPC_ENDPOINT_
 pub(super) const MAX_CONCURRENT_STREAMS: u32 = 200;
 
 /// Maximum active streaming subscriptions (`ChainTipChange`, `NonFinalizedStateChange`,
-/// and `MempoolChange`) across the entire indexer gRPC server.
+/// and `MempoolChange`) on each indexer gRPC connection.
 ///
 /// Kept separate from [`MAX_CONCURRENT_STREAMS`] so raising HTTP/2 stream concurrency
 /// for unary `GetBlock` pipelining does not multiply long-lived subscription tasks and
 /// their replay/response buffers.
 ///
-/// The limit is shared by all clients, so a single connection can hold every slot.
 /// A subscription keeps its slot until both its listener task and its response
 /// stream are dropped. A client that stops reading loses its listener task after
 /// the send timeout, but the response stream, and therefore the slot, is only
@@ -67,7 +82,6 @@ where
     pub(super) read_state: ReadStateService,
     pub(super) chain_tip_change: Tip,
     pub(super) mempool_change: MempoolTxSubscriber,
-    pub(super) subscription_permits: Arc<Semaphore>,
 }
 
 impl<ReadStateService, Tip> IndexerRPC<ReadStateService, Tip>
@@ -75,7 +89,7 @@ where
     ReadStateService: ReadState,
     Tip: ChainTip + Clone + Send + Sync + 'static,
 {
-    /// Creates a new [`IndexerRPC`] with server-wide streaming subscription limits.
+    /// Creates a new [`IndexerRPC`] for the indexer gRPC server.
     pub(super) fn new(
         read_state: ReadStateService,
         chain_tip_change: Tip,
@@ -85,7 +99,6 @@ where
             read_state,
             chain_tip_change,
             mempool_change,
-            subscription_permits: Arc::new(Semaphore::new(MAX_ACTIVE_SUBSCRIPTIONS)),
         }
     }
 }
@@ -121,6 +134,13 @@ where
     let listen_addr = tcp_listener.local_addr()?;
     tracing::info!("{OPENED_RPC_ENDPOINT_MSG}{}", listen_addr);
 
+    let incoming = tcp_incoming(tcp_listener).map(|result| {
+        result.map(|socket| IndexerConnection {
+            socket,
+            subscription_limit: SubscriptionLimit::new(),
+        })
+    });
+
     let server_task: JoinHandle<Result<(), BoxError>> = tokio::spawn(async move {
         Server::builder()
             .max_concurrent_streams(Some(MAX_CONCURRENT_STREAMS))
@@ -131,7 +151,7 @@ where
                 IndexerServer::new(indexer_service)
                     .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE),
             )
-            .serve_with_incoming(tcp_incoming(tcp_listener))
+            .serve_with_incoming(incoming)
             .await?;
 
         Ok(())
@@ -143,6 +163,69 @@ where
 /// Builds the incoming TCP stream for the indexer gRPC server with `TCP_NODELAY` enabled.
 fn tcp_incoming(tcp_listener: tokio::net::TcpListener) -> TcpIncoming {
     TcpIncoming::from(tcp_listener).with_nodelay(Some(true))
+}
+
+/// Shared by the RPC requests on a single accepted transport connection.
+#[derive(Clone)]
+pub(super) struct SubscriptionLimit(pub(super) Arc<Semaphore>);
+
+impl SubscriptionLimit {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(Semaphore::new(MAX_ACTIVE_SUBSCRIPTIONS)))
+    }
+}
+
+struct IndexerConnection {
+    socket: TcpStream,
+    subscription_limit: SubscriptionLimit,
+}
+
+impl Connected for IndexerConnection {
+    type ConnectInfo = SubscriptionLimit;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.subscription_limit.clone()
+    }
+}
+
+impl AsyncRead for IndexerConnection {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().socket).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for IndexerConnection {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().socket).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().socket).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().socket).poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use std::{
 use futures::future::try_join_all;
 use prost::Message;
 use tokio::{sync::Barrier, task::JoinHandle};
-use tonic::Code;
+use tonic::{transport::Endpoint, Code};
 use tower::{BoxError, Service};
 use zebra_chain::{
     block::{self, Block},
@@ -39,6 +39,7 @@ type MockReadState = MockService<ReadRequest, ReadResponse, PanicAssertion, BoxE
 struct TestServer {
     _server_task: JoinHandle<Result<(), BoxError>>,
     client: IndexerClient<tonic::transport::Channel>,
+    endpoint: Endpoint,
     mock_read_service: MockReadState,
     _chain_tip_sender: MockChainTipSender,
 }
@@ -79,7 +80,7 @@ async fn start_test_server_with_read_state<S>(
     read_state: S,
 ) -> (
     JoinHandle<Result<(), BoxError>>,
-    IndexerClient<tonic::transport::Channel>,
+    Endpoint,
     MockChainTipSender,
 )
 where
@@ -98,26 +99,26 @@ where
     .await
     .expect("indexer gRPC test server binds to ephemeral loopback port");
 
-    let endpoint = tonic::transport::Endpoint::new(format!("http://{listen_addr}"))
+    let endpoint = Endpoint::new(format!("http://{listen_addr}"))
         .expect("loopback endpoint URI is valid")
         .timeout(Duration::from_secs(5));
-    let client = IndexerClient::connect(endpoint)
-        .await
-        .expect("client connects to bound indexer gRPC test server");
-
-    (server_task, client, chain_tip_sender)
+    (server_task, endpoint, chain_tip_sender)
 }
 
 async fn start_test_server() -> TestServer {
     let mock_read_service = MockService::build()
         .with_max_request_delay(Duration::from_secs(5))
         .for_unit_tests();
-    let (server_task, client, chain_tip_sender) =
+    let (server_task, endpoint, chain_tip_sender) =
         start_test_server_with_read_state(mock_read_service.clone()).await;
+    let client = IndexerClient::connect(endpoint.clone())
+        .await
+        .expect("client connects to bound indexer gRPC test server");
 
     TestServer {
         _server_task: server_task,
         client,
+        endpoint,
         mock_read_service,
         _chain_tip_sender: chain_tip_sender,
     }
@@ -206,7 +207,10 @@ async fn more_than_twenty_concurrent_streams_succeed_on_single_connection() {
         barrier: Arc::new(Barrier::new(STREAM_COUNT)),
         block,
     };
-    let (_server_task, client, _tip_sender) = start_test_server_with_read_state(read_state).await;
+    let (_server_task, endpoint, _tip_sender) = start_test_server_with_read_state(read_state).await;
+    let client = IndexerClient::connect(endpoint)
+        .await
+        .expect("client connects to bound indexer gRPC test server");
 
     // 25 simultaneous unary `GetBlock` calls on one HTTP/2 channel deadlock at the barrier
     // under the old 20-stream cap because only 20 can be in-flight at once.
@@ -232,7 +236,7 @@ async fn more_than_twenty_concurrent_streams_succeed_on_single_connection() {
 }
 
 #[tokio::test]
-async fn active_streaming_subscriptions_are_bounded_and_release_on_drop() {
+async fn subscriptions_are_bounded_per_connection_and_release_on_drop() {
     let mut server = start_test_server().await;
 
     let open_chain_tips = (0..MAX_ACTIVE_SUBSCRIPTIONS - 1).map(|_| {
@@ -285,6 +289,35 @@ async fn active_streaming_subscriptions_are_bounded_and_release_on_drop() {
         .await
         .expect_err("malformed request still returns InvalidArgument at capacity");
     assert_eq!(malformed_err.code(), Code::InvalidArgument);
+
+    let mut other_client = IndexerClient::connect(server.endpoint.clone())
+        .await
+        .expect("a second client opens its own HTTP/2 connection");
+    let _other_chain_tip = other_client
+        .chain_tip_change(Empty {})
+        .await
+        .expect("the second connection can subscribe to chain tips")
+        .into_inner();
+
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let subscribe = other_client.non_finalized_state_change(NonFinalizedStateChangeRequest {
+        chain_tip_hashes: Vec::new(),
+    });
+    let respond = async {
+        server
+            .mock_read_service
+            .expect_request(ReadRequest::NonFinalizedBlocksListener {
+                known_chain_tips: HashSet::new(),
+            })
+            .await
+            .respond(ReadResponse::NonFinalizedBlocksListener(
+                NonFinalizedBlocksListener(Arc::new(rx)),
+            ));
+    };
+    let (state_stream, ()) = tokio::join!(subscribe, respond);
+    let _other_state_stream = state_stream
+        .expect("the second connection can subscribe to non-finalized state")
+        .into_inner();
 
     drop(chain_tip_streams.pop());
 

@@ -128,9 +128,9 @@ pub mod indexer_client {
     /// Each request message must encode to at most 16 KiB. The server rejects a
     /// larger request with `OUT_OF_RANGE` before decoding it.
     ///
-    /// The server allows at most 20 active streaming subscriptions in total across
-    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`, shared by
-    /// all clients and connections. While all slots are in use, a new subscription
+    /// The server allows at most 20 active streaming subscriptions per connection across
+    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all
+    /// slots on a connection are in use, a new subscription
     /// fails with `RESOURCE_EXHAUSTED`. A subscription holds its slot until the
     /// client has received the end of the stream, cancels the call, or closes its
     /// connection. A client that stops reading keeps its slot, even after the
@@ -458,9 +458,9 @@ pub mod indexer_server {
     /// Each request message must encode to at most 16 KiB. The server rejects a
     /// larger request with `OUT_OF_RANGE` before decoding it.
     ///
-    /// The server allows at most 20 active streaming subscriptions in total across
-    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`, shared by
-    /// all clients and connections. While all slots are in use, a new subscription
+    /// The server allows at most 20 active streaming subscriptions per connection across
+    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all
+    /// slots on a connection are in use, a new subscription
     /// fails with `RESOURCE_EXHAUSTED`. A subscription holds its slot until the
     /// client has received the end of the stream, cancels the call, or closes its
     /// connection. A client that stops reading keeps its slot, even after the
