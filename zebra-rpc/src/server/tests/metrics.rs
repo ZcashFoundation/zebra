@@ -28,8 +28,8 @@ use crate::{
     methods::RpcImpl,
     metrics::tests::TestMetricsRecorder,
     server::{
-        http_metrics::HttpMetricsLayer, http_request_compatibility::HttpRequestMiddlewareLayer,
-        rpc_metrics::RpcMetricsMiddleware, RpcServer,
+        http_request_compatibility::HttpRequestMiddlewareLayer, rpc_metrics::RpcMetricsMiddleware,
+        RpcServer,
     },
 };
 
@@ -139,9 +139,8 @@ async fn start_test_rpc_server(
         .expect("registering ping succeeds");
 
     let registered_methods: Arc<HashSet<&'static str>> = Arc::new(module.method_names().collect());
-    let http_middleware = tower::ServiceBuilder::new()
-        .layer(HttpRequestMiddlewareLayer::new(None, 1024 * 1024))
-        .layer(HttpMetricsLayer::new(max_connections));
+    let http_middleware =
+        tower::ServiceBuilder::new().layer(HttpRequestMiddlewareLayer::new(None, 1024 * 1024));
     let rpc_middleware = RpcServiceBuilder::new()
         .layer_fn(move |service| RpcMetricsMiddleware::new(service, registered_methods.clone()));
 
@@ -159,17 +158,7 @@ async fn start_test_rpc_server(
     (addr, server_handle, parked_started, parked_release)
 }
 
-fn assert_connection_metrics(
-    recorder: &TestMetricsRecorder,
-    active: f64,
-    max_active: f64,
-    rejected: Option<u64>,
-) {
-    assert_eq!(recorder.gauge("rpc.connections.active", &[]), Some(active));
-    assert_eq!(
-        recorder.gauge_max("rpc.connections.active", &[]),
-        Some(max_active)
-    );
+fn assert_rejected_connections(recorder: &TestMetricsRecorder, rejected: Option<u64>) {
     assert_eq!(
         recorder.counter("rpc.connections.rejected.total", &[]),
         rejected
@@ -191,7 +180,7 @@ fn assert_payload_histograms(
 }
 
 #[tokio::test]
-async fn json_rpc_server_tracks_active_connections_and_429_rejections() {
+async fn json_rpc_server_counts_native_connection_limit_rejections() {
     let _init_guard = zebra_test::init();
     let recorder = TestMetricsRecorder::default();
     let _recorder_guard = metrics::set_default_local_recorder(&recorder);
@@ -202,21 +191,22 @@ async fn json_rpc_server_tracks_active_connections_and_429_rejections() {
     let first = tokio::spawn(send_raw_http_post(addr, park_req));
     parked_started.notified().await;
 
-    assert_connection_metrics(&recorder, 1.0, 1.0, None);
+    assert_rejected_connections(&recorder, None);
     assert_eq!(recorder.gauge("rpc.active_requests", &[]), Some(1.0));
 
     // Second concurrent request exceeds `max_connections = 1` and gets HTTP 429.
     let ping_req = r#"{"jsonrpc":"2.0","method":"ping","params":[],"id":2}"#;
-    let (status_429, _body_429) = send_raw_http_post(addr, ping_req).await;
+    let (status_429, body_429) = send_raw_http_post(addr, ping_req).await;
     assert_eq!(status_429, 429);
-    assert_connection_metrics(&recorder, 1.0, 1.0, Some(1));
+    assert_eq!(body_429, b"Too many connections. Please try again later.");
+    assert_rejected_connections(&recorder, Some(1));
     assert_payload_histograms(&recorder, &[], &[], &[]);
 
     // Release parked request and verify cleanup + single-request payload sizes.
     parked_release.notify_one();
     let (status_ok, body_ok) = first.await.unwrap();
     assert_eq!(status_ok, 200);
-    assert_connection_metrics(&recorder, 0.0, 1.0, Some(1));
+    assert_rejected_connections(&recorder, Some(1));
     assert_eq!(recorder.gauge("rpc.active_requests", &[]), Some(0.0));
     assert_payload_histograms(
         &recorder,
@@ -259,7 +249,7 @@ async fn json_rpc_server_records_batch_and_payload_size_histograms() {
 }
 
 #[tokio::test]
-async fn json_rpc_server_tracks_persistent_keep_alive_and_concurrent_connections() {
+async fn json_rpc_server_counts_connection_limit_rejections_with_keep_alive() {
     let _init_guard = zebra_test::init();
     let recorder = TestMetricsRecorder::default();
     let _recorder_guard = metrics::set_default_local_recorder(&recorder);
@@ -274,7 +264,7 @@ async fn json_rpc_server_tracks_persistent_keep_alive_and_concurrent_connections
     for _ in 0..2 {
         let (status, _) = send_keep_alive_http_post(&mut keep_alive, addr, ping_req).await;
         assert_eq!(status, 200);
-        assert_connection_metrics(&recorder, 0.0, 1.0, None);
+        assert_rejected_connections(&recorder, None);
     }
 
     let park_req = r#"{"jsonrpc":"2.0","method":"park","params":[],"id":2}"#;
@@ -283,25 +273,25 @@ async fn json_rpc_server_tracks_persistent_keep_alive_and_concurrent_connections
         (keep_alive, status, body)
     });
     parked_started.notified().await;
-    assert_connection_metrics(&recorder, 1.0, 1.0, None);
+    assert_rejected_connections(&recorder, None);
 
     let mut second = TcpStream::connect(addr)
         .await
         .expect("should connect second persistent HTTP stream");
     let (status_429, _) = send_keep_alive_http_post(&mut second, addr, ping_req).await;
     assert_eq!(status_429, 429);
-    assert_connection_metrics(&recorder, 1.0, 1.0, Some(1));
+    assert_rejected_connections(&recorder, Some(1));
 
     parked_release.notify_one();
     let (mut keep_alive, status_ok, _) = first.await.unwrap();
     assert_eq!(status_ok, 200);
-    assert_connection_metrics(&recorder, 0.0, 1.0, Some(1));
+    assert_rejected_connections(&recorder, Some(1));
 
     let (reuse_first, _) = send_keep_alive_http_post(&mut keep_alive, addr, ping_req).await;
     assert_eq!(reuse_first, 200);
     let (reuse_second, _) = send_keep_alive_http_post(&mut second, addr, ping_req).await;
     assert_eq!(reuse_second, 200);
-    assert_connection_metrics(&recorder, 0.0, 1.0, Some(1));
+    assert_rejected_connections(&recorder, Some(1));
 
     let _ = server_handle.stop();
 }
@@ -344,7 +334,6 @@ async fn rpc_server_start_initializes_connection_and_request_metrics_at_zero() {
     let task = RpcServer::start(rpc_impl, conf)
         .await
         .expect("RPC server should start");
-    assert_eq!(recorder.gauge("rpc.connections.active", &[]), Some(0.0));
     assert_eq!(recorder.gauge("rpc.active_requests", &[]), Some(0.0));
     assert_eq!(
         recorder.counter("rpc.connections.rejected.total", &[]),
