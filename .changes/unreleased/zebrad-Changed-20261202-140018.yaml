@@ -1,4 +1,0 @@
-project: zebrad
-kind: Changed
-body: Changed the first peer cache update attempt to happen after `network.crawl_new_peer_interval` when no peer cache file exists yet and that interval is shorter than 20 seconds. Nodes with an existing cache file, default crawl interval, or failed initial attempt still wait 20 seconds.
-time: 2026-12-02T14:00:18.424213733Z

@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [17.0.0] - 2026-12-04
+
+### Changed
+
+- Updated the following local packages: zebra-chain
+
 ## [16.0.0] - 2026-12-01
 
 ### Breaking Changes

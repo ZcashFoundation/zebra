@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0) - 2026-12-04
+
+### Changed
+
+- Avoided caching and redialing inbound source ports, and suppressed outbound addresses for three hours after nonce reuse during startup or crawler handshakes ([#10622](https://github.com/ZcashFoundation/zebra/issues/10622)).
+- `getblock` verbosity 0, `getrawtransaction` verbosity 0, and indexer gRPC `GetBlock` now serve finalized blocks and transactions from stored bytes without deserializing and re-serializing them; responses are unchanged. In `state.requests` metrics these requests are now labelled `raw_block` and `any_chain_raw_transaction` instead of `block` and `any_chain_transaction`.
+- `z_gettreestate` (and lightwalletd `GetTreeState`/`GetLatestTreeState`) now reads only the block header instead of the full block, changing its `state.requests` metric label from `block` to `block_header`, and returns "the requested block is not in the main chain" instead of empty trees if an active pool tree vanishes between lookups.
+- Raised the ideal open file descriptor limit from 1024 to 16384 and added `LimitNOFILE=65536` to the example `zebrad.service` systemd unit so RocksDB and concurrent JSON-RPC/gRPC connections have ample file descriptor headroom ([#12661](https://github.com/ZcashFoundation/zebra/issues/12661)).
+- Enabled `TCP_NODELAY` on the indexer and lightwalletd gRPC servers to avoid Nagle and delayed-ACK stalls on small RPC responses.
+- Accelerate hex encoding and verbose transaction serialization for `getblocktemplate`, `getblock`, and `getrawtransaction` without changing output or errors.
+- Forwarded canonical JSON-RPC 2.0 requests and their responses through the HTTP compatibility middleware unchanged, and converted JSON-RPC 1.0 responses by splicing only their head and tail instead of re-parsing large results.
+- Changed the first peer cache update attempt to happen after `network.crawl_new_peer_interval` when no peer cache file exists yet and that interval is shorter than 20 seconds. Nodes with an existing cache file, default crawl interval, or failed initial attempt still wait 20 seconds.
+
+### Fixed
+
+- Fixed `/ready` returning 503 on a node at the chain tip while it waits for a slow block. A node that stops receiving blocks is now reported not ready after `ready_max_tip_age` (default 5 minutes).
+
 ## [Zebra 7.2.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.2.0) - 2026-12-01
 
 This release gives miners work on a new block sooner: Zebra builds a block template as soon as a new block's proof of work is checked, rebuilds templates when the mempool verifies a transaction, and commits a solved template without validating it again. It adds compact block relay between Zebra nodes, off by default (`network.compact_block_relay`), JSON logs (`tracing.log_format`), and fixed JSON-RPC credentials (`rpc.rpc_user`), and lowers the mempool's minimum fee to 400 zatoshis per logical action. It also includes security fixes, so all node operators should upgrade. It is supported until around 17 December 2026, block 3,684,728; upgrade to the next release before then.

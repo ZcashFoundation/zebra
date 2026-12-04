@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [18.0.0] - 2026-12-04
+
+### Breaking Changes
+
+- Added `MetaAddrChange::UpdateSelfConnection` and `MetaAddr::new_self_connection` to suppress nonce-reuse dial targets for three hours. Excluded inbound addresses from `AddressBook::cacheable` and `AddressBook::reconnection_peers` ([#10622](https://github.com/ZcashFoundation/zebra/issues/10622)).
+
+### Changed
+
+- Changed the peer cache updater to make its first update attempt after at most one `crawl_new_peer_interval` when no peer cache file exists on disk yet, rather than always waiting 20 seconds. Existing cache files, default crawl intervals, and retries before the first write keep the 20 second delay.
+
 ## [17.0.0] - 2026-12-01
 
 ### Breaking Changes
