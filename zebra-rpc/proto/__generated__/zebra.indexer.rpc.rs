@@ -204,6 +204,13 @@ pub mod indexer_client {
             self
         }
         /// Notifies listeners of chain tip changes
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server stops tracking the chain tip, for example during shutdown, the stream
+        /// ends with `UNAVAILABLE`. When the client cancels the call or disconnects,
+        /// the server stops the subscription promptly and releases its resources.
         pub async fn chain_tip_change(
             &mut self,
             request: impl tonic::IntoRequest<super::Empty>,
@@ -233,6 +240,14 @@ pub mod indexer_client {
         /// Callers may provide the hashes of the chain tips they already have so the
         /// server only streams blocks after those tips. An empty request streams every
         /// block currently in the non-finalized state.
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server cannot subscribe to, or stops publishing, non-finalized state
+        /// changes, for example during shutdown, the stream ends with `UNAVAILABLE`.
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         pub async fn non_finalized_state_change(
             &mut self,
             request: impl tonic::IntoRequest<super::NonFinalizedStateChangeRequest>,
@@ -263,6 +278,20 @@ pub mod indexer_client {
             self.inner.server_streaming(req, path, codec).await
         }
         /// Notifies listeners of mempool changes
+        ///
+        /// If the subscriber falls behind the server's mempool change queue and misses
+        /// updates, the stream ends with `ABORTED`. The missed changes are not
+        /// replayed, so the client must resubscribe and rebuild its view of the
+        /// mempool from a fresh snapshot.
+        ///
+        /// If the server stops publishing mempool changes, for example during
+        /// shutdown, the stream ends with `UNAVAILABLE`. If the client does not accept
+        /// the next message within 60 seconds, the server drops the subscription as a
+        /// slow consumer and the stream ends with `DEADLINE_EXCEEDED`. In each case,
+        /// the client receives the status after any messages already buffered for it.
+        ///
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         pub async fn mempool_change(
             &mut self,
             request: impl tonic::IntoRequest<super::Empty>,
@@ -334,6 +363,13 @@ pub mod indexer_server {
             + std::marker::Send
             + 'static;
         /// Notifies listeners of chain tip changes
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server stops tracking the chain tip, for example during shutdown, the stream
+        /// ends with `UNAVAILABLE`. When the client cancels the call or disconnects,
+        /// the server stops the subscription promptly and releases its resources.
         async fn chain_tip_change(
             &self,
             request: tonic::Request<super::Empty>,
@@ -352,6 +388,14 @@ pub mod indexer_server {
         /// Callers may provide the hashes of the chain tips they already have so the
         /// server only streams blocks after those tips. An empty request streams every
         /// block currently in the non-finalized state.
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server cannot subscribe to, or stops publishing, non-finalized state
+        /// changes, for example during shutdown, the stream ends with `UNAVAILABLE`.
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         async fn non_finalized_state_change(
             &self,
             request: tonic::Request<super::NonFinalizedStateChangeRequest>,
@@ -366,6 +410,20 @@ pub mod indexer_server {
             + std::marker::Send
             + 'static;
         /// Notifies listeners of mempool changes
+        ///
+        /// If the subscriber falls behind the server's mempool change queue and misses
+        /// updates, the stream ends with `ABORTED`. The missed changes are not
+        /// replayed, so the client must resubscribe and rebuild its view of the
+        /// mempool from a fresh snapshot.
+        ///
+        /// If the server stops publishing mempool changes, for example during
+        /// shutdown, the stream ends with `UNAVAILABLE`. If the client does not accept
+        /// the next message within 60 seconds, the server drops the subscription as a
+        /// slow consumer and the stream ends with `DEADLINE_EXCEEDED`. In each case,
+        /// the client receives the status after any messages already buffered for it.
+        ///
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         async fn mempool_change(
             &self,
             request: tonic::Request<super::Empty>,
