@@ -10,7 +10,10 @@ trap 'rm -rf "$temporary_root"' EXIT
 # The readiness check calls its sibling scripts, so the fixture carries copies.
 mkdir -p "${fixture}/.github/scripts"
 cp "${scripts}/check-release-readiness.sh" "${scripts}/plan-release-versions.sh" \
-  "${scripts}/validate-release-changelogs.sh" "${fixture}/.github/scripts/"
+  "${scripts}/validate-release-changelogs.sh" \
+  "${scripts}/changie_yaml.py" "${scripts}/release_notes_model.py" \
+  "${scripts}/release_notes_lint.py" "${scripts}/render-release-notes.py" \
+  "${fixture}/.github/scripts/"
 checker="${fixture}/.github/scripts/check-release-readiness.sh"
 
 git -C "$fixture" init --quiet
@@ -47,6 +50,34 @@ ${heading} - 2026-10-01
 ### Fixed
 
 - An entry."
+  if [[ "$project" == "zebrad" ]]; then
+    write_file ".github/release-notes/zebrad/v${version}.json" "{
+  \"schema_version\": 1,
+  \"version\": \"${version}\",
+  \"previous_tag\": \"v6.4.2\",
+  \"release_date\": \"2026-10-01\",
+  \"base_rev\": \"0000000\",
+  \"summary\": \"Zebra \`v${version}\` release notes test entry.\",
+  \"drop_in_verified\": true,
+  \"open_checks\": [],
+  \"entries\": [
+    {
+      \"id\": \"zebrad-Fixed-1\",
+      \"source_ref\": \".changes/unreleased/zebrad-Fixed-1.yaml\",
+      \"kind\": \"Fixed\",
+      \"body\": \"A fix.\",
+      \"area\": \"node\",
+      \"group\": \"build-packaging\",
+      \"action\": \"\",
+      \"ghsas\": []
+    }
+  ]
+}"
+    python3 "${fixture}/.github/scripts/render-release-notes.py" \
+      --record "${fixture}/.github/release-notes/zebrad/v${version}.json" \
+      --github-out "${fixture}/.github/release-notes/zebrad.md" \
+      --blog-out "${fixture}/.github/release-notes/zebrad/v${version}.blog.md"
+  fi
 }
 
 write_file .changie.yaml 'changesDir: .changes
@@ -228,5 +259,65 @@ release zebra-chain 13.0.1
 release zebrad 7.0.0-rc.1 'zebra-chain = { path = "../zebra-chain", version = "13.0.1" }'
 consume
 expect_success "a new prerelease of a planned graduation"
+
+# Release-notes readiness gate checks.
+release zebra-chain 13.0.1
+release zebrad 7.0.0-rc.1 'zebra-chain = { path = "../zebra-chain", version = "13.0.1" }'
+rm -f "${fixture}/.github/release-notes/zebrad.md"
+consume
+expect_failure "missing zebrad.md blocks readiness" \
+  "requires .github/release-notes/zebrad.md" \
+  "| Release notes | \`failure\` |"
+
+release zebra-chain 13.0.1
+release zebrad 7.0.0-rc.1 'zebra-chain = { path = "../zebra-chain", version = "13.0.1" }'
+python3 - "${fixture}/.github/release-notes/zebrad/v7.0.0-rc.1.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rec = json.loads(p.read_text())
+rec["open_checks"] = ["Review summary."]
+p.write_text(json.dumps(rec, indent=2) + "\n")
+PY
+python3 "${fixture}/.github/scripts/render-release-notes.py" \
+  --record "${fixture}/.github/release-notes/zebrad/v7.0.0-rc.1.json" \
+  --github-out "${fixture}/.github/release-notes/zebrad.md" \
+  --blog-out "${fixture}/.github/release-notes/zebrad/v7.0.0-rc.1.blog.md"
+consume
+expect_failure "non-empty open_checks blocks readiness" \
+  "open_checks" \
+  "| Release notes | \`failure\` |"
+
+release zebra-chain 13.0.1
+release zebrad 7.0.0-rc.1 'zebra-chain = { path = "../zebra-chain", version = "13.0.1" }'
+printf '\n# Extra H1\n' >> "${fixture}/.github/release-notes/zebrad.md"
+consume
+expect_failure "invalid GFM zebrad.md blocks readiness" \
+  "| Release notes | \`failure\` |"
+
+release zebra-chain 13.0.1
+release zebrad 7.0.0-rc.1 'zebra-chain = { path = "../zebra-chain", version = "13.0.1" }'
+python3 - "${fixture}/.github/release-notes/zebrad.md" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("release notes test entry.", "stale manual edit out of sync with JSON."))
+PY
+consume
+expect_failure "stale zebrad.md out of sync with record blocks readiness" \
+  "out of date" \
+  "| Release notes | \`failure\` |"
+
+release zebra-chain 13.0.1
+release zebrad 7.0.0-rc.1 'zebra-chain = { path = "../zebra-chain", version = "13.0.1" }'
+python3 - "${fixture}/.github/release-notes/zebrad/v7.0.0-rc.1.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rec = json.loads(p.read_text())
+rec["version"] = "9.9.9"
+p.write_text(json.dumps(rec, indent=2) + "\n")
+PY
+consume
+expect_failure "mismatched record version blocks readiness" \
+  "does not match expected version" \
+  "| Release notes | \`failure\` |"
 
 echo "Release readiness tests passed."

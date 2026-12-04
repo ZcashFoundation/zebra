@@ -130,6 +130,72 @@ fi
 
 "${scripts}/batch-release-changelogs.sh" "$base_revision" "$releases_tsv" >&2
 
+# Keep operator release notes synchronized cleanly with the planned zebrad version.
+# Clean up any temporary version files created on this Release PR branch that no longer match.
+if [[ -d .github/release-notes/zebrad ]]; then
+  for existing_file in .github/release-notes/zebrad/v*.json .github/release-notes/zebrad/v*.blog.md; do
+    [[ -e "$existing_file" ]] || continue
+    if [[ -n "${planned[zebrad]:-}" ]] && {
+      [[ "$existing_file" == ".github/release-notes/zebrad/v${planned[zebrad]}.json" ]] ||
+      [[ "$existing_file" == ".github/release-notes/zebrad/v${planned[zebrad]}.blog.md" ]];
+    }; then
+      continue
+    fi
+    if ! git cat-file -e "${base_revision}:${existing_file}" 2>/dev/null; then
+      rm -f "$existing_file"
+    fi
+  done
+fi
+
+if [[ -n "${planned[zebrad]:-}" ]]; then
+  zebrad_version="${planned[zebrad]}"
+  zebrad_release_date="$(sed -nE '1s/.* - ([0-9]{4}-[0-9]{2}-[0-9]{2})$/\1/p' ".changes/zebrad/v${zebrad_version}.md" 2>/dev/null || true)"
+  if [[ -z "$zebrad_release_date" ]]; then
+    zebrad_release_date="$(git show -s --format=%cs "$base_revision")"
+  fi
+  zebrad_record=".github/release-notes/zebrad/v${zebrad_version}.json"
+  zebrad_github_md=".github/release-notes/zebrad.md"
+  zebrad_blog_md=".github/release-notes/zebrad/v${zebrad_version}.blog.md"
+
+  if [[ ! -f "$zebrad_record" ]]; then
+    snapshot_record=""
+    if [[ -n "${ZEBRA_RELEASE_NOTES_SNAPSHOT_DIR:-}" && -f "${ZEBRA_RELEASE_NOTES_SNAPSHOT_DIR}/v${zebrad_version}.json" ]]; then
+      snapshot_record="${ZEBRA_RELEASE_NOTES_SNAPSHOT_DIR}/v${zebrad_version}.json"
+    elif [[ -n "${ZEBRA_RELEASE_NOTES_SNAPSHOT_FALLBACK_DIR:-}" ]]; then
+      if [[ -e "${ZEBRA_RELEASE_NOTES_SNAPSHOT_FALLBACK_DIR}/v${zebrad_version}.json.ambiguous" ]]; then
+        echo "::error title=Ambiguous release notes snapshot::Multiple open release-plz PRs hold conflicting snapshots for v${zebrad_version}.json and branch snapshot is absent." >&2
+        exit 1
+      elif [[ -f "${ZEBRA_RELEASE_NOTES_SNAPSHOT_FALLBACK_DIR}/v${zebrad_version}.json" ]]; then
+        snapshot_record="${ZEBRA_RELEASE_NOTES_SNAPSHOT_FALLBACK_DIR}/v${zebrad_version}.json"
+      fi
+    fi
+    if [[ -n "$snapshot_record" ]]; then
+      mkdir -p "$(dirname "$zebrad_record")"
+      cp "$snapshot_record" "$zebrad_record"
+      printf 'Restored %s from snapshot before extraction.\n' "$zebrad_record" >&2
+    fi
+  fi
+
+  python3 "${scripts}/extract-release-record.py" \
+    --base-rev "$base_revision" \
+    --target-rev WORKTREE \
+    --version "$zebrad_version" \
+    --releases-tsv "$releases_tsv" \
+    --release-date "$zebrad_release_date" \
+    --output "$zebrad_record" >&2
+  python3 "${scripts}/render-release-notes.py" \
+    --record "$zebrad_record" \
+    --github-out "$zebrad_github_md" \
+    --blog-out "$zebrad_blog_md" >&2
+  printf 'Rendered operator release notes for zebrad %s.\n' "$zebrad_version" >&2
+elif [[ -e .github/release-notes/zebrad.md ]]; then
+  if git cat-file -e "${base_revision}:.github/release-notes/zebrad.md" 2>/dev/null; then
+    git checkout "$base_revision" -- .github/release-notes/zebrad.md
+  else
+    rm -f .github/release-notes/zebrad.md
+  fi
+fi
+
 summary=""
 for package in "${packages[@]}"; do
   summary+="- \`${package}\`: ${previous[$package]} → ${planned[$package]}"$'\n'
