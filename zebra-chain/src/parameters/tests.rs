@@ -238,6 +238,52 @@ fn nu7_branch_id_and_transaction_formats() {
     }
 }
 
+/// NU8 follows NU7 with its own branch ID, is unscheduled on public networks, and can be
+/// configured on Regtest, where it keeps NU7's block spacing and averaging window.
+#[test]
+fn nu8_branch_id_and_configured_activation() {
+    use chrono::Duration;
+
+    use super::{test_networks, testnet::ConfiguredActivationHeights};
+
+    let _init_guard = zebra_test::init();
+
+    let branch_id = Nu8.branch_id().expect("NU8 has an assigned branch ID");
+    assert_eq!(u32::from(branch_id), 0x42e1_3092);
+    assert_eq!(NetworkUpgrade::try_from(0x42e1_3092).unwrap(), Nu8);
+    assert_eq!(Nu7.next_upgrade(), Some(Nu8));
+    // TODO(NU8): expect `BranchId::Nu8` once `zcash_protocol` defines it.
+    assert!(zcash_protocol::consensus::BranchId::try_from(branch_id).is_err());
+
+    for network in test_networks::public() {
+        assert_eq!(Nu8.activation_height(&network), None, "{network}");
+    }
+
+    let activation_heights: ConfiguredActivationHeights =
+        serde_json::from_str(r#"{ "NU7": 10, "NU8": 20 }"#).unwrap();
+    assert_eq!(activation_heights.nu8, Some(20));
+
+    let regtest = test_networks::with_activations(activation_heights);
+    let nu8_height = block::Height(20);
+    assert_eq!(Nu8.activation_height(&regtest), Some(nu8_height));
+    assert_eq!(NetworkUpgrade::current(&regtest, nu8_height), Nu8);
+    assert_eq!(
+        NetworkUpgrade::current(&regtest, nu8_height.previous().unwrap()),
+        Nu7
+    );
+    assert_eq!(
+        ConsensusBranchId::current(&regtest, nu8_height),
+        Some(branch_id)
+    );
+    assert_eq!(
+        ConfiguredActivationHeights::from(regtest.activation_list()).nu8,
+        Some(20)
+    );
+
+    assert_eq!(Nu8.target_spacing(), Duration::seconds(25));
+    assert_eq!(Nu8.averaging_window(), Nu7.averaging_window());
+}
+
 /// Public Testnet changes consensus and SDK transaction signing together at ZIP 259's height.
 #[test]
 fn public_testnet_nu7_activation() -> Result<(), color_eyre::Report> {
@@ -433,6 +479,8 @@ const NETWORK_UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     Nu6_3,
     #[cfg(any(test, feature = "zebra-test"))]
     Nu7,
+    #[cfg(any(test, feature = "zebra-test"))]
+    Nu8,
 ];
 
 #[test]
@@ -448,7 +496,9 @@ fn full_activation_list_contains_all_upgrades() {
     let network = Network::Mainnet;
     let full_list = network.full_activation_list();
 
-    assert_eq!(full_list.len(), NetworkUpgrade::iter().count());
+    // NU8 is unscheduled on Mainnet (no activation height committed), so it is absent from the
+    // full activation list even though it is always present in the iter.
+    assert_eq!(full_list.len(), NetworkUpgrade::iter().count() - 1);
 }
 
 /// Minimum difficulty keeps its historical start gate and strict timestamp boundary through NU7.

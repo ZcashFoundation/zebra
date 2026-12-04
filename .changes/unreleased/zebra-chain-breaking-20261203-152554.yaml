@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Added `parameters::NetworkUpgrade::Nu8`, with consensus branch ID `0x42e13092`, and `parameters::testnet::ConfiguredActivationHeights::nu8` (the `NU8` activation height key). NU8 has no Mainnet or default Testnet activation height yet.
+time: 2026-12-03T15:25:54.424062799Z
