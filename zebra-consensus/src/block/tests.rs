@@ -17,7 +17,10 @@ use zebra_chain::{
     parameters::{test_networks, NetworkUpgrade},
     serialization::{ZcashDeserialize, ZcashDeserializeInto},
     transaction::{arbitrary::transaction_to_fake_v5, LockTime, Transaction},
-    work::difficulty::{ParameterDifficulty as _, INVALID_COMPACT_DIFFICULTY},
+    work::{
+        difficulty::{ParameterDifficulty as _, INVALID_COMPACT_DIFFICULTY},
+        equihash::Solution,
+    },
 };
 use zebra_script::Sigops;
 use zebra_test::transcript::{ExpectedTranscriptError, Transcript};
@@ -282,6 +285,33 @@ fn equihash_is_valid_for_historical_blocks() -> Result<(), Report> {
         check::equihash_solution_is_valid(&block.header)
             .expect("the equihash solution from a historical block should be valid");
     }
+
+    Ok(())
+}
+
+/// A corrupted Equihash solution must be rejected, even if the header is otherwise valid.
+///
+/// The historical-block test above only feeds known-valid solutions, so it cannot tell whether
+/// this wrapper propagates `Solution::check()` errors.
+#[test]
+fn equihash_solution_is_invalid_for_corrupted_solution() -> Result<(), Report> {
+    let _init_guard = zebra_test::init();
+
+    let mut block: Block =
+        Block::zcash_deserialize(&zebra_test::vectors::BLOCK_MAINNET_415000_BYTES[..])
+            .expect("block should deserialize");
+
+    check::equihash_solution_is_valid(&block.header).expect("the historical solution is valid");
+
+    // Change one byte of the solution, leaving the header input and nonce unchanged.
+    let header = Arc::make_mut(&mut block.header);
+    match &mut header.solution {
+        Solution::Common(bytes) => bytes[0] ^= 0xff,
+        Solution::Regtest(bytes) => bytes[0] ^= 0xff,
+    }
+
+    check::equihash_solution_is_valid(&block.header)
+        .expect_err("a corrupted Equihash solution must be rejected");
 
     Ok(())
 }
