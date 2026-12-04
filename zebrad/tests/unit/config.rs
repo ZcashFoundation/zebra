@@ -170,9 +170,16 @@ const OPENED_P2P_ENDPOINT_MSG: &str = "Opened Zcash protocol endpoint at";
 
 /// The maximum time to wait for the peer cache to be created on disk.
 ///
-/// The peer cache updater waits before its first write, then retries every 20 seconds until it
-/// has cacheable peers, so this needs to cover several attempts on a loaded machine.
+/// The peer cache updater waits up to one crawl interval before its first update attempt, then
+/// retries every 20 seconds until it has cacheable peers, so this needs to cover a slow launch
+/// and several attempts on a loaded machine.
 const PEER_CACHE_CREATION_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The crawl interval for the node under test in `persistent_mode_peer_cache`.
+///
+/// The peer cache updater waits at most one crawl interval before its first attempt, so a short
+/// interval keeps the test from waiting for the 20 second initial delay.
+const PEER_CACHE_TEST_CRAWL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Check that a persistent state config writes the state cache to disk.
 ///
@@ -233,6 +240,7 @@ fn persistent_mode_peer_cache() -> Result<()> {
     let mut config = persistent_test_config(&Mainnet)?;
     config.network.initial_mainnet_peers = [peer_addr.to_string()].into();
     config.network.peerset_initial_target_size = 1;
+    config.network.crawl_new_peer_interval = PEER_CACHE_TEST_CRAWL_INTERVAL;
 
     let testdir = testdir()?.with_config(&mut config)?;
     let testdir = &testdir;
@@ -1071,6 +1079,22 @@ fn config_zebra_rpc_listen_addr_env() {
 }
 
 #[test]
+fn config_zebra_rpc_static_credentials_env() {
+    let env = EnvGuard::new();
+
+    env.set_var("ZEBRA_RPC__RPC_USER", "zebra");
+    env.set_var("ZEBRA_RPC__RPC_PASSWORD_FILE", "/run/secrets/rpc_password");
+
+    let config = ZebradConfig::load(None).expect("load config with static RPC credential env vars");
+    assert_eq!(config.rpc.rpc_user.as_deref(), Some("zebra"));
+    assert_eq!(
+        config.rpc.rpc_password_file.as_deref(),
+        Some(std::path::Path::new("/run/secrets/rpc_password"))
+    );
+    assert!(config.rpc.rpc_password.is_none());
+}
+
+#[test]
 fn config_zebra_state_cache_dir_env() {
     let env = EnvGuard::new();
 
@@ -1165,12 +1189,12 @@ fn config_env_unknown_sensitive_key_errors() {
 fn config_env_password_key_errors() {
     let env = EnvGuard::new();
 
-    // Keys ending in `password` are rejected even when no such field exists
-    env.set_var("ZEBRA_RPC__PASSWORD", "topsecret");
+    env.set_var("ZEBRA_RPC__RPC_PASSWORD", "topsecret");
 
     let result = ZebradConfig::load(None);
     assert!(result.is_err(), "Sensitive env key should cause an error");
 
     let msg = result.unwrap_err().to_string();
     assert!(msg.contains("sensitive key"), "error message: {}", msg);
+    assert!(!msg.contains("topsecret"));
 }

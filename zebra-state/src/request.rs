@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    mem::{size_of, size_of_val},
     ops::{Add, Deref, DerefMut, RangeInclusive},
     pin::Pin,
     sync::Arc,
@@ -16,10 +17,10 @@ use zebra_chain::{
     history_tree::HistoryTree,
     parallel::tree::NoteCommitmentTrees,
     parameters::Network,
-    serialization::SerializationError,
+    serialization::{SerializationError, ZcashSerialize},
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, UnminedTx},
-    transparent::{self, utxos_from_ordered_utxos},
+    transparent,
     value_balance::{ValueBalance, ValueBalanceError},
 };
 
@@ -28,7 +29,7 @@ use zebra_chain::{
 #[allow(unused_imports)]
 use crate::{
     constants::{MAX_FIND_BLOCK_HASHES_RESULTS, MAX_FIND_BLOCK_HEADERS_RESULTS},
-    ReadResponse, Response,
+    CommitBlockError, ReadResponse, Response,
 };
 use crate::{
     error::{InvalidateError, LayeredStateError, ReconsiderError},
@@ -330,7 +331,9 @@ pub struct ContextuallyVerifiedBlock {
     /// earlier transaction.
     ///
     /// This field can also contain unrelated outputs, which are ignored.
-    pub(crate) new_outputs: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+    ///
+    /// The non-finalized chain indexes share these outputs, instead of copying them.
+    pub(crate) new_outputs: Arc<HashMap<transparent::OutPoint, Arc<transparent::OrderedUtxo>>>,
 
     /// The outputs spent by this block, indexed by the [`transparent::Input`]'s
     /// [`OutPoint`](transparent::OutPoint).
@@ -339,7 +342,7 @@ pub struct ContextuallyVerifiedBlock {
     /// or earlier blocks in the chain.
     ///
     /// This field can also contain unrelated outputs, which are ignored.
-    pub(crate) spent_outputs: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+    pub(crate) spent_outputs: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
 
     /// A precomputed list of the hashes of the transactions in this block,
     /// in the same order as `block.transactions`.
@@ -510,12 +513,29 @@ impl From<&SemanticallyVerifiedBlock> for SemanticallyVerifiedBlock {
 // This allows moving work out of the single-threaded state service.
 
 impl ContextuallyVerifiedBlock {
+    /// Rebinds the result of validating a block proposal to `block`, the solved proposal.
+    ///
+    /// The caller must check `block`'s proof of work, and that `block` is the same as the
+    /// proposal apart from its nonce and Equihash solution. That includes the authorizing data
+    /// of its transactions, which transaction and block equality don't compare. The receipt
+    /// time is the solved block's, not the proposal's.
+    ///
+    /// # Correctness
+    ///
+    /// Nothing checks the result after this, so a mismatched block would be committed with a
+    /// validation result that isn't its own. This is only for the block verifier's solved
+    /// proposal path; see [`Request::CommitContextuallyVerifiedBlock`].
+    pub fn rebind(&mut self, block: Arc<Block>, received_time: Instant) {
+        self.hash = block.hash();
+        self.block = block;
+        self.received_time = Some(received_time);
+    }
+
     /// Create a block that's ready for non-finalized `Chain` contextual validation,
     /// using a [`SemanticallyVerifiedBlock`] and the UTXOs it spends.
     ///
-    /// When combined, `semantically_verified.new_outputs` and `spent_utxos` must contain
-    /// the [`Utxo`](transparent::Utxo)s spent by every transparent input in this block,
-    /// including UTXOs created by earlier transactions in this block.
+    /// `spent_outputs` must contain the [`Utxo`](transparent::Utxo)s spent by every transparent
+    /// input in this block, including UTXOs created by earlier transactions in this block.
     ///
     /// `previous_value_pools` and `deferred_pool_balance_change` must use the exact parent.
     /// This constructor calculates ledger changes, but does not validate coinbase payouts or
@@ -525,6 +545,10 @@ impl ContextuallyVerifiedBlock {
     /// A [`ContextuallyVerifiedBlock`] is only contextually valid after all state service
     /// validation succeeds; construction or
     /// [`Chain::push()`](crate::service::non_finalized_state::Chain::push) alone is not sufficient.
+    ///
+    /// # Panics
+    ///
+    /// If `spent_outputs` is missing the UTXO of a transparent input.
     pub fn with_block_and_spent_utxos(
         semantically_verified: SemanticallyVerifiedBlock,
         spent_outputs: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
@@ -546,7 +570,7 @@ impl ContextuallyVerifiedBlock {
     /// fees, as returned by [`Block::chain_value_pool_change_and_fees`].
     pub(crate) fn with_block_spent_utxos_and_fees(
         semantically_verified: SemanticallyVerifiedBlock,
-        mut spent_outputs: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+        spent_outputs: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
         deferred_pool_balance_change: DeferredPoolBalanceChange,
         network: &Network,
         previous_value_pools: ValueBalance<NonNegative>,
@@ -560,18 +584,8 @@ impl ContextuallyVerifiedBlock {
             received_time,
         } = semantically_verified;
 
-        // This is redundant for the non-finalized state,
-        // but useful to make some tests pass more easily.
-        //
-        // TODO: fix the tests, and stop adding unrelated outputs.
-        spent_outputs.extend(new_outputs.clone());
-
         let (chain_value_pool_change, transaction_fees) = block.chain_value_pool_change_and_fees(
-            &utxos_from_ordered_utxos(
-                spent_outputs
-                    .iter()
-                    .map(|(outpoint, utxo)| (*outpoint, utxo.clone())),
-            ),
+            &spent_outputs,
             deferred_pool_balance_change,
             network,
             previous_value_pools,
@@ -582,8 +596,13 @@ impl ContextuallyVerifiedBlock {
                 block,
                 hash,
                 height,
-                new_outputs,
-                spent_outputs,
+                new_outputs: Arc::new(
+                    new_outputs
+                        .into_iter()
+                        .map(|(outpoint, utxo)| (outpoint, Arc::new(utxo)))
+                        .collect(),
+                ),
+                spent_outputs: Arc::new(spent_outputs),
                 transaction_hashes,
                 chain_value_pool_change,
                 received_time,
@@ -627,6 +646,40 @@ impl SemanticallyVerifiedBlock {
             received_time: None,
         }
     }
+
+    /// Returns an estimate of the memory this block keeps alive, in bytes.
+    ///
+    /// Queues of blocks that can't be verified or committed yet use it to limit their memory. A
+    /// decoded block can be many times larger than its serialized size, for example when it has
+    /// many small transactions or transparent outputs, so this also counts its decoded transactions
+    /// and [`Self::new_outputs`].
+    pub fn retained_bytes(&self) -> usize {
+        let transactions = &self.block.transactions;
+        let mut bytes = self.block.zcash_serialized_size()
+            + transactions.capacity() * size_of::<Arc<transaction::Transaction>>()
+            + size_of_val(&*self.transaction_hashes)
+            + new_outputs_retained_bytes(&self.new_outputs);
+
+        for transaction in transactions {
+            bytes += size_of_val(transaction.as_ref());
+            if let Some(bundle) = transaction.transparent_bundle() {
+                bytes += size_of_val(bundle.vin.as_slice()) + size_of_val(bundle.vout.as_slice());
+            }
+        }
+
+        bytes
+    }
+}
+
+/// Returns the memory used by `new_outputs`, including their scripts, in bytes.
+pub(crate) fn new_outputs_retained_bytes(
+    new_outputs: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+) -> usize {
+    new_outputs.capacity() * size_of::<(transparent::OutPoint, transparent::OrderedUtxo)>()
+        + new_outputs
+            .values()
+            .map(|output| output.utxo.output.lock_script.as_raw_bytes().len())
+            .sum::<usize>()
 }
 
 impl From<Arc<Block>> for CheckpointVerifiedBlock {
@@ -661,7 +714,10 @@ impl From<ContextuallyVerifiedBlock> for SemanticallyVerifiedBlock {
             block: valid.block,
             hash: valid.hash,
             height: valid.height,
-            new_outputs: valid.new_outputs,
+            new_outputs: Arc::unwrap_or_clone(valid.new_outputs)
+                .into_iter()
+                .map(|(outpoint, utxo)| (outpoint, Arc::unwrap_or_clone(utxo)))
+                .collect(),
             transaction_hashes: valid.transaction_hashes,
             received_time: valid.received_time,
         }
@@ -851,7 +907,8 @@ pub enum Request {
     /// committing it to the state if successful.
     ///
     /// This request can be made out-of-order; the state service will queue it
-    /// until its parent is ready.
+    /// until its parent is ready. The queue has a size limit: when it is full, the state fails the
+    /// highest queued blocks with [`CommitBlockError::OrphanQueueFull`].
     ///
     /// Returns [`Response::Committed`] with the hash of the block when it is
     /// committed to the state, or a [`CommitSemanticallyVerifiedError`][0] if
@@ -979,6 +1036,9 @@ pub enum Request {
     /// * [`Response::Block(Some(Arc<Block>))`](Response::Block) if the block is in the best chain;
     /// * [`Response::Block(None)`](Response::Block) otherwise.
     ///
+    /// Returns [`crate::BlockReadError`] for incomplete primary data.
+    /// Returns `None` for incomplete secondary views.
+    ///
     /// Note: the [`HashOrHeight`] can be constructed from a [`block::Hash`] or
     /// [`block::Height`] using `.into()`.
     Block(HashOrHeight),
@@ -991,6 +1051,9 @@ pub enum Request {
     ///   if the block height is in the best chain;
     /// * [`Response::Block(None)`](Response::Block) otherwise.
     ///
+    /// Returns [`crate::BlockReadError`] for incomplete primary data.
+    /// Returns `None` for incomplete secondary views.
+    ///
     /// Note: the [`HashOrHeight`] can be constructed from a [`block::Hash`] or
     /// [`block::Height`] using `.into()`.
     AnyChainBlock(HashOrHeight),
@@ -1001,6 +1064,9 @@ pub enum Request {
     ///
     /// * [`ReadResponse::BlockAndSize(Some((Arc<Block>, usize)))`](ReadResponse::BlockAndSize) if the block is in the best chain;
     /// * [`ReadResponse::BlockAndSize(None)`](ReadResponse::BlockAndSize) otherwise.
+    ///
+    /// Returns [`crate::BlockReadError`] for incomplete primary data.
+    /// Returns `None` for incomplete secondary views.
     BlockAndSize(HashOrHeight),
 
     /// Looks up a block header by hash or height in the current best chain.
@@ -1131,6 +1197,42 @@ pub enum Request {
     /// Returns [`Response::ValidBlockProposal`] when successful.
     /// See `[ReadRequest::CheckBlockProposalValidity]` for details.
     CheckBlockProposalValidity(SemanticallyVerifiedBlock),
+
+    /// Commits a block that was validated as a block proposal, and then solved, without
+    /// repeating its contextual validation.
+    ///
+    /// The block is the result of a successful [`Request::CheckBlockProposalValidity`], rebound
+    /// to the solved block with [`ContextuallyVerifiedBlock::rebind`]. The caller must check the
+    /// solved block's proof of work, and that it is the same as the proposal apart from its
+    /// nonce and Equihash solution, including the authorizing data of its transactions.
+    ///
+    /// # Correctness
+    ///
+    /// The state trusts the caller: it doesn't validate the block's transactions, and it doesn't
+    /// check that the result belongs to the block. It only compares the block with the last
+    /// proposal to decide whether it can reuse the chain that validating that proposal built.
+    /// Only send this request with a result that the block verifier has matched to the solved
+    /// block.
+    ///
+    /// The proposal was validated on a snapshot of the state, and the block is committed later.
+    /// That is still valid, because a block's parent hash fixes every block below it, and the
+    /// result's contextual checks only depend on those blocks.
+    ///
+    /// Returns [`Response::Committed`], and is queued like
+    /// [`Request::CommitSemanticallyVerifiedBlock`].
+    CommitContextuallyVerifiedBlock(Box<ContextuallyVerifiedBlock>),
+
+    /// Starts computing early mining work on a block that is still being verified, so miners
+    /// can build on it before its transactions are verified.
+    ///
+    /// The caller must have checked the block's proof of work and transaction Merkle root, and
+    /// that its shielded data is within the block limits. The state checks the block's header
+    /// against the best tip.
+    ///
+    /// Returns [`Response::MiningCandidate`] straight away. The work is published once it is
+    /// computed. It is withdrawn when the guard is dropped, which the caller does when the block
+    /// is committed or rejected, and after a timeout.
+    MiningCandidate(Arc<Block>),
 }
 
 impl Request {
@@ -1138,6 +1240,7 @@ impl Request {
     pub fn variant_name(&self) -> &'static str {
         match self {
             Request::CommitSemanticallyVerifiedBlock(_) => "commit_semantically_verified_block",
+            Request::CommitContextuallyVerifiedBlock(_) => "commit_contextually_verified_block",
             Request::CommitCheckpointVerifiedBlock(_) => "commit_checkpoint_verified_block",
             Request::AwaitUtxo(_) => "await_utxo",
             Request::Depth(_) => "depth",
@@ -1161,6 +1264,7 @@ impl Request {
             Request::InvalidateBlock(_) => "invalidate_block",
             Request::ReconsiderBlock(_) => "reconsider_block",
             Request::CheckBlockProposalValidity(_) => "check_block_proposal_validity",
+            Request::MiningCandidate(_) => "mining_candidate",
         }
     }
 
@@ -1212,6 +1316,9 @@ pub enum ReadRequest {
     /// * [`ReadResponse::Block(Some(Arc<Block>))`](ReadResponse::Block) if the block is in the best chain;
     /// * [`ReadResponse::Block(None)`](ReadResponse::Block) otherwise.
     ///
+    /// Returns [`crate::BlockReadError`] for incomplete primary data.
+    /// Returns `None` for incomplete secondary views.
+    ///
     /// Note: the [`HashOrHeight`] can be constructed from a [`block::Hash`] or
     /// [`block::Height`] using `.into()`.
     Block(HashOrHeight),
@@ -1225,6 +1332,9 @@ pub enum ReadRequest {
     ///   followed by side chains in order from most to least work.
     /// * [`ReadResponse::Block(None)`](ReadResponse::Block) otherwise.
     ///
+    /// Returns [`crate::BlockReadError`] for incomplete primary data.
+    /// Returns `None` for incomplete secondary views.
+    ///
     /// Note: the [`HashOrHeight`] can be constructed from a [`block::Hash`] or
     /// [`block::Height`] using `.into()`.
     AnyChainBlock(HashOrHeight),
@@ -1235,6 +1345,9 @@ pub enum ReadRequest {
     ///
     /// * [`ReadResponse::BlockAndSize(Some((Arc<Block>, usize)))`](ReadResponse::BlockAndSize) if the block is in the best chain;
     /// * [`ReadResponse::BlockAndSize(None)`](ReadResponse::BlockAndSize) otherwise.
+    ///
+    /// Returns [`crate::BlockReadError`] for incomplete primary data.
+    /// Returns `None` for incomplete secondary views.
     BlockAndSize(HashOrHeight),
 
     /// Looks up a block header by hash or height in the current best chain.
@@ -1261,6 +1374,9 @@ pub enum ReadRequest {
     /// map, so callers must treat a missing outpoint as "prevout unknown", not an error.
     ///
     /// Used by the `getblock` RPC at verbosity 3.
+    ///
+    /// Returns [`crate::BlockReadError`] for incomplete primary data.
+    /// Returns `None` for incomplete secondary views.
     SpentOutputs(HashOrHeight),
 
     /// Looks up a transaction by hash in the current best chain.
@@ -1601,6 +1717,19 @@ pub enum ReadRequest {
     /// best chain state information.
     ChainInfo,
 
+    /// Get the state information for mining on top of a block that is still being verified,
+    /// if there is one whose parent is still the best tip.
+    ///
+    /// Returns [`ReadResponse::MiningCandidate`].
+    MiningCandidate,
+
+    /// Subscribe to publications and withdrawals of early mining work.
+    ///
+    /// The state only computes early mining work while there is a subscription.
+    ///
+    /// Returns [`ReadResponse::MiningCandidateChanges`].
+    MiningCandidateChanges,
+
     /// Get the average solution rate in the best chain.
     ///
     /// Returns [`ReadResponse::SolutionRate`]
@@ -1625,6 +1754,26 @@ pub enum ReadRequest {
     /// Returns [`ReadResponse::TipBlockSize(usize)`](ReadResponse::TipBlockSize)
     /// with the current best chain tip block size in bytes.
     TipBlockSize,
+
+    /// Checks the height and the contextual difficulty and time of a header that is a direct child
+    /// of the committed best tip.
+    ///
+    /// Returns [`ReadResponse::ValidBestTipHeader`] or an error, without caching a verdict.
+    /// Callers must independently check proof of work and bound compact block resources.
+    CheckBestTipHeader {
+        /// The candidate header.
+        header: Arc<block::Header>,
+        /// The height from the candidate's coinbase transaction.
+        height: block::Height,
+    },
+
+    /// Checks the history and authorizing data commitments of an NU5 or later block that is a
+    /// direct child of the committed best tip.
+    ///
+    /// Callers must first bound the block and check its transaction Merkle root.
+    /// Returns [`ReadResponse::ValidBestTipBlockCommitments`] or an error, without caching a
+    /// verdict. Success does not imply the block or its transactions are valid.
+    CheckBestTipBlockCommitments(Arc<Block>),
 
     /// Returns [`ReadResponse::NonFinalizedBlocksListener`] with a channel receiver
     /// allowing the caller to listen for new blocks in the non-finalized state.
@@ -1687,9 +1836,13 @@ impl ReadRequest {
             #[cfg(feature = "indexer")]
             ReadRequest::SpendingTransactionId(_) => "spending_transaction_id",
             ReadRequest::ChainInfo => "chain_info",
+            ReadRequest::MiningCandidate => "mining_candidate",
+            ReadRequest::MiningCandidateChanges => "mining_candidate_changes",
             ReadRequest::SolutionRate { .. } => "solution_rate",
             ReadRequest::CheckBlockProposalValidity(_) => "check_block_proposal_validity",
             ReadRequest::TipBlockSize => "tip_block_size",
+            ReadRequest::CheckBestTipHeader { .. } => "check_best_tip_header",
+            ReadRequest::CheckBestTipBlockCommitments(_) => "check_best_tip_block_commitments",
             ReadRequest::NonFinalizedBlocksListener { .. } => "non_finalized_blocks_listener",
             ReadRequest::IsTransparentOutputSpent(_) => "is_transparent_output_spent",
         }
@@ -1744,9 +1897,11 @@ impl TryFrom<Request> for ReadRequest {
             }
 
             Request::CommitSemanticallyVerifiedBlock(_)
+            | Request::CommitContextuallyVerifiedBlock(_)
             | Request::CommitCheckpointVerifiedBlock(_)
             | Request::InvalidateBlock(_)
-            | Request::ReconsiderBlock(_) => Err("ReadService does not write blocks"),
+            | Request::ReconsiderBlock(_)
+            | Request::MiningCandidate(_) => Err("ReadService does not write blocks"),
 
             Request::AwaitUtxo(_) => Err("ReadService does not track pending UTXOs. \
                      Manually convert the request to ReadRequest::AnyChainUtxo, \

@@ -4,14 +4,12 @@ use crate::common::{lightwalletd::lwd_integration_test, test_type::TestType::Ful
 
 /// Make sure `lightwalletd` can fully sync from genesis using Zebra.
 ///
-/// This test only runs when:
-/// - `TEST_LIGHTWALLETD` is set,
+/// Requirements:
+/// - `lightwalletd` is on PATH and live Mainnet peers are reachable,
 /// - a persistent cached state is configured (e.g., via `ZEBRA_STATE__CACHE_DIR`), and
 /// - Zebra is compiled with `--features=lightwalletd-grpc-tests`.
 #[test]
 #[ignore]
 fn lwd_sync_full() -> Result<()> {
-    lwd_integration_test(FullSyncFromGenesis {
-        allow_lightwalletd_cached_state: false,
-    })
+    lwd_integration_test(FullSyncFromGenesis)
 }

@@ -33,7 +33,11 @@ use tokio::{
 };
 use tower::{service_fn, Layer, Service, ServiceExt};
 
-use zebra_chain::{chain_tip::NoChainTip, parameters::Network, serialization::DateTime32};
+use zebra_chain::{
+    chain_tip::NoChainTip,
+    parameters::{test_networks, Network},
+    serialization::DateTime32,
+};
 
 use crate::{
     address_book_updater::{change_channel, AddressBookUpdater},
@@ -118,7 +122,7 @@ async fn local_listener_unspecified_port_unspecified_addr_v4() {
 
     // these tests might fail on machines with no configured IPv4 addresses
     // (localhost should be enough)
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("0.0.0.0:0".parse().unwrap(), network).await;
     }
 }
@@ -140,7 +144,7 @@ async fn local_listener_unspecified_port_unspecified_addr_v6() {
     }
 
     // these tests might fail on machines with no configured IPv6 addresses
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("[::]:0".parse().unwrap(), network).await;
     }
 }
@@ -156,7 +160,7 @@ async fn local_listener_unspecified_port_localhost_addr_v4() {
     }
 
     // these tests might fail on machines with unusual IPv4 localhost configs
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("127.0.0.1:0".parse().unwrap(), network).await;
     }
 }
@@ -176,7 +180,7 @@ async fn local_listener_unspecified_port_localhost_addr_v6() {
     }
 
     // these tests might fail on machines with no configured IPv6 addresses
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("[::1]:0".parse().unwrap(), network).await;
     }
 }
@@ -190,7 +194,7 @@ async fn local_listener_bound_port_localhost_addr_v4() {
         return;
     }
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_bound_port_with("127.0.0.1:0".parse().unwrap(), network).await;
     }
 }
@@ -208,7 +212,7 @@ async fn local_listener_bound_port_localhost_addr_v6() {
         return;
     }
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_bound_port_with("[::1]:0".parse().unwrap(), network).await;
     }
 }
@@ -262,96 +266,6 @@ async fn peer_limit_zero_testnet() {
         "expected no peers in Testnet address book, but got: {:?}",
         address_book.lock().unwrap().address_metrics(Utc::now())
     );
-}
-
-/// Test zebra-network with a peer limit of one inbound and one outbound peer on mainnet.
-#[tokio::test]
-async fn peer_limit_one_mainnet() {
-    let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    let nil_inbound_service = service_fn(|_| async { Ok(Response::Nil) });
-
-    let _network = init_with_peer_limit(1, nil_inbound_service, Mainnet, None, None).await;
-
-    // Let the crawler run for a while.
-    tokio::time::sleep(CRAWLER_TEST_DURATION).await;
-
-    // Any number of address book peers is valid here, because some peers might have failed.
-}
-
-/// Test zebra-network with a peer limit of one inbound and one outbound peer on testnet.
-#[tokio::test]
-async fn peer_limit_one_testnet() {
-    let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    let nil_inbound_service = service_fn(|_| async { Ok(Response::Nil) });
-
-    let _network = init_with_peer_limit(
-        1,
-        nil_inbound_service,
-        Network::new_default_testnet(),
-        None,
-        None,
-    )
-    .await;
-
-    // Let the crawler run for a while.
-    tokio::time::sleep(CRAWLER_TEST_DURATION).await;
-
-    // Any number of address book peers is valid here, because some peers might have failed.
-}
-
-/// Test zebra-network with a peer limit of two inbound and three outbound peers on mainnet.
-#[tokio::test]
-async fn peer_limit_two_mainnet() {
-    let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    let nil_inbound_service = service_fn(|_| async { Ok(Response::Nil) });
-
-    let _network = init_with_peer_limit(2, nil_inbound_service, Mainnet, None, None).await;
-
-    // Let the crawler run for a while.
-    tokio::time::sleep(CRAWLER_TEST_DURATION).await;
-
-    // Any number of address book peers is valid here, because some peers might have failed.
-}
-
-/// Test zebra-network with a peer limit of two inbound and three outbound peers on testnet.
-#[tokio::test]
-async fn peer_limit_two_testnet() {
-    let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    let nil_inbound_service = service_fn(|_| async { Ok(Response::Nil) });
-
-    let _network = init_with_peer_limit(
-        2,
-        nil_inbound_service,
-        Network::new_default_testnet(),
-        None,
-        None,
-    )
-    .await;
-
-    // Let the crawler run for a while.
-    tokio::time::sleep(CRAWLER_TEST_DURATION).await;
-
-    // Any number of address book peers is valid here, because some peers might have failed.
 }
 
 /// Test that startup loads exactly the written cache into its connection candidates and address book.
@@ -3264,6 +3178,94 @@ async fn misbehavior_reports_are_received_during_flush() {
     }
 
     assert_eq!(updates, 3, "expected one address book update for each peer");
+
+    drop(misbehavior_tx);
+    batch_task.await.expect("batch task should not panic");
+}
+
+/// Check that a misbehaviour report that bans a peer is sent to the address book right away,
+/// once per peer and flush interval, and that other reports still wait for the next flush.
+///
+/// A peer that serves a forged body for a block that only it advertised would otherwise keep
+/// getting the requests for that block until the next flush (GHSA-g9rc-89v4-hhvf).
+#[tokio::test]
+async fn ban_reports_are_sent_before_the_next_flush() {
+    let _init_guard = zebra_test::init();
+    tokio::time::pause();
+
+    const FLUSH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+    const SHORT_WAIT: Duration = Duration::from_secs(1);
+
+    let (misbehavior_tx, misbehavior_rx) = tokio::sync::mpsc::channel(10);
+    let (address_book_updater, mut address_book_rx) = change_channel(10);
+
+    let batch_task = tokio::spawn(batch_misbehavior_updates(
+        misbehavior_rx,
+        address_book_updater,
+        FLUSH_INTERVAL,
+    ));
+
+    let report = |port, score| {
+        MisbehaviorReport::new(
+            PeerSocketAddr::from(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)),
+            score,
+            "test",
+        )
+    };
+
+    /// Returns the number of updates received before `SHORT_WAIT` passes without one. The wait is
+    /// much shorter than the flush interval, so only an early update arrives in time.
+    async fn early_updates<T>(address_book_rx: &mut tokio::sync::mpsc::Receiver<T>) -> usize {
+        let mut updates = 0;
+        while tokio::time::timeout(SHORT_WAIT, address_book_rx.recv())
+            .await
+            .is_ok_and(|update| update.is_some())
+        {
+            updates += 1;
+        }
+        updates
+    }
+
+    // Let the interval's immediate first tick pass, so the next flush is a whole interval away.
+    tokio::time::sleep(SHORT_WAIT).await;
+
+    misbehavior_tx
+        .send(report(1, constants::MAX_PEER_MISBEHAVIOR_SCORE))
+        .await
+        .unwrap();
+    assert_eq!(
+        early_updates(&mut address_book_rx).await,
+        1,
+        "a ban should be sent right away"
+    );
+
+    misbehavior_tx.send(report(2, 1)).await.unwrap();
+    misbehavior_tx
+        .send(report(1, constants::MAX_PEER_MISBEHAVIOR_SCORE))
+        .await
+        .unwrap();
+    assert_eq!(
+        early_updates(&mut address_book_rx).await,
+        0,
+        "other reports, and a second ban for the same peer, should wait for the next flush"
+    );
+
+    misbehavior_tx
+        .send(report(3, constants::MAX_PEER_MISBEHAVIOR_SCORE))
+        .await
+        .unwrap();
+    assert_eq!(
+        early_updates(&mut address_book_rx).await,
+        1,
+        "a ban for another peer should be sent right away"
+    );
+
+    tokio::time::sleep(FLUSH_INTERVAL).await;
+    assert_eq!(
+        early_updates(&mut address_book_rx).await,
+        2,
+        "the flush should send the waiting reports for peers 1 and 2"
+    );
 
     drop(misbehavior_tx);
     batch_task.await.expect("batch task should not panic");

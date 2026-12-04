@@ -11,9 +11,9 @@ use std::{borrow::Cow, collections::HashSet, fmt, pin::Pin, sync::Arc, time::Ins
 
 use futures::{future::Either, prelude::*};
 use rand::{seq::SliceRandom, RngExt};
-use tokio::time::{sleep, Sleep};
+use tokio::time::Sleep;
 use tower::{Service, ServiceExt};
-use tracing_futures::Instrument;
+use tracing::Instrument;
 
 use zebra_chain::{
     block::{self, Block},
@@ -24,8 +24,9 @@ use zebra_chain::{
 
 use crate::{
     constants::{
-        self, MAX_ADDRS_IN_MESSAGE, MAX_FIND_BLOCKS_RESPONSE_HASHES, MAX_OVERLOAD_DROP_PROBABILITY,
-        MIN_OVERLOAD_DROP_PROBABILITY, OVERLOAD_PROTECTION_INTERVAL, PEER_ADDR_RESPONSE_LIMIT,
+        GETDATA_MAX_BLOCK_COUNT, MAX_ADDRS_IN_MESSAGE, MAX_FIND_BLOCKS_RESPONSE_HASHES,
+        MAX_OVERLOAD_DROP_PROBABILITY, MIN_OVERLOAD_DROP_PROBABILITY, OVERLOAD_PROTECTION_INTERVAL,
+        PEER_ADDR_RESPONSE_LIMIT,
     },
     meta_addr::MetaAddr,
     peer::{
@@ -43,6 +44,7 @@ use crate::{
 
 use InventoryResponse::*;
 
+mod compact_relay;
 mod peer_tx;
 
 #[cfg(test)]
@@ -64,6 +66,12 @@ pub(super) enum Handler {
         pending_hashes: HashSet<block::Hash>,
         blocks: Vec<Arc<Block>>,
     },
+    CompactBlock {
+        reconstruction: crate::compact::Reconstruction,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        /// The deadline of the whole block download, including a fallback to the full block.
+        deadline: tokio::time::Instant,
+    },
     TransactionsById {
         pending_ids: HashSet<UnminedTxId>,
         transactions: Vec<UnminedTx>,
@@ -82,6 +90,7 @@ impl fmt::Display for Handler {
 
             Handler::FindBlocks => "FindBlocks".to_string(),
             Handler::FindHeaders => "FindHeaders".to_string(),
+            Handler::CompactBlock { .. } => "CompactBlock".to_string(),
             Handler::BlocksByHash {
                 pending_hashes,
                 blocks,
@@ -119,6 +128,7 @@ impl Handler {
             Handler::FindHeaders => "FindHeaders".into(),
 
             Handler::BlocksByHash { .. } => "BlocksByHash".into(),
+            Handler::CompactBlock { .. } => "CompactBlock".into(),
             Handler::TransactionsById { .. } => "TransactionsById".into(),
 
             Handler::MempoolTransactionIds => "MempoolTransactionIds".into(),
@@ -189,10 +199,7 @@ impl Handler {
                 Handler::Finished(Ok(Response::Peers(response_addrs)))
             }
 
-            // `zcashd` returns requested transactions in a single batch of messages.
-            // Other transaction or non-transaction messages can come before or after the batch.
-            // After the transaction batch, `zcashd` sends `notfound` if any transactions are missing:
-            // https://github.com/zcash/zcash/blob/e7b425298f6d9a54810cb7183f00be547e4d9415/src/main.cpp#L5617
+            // Requested transactions can be interleaved with unsolicited or duplicate messages.
             (
                 Handler::TransactionsById {
                     mut pending_ids,
@@ -200,45 +207,17 @@ impl Handler {
                 },
                 Message::Tx(transaction),
             ) => {
-                // assumptions:
-                //   - the transaction messages are sent in a single continuous batch
-                //   - missing transactions are silently skipped
-                //     (there is no `notfound` message at the end of the batch)
                 if pending_ids.remove(&transaction.id) {
-                    // we are in the middle of the continuous transaction messages
                     transactions.push(transaction);
                 } else {
-                    // We got a transaction we didn't ask for. If the caller doesn't know any of the
-                    // transactions, they should have sent a `notfound` with all the hashes, rather
-                    // than an unsolicited transaction.
-                    //
-                    // So either:
-                    // 1. The peer implements the protocol badly, skipping `notfound`.
-                    //    We should cancel the request, so we don't hang waiting for transactions
-                    //    that will never arrive.
-                    // 2. The peer sent an unsolicited transaction.
-                    //    We should ignore the transaction, and wait for the actual response.
-                    //
-                    // We end the request, so we don't hang on bad peers (case 1). But we keep the
-                    // connection open, so the inbound service can process transactions from good
-                    // peers (case 2).
                     ignored_msg = Some(Message::Tx(transaction));
                 }
 
-                if ignored_msg.is_some() && transactions.is_empty() {
-                    // If we didn't get anything we wanted, retry the request.
-                    let missing_transaction_ids = pending_ids.into_iter().map(Into::into).collect();
-                    Handler::Finished(Err(PeerError::NotFoundResponse(missing_transaction_ids)))
-                } else if pending_ids.is_empty() || ignored_msg.is_some() {
-                    // If we got some of what we wanted, let the internal client know.
+                if pending_ids.is_empty() {
                     let available = transactions
                         .into_iter()
                         .map(|t| InventoryResponse::Available((t, transient_addr)));
-                    let missing = pending_ids.into_iter().map(InventoryResponse::Missing);
-
-                    Handler::Finished(Ok(Response::Transactions(
-                        available.chain(missing).collect(),
-                    )))
+                    Handler::Finished(Ok(Response::Transactions(available.collect())))
                 } else {
                     // Keep on waiting for more.
                     Handler::TransactionsById {
@@ -403,6 +382,20 @@ impl Handler {
                 }
             }
 
+            // The peer can send the full block while its compact block's missing transactions are
+            // recovered, for example when it answers an earlier request for the block. The full
+            // block is the response that a fallback request would get.
+            (Handler::CompactBlock { reconstruction, .. }, Message::Block(block))
+                if block.hash() == reconstruction.block_hash() =>
+            {
+                Handler::Finished(Ok(Response::Blocks(vec![InventoryResponse::Available((
+                    block,
+                    transient_addr,
+                ))])))
+            }
+
+            // Inventory has no request identifier: a block announcement is indistinguishable
+            // from a valid singleton reply. Keep accepting these replies.
             // An empty inventory can be a late mempool reply after cancellation.
             // Zebra and zcashd send no message for an empty getblocks result.
             (Handler::FindBlocks, Message::Inv(items))
@@ -419,10 +412,21 @@ impl Handler {
                         .collect(),
                 )))
             }
+            // A compact block announces the peer's new tip, like a single block inventory. So
+            // it completes the tip poll, and it is also handled as an announcement. Otherwise
+            // the poll would hold this connection until it times out, and the announced block's
+            // download with it.
+            (Handler::FindBlocks, Message::CompactBlock(block)) => {
+                let hash = block.header.hash();
+                ignored_msg = Some(Message::CompactBlock(block));
+                Handler::Finished(Ok(Response::BlockHashes(vec![hash])))
+            }
             (Handler::FindHeaders, Message::Headers(headers)) => {
                 Handler::Finished(Ok(Response::BlockHeaders(headers)))
             }
 
+            // Transaction announcements and mempool replies use the same wire message.
+            // An empty inventory is also a valid reply from a peer with an empty mempool.
             (Handler::MempoolTransactionIds, Message::Inv(items))
                 if items.iter().all(|item| item.unmined_tx_id().is_some()) =>
             {
@@ -604,6 +608,15 @@ where
     /// Receives block adverts independently of the current request's response.
     pub(super) block_advert_rx: tokio::sync::mpsc::Receiver<BlockAdvert>,
 
+    /// Permit decoding recovery responses only for the live request and its deadline.
+    pub(super) compact_recovery:
+        Option<tokio::sync::watch::Sender<Option<crate::compact::ExpectedBlockTransactions>>>,
+
+    /// Registers the blocks that this peer announces in compact form, once their announcements
+    /// are handled.
+    pub(super) compact_inventory:
+        Option<tokio::sync::broadcast::Sender<crate::peer_set::InventoryChange>>,
+
     /// Live authorization, rechecked immediately before request and advert writes.
     minimum_peer_version: MinimumPeerVersion<C>,
     bans_receiver: tokio::sync::watch::Receiver<crate::BanList>,
@@ -643,6 +656,9 @@ where
     /// service to a request from this connection,
     /// or None if this connection hasn't yet received an overload error.
     last_overload_time: Option<Instant>,
+
+    /// Negotiated compact transport and globally bounded, expiring body retention.
+    compact: compact_relay::CompactRelay,
 }
 
 impl<S, Tx, C> fmt::Debug for Connection<S, Tx, C>
@@ -694,6 +710,8 @@ where
             svc: inbound_service,
             client_rx: client_rx.into(),
             block_advert_rx,
+            compact_recovery: None,
+            compact_inventory: None,
             minimum_peer_version,
             bans_receiver,
             error_slot,
@@ -702,6 +720,7 @@ where
             metrics_label,
             last_metrics_state: None,
             last_overload_time: None,
+            compact: compact_relay::CompactRelay::default(),
         }
     }
 }
@@ -721,6 +740,16 @@ where
     where
         Rx: Stream<Item = Result<Message, SerializationError>> + Unpin,
     {
+        // Ask negotiated peers to announce new blocks in compact form.
+        if self.connection_info.early_block_relay {
+            let request = Message::SendCompact {
+                high_bandwidth: true,
+                version: 1,
+            };
+            if let Err(error) = self.peer_tx.send(request).await {
+                self.fail_with(error).await;
+            }
+        }
         // At a high level, the event loop we want is as follows: we check for any
         // incoming messages from the remote peer, check if they should be interpreted
         // as a response to a pending client request, and if not, interpret them as a
@@ -743,6 +772,19 @@ where
         //
         // TODO: turn this comment into a module-level comment, after splitting the module.
         loop {
+            // # Security
+            //
+            // The framed reader returns the messages already in its buffer without polling the
+            // socket, and messages that need no reply never reach the yields in
+            // `drive_peer_request`. So a peer that floods us with them could keep this task
+            // running without a break, delaying the other tasks on its runtime worker.
+            //
+            // Charging every iteration to the task's cooperative budget makes the task yield
+            // to the scheduler once the budget runs out, whatever the peer sends.
+            tokio::task::coop::consume_budget().await;
+
+            self.compact.expire();
+            let compact_expiry = self.compact.expiry();
             self.update_state_metrics(None);
 
             match self.state {
@@ -789,6 +831,7 @@ where
                     // the request completes (or times out).
                     let incoming = tokio::select! {
                         biased;
+                        _ = tokio::time::sleep_until(compact_expiry), if self.compact.has_cached() => continue,
                         msg = peer_rx.next() => Either::Left(msg),
                         // A closed advert channel disables only this branch.
                         Some(hash) = self.block_advert_rx.recv() => {
@@ -864,6 +907,17 @@ where
                             debug!(error = ?response, "error in peer response to Zebra request");
                         }
 
+                        // A peer that negotiated compact block relay can send a block before it
+                        // has validated it. The downloaders score these blocks' failures
+                        // differently, so their downloads are marked.
+                        let response = match response {
+                            Ok(Response::Blocks(blocks))
+                                if self.connection_info.early_block_relay =>
+                            {
+                                Ok(Response::EarlyBlocks(blocks))
+                            }
+                            response => response,
+                        };
                         let _ = tx.send(response.map_err(Into::into));
                     } else {
                         unreachable!("already checked for AwaitingResponse");
@@ -909,10 +963,16 @@ where
                         _ = tx.cancellation() => {
                             // The canceled response receiver no longer needs a result.
                             trace!(parent: &span, "client request was cancelled");
+                            self.clear_compact_recovery();
                             self.state = State::AwaitingRequest;
                             continue;
                         }
                         _ = timer_ref => {
+                            if let State::AwaitingResponse { handler: Handler::CompactBlock { reconstruction, deadline, .. }, .. } = &self.state {
+                                let (hash, deadline) = (reconstruction.block_hash(), *deadline);
+                                self.fallback_compact(hash, deadline).await;
+                                continue;
+                            }
                             trace!(parent: &span, "client request timed out");
                             let e = PeerError::ConnectionReceiveTimeout;
 
@@ -939,6 +999,7 @@ where
                             };
                             continue;
                         }
+                        _ = tokio::time::sleep_until(compact_expiry), if self.compact.has_cached() => continue,
                         msg = peer_rx.next() => msg,
                         Some(hash) = self.block_advert_rx.recv() => {
                             self.send_block_advert(hash).await;
@@ -949,7 +1010,18 @@ where
                         None => self.fail_with(PeerError::ConnectionClosed).await,
                         Some(Err(e)) => self.fail_with(e).await,
                         Some(Ok(peer_msg)) => {
-                            self.update_state_metrics(format!("Out::Rsp::{}", peer_msg.command()));
+                            self.update_state_metrics(Some(format_args!(
+                                "Out::Rsp::{}",
+                                peer_msg.command()
+                            )));
+
+                            let recovering = matches!(
+                                self.state,
+                                State::AwaitingResponse {
+                                    handler: Handler::CompactBlock { .. },
+                                    ..
+                                }
+                            );
 
                             // Try to process the message using the handler.
                             // This extremely awkward construction avoids
@@ -970,6 +1042,20 @@ where
                             };
 
                             self.update_state_metrics(None);
+
+                            // A full block can finish compact recovery, so stop decoding
+                            // transactions for it.
+                            if recovering
+                                && !matches!(
+                                    self.state,
+                                    State::AwaitingResponse {
+                                        handler: Handler::CompactBlock { .. },
+                                        ..
+                                    }
+                                )
+                            {
+                                self.clear_compact_recovery();
+                            }
 
                             // If the message was not consumed as a response,
                             // check whether it can be handled as a request.
@@ -1040,6 +1126,12 @@ where
             "command" => "AdvertiseBlock",
         )
         .increment(1);
+        // Peers that asked for compact announcements get the block's header and short IDs.
+        let message = self
+            .compact_advert(advert.hash)
+            .await
+            .unwrap_or_else(|| Message::Inv(vec![InventoryHash::Block(advert.hash)]));
+        let is_compact = matches!(message, Message::CompactBlock(_));
 
         let address = self.connection_info.connected_addr.get_transient_addr();
         let version = self.connection_info.remote.version;
@@ -1047,24 +1139,27 @@ where
         let bans = &self.bans_receiver;
         let delivery = self
             .peer_tx
-            .send_authorized(
-                Message::Inv(vec![InventoryHash::Block(advert.hash)]),
-                || {
-                    if version >= minimum.current()
-                        && !address.is_some_and(|addr| bans.borrow().is_banned(addr.ip()))
-                    {
-                        Ok(())
-                    } else {
-                        Err(PeerError::AdvertAuthorizationRevoked)
-                    }
-                },
-            )
+            .send_authorized(message, || {
+                if version >= minimum.current()
+                    && !address.is_some_and(|addr| bans.borrow().is_banned(addr.ip()))
+                {
+                    Ok(())
+                } else {
+                    Err(PeerError::AdvertAuthorizationRevoked)
+                }
+            })
             .await;
         match delivery {
             Ok(()) => {
+                if is_compact {
+                    self.compact.mark_sent();
+                }
                 let _ = advert.result.send(Ok(()));
             }
             Err(error) => {
+                if is_compact {
+                    self.compact.clear_sent();
+                }
                 let error = SharedPeerError::from(error);
                 let _ = advert.result.send(Err(error.clone().into()));
                 self.fail_with(error).await;
@@ -1091,7 +1186,10 @@ where
                 "command" => request.command(),
             )
             .increment(1);
-            self.update_state_metrics(format!("Out::Req::Canceled::{}", request.command()));
+            self.update_state_metrics(Some(format_args!(
+                "Out::Req::Canceled::{}",
+                request.command()
+            )));
 
             return;
         }
@@ -1104,7 +1202,7 @@ where
             "command" => request.command(),
         )
         .increment(1);
-        self.update_state_metrics(format!("Out::Req::{}", request.command()));
+        self.update_state_metrics(Some(format_args!("Out::Req::{}", request.command())));
 
         // # Security
         //
@@ -1116,7 +1214,7 @@ where
         let version = self.connection_info.remote.version;
         let minimum = &mut self.minimum_peer_version;
         let bans = &self.bans_receiver;
-        let authorized = || {
+        let mut authorized = || {
             if version < minimum.current()
                 || address.is_some_and(|addr| bans.borrow().is_banned(addr.ip()))
             {
@@ -1171,6 +1269,23 @@ where
                     .map(|()| Handler::Ping { nonce, ping_sent_at })
             }
 
+            // A compact announcement from this peer can answer the download without a full body.
+            (AwaitingRequest, BlockDownload { hash, .. }) if self.compact.is_cached(hash) => {
+                match authorized() {
+                    Ok(()) => self.download_block(hash).await,
+                    Err(error) => Err(error),
+                }
+            }
+            (AwaitingRequest, BlocksByHash(hashes))
+                if hashes.len() == 1
+                    && hashes.iter().all(|hash| self.compact.is_cached(*hash)) =>
+            {
+                let hash = *hashes.iter().next().expect("the set contains exactly one hash");
+                match authorized() {
+                    Ok(()) => self.download_block(hash).await,
+                    Err(error) => Err(error),
+                }
+            }
             (AwaitingRequest, BlockDownload { hash, .. }) => self
                 .peer_tx
                 .send_authorized(Message::GetData(vec![hash.into()]), authorized)
@@ -1279,6 +1394,9 @@ where
             (AwaitingRequest, AdvertiseBlockToAll(_) | AdvertiseBlock(_, _)) => {
                 Ok(Handler::Finished(Err(PeerError::AdvertRequiresDedicatedService)))
             }
+            (AwaitingRequest, AdvertiseCompactBlock(..) | CheckCompactHeader(_) | CompactBlockTransactions(_) | CheckCompactBlock(_)) => {
+                Ok(Handler::Finished(Err(PeerError::InboundOnlyRequest)))
+            }
             // The peer set handles this request itself, so there is nothing to send to the peer.
             (AwaitingRequest, PollPeerSet) => Ok(Handler::Finished(Ok(Response::Nil))),
         };
@@ -1288,11 +1406,23 @@ where
              shutdown(), which the request arms never call",
         );
 
+        let download_deadline = self.compact.take_download_deadline();
+
         // Update the connection state with a new handler, or fail with an error.
         match new_handler {
             Ok(handler) => {
+                let timer = compact_relay::response_timer(&handler, download_deadline);
+                if let (Handler::CompactBlock { reconstruction, .. }, Some(recovery)) =
+                    (&handler, &self.compact_recovery)
+                {
+                    recovery.send_replace(Some(crate::compact::ExpectedBlockTransactions {
+                        block_hash: reconstruction.block_hash(),
+                        count: reconstruction.missing_count(),
+                        deadline: timer.deadline(),
+                    }));
+                }
                 self.state = AwaitingResponse { handler, span, tx };
-                self.request_timer = Some(Box::pin(sleep(constants::REQUEST_TIMEOUT)));
+                self.request_timer = Some(Box::pin(timer));
             }
             Err(error) => {
                 let error = SharedPeerError::from(error);
@@ -1312,11 +1442,31 @@ where
         trace!(?msg);
         debug!(state = %self.state, %msg, "received inbound peer message");
 
-        self.update_state_metrics(format!("In::Msg::{}", msg.command()));
+        self.update_state_metrics(Some(format_args!("In::Msg::{}", msg.command())));
 
         use InboundMessage::*;
 
         let req = match msg {
+            Message::SendCompact {
+                high_bandwidth,
+                version,
+            } => {
+                self.compact.send =
+                    self.connection_info.early_block_relay && high_bandwidth && version == 1;
+                Consumed
+            }
+            Message::CompactBlock(block) => {
+                self.receive_compact(block).await;
+                return None;
+            }
+            Message::GetBlockTransactions(request) => {
+                self.serve_compact_transactions(request).await;
+                return None;
+            }
+            Message::BlockTransactions(response) => {
+                self.receive_compact_transactions(response).await;
+                return None;
+            }
             Message::Ping(nonce) => {
                 trace!(?nonce, "responding to heartbeat");
                 if let Err(e) = self.peer_tx.send(Message::Pong(nonce)).await {
@@ -1458,7 +1608,17 @@ where
                         .iter()
                         .any(|item| matches!(item, InventoryHash::Block(_))) =>
                 {
-                    Request::BlocksByHash(block_hashes(items).collect()).into()
+                    // Bound the set before cloning it for inbound dispatch. Duplicates do not
+                    // consume slots, matching the inbound service's distinct-hash limit.
+                    let mut hashes =
+                        HashSet::with_capacity(items.len().min(GETDATA_MAX_BLOCK_COUNT));
+                    for hash in block_hashes(items) {
+                        hashes.insert(hash);
+                        if hashes.len() == GETDATA_MAX_BLOCK_COUNT {
+                            break;
+                        }
+                    }
+                    Request::BlocksByHash(hashes).into()
                 }
                 tx_ids if tx_ids.iter().any(|item| item.unmined_tx_id().is_some()) => {
                     Request::TransactionsById(transaction_ids(items).collect()).into()
@@ -1521,7 +1681,7 @@ where
             "command" => req.command(),
         )
         .increment(1);
-        self.update_state_metrics(format!("In::Req::{}", req.command()));
+        self.update_state_metrics(Some(format_args!("In::Req::{}", req.command())));
 
         // Give the inbound service time to clear its queue,
         // before sending the next inbound request.
@@ -1577,7 +1737,10 @@ where
                         client_receiver = ?self.client_rx,
                         "error processing peer request",
                     );
-                    self.update_state_metrics(format!("In::Req::{}/Rsp::Error", req.command()));
+                    self.update_state_metrics(Some(format_args!(
+                        "In::Req::{}/Rsp::Error",
+                        req.command()
+                    )));
                 }
 
                 return;
@@ -1591,11 +1754,15 @@ where
             "command" => rsp.command(),
         )
         .increment(1);
-        self.update_state_metrics(format!("In::Rsp::{}", rsp.command()));
+        self.update_state_metrics(Some(format_args!("In::Rsp::{}", rsp.command())));
 
         // TODO: split response handler into its own method
         match rsp.clone() {
             Response::Nil => { /* generic success, do nothing */ }
+            Response::CompactBlockTransactions(_) | Response::EarlyBlocks(_) => {
+                error!("inbound service returned a local-only compact relay response");
+                return;
+            }
             Response::Peers(addrs) => {
                 if let Err(e) = self.peer_tx.send(Message::Addr(addrs)).await {
                     self.fail_with(e).await;
@@ -1750,10 +1917,16 @@ where
                 "inbound service {error} error, closing connection",
             );
 
-            self.update_state_metrics(format!("In::Req::{}/Rsp::{error}::Error", req.command()));
+            self.update_state_metrics(Some(format_args!(
+                "In::Req::{}/Rsp::{error}::Error",
+                req.command()
+            )));
             self.fail_with(error).await;
         } else {
-            self.update_state_metrics(format!("In::Req::{}/Rsp::{error}::Ignored", req.command()));
+            self.update_state_metrics(Some(format_args!(
+                "In::Req::{}/Rsp::{error}::Ignored",
+                req.command()
+            )));
 
             if matches!(error, PeerError::Overloaded) {
                 metrics::counter!("pool.ignored.loadshed").increment(1);
@@ -1809,8 +1982,8 @@ where
     /// using `extra_state_info` as additional state information.
     ///
     /// Counts live connections by command, without retaining per-peer address series.
-    fn update_state_metrics(&mut self, extra_state_info: impl Into<Option<String>>) {
-        let current_metrics_state = if let Some(extra_state_info) = extra_state_info.into() {
+    fn update_state_metrics(&mut self, extra_state_info: Option<fmt::Arguments<'_>>) {
+        let current_metrics_state = if let Some(extra_state_info) = extra_state_info {
             format!("{}::{extra_state_info}", self.state.command()).into()
         } else {
             self.state.command()
@@ -1843,6 +2016,29 @@ where
         }
     }
 
+    /// Stop admitting compact recovery responses before dropping or replacing their handler.
+    fn clear_compact_recovery(&self) {
+        if let Some(recovery) = &self.compact_recovery {
+            recovery.send_replace(None);
+        }
+    }
+
+    /// Drops the compact relay bodies of a connection that is shutting down, which releases their
+    /// global slots.
+    ///
+    /// A peer that stops reading can hold the connection task in its final flush until the
+    /// connection is dropped, so this runs before that flush.
+    fn release_compact(&mut self) {
+        self.clear_compact_recovery();
+        self.compact.release();
+        if let State::AwaitingResponse { handler, .. } = &mut self.state {
+            if matches!(handler, Handler::CompactBlock { .. }) {
+                // `shutdown()` still answers the request with the connection's error.
+                *handler = Handler::Finished(Ok(Response::Nil));
+            }
+        }
+    }
+
     /// Marks the peer as having failed with `error`, and performs connection cleanup,
     /// including async channel closes.
     ///
@@ -1856,6 +2052,7 @@ where
         // - using channels instead of streams/sinks?
         // - exposing the underlying implementation rather than using generics and closures?
         // - adding peer_rx to the connection struct (optional)
+        self.release_compact();
         let _ = self.peer_tx.close().await;
 
         self.shutdown(error);
@@ -1866,6 +2063,7 @@ where
     ///
     /// Call [`Self::shutdown_async()`] in async code, because it can shut down more channels.
     fn shutdown(&mut self, error: impl Into<SharedPeerError>) {
+        self.release_compact();
         let mut error = error.into();
 
         // Close channels first, so other tasks can start shutting down.

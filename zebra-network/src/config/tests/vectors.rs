@@ -1,6 +1,5 @@
 //! Fixed test vectors for zebra-network configuration.
 
-use static_assertions::const_assert;
 use zebra_chain::{
     block::Height,
     parameters::{
@@ -54,7 +53,9 @@ fn ensure_peer_connection_limits_consistent() {
     let _init_guard = zebra_test::init();
 
     // Zebra should allow more inbound connections, to avoid connection exhaustion
-    const_assert!(INBOUND_PEER_LIMIT_MULTIPLIER > OUTBOUND_PEER_LIMIT_MULTIPLIER);
+    const {
+        assert!(INBOUND_PEER_LIMIT_MULTIPLIER > OUTBOUND_PEER_LIMIT_MULTIPLIER);
+    };
 
     let config = Config::default();
 
@@ -706,4 +707,54 @@ async fn failing_dns_returns_cached_peers() {
     .expect("initial peers are returned without retrying DNS when there are cached peers");
 
     assert_eq!(peers, cached_peers);
+}
+
+#[test]
+fn initial_peer_metric_labels_only_name_default_seeders() {
+    use super::super::seed_metric_label;
+
+    assert_eq!(
+        seed_metric_label("dnsseed.z.cash:8233"),
+        "dnsseed.z.cash:8233"
+    );
+    assert_eq!(
+        seed_metric_label("testnet.seeder.zfnd.org:18233"),
+        "testnet.seeder.zfnd.org:18233"
+    );
+    assert_eq!(seed_metric_label("seed.example.internal:18233"), "custom");
+    assert_eq!(seed_metric_label("100.64.0.1:18233"), "custom");
+
+    // Near misses of a default seeder are custom entries too.
+    for near_miss in [
+        "DNSSEED.Z.CASH:8233",
+        "dnsseed.z.cash.:8233",
+        "dnsseed.z.cash:18233",
+        "dnsseed.z.cash:8233x",
+    ] {
+        assert_eq!(seed_metric_label(near_miss), "custom", "{near_miss}");
+    }
+}
+
+/// Compact block relay is negotiated with the option name and service bit that Zebra
+/// 7.2.0-beta.1 and the draft Compact Block Relay ZIP use, and it is off by default.
+///
+/// Zebra rejects unknown configuration fields, and peers ignore service bits they don't know, so
+/// another name or bit would stop this node negotiating compact relay with those nodes.
+#[test]
+fn compact_block_relay_uses_the_zip_service_bit_and_option_name() {
+    let _init_guard = zebra_test::init();
+
+    assert_eq!(
+        crate::protocol::external::types::PeerServices::NODE_COMPACT_BLOCKS.bits(),
+        1 << 16,
+    );
+
+    assert!(!Config::default().compact_block_relay);
+
+    let config: Config =
+        toml::from_str("compact_block_relay = true").expect("the option has this name");
+    assert!(config.compact_block_relay);
+
+    toml::from_str::<Config>("experimental_early_block_relay = true")
+        .expect_err("the experimental option name is not accepted");
 }

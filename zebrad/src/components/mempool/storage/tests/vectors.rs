@@ -10,7 +10,7 @@ use transparent::OutPoint;
 use zebra_chain::{
     amount::{Amount, NonNegative},
     block::Block,
-    parameters::Network,
+    parameters::{test_networks, Network},
 };
 
 use zebra_chain::transparent;
@@ -58,12 +58,50 @@ fn mempool_storage_crud_exact_mainnet() {
 }
 
 #[test]
+fn mempool_storage_transactions_exact_matches_witnessed_id() {
+    let _init_guard = zebra_test::init();
+    let mut storage = Storage::new(&config::Config::default());
+    let unmined_tx = Network::Mainnet
+        .unmined_transactions_in_blocks(..)
+        .rev()
+        .find(|tx| matches!(tx.transaction.id, UnminedTxId::Witnessed(_)))
+        .expect("block test vectors contain a witnessed transaction");
+    let exact_id = unmined_tx.transaction.id;
+    let mut mismatched_id = exact_id;
+    mismatched_id
+        .auth_digest_mut()
+        .expect("witnessed transactions have an authorization digest")
+        .0[0] ^= 1;
+
+    assert_eq!(
+        storage.insert(unmined_tx.clone(), Vec::new(), None),
+        Ok(exact_id)
+    );
+    assert_eq!(
+        storage
+            .transactions_exact([exact_id].into())
+            .collect::<Vec<_>>(),
+        vec![&unmined_tx.transaction]
+    );
+    assert!(storage
+        .transactions_exact([mismatched_id].into())
+        .next()
+        .is_none());
+    assert_eq!(
+        storage
+            .transactions_exact([exact_id, mismatched_id].into())
+            .collect::<Vec<_>>(),
+        vec![&unmined_tx.transaction]
+    );
+}
+
+#[test]
 fn mempool_storage_basic() -> Result<()> {
     let _init_guard = zebra_test::init();
 
     // Test multiple times to catch intermittent bugs since eviction is randomized
     for _ in 0..10 {
-        for network in Network::iter() {
+        for network in test_networks::public() {
             mempool_storage_basic_for_network(network)?;
         }
     }
@@ -246,7 +284,7 @@ fn mempool_storage_crud_same_effects_mainnet() {
 #[test]
 fn mempool_expired_basic() -> Result<()> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         mempool_expired_basic_for_network(network)?;
     }
     Ok(())

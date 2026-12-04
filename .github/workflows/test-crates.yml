@@ -54,68 +54,37 @@ jobs:
         with:
           filters: .github/path-filters.yml
 
-  crates-matrix:
-    name: Generate crates matrix
+  # `cargo hack` runs the command once per workspace package, so each crate is
+  # checked with only its own features enabled. A plain `cargo clippy --workspace`
+  # unifies features across the workspace and would hide a missing feature gate
+  # from anyone who depends on a single published crate. `--workspace` also
+  # covers the fuzz harnesses, which are outside `default-members`.
+  #
+  # Clippy runs the full compiler front end (parsing, type and borrow checking,
+  # lints), so a `cargo build` after it only adds code generation and linking.
+  # The `all-features` and `no-default-features` legs link the binary targets
+  # that `unit-tests`, release builds, and Docker builds do not cover:
+  # `zebra-fuzz-targets`, feature-gated `zebra-utils` binaries, and `zebrad`
+  # under non-default feature sets.
+  clippy:
+    name: Clippy, ${{ matrix.features }}
     needs: changes
     if: needs.changes.outputs.test_crates == 'true'
     permissions:
       contents: read
       statuses: write
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
-        with:
-          persist-credentials: false
-
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
-        with:
-          toolchain: 1.97.0
-          components: clippy
-          # This job only runs `cargo tree` to build the matrix, so a cache here
-          # only consumes quota.
-          cache: false
-
-      # This step dynamically creates a JSON containing the values of each crate
-      # in the workspace, including crates outside `default-members`.
-      # We use `cargo tree --workspace` to accomplish this task.
-      #
-      # The result from `cargo tree` is then sorted so the longest job (zebrad) runs first,
-      # transformed to JSON values between double quotes, and separated by commas,
-      # then added to a `crates.txt`.
-      #
-      # A JSON object is created and assigned to a $MATRIX variable, which is used to create an
-      # output named `matrix`, which is then used as the input in following steps,
-      # using ` ${{ fromJson(needs.crates-matrix.outputs.matrix) }}`
-      - id: set-matrix
-        name: Dynamically build crates JSON
-        run: |
-          TEMP_DIR=$(mktemp -d)
-          cargo tree --workspace --depth 0 --edges no-normal,no-dev,no-build,no-proc-macro --prefix none | cut -d ' ' -f1 | sed '/^$/d' | LC_ALL=C sort --reverse | awk '{ printf "\"%s\",\n", $0 }' | sed '$ s/.$//' > $TEMP_DIR/crates.txt
-          MATRIX=$( (
-            echo '{ "crate" : ['
-            echo "$(cat $TEMP_DIR/crates.txt)"
-            echo " ]}"
-          ) | jq -c .)
-          echo $MATRIX
-          echo $MATRIX | jq .
-          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
-
-  build:
-    name: Build ${{ matrix.crate }} crate
-    needs: [changes, crates-matrix]
-    if: needs.changes.outputs.test_crates == 'true'
-    permissions:
-      contents: read
-      statuses: write
-    timeout-minutes: 90
-    # Some of these builds take more than 14GB disk space
+    timeout-minutes: 60
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: true
-      matrix: ${{ fromJson(needs.crates-matrix.outputs.matrix) }}
+      matrix:
+        include:
+          - features: default-features
+            flags: ''
+          - features: no-default-features
+            flags: --no-default-features
+          - features: all-features
+            flags: --all-features
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -124,58 +93,53 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
         with:
-          toolchain: 1.97.0
+          toolchain: 1.100.0
           components: clippy
-          # One cache for the whole matrix instead of one per crate. These jobs
-          # compile overlapping subsets of the same dependency graph, so 12
-          # per-crate caches stored ~12 GB of near-duplicate artifacts and blew
-          # through the repo's default 10 GB quota on their own.
-          cache-shared-key: crate-build
+          # One cache per feature set. Each leg compiles the whole workspace once.
+          cache-shared-key: crate-clippy-${{ matrix.features }}
           cache-on-failure: true
-          # Only main writes the shared cache, and only from the crate with the
-          # widest dependency closure, so the other legs restore a superset
-          # rather than whichever leg happened to finish first.
-          cache-save-if: ${{ github.ref == 'refs/heads/main' && matrix.crate == 'zebrad' }}
+          # Only main writes the caches, see "Rust build caching" in
+          # .github/workflows/README.md.
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        with:
+          tool: cargo-hack
 
       - uses: ./.github/actions/setup-zebra-build
 
-      # We could use `features: ['', '--all-features', '--no-default-features']` as a matrix argument,
-      # but it's faster to run these commands sequentially, so they can re-use the local cargo cache.
-      #
+      # Without `--all-targets`, dev-dependencies are not built, so their features
+      # cannot enable anything the library itself forgot to declare.
+      - name: Clippy each crate, library and binary targets
+        if: matrix.features == 'default-features'
+        run: cargo hack clippy --workspace --keep-going -- -D warnings
+
       # Some Zebra crates do not have any features, and most don't have any default features.
       # Some targets activate features, but we still need to be able to build without them.
-      - name: Build ${{ matrix.crate }} crate with default features
-        run: |
-          cargo clippy --package ${{ matrix.crate }} -- -D warnings
-          cargo build --package ${{ matrix.crate }}
+      - name: Clippy each crate, all targets, ${{ matrix.features }}
+        env:
+          FLAGS: ${{ matrix.flags }}
+        run: cargo hack clippy --workspace --keep-going --all-targets ${FLAGS:+"$FLAGS"} -- -D warnings
 
-      - name: Build ${{ matrix.crate }} crate with no default features and all targets
-        run: |
-          cargo clippy --package ${{ matrix.crate }} --no-default-features --all-targets -- -D warnings
-          cargo build --package ${{ matrix.crate }} --no-default-features --all-targets
+      - name: Link binary crates, all-features
+        if: matrix.features == 'all-features'
+        run: cargo hack build --locked --bins --all-features -p zebra-fuzz-targets -p zebra-utils -p zebrad
 
-      - name: Build ${{ matrix.crate }} crate with default features and all targets
-        run: |
-          cargo clippy --package ${{ matrix.crate }} --all-targets -- -D warnings
-          cargo build --package ${{ matrix.crate }} --all-targets
+      - name: Link zebrad, no-default-features
+        if: matrix.features == 'no-default-features'
+        run: cargo build --locked --bins --no-default-features -p zebrad
 
-      - name: Build ${{ matrix.crate }} crate with all features and all targets
-        run: |
-          cargo clippy --package ${{ matrix.crate }} --all-features --all-targets -- -D warnings
-          cargo build --package ${{ matrix.crate }} --all-features --all-targets
-
-  build-msrv:
-    name: Build ${{ matrix.crate }} crate with MSRV
-    needs: [changes, crates-matrix]
+  # One check for all the library crates, which share the workspace MSRV. The
+  # binary's higher MSRV is checked separately in lint.yml.
+  msrv:
+    name: Check library crates with MSRV
+    needs: changes
     if: needs.changes.outputs.test_crates == 'true'
     permissions:
       contents: read
       statuses: write
-    timeout-minutes: 90
+    timeout-minutes: 60
     runs-on: ubuntu-26.04
-    strategy:
-      fail-fast: true
-      matrix: ${{ fromJson(needs.crates-matrix.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -192,35 +156,30 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-          # One cache for the whole matrix, see the `build` job above.
-          cache-shared-key: crate-build-msrv
+          cache-shared-key: crate-msrv
           cache-on-failure: true
-          # `zebrad` can't seed this matrix: the build step below skips it, so
-          # that leg compiles nothing. `zebra-rpc` has the widest closure of
-          # the crates that do build here.
-          cache-save-if: ${{ github.ref == 'refs/heads/main' && matrix.crate == 'zebra-rpc' }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        with:
+          tool: cargo-hack
 
       - uses: ./.github/actions/setup-zebra-build
 
-      - name: Build ${{ matrix.crate }} crate with MSRV, all features and all targets
-        # zebrad can have a higher MSRV than the other crates since it is a binary, so we skip the MSRV build for it.
-        if: matrix.crate != 'zebrad'
-        env:
-          CRATE: ${{ matrix.crate }}
-        run: cargo build --package "$CRATE" --all-features --all-targets
+      - name: Check each library crate with MSRV, all features and all targets
+        run: cargo hack check --workspace --exclude zebrad --keep-going --all-features --all-targets
 
   test-crates:
     runs-on: ubuntu-26.04
     if: always()
     needs:
       - changes
-      - crates-matrix
-      - build
-      - build-msrv
+      - clippy
+      - msrv
     timeout-minutes: 30
     steps:
       - name: Decide whether the needed jobs succeeded or failed
         uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: crates-matrix, build, build-msrv
+          allowed-skips: clippy, msrv

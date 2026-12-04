@@ -6,13 +6,16 @@ use std::{
     time::Duration,
 };
 
+use color_eyre::eyre::{eyre, WrapErr};
 use zebra_chain::parameters::Network;
 use zebra_network::CacheDir;
 use zebra_test::{command::NO_MATCHES_REGEX_ITER, prelude::*};
 use zebrad::config::ZebradConfig;
 
 use super::{
-    config::{default_test_config, os_assigned_rpc_port_config, use_live_peers},
+    config::{
+        default_test_config, os_assigned_rpc_port_config, require_live_peers, use_live_peers,
+    },
     failure_messages::{
         LIGHTWALLETD_EMPTY_ZEBRA_STATE_IGNORE_MESSAGES, LIGHTWALLETD_FAILURE_MESSAGES,
         PROCESS_FAILURE_MESSAGES, ZEBRA_FAILURE_MESSAGES,
@@ -71,12 +74,7 @@ pub enum TestType {
     //
     // Only used with `--features=lightwalletd-grpc-tests`.
     #[allow(dead_code)]
-    FullSyncFromGenesis {
-        /// Should the test allow a cached lightwalletd state?
-        ///
-        /// If `false`, the test fails if the lightwalletd state is populated.
-        allow_lightwalletd_cached_state: bool,
-    },
+    FullSyncFromGenesis,
 
     /// Launch with a Zebra and lightwalletd state that might or might not be empty.
     UseAnyState,
@@ -110,10 +108,10 @@ impl TestType {
         // Handle the Zebra state directory based on the test type:
         // - LaunchWithEmptyState: ignore the state directory
         // - FullSyncFromGenesis, UpdateCachedState, UpdateZebraCachedStateNoRpc:
-        //   skip the test if it is not available
+        //   require a populated cache
         match self {
             LaunchWithEmptyState { .. } | UseAnyState => false,
-            FullSyncFromGenesis { .. }
+            FullSyncFromGenesis
             | UpdateCachedState
             | UpdateZebraCachedStateNoRpc
             | UpdateZebraCachedStateWithRpc => true,
@@ -124,10 +122,9 @@ impl TestType {
     pub fn needs_zebra_rpc_server(&self) -> bool {
         match self {
             UpdateZebraCachedStateWithRpc | LaunchWithEmptyState { .. } => true,
-            UseAnyState
-            | UpdateZebraCachedStateNoRpc
-            | FullSyncFromGenesis { .. }
-            | UpdateCachedState => self.launches_lightwalletd(),
+            UseAnyState | UpdateZebraCachedStateNoRpc | FullSyncFromGenesis | UpdateCachedState => {
+                self.launches_lightwalletd()
+            }
         }
     }
 
@@ -135,7 +132,7 @@ impl TestType {
     pub fn launches_lightwalletd(&self) -> bool {
         match self {
             UseAnyState | UpdateZebraCachedStateNoRpc | UpdateZebraCachedStateWithRpc => false,
-            FullSyncFromGenesis { .. } | UpdateCachedState => true,
+            FullSyncFromGenesis | UpdateCachedState => true,
             LaunchWithEmptyState {
                 launches_lightwalletd,
             } => *launches_lightwalletd,
@@ -147,11 +144,11 @@ impl TestType {
         // Handle the lightwalletd state directory based on the test type:
         // - LaunchWithEmptyState, UpdateZebraCachedStateNoRpc: ignore the state directory
         // - FullSyncFromGenesis: use it if available, timeout if it is already populated
-        // - UpdateCachedState: skip the test if it is not available
+        // - UpdateCachedState: require a populated cache
         match self {
             LaunchWithEmptyState { .. }
             | UseAnyState
-            | FullSyncFromGenesis { .. }
+            | FullSyncFromGenesis
             | UpdateZebraCachedStateNoRpc
             | UpdateZebraCachedStateWithRpc => false,
             UpdateCachedState => true,
@@ -161,10 +158,7 @@ impl TestType {
     /// Does this test allow a `lightwalletd` cached state, even if it is not required?
     pub fn allow_lightwalletd_cached_state(&self) -> bool {
         match self {
-            LaunchWithEmptyState { .. } => false,
-            FullSyncFromGenesis {
-                allow_lightwalletd_cached_state,
-            } => *allow_lightwalletd_cached_state,
+            LaunchWithEmptyState { .. } | FullSyncFromGenesis => false,
             UseAnyState
             | UpdateCachedState
             | UpdateZebraCachedStateNoRpc
@@ -176,62 +170,58 @@ impl TestType {
     pub fn can_create_lightwalletd_cached_state(&self) -> bool {
         match self {
             LaunchWithEmptyState { .. } | UseAnyState => false,
-            FullSyncFromGenesis { .. } | UpdateCachedState => true,
+            FullSyncFromGenesis | UpdateCachedState => true,
             UpdateZebraCachedStateNoRpc | UpdateZebraCachedStateWithRpc => false,
         }
     }
 
-    /// Returns the Zebra state path for this test, if set.
-    #[allow(clippy::print_stderr)]
-    pub fn zebrad_state_path<S: AsRef<str>>(&self, test_name: S) -> Option<PathBuf> {
-        // Load the effective config (defaults + optional TOML + env overrides)
-        let test_name = test_name.as_ref();
-        let cfg = match ZebradConfig::load(None) {
-            Ok(c) => c,
-            Err(_) => {
-                eprintln!(
-                    "skipped {test_name:?} {self:?} lightwalletd test, \
-                     could not load Zebra configuration",
-                );
-                return None;
-            }
-        };
-
-        // Skip if the configured state is ephemeral; otherwise use the configured cache_dir
-        if cfg.state.ephemeral {
-            eprintln!(
-                "skipped {test_name:?} {self:?} lightwalletd test, \
-                 configure a persistent state cache (e.g., set [state].ephemeral=false and [state].cache_dir)",
-            );
-            return None;
+    /// Returns the persistent Zebra state path required by this test.
+    pub fn zebrad_state_path(test_name: &str, network: &Network) -> Result<PathBuf> {
+        let config = ZebradConfig::load(None).wrap_err("could not load Zebra configuration")?;
+        let state = config.state;
+        if state.ephemeral {
+            return Err(eyre!(
+                "{test_name} requires a persistent Zebra state for {network}. Set ZEBRA_STATE__CACHE_DIR to a populated cache and ZEBRA_STATE__EPHEMERAL=false. Configured cache: {}",
+                state.cache_dir.display()
+            ));
         }
 
-        Some(cfg.state.cache_dir)
+        let current_major = zebra_state::state_database_format_version_in_code().major;
+        // Zebra can reuse the previous major version's database during an upgrade.
+        let has_cached_state = [current_major, current_major.saturating_sub(1)]
+            .into_iter()
+            .any(|major| {
+                state
+                    .db_path(zebra_state::constants::STATE_DATABASE_KIND, major, network)
+                    .join("CURRENT")
+                    .is_file()
+            });
+
+        if !has_cached_state {
+            return Err(eyre!(
+                "{test_name} requires a persistent Zebra state for {network}. Set ZEBRA_STATE__CACHE_DIR to a populated cache and ZEBRA_STATE__EPHEMERAL=false. Configured cache: {}",
+                state.cache_dir.display()
+            ));
+        }
+
+        Ok(state.cache_dir)
     }
 
     /// Returns a Zebra config for this test.
     ///
     /// `replace_cache_dir` replaces any cached or ephemeral state.
     ///
-    /// Returns `None` if the test should be skipped,
-    /// and `Some(Err(_))` if the config could not be created.
-    pub fn zebrad_config<Str: AsRef<str>>(
+    pub fn zebrad_config(
         &self,
-        test_name: Str,
+        test_name: &str,
         use_internet_connection: bool,
         replace_cache_dir: Option<&Path>,
         network: &Network,
-    ) -> Option<Result<ZebradConfig>> {
-        let config = if self.needs_zebra_rpc_server() {
-            // This is what we recommend our users configure.
-            os_assigned_rpc_port_config(true, network)
+    ) -> Result<ZebradConfig> {
+        let mut config = if self.needs_zebra_rpc_server() {
+            os_assigned_rpc_port_config(true, network)?
         } else {
-            Ok(default_test_config(network))
-        };
-
-        let mut config = match config {
-            Ok(config) => config,
-            Err(error) => return Some(Err(error)),
+            default_test_config(network)
         };
 
         // We want to run multi-threaded RPCs, if we're using them
@@ -241,6 +231,7 @@ impl TestType {
         }
 
         if use_internet_connection {
+            require_live_peers()?;
             use_live_peers(&mut config);
         } else {
             // Avoid reusing cached peers from disk when we're supposed to be a disconnected instance
@@ -252,9 +243,10 @@ impl TestType {
 
         // If we have a cached state, or we don't want to be ephemeral, update the config to use it
         if replace_cache_dir.is_some() || self.needs_zebra_cached_state() {
-            let zebra_state_path = replace_cache_dir
-                .map(|path| path.to_owned())
-                .or_else(|| self.zebrad_state_path(test_name))?;
+            let zebra_state_path = match replace_cache_dir {
+                Some(path) => path.to_owned(),
+                None => Self::zebrad_state_path(test_name, network)?,
+            };
 
             config.state.ephemeral = false;
             config.state.cache_dir = zebra_state_path;
@@ -264,7 +256,7 @@ impl TestType {
                 zebrad::components::sync::DEFAULT_CHECKPOINT_CONCURRENCY_LIMIT;
         }
 
-        Some(Ok(config))
+        Ok(config)
     }
 
     /// Returns the `lightwalletd` state path for this test, if set, and if allowed for this test.
@@ -292,28 +284,14 @@ impl TestType {
         // Otherwise, try a deterministic platform default
         let default_path = default_lwd_cache_dir();
 
-        if self.needs_lightwalletd_cached_state() {
-            // Only run if a cached state actually exists at the default path
-            if default_path.exists() {
-                Some(default_path)
-            } else {
-                tracing::warn!(
-                    ?default_path,
-                    "skipped {test_name:?} {self:?} lightwalletd test: no cached state found at default path",
-                );
-                None
-            }
+        if self.needs_lightwalletd_cached_state() || default_path.is_dir() {
+            Some(default_path)
         } else if self.allow_lightwalletd_cached_state() {
-            // Use default if present; otherwise run without cached state
-            if default_path.exists() {
-                Some(default_path)
-            } else {
-                tracing::warn!(
-                    ?default_path,
-                    "running {test_name:?} {self:?} lightwalletd test without cached state (no default found)",
-                );
-                None
-            }
+            tracing::warn!(
+                ?default_path,
+                "running {test_name:?} {self:?} lightwalletd test without cached state (no default found)",
+            );
+            None
         } else if self.can_create_lightwalletd_cached_state() {
             // Ensure the directory exists so FullSyncFromGenesis can populate it.
             if let Err(error) = std::fs::create_dir_all(&default_path) {
@@ -335,7 +313,7 @@ impl TestType {
     pub fn zebrad_timeout(&self) -> Duration {
         match self {
             LaunchWithEmptyState { .. } | UseAnyState => LIGHTWALLETD_DELAY,
-            FullSyncFromGenesis { .. } => LIGHTWALLETD_FULL_SYNC_TIP_DELAY,
+            FullSyncFromGenesis => LIGHTWALLETD_FULL_SYNC_TIP_DELAY,
             UpdateCachedState | UpdateZebraCachedStateNoRpc => LIGHTWALLETD_UPDATE_TIP_DELAY,
             UpdateZebraCachedStateWithRpc => FINISH_PARTIAL_SYNC_TIMEOUT,
         }
@@ -352,7 +330,7 @@ impl TestType {
         // because the tests check zebrad and lightwalletd concurrently.
         match self {
             LaunchWithEmptyState { .. } | UseAnyState => LIGHTWALLETD_DELAY,
-            FullSyncFromGenesis { .. } => LIGHTWALLETD_FULL_SYNC_TIP_DELAY,
+            FullSyncFromGenesis => LIGHTWALLETD_FULL_SYNC_TIP_DELAY,
             UpdateCachedState | UpdateZebraCachedStateNoRpc | UpdateZebraCachedStateWithRpc => {
                 LIGHTWALLETD_UPDATE_TIP_DELAY
             }

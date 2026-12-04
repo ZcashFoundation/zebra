@@ -10,7 +10,10 @@ use zebra_test::command::{ContextFrom, TestChild};
 
 use zebra_chain::{
     block::Height,
-    parameters::Network::{self, *},
+    parameters::{
+        test_networks,
+        Network::{self, *},
+    },
 };
 use zebra_state::{constants::LOCK_FILE_ERROR, state_database_format_version_in_code};
 use zebra_test::{args, prelude::*};
@@ -235,7 +238,7 @@ fn delete_old_databases() -> Result<()> {
 /// and that restarting `zebrad` doesn't change the format version.
 #[test]
 fn new_state_format() -> Result<()> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         state_format_test("new_state_format_test", &network, 2, None)?;
     }
 
@@ -253,7 +256,7 @@ fn update_state_format() -> Result<()> {
     fake_version.minor = 0;
     fake_version.patch = 0;
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         state_format_test("update_state_format_test", &network, 3, Some(&fake_version))?;
     }
 
@@ -270,7 +273,7 @@ fn downgrade_state_format() -> Result<()> {
     fake_version.minor = u16::MAX.into();
     fake_version.patch = 0;
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         state_format_test(
             "downgrade_state_format_test",
             &network,
@@ -296,11 +299,6 @@ fn state_format_test(
     // # Create a new state and check it has the current version
 
     let zebrad = spawn_zebrad_without_rpc(network.clone(), test_name, false, false, None, false)?;
-
-    // Skip the test unless it has the required state and environmental variables.
-    let Some(zebrad) = zebrad else {
-        return Ok(());
-    };
 
     tracing::info!(?network, "running {test_name} using zebrad");
 
@@ -343,9 +341,7 @@ fn state_format_test(
         let test_name = &format!("{base_test_name}/apply_fake_version/{fake_version}");
         tracing::info!(?network, "running {test_name} using zebra-state");
 
-        let config = UseAnyState
-            .zebrad_config(test_name, false, Some(dir.path()), network)
-            .expect("already checked config")?;
+        let config = UseAnyState.zebrad_config(test_name, false, Some(dir.path()), network)?;
 
         zebra_state::write_state_database_format_version_to_disk(
             &config.state,
@@ -374,8 +370,7 @@ fn state_format_test(
         }
 
         let zebrad =
-            spawn_zebrad_without_rpc(network.clone(), test_name, false, false, dir, false)?
-                .expect("unexpectedly missing required state or env vars");
+            spawn_zebrad_without_rpc(network.clone(), test_name, false, false, dir, false)?;
         let (mut failure_messages, ignore_messages) = UseAnyState.zebrad_failure_messages();
         if !expect_older_version {
             failure_messages.push("marked database format as upgraded".to_owned());

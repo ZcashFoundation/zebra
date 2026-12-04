@@ -24,12 +24,13 @@ use std::{
     iter,
     ops::Bound,
     pin::{pin, Pin},
+    sync::Arc,
     task::{Context, Poll},
 };
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use futures::{future::FutureExt, stream::Stream};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tower::{buffer::Buffer, timeout::Timeout, util::BoxService, Service};
 
 use zebra_chain::{
@@ -37,7 +38,8 @@ use zebra_chain::{
     chain_sync_status::ChainSyncStatus,
     chain_tip::ChainTip,
     parameters::{Network, NetworkUpgrade},
-    transaction::UnminedTxId,
+    serialization::TrustedPreallocate,
+    transaction::{Transaction, UnminedTxId},
 };
 use zebra_consensus::{error::TransactionError, transaction};
 use zebra_network as zn;
@@ -92,6 +94,28 @@ type InboundTxDownloads = TxDownloads<Timeout<Outbound>, Timeout<TxVerifier>, St
 /// receives no peer score: 40 blocks at 75 seconds, 120 blocks at ZIP 218's 25 seconds.
 const BRANCH_ID_GRACE_PERIOD: Duration = Duration::minutes(50);
 
+/// The oldest best tip at which the mempool can start on Mainnet.
+///
+/// Short sync batches don't show that Zebra is near the network tip, because a node with few
+/// useful peers also gets short batches. This matches the tip age limit `getblocktemplate`
+/// applies on Mainnet, so the mempool is active whenever the RPC builds templates.
+const MAX_START_TIP_AGE: Duration = Duration::seconds(7_500);
+
+/// Returns `true` if the best tip is recent enough to start the mempool on `network` at `now`.
+///
+/// Test networks accept any tip age, as `getblocktemplate` does, so miners can restart a
+/// network that has stalled for longer than [`MAX_START_TIP_AGE`].
+fn is_near_network_tip(
+    network: &Network,
+    latest_chain_tip: &impl ChainTip,
+    now: DateTime<Utc>,
+) -> bool {
+    !matches!(network, Network::Mainnet)
+        || latest_chain_tip
+            .best_tip_block_time()
+            .is_some_and(|block_time| now - block_time <= MAX_START_TIP_AGE)
+}
+
 /// Returns the mempool peer score after applying branch ID activation policy.
 fn adjusted_mempool_misbehavior_score(
     error: &TransactionError,
@@ -99,10 +123,22 @@ fn adjusted_mempool_misbehavior_score(
     verification_height: Height,
     network: &Network,
 ) -> u32 {
-    let is_grace_mismatch = matches!(error, TransactionError::WrongConsensusBranchId)
-        && transaction_upgrade.is_some_and(|transaction_upgrade| {
-            is_in_branch_id_grace_period(transaction_upgrade, verification_height, network)
-        });
+    let is_grace_mismatch =
+        match (error, transaction_upgrade) {
+            (TransactionError::WrongConsensusBranchId, Some(_)) => true,
+            // V4 and older transactions commit to the branch ID only in their signatures, so one
+            // signed for an adjacent upgrade fails its scripts instead. zcashd checks the previous
+            // branch ID explicitly; Zebra doesn't, so it forgives any script failure in the window.
+            (TransactionError::Script(_), None) => true,
+            _ => false,
+        } && is_in_branch_id_grace_period(transaction_upgrade, verification_height, network);
+
+    // A branch ID for an upgrade that activates above our tip is valid on a chain that is ahead
+    // of ours, for example while this node is still syncing, so a peer can honestly relay it.
+    let is_future_branch_id = matches!(error, TransactionError::WrongConsensusBranchId)
+        && transaction_upgrade
+            .and_then(|transaction_upgrade| transaction_upgrade.activation_height(network))
+            .is_some_and(|activation_height| activation_height > verification_height);
 
     // Lock times are checked against our own tip, so a peer whose tip is ahead can honestly
     // relay a transaction we reject.
@@ -112,7 +148,7 @@ fn adjusted_mempool_misbehavior_score(
             | TransactionError::LockedUntilAfterBlockTime(_)
     );
 
-    if is_grace_mismatch || is_tip_relative_lock_time {
+    if is_grace_mismatch || is_future_branch_id || is_tip_relative_lock_time {
         0
     } else {
         error.mempool_misbehavior_score()
@@ -121,8 +157,9 @@ fn adjusted_mempool_misbehavior_score(
 
 /// Returns `true` if `transaction_upgrade` activates immediately before or after the upgrade
 /// current at `height` on `network`, and `height` is within the grace window of that boundary.
+/// `None` matches either adjacent upgrade.
 fn is_in_branch_id_grace_period(
-    transaction_upgrade: NetworkUpgrade,
+    transaction_upgrade: Option<NetworkUpgrade>,
     height: Height,
     network: &Network,
 ) -> bool {
@@ -132,17 +169,18 @@ fn is_in_branch_id_grace_period(
     };
     let grace_blocks =
         BRANCH_ID_GRACE_PERIOD.num_seconds() / current.target_spacing().num_seconds();
+    let matches = |upgrade| transaction_upgrade.is_none_or(|tx_upgrade| tx_upgrade == upgrade);
 
     let previous = activations.range(..current_height).next_back();
     let next = activations
         .range((Bound::Excluded(height), Bound::Unbounded))
         .next();
 
-    previous.is_some_and(|(_, &previous)| {
-        previous == transaction_upgrade && height - current_height < grace_blocks
-    }) || next.is_some_and(|(&next_height, &next)| {
-        next == transaction_upgrade && next_height - height <= grace_blocks
-    })
+    previous
+        .is_some_and(|(_, &previous)| matches(previous) && height - current_height < grace_blocks)
+        || next.is_some_and(|(&next_height, &next)| {
+            matches(next) && next_height - height <= grace_blocks
+        })
 }
 
 /// The state of the mempool.
@@ -279,6 +317,10 @@ pub struct Mempool {
     /// Allows checking if we are near the tip to enable/disable the mempool.
     sync_status: SyncStatus,
 
+    /// Lets tests whose best tip is an old Mainnet block start the mempool on sync status alone.
+    #[cfg(test)]
+    skip_tip_age_check: bool,
+
     /// If the state's best chain tip has reached this height, always enable the mempool.
     debug_enable_at_height: Option<Height>,
 
@@ -329,6 +371,9 @@ pub struct Mempool {
     /// Only displayed after the mempool's first activation.
     #[cfg(feature = "progress-bar")]
     rejected_count_bar: Option<howudoin::Tx>,
+
+    /// Wakes the queue checker to store and announce verified transactions.
+    transaction_verified: Arc<Notify>,
 }
 
 impl Mempool {
@@ -347,16 +392,19 @@ impl Mempool {
         latest_chain_tip: zs::LatestChainTip,
         chain_tip_change: ChainTipChange,
         misbehavior_sender: mpsc::Sender<zn::MisbehaviorReport>,
-    ) -> (Self, MempoolTxSubscriber) {
+    ) -> (Self, MempoolTxSubscriber, Arc<Notify>) {
         let (transaction_sender, _) =
             tokio::sync::broadcast::channel(gossip::MAX_CHANGES_BEFORE_SEND * 2);
         let transaction_subscriber = MempoolTxSubscriber::new(transaction_sender.clone());
+        let transaction_verified = Arc::new(Notify::new());
 
         let mut service = Mempool {
             network: network.clone(),
             config: config.clone(),
             active_state: ActiveState::Disabled,
             sync_status,
+            #[cfg(test)]
+            skip_tip_age_check: false,
             debug_enable_at_height: config.debug_enable_at_height.map(Height),
             latest_chain_tip,
             chain_tip_change,
@@ -365,6 +413,7 @@ impl Mempool {
             tx_verifier,
             transaction_sender,
             misbehavior_sender,
+            transaction_verified: transaction_verified.clone(),
             #[cfg(feature = "progress-bar")]
             queued_count_bar: None,
             #[cfg(feature = "progress-bar")]
@@ -380,7 +429,7 @@ impl Mempool {
         let is_caught_up_to_start = service.is_caught_up_to_start();
         service.update_state(None, is_caught_up_to_start);
 
-        (service, transaction_subscriber)
+        (service, transaction_subscriber, transaction_verified)
     }
 
     /// Is the mempool enabled by a debug config option?
@@ -413,7 +462,16 @@ impl Mempool {
 
     /// Returns `true` if Zebra is caught up enough to start the mempool.
     fn is_caught_up_to_start(&self) -> bool {
-        self.sync_status.is_close_to_tip() || self.is_enabled_by_debug()
+        #[cfg(test)]
+        let skip_tip_age_check = self.skip_tip_age_check;
+        #[cfg(not(test))]
+        let skip_tip_age_check = false;
+
+        let is_near_tip = self.sync_status.is_close_to_tip()
+            && (skip_tip_age_check
+                || is_near_network_tip(&self.network, &self.latest_chain_tip, Utc::now()));
+
+        is_near_tip || self.is_enabled_by_debug()
     }
 
     /// Replaces the active state with a freshly-initialised [`ActiveState::Enabled`],
@@ -421,11 +479,19 @@ impl Mempool {
     fn enable_at_tip(&mut self, tip_action: &TipAction) {
         let (last_seen_tip_hash, _) = tip_action.best_tip_hash_and_height();
 
-        let tx_downloads = Box::pin(TxDownloads::new(
-            Timeout::new(self.outbound.clone(), TRANSACTION_DOWNLOAD_TIMEOUT),
-            Timeout::new(self.tx_verifier.clone(), TRANSACTION_VERIFY_TIMEOUT),
-            self.state.clone(),
-        ));
+        let tx_downloads = Box::pin(
+            TxDownloads::new(
+                Timeout::new(self.outbound.clone(), TRANSACTION_DOWNLOAD_TIMEOUT),
+                Timeout::new(self.tx_verifier.clone(), TRANSACTION_VERIFY_TIMEOUT),
+                self.state.clone(),
+                self.transaction_verified.clone(),
+            )
+            .with_max_datacarrier_bytes(
+                self.config
+                    .max_datacarrier_bytes
+                    .unwrap_or(config::DEFAULT_MAX_DATACARRIER_BYTES),
+            ),
+        );
         self.active_state = ActiveState::Enabled {
             storage: storage::Storage::new(&self.config),
             tx_downloads,
@@ -717,6 +783,10 @@ impl Service<Request> for Mempool {
                         // chain_tip_change.last_tip_change() returns a `TipAction::Reset` when
                         // the best chain changes (which is the only way to stay at the same height), and the
                         // mempool re-verifies all pending tx_downloads when there's a `TipAction::Reset`.
+                        //
+                        // This also makes the stored height the tip height the transaction was
+                        // verified on, which block verification relies on when it reuses the
+                        // mempool's verification. See `VerifiedUnminedTx::height`.
                         if best_tip_height == expected_tip_height {
                             let tx_id = tx.transaction.id;
                             let insert_result =
@@ -800,6 +870,7 @@ impl Service<Request> for Mempool {
             if let Some(TipAction::Grow { block }) = tip_action {
                 tracing::trace!(block_height = ?block.height, "handling blocks added to tip");
                 *last_seen_tip_hash = block.hash;
+                let cleanup_start = std::time::Instant::now();
 
                 // Cancel downloads/verifications/storage of transactions
                 // with the same mined IDs as recently mined transactions.
@@ -813,6 +884,8 @@ impl Service<Request> for Mempool {
                 // Clear any transaction rejections if they might have become valid after
                 // the new block was added to the tip.
                 storage.clear_tip_rejections();
+                metrics::histogram!("mempool.tip_cleanup.duration_seconds")
+                    .record(cleanup_start.elapsed().as_secs_f64());
 
                 mined_mempool_ids.extend(mined);
                 invalidated_ids.extend(invalidated);
@@ -823,7 +896,10 @@ impl Service<Request> for Mempool {
             // Lock times never expire, because block times are strictly increasing.
             // So we don't need to check them here.
             if let Some(tip_height) = best_tip_height {
+                let expiry_start = std::time::Instant::now();
                 let expired_transactions = storage.remove_expired_transactions(tip_height);
+                metrics::histogram!("mempool.expiry.duration_seconds")
+                    .record(expiry_start.elapsed().as_secs_f64());
                 // Remove transactions that are expired from the peers list
                 send_to_peers_ids =
                     Self::remove_expired_from_peer_list(&send_to_peers_ids, &expired_transactions);
@@ -934,6 +1010,30 @@ impl Service<Request> for Mempool {
                     trace!(?req, res_count = ?res.len(), "answered mempool request");
 
                     async move { Ok(Response::Transactions(res)) }.boxed()
+                }
+                Request::VerifiedTransactionsForBlock {
+                    transaction_hashes,
+                    parent_hash,
+                } => {
+                    let transactions = if *last_seen_tip_hash == parent_hash
+                        && transaction_hashes.len()
+                            <= usize::try_from(Transaction::max_allocation())
+                                .expect("the block size keeps this limit far below usize::MAX")
+                    {
+                        transaction_hashes
+                            .iter()
+                            .filter_map(|hash| {
+                                storage
+                                    .transactions()
+                                    .get(hash)
+                                    .map(|tx| (*hash, tx.clone()))
+                            })
+                            .collect()
+                    } else {
+                        Default::default()
+                    };
+
+                    async move { Ok(Response::VerifiedTransactionsForBlock(transactions)) }.boxed()
                 }
                 Request::TransactionWithDepsByMinedId(tx_id) => {
                     trace!(?req, "got mempool request");
@@ -1053,7 +1153,10 @@ impl Service<Request> for Mempool {
                 Request::CheckForVerifiedTransactions => {
                     trace!(?req, "got mempool request");
 
-                    // all the work for this request is done in poll_ready
+                    // Queue checks also reap abandoned waiters when the chain tip stalls.
+                    storage.pending_outputs.prune();
+
+                    // Verified transactions were collected in poll_ready.
                     async move { Ok(Response::CheckedForVerifiedTransactions) }.boxed()
                 }
 
@@ -1139,6 +1242,9 @@ impl Service<Request> for Mempool {
 
                     Request::TransactionsById(_) => Response::Transactions(Default::default()),
                     Request::TransactionsByMinedId(_) => Response::Transactions(Default::default()),
+                    Request::VerifiedTransactionsForBlock { .. } => {
+                        Response::VerifiedTransactionsForBlock(Default::default())
+                    }
                     Request::TransactionWithDepsByMinedId(_)
                     | Request::AwaitOutput(_)
                     | Request::UnspentOutput(_) => {

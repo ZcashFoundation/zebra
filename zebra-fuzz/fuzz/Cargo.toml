@@ -9,6 +9,9 @@ rust-version.workspace = true
 [package.metadata]
 cargo-fuzz = true
 
+# Harnesses keep the default lints, not the workspace's.
+[lints]
+
 # The dependency set is the union of the crates imported by the fuzz targets.
 # Inherit shared dependencies so API changes cannot leave the harnesses pinned
 # to a different version from the node crates.
@@ -32,8 +35,6 @@ futures = { workspace = true }
 jsonrpsee = { workspace = true, features = ["server"] }
 serde_json = { workspace = true }
 
-# structure-aware oracle support
-proptest = { workspace = true }
 # address_fuzz third oracle uses zebra-chain's address conversion traits.
 zcash_address = { workspace = true }
 # note_commitment_tree_fuzz tree types
@@ -100,6 +101,12 @@ doc = false
 [[bin]]
 name = "block_deserialize"
 path = "fuzz_targets/block_deserialize.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "block_parallel_decode"
+path = "fuzz_targets/block_parallel_decode.rs"
 test = false
 doc = false
 

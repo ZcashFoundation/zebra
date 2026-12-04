@@ -1,29 +1,32 @@
-//! Zebra script verification wrapping zcashd's zcash_script library
+//! Zebra transparent script verification with the Rust `zcash_script` interpreter.
 #![doc(html_favicon_url = "https://zfnd.org/wp-content/uploads/2022/03/zebra-favicon-128.png")]
 #![doc(html_logo_url = "https://zfnd.org/wp-content/uploads/2022/03/zebra-icon.png")]
 #![doc(html_root_url = "https://docs.rs/zebra_script")]
-// We allow unsafe code, so we can call zcash_script
-#![allow(unsafe_code)]
+#![forbid(unsafe_code)]
 
 #[cfg(test)]
 mod tests;
 
 use core::fmt;
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 use thiserror::Error;
 
-use libzcash_script::ZcashScript;
-
-use zcash_script::{opcode::PossiblyBad, script, script::Evaluable as _, Opcode};
+use zcash_script::{
+    interpreter::{CallbackTransactionSignatureChecker, Flags},
+    opcode::PossiblyBad,
+    script::{self, Evaluable as _},
+    Opcode,
+};
 use zcash_transparent::bundle as zp_transparent;
 use zebra_chain::{
-    parameters::NetworkUpgrade,
-    transaction::{HashType, SigHasher},
+    parameters::{ConsensusBranchId, NetworkUpgrade},
+    serialization::{sha256d, CompactSizeMessage, ZcashSerialize},
+    transaction::{HashType, SigHasher, UnminedTxId},
     transparent,
 };
 
-/// An Error type representing the error codes returned from zcash_script.
+/// Errors from transaction preparation and script verification.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -33,8 +36,14 @@ pub enum Error {
     TxIndex,
     /// tx is a coinbase transaction and should not be verified
     TxCoinbase,
-    /// unknown error from zcash_script: {0}
-    Unknown(libzcash_script::Error),
+    /// The interpreter rejected a script component.
+    Interpreter {
+        /// The component that failed.
+        component: script::ComponentType,
+        /// The interpreter error.
+        #[source]
+        error: script::Error,
+    },
     /// transaction is invalid according to zebra_chain (not a zcash_script error)
     TxInvalid(#[from] zebra_chain::Error),
 }
@@ -47,32 +56,11 @@ impl fmt::Display for Error {
             Error::TxCoinbase => {
                 "tx is a coinbase transaction and should not be verified".to_owned()
             }
-            Error::Unknown(e) => format!("unknown error from zcash_script: {e:?}"),
+            Error::Interpreter { component, error } => {
+                format!("{component:?} script failed: {error}")
+            }
             Error::TxInvalid(e) => format!("tx is invalid: {e}"),
         })
-    }
-}
-
-impl From<libzcash_script::Error> for Error {
-    #[allow(non_upper_case_globals)]
-    fn from(err_code: libzcash_script::Error) -> Error {
-        Error::Unknown(err_code)
-    }
-}
-
-/// Get the interpreter according to the feature flag
-fn get_interpreter(
-    sighash: zcash_script::interpreter::SighashCalculator<'_>,
-    lock_time: u32,
-    is_final: bool,
-) -> impl ZcashScript + use<'_> {
-    #[cfg(feature = "comparison-interpreter")]
-    return libzcash_script::cxx_rust_comparison_interpreter(sighash, lock_time, is_final);
-    #[cfg(not(feature = "comparison-interpreter"))]
-    libzcash_script::CxxInterpreter {
-        sighash,
-        lock_time,
-        is_final,
     }
 }
 
@@ -91,6 +79,10 @@ pub struct CachedFfiTransaction {
 
     /// The sighasher context to use to compute sighashes.
     sighasher: SigHasher,
+
+    /// The commitment returned by [`Self::context_digest`], computed by [`Self::new`] when an
+    /// input script can pass verification.
+    context_digest: Option<[u8; 32]>,
 }
 
 impl CachedFfiTransaction {
@@ -103,11 +95,30 @@ impl CachedFfiTransaction {
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
         let sighasher = SigHasher::new(&transaction, nu, all_previous_outputs.clone())?;
-        Ok(Self {
+        // `SigHasher::new` has already rejected network upgrades without a consensus branch ID.
+        let branch_id = nu
+            .branch_id()
+            .ok_or(zebra_chain::Error::InvalidConsensusBranchId)?;
+        let mut cached = Self {
             transaction,
             all_previous_outputs,
             sighasher,
-        })
+            context_digest: None,
+        };
+
+        // `is_valid` rejects every input of a coinbase transaction, or of a transaction whose
+        // spent outputs don't match its inputs, so there is no success to commit to.
+        if !cached.transaction.is_coinbase()
+            && !cached.vin().is_empty()
+            && cached.all_previous_outputs.len() == cached.vin().len()
+        {
+            let mut digest = sha256d::Writer::default();
+            if cached.write_context(branch_id, &mut digest).is_ok() {
+                cached.context_digest = Some(digest.finish());
+            }
+        }
+
+        Ok(cached)
     }
 
     /// Returns the transparent inputs of this transaction, borrowed from the underlying
@@ -139,6 +150,51 @@ impl CachedFfiTransaction {
     /// Return the sighasher being used for this transaction.
     pub fn sighasher(&self) -> &SigHasher {
         &self.sighasher
+    }
+
+    /// Returns a commitment to everything [`Self::is_valid`] reads except the input index.
+    ///
+    /// It commits to the transaction's [`UnminedTxId`], whose legacy hash or authorizing data
+    /// digest covers every signature script, to the consensus branch ID that sighashes are
+    /// computed under, and to the number of spent outputs and each one's value and length-prefixed
+    /// `scriptPubKey`, in input order. The script verification flags are fixed, so they need no
+    /// commitment. Callers can remember a successful [`Self::is_valid`] under this digest and the
+    /// input index.
+    ///
+    /// [`Self::new`] computes the digest alongside the sighash precomputation, so this only copies
+    /// it. It is `None` for coinbase transactions, transactions without transparent inputs, spent
+    /// outputs that don't match the inputs one to one, and spent outputs too large to encode.
+    pub fn context_digest(&self) -> Option<[u8; 32]> {
+        self.context_digest
+    }
+
+    /// Writes the verification context that [`Self::context_digest`] commits to, with sighashes
+    /// computed under `branch_id`.
+    ///
+    /// Every field is fixed-size or length-prefixed, so different contexts never write the same
+    /// bytes.
+    fn write_context(
+        &self,
+        branch_id: ConsensusBranchId,
+        mut writer: impl io::Write,
+    ) -> io::Result<()> {
+        match self.transaction.unmined_id() {
+            UnminedTxId::Legacy(id) => {
+                writer.write_all(&[0])?;
+                writer.write_all(&id.0)?;
+            }
+            UnminedTxId::Witnessed(id) => {
+                writer.write_all(&[1])?;
+                writer.write_all(&id.as_bytes())?;
+            }
+        }
+        writer.write_all(&u32::from(branch_id).to_le_bytes())?;
+        CompactSizeMessage::try_from(self.all_previous_outputs.len())?
+            .zcash_serialize(&mut writer)?;
+        for output in self.all_previous_outputs.iter() {
+            output.zcash_serialize(&mut writer)?;
+        }
+        Ok(())
     }
 
     /// Returns the total number of P2SH sigops across all inputs of this transaction.
@@ -174,8 +230,7 @@ impl CachedFfiTransaction {
         } = previous_output;
         let script_pub_key: &[u8] = lock_script.as_raw_bytes();
 
-        let flags = zcash_script::interpreter::Flags::P2SH
-            | zcash_script::interpreter::Flags::CHECKLOCKTIMEVERIFY;
+        let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
 
         let lock_time = self.transaction.raw_lock_time();
         let txin = self.vin().get(input_index).ok_or(Error::TxIndex)?;
@@ -190,94 +245,70 @@ impl CachedFfiTransaction {
         let script =
             script::Raw::from_raw_parts(signature_script.to_vec(), script_pub_key.to_vec());
 
+        // Returning `None` fails only this signature check, like zcashd's `CheckSig`: the
+        // interpreter pushes false, which later opcodes such as `OP_NOT` may consume.
         let calculate_sighash =
             |script_code: &script::Code, hash_type: &zcash_script::signature::HashType| {
-                // Inner helper: returns None when the hash type is invalid
-                // and the callback should signal failure.
-                let computed: Option<[u8; 32]> = (|| {
-                    // For v5+ transactions: reject undefined hash_type values,
-                    // matching zcashd's SighashType::parse behavior.
-                    // Valid values: {0x01, 0x02, 0x03, 0x81, 0x82, 0x83}.
-                    if self.transaction.version() >= 5 {
-                        let valid_v5_types: &[i32] = &[0x01, 0x02, 0x03, 0x81, 0x82, 0x83];
-                        if !valid_v5_types.contains(&hash_type.raw_bits()) {
-                            return None;
-                        }
-                    }
-
-                    // For v5+ transactions: reject SIGHASH_SINGLE when there is
-                    // no corresponding output (an output at the same index as
-                    // the input being verified). ZIP-244 §S.2a marks this as a
-                    // consensus failure; zcashd throws in `SignatureHash` and
-                    // `CheckSig` catches the exception to fail the script.
-                    if self.transaction.version() >= 5
-                        && hash_type.signed_outputs()
-                            == zcash_script::signature::SignedOutputs::Single
-                        && input_index >= self.vout_len()
-                    {
+                // For v5+ transactions: reject undefined hash_type values,
+                // matching zcashd's SighashType::parse behavior.
+                // Valid values: {0x01, 0x02, 0x03, 0x81, 0x82, 0x83}.
+                if self.transaction.version() >= 5 {
+                    let valid_v5_types: &[i32] = &[0x01, 0x02, 0x03, 0x81, 0x82, 0x83];
+                    if !valid_v5_types.contains(&hash_type.raw_bits()) {
                         return None;
                     }
-
-                    let script_code_vec = script_code.0.clone();
-
-                    // For pre-v5 (v4) transactions: zcashd serializes the raw
-                    // hash_type byte into the sighash preimage (only masking with
-                    // 0x1f for selection logic). Use the raw byte to match.
-                    if self.transaction.version() < 5 {
-                        let raw_byte = hash_type.raw_bits() as u8;
-                        return Some(
-                            self.sighasher()
-                                .sighash_v4_raw(raw_byte, Some((input_index, script_code_vec)))
-                                .0,
-                        );
-                    }
-
-                    let mut our_hash_type = match hash_type.signed_outputs() {
-                        zcash_script::signature::SignedOutputs::All => HashType::ALL,
-                        zcash_script::signature::SignedOutputs::Single => HashType::SINGLE,
-                        zcash_script::signature::SignedOutputs::None => HashType::NONE,
-                    };
-                    if hash_type.anyone_can_pay() {
-                        our_hash_type |= HashType::ANYONECANPAY;
-                    }
-                    Some(
-                        self.sighasher()
-                            .sighash(our_hash_type, Some((input_index, script_code_vec)))
-                            .0,
-                    )
-                })();
-
-                // Workaround for the libzcash_script callback API: returning
-                // `None` from this callback does not propagate failure to the
-                // C++ verifier.
-                //
-                // Instead of returning `None` to indicate an error, we return a
-                // per-call randomly-generated dummy sighash so any signature
-                // fails to verify with overwhelming probability. Note that a
-                // fixed sentinel value would be unsafe: an attacker who knows
-                // it can construct an ECDSA signature that verifies against any
-                // 32-byte value under a chosen pubkey.
-                //
-                // This shim can be removed once libzcash_script propagates
-                // callback failure to the C++ verifier.
-                Some(computed.unwrap_or_else(|| {
-                    use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
-                    let mut bytes = [0u8; 32];
-                    UnwrapErr(SysRng).fill_bytes(&mut bytes);
-                    bytes
-                }))
-            };
-        let interpreter = get_interpreter(&calculate_sighash, lock_time, is_final);
-        interpreter
-            .verify_callback(&script, flags)
-            .map_err(|(_, e)| Error::from(e))
-            .and_then(|res| {
-                if res {
-                    Ok(())
-                } else {
-                    Err(Error::ScriptInvalid)
                 }
-            })
+
+                // For v5+ transactions: reject SIGHASH_SINGLE when there is
+                // no corresponding output (an output at the same index as
+                // the input being verified). ZIP-244 §S.2a marks this as a
+                // consensus failure; zcashd throws in `SignatureHash` and
+                // `CheckSig` catches the exception to fail the script.
+                if self.transaction.version() >= 5
+                    && hash_type.signed_outputs() == zcash_script::signature::SignedOutputs::Single
+                    && input_index >= self.vout_len()
+                {
+                    return None;
+                }
+
+                let script_code_vec = script_code.0.clone();
+
+                // For pre-v5 (v4) transactions: zcashd serializes the raw
+                // hash_type byte into the sighash preimage (only masking with
+                // 0x1f for selection logic). Use the raw byte to match.
+                if self.transaction.version() < 5 {
+                    let raw_byte = hash_type.raw_bits() as u8;
+                    return Some(
+                        self.sighasher()
+                            .sighash_v4_raw(raw_byte, Some((input_index, script_code_vec)))
+                            .0,
+                    );
+                }
+
+                let mut our_hash_type = match hash_type.signed_outputs() {
+                    zcash_script::signature::SignedOutputs::All => HashType::ALL,
+                    zcash_script::signature::SignedOutputs::Single => HashType::SINGLE,
+                    zcash_script::signature::SignedOutputs::None => HashType::NONE,
+                };
+                if hash_type.anyone_can_pay() {
+                    our_hash_type |= HashType::ANYONECANPAY;
+                }
+                Some(
+                    self.sighasher()
+                        .sighash(our_hash_type, Some((input_index, script_code_vec)))
+                        .0,
+                )
+            };
+        let checker = CallbackTransactionSignatureChecker {
+            sighash: &calculate_sighash,
+            lock_time: i64::from(lock_time),
+            is_final,
+        };
+        match script.eval(flags, &checker) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::ScriptInvalid),
+            Err((component, error)) => Err(Error::Interpreter { component, error }),
+        }
     }
 }
 
@@ -294,14 +325,11 @@ impl CachedFfiTransaction {
 pub trait Sigops {
     /// Returns the number of transparent signature operations in the
     /// transparent inputs and outputs of the given transaction.
-    fn sigops(&self) -> Result<u32, libzcash_script::Error> {
-        let interpreter = get_interpreter(&|_, _| None, 0, true);
-
-        Ok(self.scripts().into_iter().try_fold(0, |acc, s| {
-            interpreter
-                .legacy_sigop_count_script(&script::Code(s))
-                .map(|n| acc + n)
-        })?)
+    fn sigops(&self) -> u32 {
+        self.scripts()
+            .iter()
+            .map(|script| legacy_sigop_count(script))
+            .sum()
     }
 
     /// Returns the input and output scripts in the transaction as owned byte vectors.
@@ -372,6 +400,15 @@ impl Sigops for zcash_primitives::transaction::Transaction {
     }
 }
 
+/// Counts the signature operations in `script` like zcashd's `CScript::GetSigOpCount(false)`.
+///
+/// Output scripts can contain pushes larger than the 520-byte execution limit, because creating an
+/// output never executes its script. zcashd keeps counting after such a push, and so does
+/// `zcash_script` from version 0.6.1, which is why Zebra requires at least that version.
+pub fn legacy_sigop_count(script: &[u8]) -> u32 {
+    script::Code(script.to_vec()).sig_op_count(false)
+}
+
 /// Extract the redeem script bytes from a P2SH scriptSig.
 ///
 /// Mirrors zcashd's P2SH redeem-script extraction in
@@ -431,8 +468,8 @@ pub fn p2sh_input_sigop_count(
 
     // Count the redeem script's sigops in zcashd's "accurate" mode, matching
     // `GetP2SHSigOpCount` -> `CScript::GetSigOpCount(scriptSig)` -> `subscript.GetSigOpCount(true)`.
-    // Relies on the patched `zcash_script` (see `[patch.crates-io]`) whose `sig_op_count` no longer
-    // short-circuits on disabled opcodes (incl. OP_CODESEPARATOR), which would otherwise undercount.
+    // The redeem script is at most 520 bytes, so `zcash_script`'s execution push limit cannot stop
+    // this count early. Disabled opcodes, including OP_CODESEPARATOR, do not stop it either.
     script::Code(redeemed_bytes).sig_op_count(true)
 }
 

@@ -25,7 +25,10 @@ use color_eyre::eyre::eyre;
 use zebra_test::{args, prelude::*};
 
 use super::{
-    config::{live_peers, parse_listen_addr, persistent_test_config, testdir, use_live_peers},
+    config::{
+        live_peers, parse_listen_addr, persistent_test_config, require_live_peers, testdir,
+        use_live_peers,
+    },
     launch::ZebradTestDirExt,
 };
 
@@ -180,8 +183,7 @@ impl MempoolBehavior {
 ///
 /// If `check_legacy_chain` is true, make sure the logs contain the legacy chain check.
 ///
-/// If your test environment does not have network access, skip
-/// this test by setting the `SKIP_NETWORK_TESTS` env var.
+/// Requires access to live network peers.
 ///
 /// # Test Status
 ///
@@ -201,6 +203,8 @@ pub fn sync_until(
     checkpoint_sync: bool,
     check_legacy_chain: bool,
 ) -> Result<TempDir> {
+    require_live_peers()?;
+
     sync_until_with_peers(
         height,
         network,
@@ -241,10 +245,6 @@ pub fn sync_until_with_peers(
     initial_peers: IndexSet<String>,
 ) -> Result<TempDir> {
     let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return testdir();
-    }
 
     let reuse_tempdir = reuse_tempdir.into();
 

@@ -1,6 +1,10 @@
 //! Randomised property tests for the non-finalized state.
 
-use std::{collections::BTreeMap, env, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    env,
+    sync::Arc,
+};
 
 use zebra_test::prelude::*;
 
@@ -12,13 +16,15 @@ use zebra_chain::{
     parameters::NetworkUpgrade::*,
     parameters::*,
     primitives::zcash_history::BlockCommitmentTreeRoots,
+    transparent,
     value_balance::ValueBalance,
+    work::equihash::Solution,
     LedgerState,
 };
 
 use crate::{
     arbitrary::Prepare,
-    request::ContextuallyVerifiedBlock,
+    request::{ContextuallyVerifiedBlock, SemanticallyVerifiedBlock},
     service::{arbitrary::PreparedChain, non_finalized_state::Chain},
 };
 
@@ -27,6 +33,27 @@ const DEFAULT_PARTIAL_CHAIN_PROPTEST_CASES: u32 = 1;
 
 /// The default number of proptest cases for short partial chain tests.
 const DEFAULT_SHORT_CHAIN_PROPTEST_CASES: u32 = 16;
+
+/// Resolve both earlier-block and intra-block spends for contextual test construction.
+fn spent_utxos(
+    block: &SemanticallyVerifiedBlock,
+    chain: &Chain,
+) -> HashMap<transparent::OutPoint, transparent::OrderedUtxo> {
+    block
+        .block
+        .transactions
+        .iter()
+        .flat_map(|tx| tx.spent_outpoints())
+        .map(|outpoint| {
+            let utxo = block
+                .new_outputs
+                .get(&outpoint)
+                .or_else(|| chain.created_ordered_utxo(&outpoint).map(Arc::as_ref))
+                .expect("generated spends refer to earlier outputs");
+            (outpoint, utxo.clone())
+        })
+        .collect()
+}
 
 /// Check that chain block pushes work with blocks from genesis
 ///
@@ -50,10 +77,11 @@ fn push_genesis_chain() -> Result<()> {
         chain_values.insert(None, (None, only_chain.chain_value_pools.into()));
 
         for block in chain.iter().take(count).skip(1).cloned() {
+            let spent_outputs = spent_utxos(&block, &only_chain);
             let block =
             ContextuallyVerifiedBlock::with_block_and_spent_utxos(
                     block,
-                    only_chain.unspent_utxos(),
+                    spent_outputs,
                     DeferredPoolBalanceChange::zero(),
                     &network,
                     only_chain.chain_value_pools,
@@ -148,9 +176,10 @@ fn forked_equals_pushed_genesis() -> Result<()> {
             ValueBalance::zero(),
         );
         for block in chain.iter().take(fork_at_count).skip(1).cloned() {
+            let spent_outputs = spent_utxos(&block, &partial_chain);
             let block = ContextuallyVerifiedBlock::with_block_and_spent_utxos(
                 block,
-                partial_chain.unspent_utxos(),
+                spent_outputs,
                 DeferredPoolBalanceChange::zero(),
                 &network,
                 partial_chain.chain_value_pools,
@@ -170,8 +199,9 @@ fn forked_equals_pushed_genesis() -> Result<()> {
         );
 
         for block in chain.iter().cloned() {
+            let spent_outputs = spent_utxos(&block, &full_chain);
             let block =
-            ContextuallyVerifiedBlock::with_block_and_spent_utxos(block, full_chain.unspent_utxos(), DeferredPoolBalanceChange::zero(), &network, full_chain.chain_value_pools)?;
+            ContextuallyVerifiedBlock::with_block_and_spent_utxos(block, spent_outputs, DeferredPoolBalanceChange::zero(), &network, full_chain.chain_value_pools)?;
 
             // Check some properties of the genesis block and don't push it to the chain.
             if block.height == block::Height(0) {
@@ -213,13 +243,15 @@ fn forked_equals_pushed_genesis() -> Result<()> {
         // Re-add blocks to the fork and check if we arrive at the
         // same original full chain.
         for block in chain.iter().skip(fork_at_count).cloned() {
+            let spent_outputs = spent_utxos(&block, &forked);
             let block =
-            ContextuallyVerifiedBlock::with_block_and_spent_utxos(block, forked.unspent_utxos(), DeferredPoolBalanceChange::zero(), &network, forked.chain_value_pools)?;
+            ContextuallyVerifiedBlock::with_block_and_spent_utxos(block, spent_outputs, DeferredPoolBalanceChange::zero(), &network, forked.chain_value_pools)?;
             forked = forked.push(block).expect("forked chain push is valid");
         }
 
         prop_assert_eq!(forked.blocks.len(), full_chain.blocks.len());
         prop_assert!(forked.eq_internal_state(&full_chain));
+        crate::service::non_finalized_state::chain::index::tests::assert_legacy_indexes(&forked);
     });
 
     Ok(())
@@ -363,6 +395,7 @@ fn finalized_equals_pushed_genesis() -> Result<()> {
              full chain:\n{full_chain:#?}\n\n\
              partial chain:\n{partial_chain:#?}\n",
         );
+        crate::service::non_finalized_state::chain::index::tests::assert_legacy_indexes(&full_chain);
     });
 
     Ok(())
@@ -628,7 +661,6 @@ fn different_blocks_different_chains() -> Result<()> {
                 chain1.tx_loc_by_hash.clone_from(&chain2.tx_loc_by_hash);
 
                 // transparent UTXOs
-                chain1.created_utxos.clone_from(&chain2.created_utxos);
                 chain1.spent_utxos.clone_from(&chain2.spent_utxos);
 
                 // note commitment trees
@@ -666,6 +698,9 @@ fn different_blocks_different_chains() -> Result<()> {
                 // block data
                 chain1.block_info_by_height = chain2.block_info_by_height.clone();
 
+                // index sizes
+                chain1.index_entries_by_height = chain2.index_entries_by_height.clone();
+
                 // If this check fails, the `Chain` fields are out
                 // of sync with `eq_internal_state` or this test.
                 prop_assert!(
@@ -674,6 +709,90 @@ fn different_blocks_different_chains() -> Result<()> {
                 );
             }
         }
+    });
+
+    Ok(())
+}
+
+/// Rebinding a chain's tip to a solved block gives the same chain as pushing the solved block,
+/// for a chain with a history tree. The solved block is the tip block with another nonce, which
+/// changes its hash, and optionally a solution of another length, which changes its size.
+///
+/// The prepared chain of a block proposal can still have root blocks that the state finalized
+/// since the proposal was validated, so this also checks that popping root blocks before or
+/// after rebinding gives the same chain.
+#[test]
+fn rebound_tip_equals_pushed_history_tree() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    proptest!(ProptestConfig::with_cases(env::var("PROPTEST_CASES")
+                                         .ok()
+                                         .and_then(|v| v.parse().ok())
+                                         .unwrap_or(DEFAULT_SHORT_CHAIN_PROPTEST_CASES)),
+    |((chain, count, network, finalized_tree) in PreparedChain::new_heartwood(),
+      nonce in any::<[u8; 32]>(),
+      resize_solution in any::<bool>(),
+      pops_before in 0usize..3,
+      pops_after in 0usize..3)| {
+        prop_assert!(finalized_tree.is_some());
+
+        // Skip the first block, which was used for the history tree.
+        let count = std::cmp::min(count, chain.len() - 1);
+        let blocks: Vec<_> = chain[1..]
+            .iter()
+            .take(count)
+            .map(ContextuallyVerifiedBlock::test_with_zero_spent_utxos)
+            .collect();
+        prop_assume!(blocks.len() > pops_before + 1);
+        let (tip, below) = blocks.split_last().expect("there are at least two blocks");
+
+        let mut solved_block = (*tip.block).clone();
+        let header = Arc::make_mut(&mut solved_block.header);
+        header.nonce = nonce.into();
+        // A proposal skips proof of work, so its solution can have another length.
+        if resize_solution {
+            header.solution = match header.solution {
+                Solution::Common(_) => Solution::Regtest([0; 36]),
+                Solution::Regtest(_) => Solution::default(),
+            };
+        }
+        prop_assume!(solved_block.hash() != tip.hash);
+        let mut solved = tip.clone();
+        solved.rebind(Arc::new(solved_block), std::time::Instant::now());
+
+        let fake_value_pool = ValueBalance::<NonNegative>::fake_populated_pool();
+        let mut pushed = Chain::new(
+            &network,
+            Height(0),
+            NoteCommitmentTrees::default(),
+            finalized_tree,
+            fake_value_pool,
+        );
+        for block in below {
+            pushed = pushed.push(block.clone())?;
+        }
+        let mut rebound = pushed.clone().push(tip.clone())?;
+
+        for _ in 0..pops_before {
+            pushed.pop_root();
+            rebound.pop_root();
+        }
+        prop_assume!(rebound.can_rebind_tip());
+
+        pushed = pushed.push(solved.clone())?;
+        rebound.rebind_tip(solved)?;
+
+        for _ in 0..pops_after {
+            pushed.pop_root();
+            rebound.pop_root();
+        }
+
+        prop_assert!(
+            rebound.eq_internal_state(&pushed),
+            "\n\
+             rebound chain:\n{rebound:#?}\n\n\
+             pushed chain:\n{pushed:#?}\n",
+        );
     });
 
     Ok(())

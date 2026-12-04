@@ -124,7 +124,7 @@ use tower::{
     util::BoxService,
     Service, ServiceExt,
 };
-use tracing_futures::Instrument;
+use tracing::Instrument;
 
 use zebra_chain::{chain_tip::ChainTip, parameters::Network};
 
@@ -142,7 +142,7 @@ use crate::{
         InventoryChange, InventoryRegistry,
     },
     protocol::{
-        external::{connection_limit_key, types::PeerServices, InventoryHash},
+        external::{connection_limit_key, InventoryHash},
         internal::{Request, Response},
     },
     BanList, BoxError, Config, PeerError, PeerSocketAddr, SharedPeerError,
@@ -207,7 +207,13 @@ struct QueuedFindRequest {
 /// Where the peer set routes an inventory request.
 enum InvRoute<K> {
     /// Send the request to this ready peer.
-    Peer(K),
+    Peer {
+        /// The peer to send the request to.
+        peer: K,
+
+        /// Whether the peer was chosen because it advertised the inventory.
+        advertised: bool,
+    },
 
     /// Queue the request until a busy peer that might have the inventory becomes ready.
     Wait,
@@ -238,7 +244,27 @@ enum StallOutcome {
 
 type StallEvent = (PeerSocketAddr, Arc<ConnectionInfo>, StallOutcome);
 
-type InvFailureEvent = (PeerSocketAddr, Arc<ConnectionInfo>, InventoryHash);
+/// How a routed block request ended, for the [`InventoryRegistry`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum InvOutcome {
+    /// The peer failed to return the block.
+    Failed,
+
+    /// The peer answered the request with a `notfound` that lists the block.
+    Refused,
+
+    /// The peer returned a block, after it was chosen because the block was advertised, or in a
+    /// repeat request for the block.
+    Served,
+}
+
+/// The peer and connection that got a block request, the block, and how the request ended.
+type InvOutcomeEvent = (
+    PeerSocketAddr,
+    Arc<ConnectionInfo>,
+    InventoryHash,
+    InvOutcome,
+);
 
 /// Empty replies are valid when the locator reaches the remote tip. Neither a local wall-clock
 /// estimate nor an untrusted, frozen handshake height proves otherwise. Fair discovery routing
@@ -292,15 +318,16 @@ where
     /// Producer clones handed to each tracked request's response wrapper.
     stall_event_tx: tokio_mpsc::UnboundedSender<StallEvent>,
 
-    /// Receives completed block request errors from response futures and records them in the
-    /// [`InventoryRegistry`]. Caller cancellation is not evidence of a peer failure.
+    /// Receives completed block request errors, and blocks that peers returned after they were
+    /// chosen for an advertisement or in a repeat request, from response futures and records them
+    /// in the [`InventoryRegistry`]. Caller cancellation is not evidence of a peer failure.
     ///
-    /// Each routed block request sends at most one failure, so the channel is limited by the
+    /// Each routed block request sends at most one outcome, so the channel is limited by the
     /// number of block requests in flight.
-    inv_failure_rx: tokio_mpsc::UnboundedReceiver<InvFailureEvent>,
+    inv_failure_rx: tokio_mpsc::UnboundedReceiver<InvOutcomeEvent>,
 
     /// Producer clones handed to each block request's response future.
-    inv_failure_tx: tokio_mpsc::UnboundedSender<InvFailureEvent>,
+    inv_failure_tx: tokio_mpsc::UnboundedSender<InvOutcomeEvent>,
 
     // Peer Tracking: Ready Peers
     //
@@ -356,8 +383,8 @@ where
     /// [`Self::prune_disconnected_sidecar_keys`].
     zcashd_compat_peer_keys: HashSet<D::Key>,
 
-    /// The keys of connected peers that advertised [`PeerServices::NODE_NETWORK`],
-    /// so they can serve historic blocks.
+    /// The keys of connected peers whose services
+    /// [serve full history](crate::types::PeerServices::serves_full_history).
     ///
     /// Busy peers' services are not otherwise accessible, but block and find routing need to
     /// know whether a busy peer can serve blocks. Stale keys of disconnected peers are pruned by
@@ -975,7 +1002,7 @@ where
                         self.zcashd_compat_peer_keys.insert(key);
                     }
 
-                    if svc.remote_services().contains(PeerServices::NODE_NETWORK) {
+                    if svc.remote_services().serves_full_history() {
                         self.serving_peer_keys.insert(key);
                     } else {
                         self.serving_peer_keys.remove(&key);
@@ -1098,17 +1125,48 @@ where
         }
     }
 
-    /// Records block requests that peers failed to answer in the inventory registry.
+    /// Records block requests that peers failed to answer or answered with `notfound`, and blocks
+    /// that peers returned after they were chosen for an advertisement or in a repeat request, in
+    /// the inventory registry.
     ///
     /// Peers declare their own services, and request timeouts don't mark inventory as missing. So
     /// otherwise a peer that falsely claims to serve blocks, and withholds them, could get every
     /// retry for a block.
+    ///
+    /// # Security
+    ///
+    /// A response future sends its outcome before it returns the block to its caller, and
+    /// `poll_ready()` calls this before a request is routed. So if a caller rejects a block and
+    /// asks for it again, that request is always routed after the block is recorded as served.
+    /// A retry after a `notfound` is likewise routed after the refusal is recorded.
     fn drain_inv_failures(&mut self, cx: &mut Context<'_>) {
-        while let Poll::Ready(Some((peer, connection_info, hash))) =
+        while let Poll::Ready(Some((peer, connection_info, hash, outcome))) =
             self.inv_failure_rx.poll_recv(cx)
         {
-            if self.is_current_connection(peer, &connection_info) {
-                self.inventory_registry.register_failed(hash, peer);
+            match outcome {
+                InvOutcome::Failed => {
+                    // Security: this record is about the block, so keep it even if the peer
+                    // was disconnected. Otherwise, peers that advertise a block and disconnect
+                    // when they are asked for it would keep their routing preference.
+                    self.inventory_registry.register_unanswered(hash);
+                    if self.is_current_connection(peer, &connection_info) {
+                        self.inventory_registry.register_failed(hash, peer);
+                    }
+                }
+                // Like the inventory collector's markers, this one is about the peer's address,
+                // not its connection, so reconnecting doesn't clear it.
+                //
+                // Security: a `notfound` also leaves the request unanswered. Otherwise, peers
+                // that advertise a block and refuse it would keep their routing preference.
+                InvOutcome::Refused => {
+                    self.inventory_registry.register_unanswered(hash);
+                    self.inventory_registry.register_refused(hash, peer);
+                }
+                // The record is about the block, so keep it even if the peer was disconnected,
+                // for example because the caller rejected the block and got the peer banned.
+                InvOutcome::Served => {
+                    self.inventory_registry.register_served(hash, peer);
+                }
             }
         }
     }
@@ -1423,7 +1481,7 @@ where
         hash: InventoryHash,
     ) -> <Self as tower::Service<Request>>::Future {
         match self.select_inv_route(&req, hash) {
-            InvRoute::Peer(peer) => self.call_inv_peer(peer, req, hash),
+            InvRoute::Peer { peer, advertised } => self.call_inv_peer(peer, req, hash, advertised),
             InvRoute::Wait => self.queue_inv_request(req, hash),
             InvRoute::Refuse => {
                 tracing::debug!(
@@ -1451,7 +1509,7 @@ where
     /// Returns where to route an inventory request for `hash`.
     ///
     /// Prefers a ready peer that advertised the inventory, then a ready peer that isn't missing it.
-    /// For blocks, that fallback prefers peers that advertised [`PeerServices::NODE_NETWORK`].
+    /// For blocks, that fallback prefers peers that [serve full history](crate::types::PeerServices::serves_full_history).
     /// Non-serving peers usually answer `notfound` for historic blocks, so they only get a block
     /// if no connected serving peer might have it, or if some peer advertised it (so it is recent).
     ///
@@ -1460,6 +1518,15 @@ where
     ///
     /// Peers that recently failed to return a block are skipped for that block, unless no other
     /// peer might have it.
+    ///
+    /// A block that a peer already failed to return or refused, or returned because it was
+    /// advertised, is being asked for again. The peers that returned it are skipped like failed peers. The other peers that
+    /// advertised it take turns with the peers that didn't, starting with the peers that didn't.
+    /// If the group whose turn it is has no ready peer, the other group gets the request, and
+    /// the next turn goes back to the group that missed out.
+    ///
+    /// The first request for a block goes to the peer that announced it, if the request carries
+    /// that peer, it is ready, and its connection negotiated compact block relay.
     ///
     /// Uses P2C to choose the least loaded peer in each list.
     fn select_inv_route(&self, request: &Request, hash: InventoryHash) -> InvRoute<D::Key> {
@@ -1473,7 +1540,47 @@ where
             .failed_peers(hash)
             .copied()
             .collect();
-        let has_failed = |addr: &PeerSocketAddr| failed_peer_list.contains(addr);
+
+        // # Security
+        //
+        // A block hash only commits to the header, so a peer can advertise a block, and then
+        // serve its header with other transactions. The caller rejects that block and asks for
+        // it again (GHSA-g9rc-89v4-hhvf). So once an advertised block was returned, the peers
+        // that returned it are only asked for it as a last resort, like peers that failed to
+        // return it.
+        let served_peer_list: HashSet<PeerSocketAddr> = self
+            .inventory_registry
+            .served_peers(hash)
+            .copied()
+            .collect();
+        //
+        // Advertising a block is also free, so many addresses can advertise a block, and never
+        // answer requests for it or answer `notfound`. Each address is skipped afterwards, but
+        // the others would still get every retry (GHSA-g9wm-xjq3-x3c2). So a request is also a
+        // repeat once any peer failed to return the block, or refused it.
+        let is_repeat = self.inventory_registry.is_repeat_request(hash);
+
+        // # Security
+        //
+        // The other advertisers can't be told apart: a few addresses of the same peer could
+        // advertise the block to take every retry in turn, but near the tip most advertisers are
+        // honest, and the peers that didn't advertise the block might not have it, or might not
+        // answer. So in repeat requests, the peers that didn't advertise the block and the other
+        // advertisers take turns to be asked first. The caller only retries a few times, so the
+        // first turn goes to the peers that didn't advertise the block: the first request went
+        // to an advertiser.
+        //
+        // Each group's turn depends on how many repeat requests were sent to it. So concurrent
+        // repeat requests go to both groups, and a group that had no ready peer on its turn gets
+        // the next one.
+        let ask_other_peers_first = is_repeat && {
+            let repeats = self.inventory_registry.repeat_requests(hash);
+            repeats.other_peers <= repeats.advertisers
+        };
+
+        let has_failed = |addr: &PeerSocketAddr| {
+            failed_peer_list.contains(addr) || served_peer_list.contains(addr)
+        };
         let advertiser = match request {
             Request::BlockDownload { advertiser, .. } => advertiser.filter(|addr| {
                 // Registry advertisements already exclude missing peers. Apply the same rule
@@ -1486,6 +1593,37 @@ where
             _ => None,
         };
 
+        // # Correctness
+        //
+        // A peer that negotiated compact block relay announces blocks in compact form, and the
+        // carried advertiser is the connection whose announcement the downloader admitted. Only
+        // that connection holds the announcement, so only it can rebuild the block from the
+        // mempool, and any other peer is asked for the full block. So the first request for the
+        // block goes to the advertiser, if it is ready.
+        //
+        // # Security
+        //
+        // The advertiser gets no preference in a repeat request, or after it failed to return
+        // the block, like the other advertisers. An advertiser that didn't negotiate compact
+        // block relay gets no preference either: it can only send the full block, so the choice
+        // among the block's advertisers stays random, and one peer can't take every first
+        // request by announcing each block first.
+        if !is_repeat {
+            if let Some(peer) = advertiser.filter(|addr| {
+                !has_failed(addr)
+                    && self
+                        .ready_services
+                        .get(addr)
+                        .is_some_and(|peer| peer.connection_info().early_block_relay)
+            }) {
+                tracing::trace!(?hash, ?peer, "routing to the peer that announced the block");
+                return InvRoute::Peer {
+                    peer,
+                    advertised: true,
+                };
+            }
+        }
+
         let advertising_peers: Vec<PeerSocketAddr> = self
             .inventory_registry
             .advertising_peers(hash)
@@ -1497,19 +1635,6 @@ where
             .filter(|addr| self.ready_services.contains_key(addr) && !has_failed(addr))
             .copied()
             .collect();
-
-        // # Security
-        //
-        // Choose a random, less-loaded peer with the inventory.
-        //
-        // If we chose the first peer in HashMap order,
-        // peers would be able to influence our choice by switching addresses.
-        // But we need the choice to be random,
-        // so that a peer can't provide all our inventory responses.
-        if let Some(peer) = self.select_p2c_peer_from_list(&advertising_peer_list) {
-            tracing::trace!(?hash, ?peer, "routing to a peer which advertised inventory");
-            return InvRoute::Peer(peer);
-        }
 
         let missing_peer_list: HashSet<PeerSocketAddr> = self
             .inventory_registry
@@ -1531,12 +1656,52 @@ where
                 .copied()
                 .collect()
         };
+
+        if ask_other_peers_first {
+            let other_peer_list = ready_peers_with_services(true)
+                .into_iter()
+                .filter(|addr| !advertising_peers.contains(addr))
+                .collect();
+
+            // Security: choose a random, less-loaded peer, like the other lists.
+            if let Some(peer) = self.select_p2c_peer_from_list(&other_peer_list) {
+                tracing::trace!(
+                    ?hash,
+                    ?peer,
+                    "routing a repeat request to a peer that didn't advertise inventory"
+                );
+                return InvRoute::Peer {
+                    peer,
+                    advertised: false,
+                };
+            }
+        }
+
+        // # Security
+        //
+        // Choose a random, less-loaded peer with the inventory.
+        //
+        // If we chose the first peer in HashMap order,
+        // peers would be able to influence our choice by switching addresses.
+        // But we need the choice to be random,
+        // so that a peer can't provide all our inventory responses.
+        if let Some(peer) = self.select_p2c_peer_from_list(&advertising_peer_list) {
+            tracing::trace!(?hash, ?peer, "routing to a peer which advertised inventory");
+            return InvRoute::Peer {
+                peer,
+                advertised: true,
+            };
+        }
+
         let preferred_peer_list = ready_peers_with_services(true);
 
         // Security: choose a random, less-loaded peer that might have the inventory.
         if let Some(peer) = self.select_p2c_peer_from_list(&preferred_peer_list) {
             tracing::trace!(?hash, ?peer, "routing to a peer that might have inventory");
-            return InvRoute::Peer(peer);
+            return InvRoute::Peer {
+                peer,
+                advertised: false,
+            };
         }
 
         if !is_block {
@@ -1567,7 +1732,10 @@ where
         if is_advertised || !other_busy_peer_might_have {
             if let Some(peer) = self.select_p2c_peer_from_list(&ready_peers_with_services(false)) {
                 tracing::trace!(?hash, ?peer, "routing to a non-serving peer");
-                return InvRoute::Peer(peer);
+                return InvRoute::Peer {
+                    peer,
+                    advertised: false,
+                };
             }
         }
 
@@ -1588,7 +1756,10 @@ where
                 ?peer,
                 "routing to a peer that failed to return the block"
             );
-            return InvRoute::Peer(peer);
+            return InvRoute::Peer {
+                peer,
+                advertised: false,
+            };
         }
 
         if busy_peer_might_have(true) {
@@ -1601,12 +1772,16 @@ where
     /// Sends the inventory request `req` for `hash` to the ready peer `key`, and returns its
     /// response future.
     ///
-    /// If a block request fails, reports the failure to the peer set.
+    /// If a block request fails, reports the failure or the peer's `notfound` to the peer set. If
+    /// `advertised` is true, the peer was chosen because it advertised the block, so a returned
+    /// block is reported too.
+    /// A repeat request is counted when it is sent, see [`Self::select_inv_route()`].
     fn call_inv_peer(
         &mut self,
         key: D::Key,
         req: Request,
         hash: InventoryHash,
+        advertised: bool,
     ) -> <Self as tower::Service<Request>>::Future {
         // Transaction requests don't wait for busy peers, so there is no preference to lose.
         if !matches!(hash, InventoryHash::Block(_)) {
@@ -1619,20 +1794,46 @@ where
             .expect("inventory routing selected a ready connection")
             .connection_info()
             .clone();
+        let is_repeat = self.inventory_registry.is_repeat_request(hash);
+        if is_repeat {
+            self.inventory_registry
+                .register_repeat_request(hash, advertised);
+        }
         let fut = self.call_ready_peer(key, req);
 
         let failure_tx = self.inv_failure_tx.clone();
         async move {
             let result = fut.await;
-            if let Err(error) = &result {
-                let missing = error
-                    .downcast_ref::<SharedPeerError>()
-                    .is_some_and(|error| error.inner_debug().contains("NotFoundResponse"));
-                if !missing {
+            let outcome = match &result {
+                Err(error) => {
+                    let missing = error
+                        .downcast_ref::<SharedPeerError>()
+                        .is_some_and(|error| error.inner_debug().contains("NotFoundResponse"));
                     // Only a completed peer error, including its response timeout, is failure
                     // evidence. Dropping a caller, losing hedge or sync reset remains neutral.
-                    let _ = failure_tx.send((key, connection_info, hash));
+                    //
+                    // # Security
+                    //
+                    // A `notfound` isn't a failure, but the peer must not get the retry. The
+                    // inventory collector can't be relied on to record it: it drops hashes after
+                    // the first `MAX_INV_PER_MAP`, and peers can evict its records.
+                    Some(if missing {
+                        InvOutcome::Refused
+                    } else {
+                        InvOutcome::Failed
+                    })
                 }
+                Ok(Response::Blocks(blocks) | Response::EarlyBlocks(blocks))
+                    if (advertised || is_repeat)
+                        && blocks.iter().any(|block| block.available().is_some()) =>
+                {
+                    Some(InvOutcome::Served)
+                }
+                Ok(_) => None,
+            };
+            // Security: send this before the caller gets the block, see `drain_inv_failures()`.
+            if let Some(outcome) = outcome {
+                let _ = failure_tx.send((key, connection_info, hash, outcome));
             }
             result
         }
@@ -1864,12 +2065,13 @@ where
                 .expect("each original queue entry is visited once");
 
             match self.select_inv_route(&queued.request, queued.hash) {
-                InvRoute::Peer(_) if keep_last_peer && self.ready_services.len() == 1 => {
+                InvRoute::Peer { .. } if keep_last_peer && self.ready_services.len() == 1 => {
                     self.queued_inv_requests.push_back(queued);
                 }
-                InvRoute::Peer(peer) => {
+                InvRoute::Peer { peer, advertised } => {
                     let _span = queued.span.enter();
-                    let response_fut = self.call_inv_peer(peer, queued.request, queued.hash);
+                    let response_fut =
+                        self.call_inv_peer(peer, queued.request, queued.hash, advertised);
                     routed_any = true;
                     // If the receiver was dropped since the check above, dropping the response
                     // future cancels the peer's request.
@@ -2231,6 +2433,10 @@ where
         // Drain stall events first, so disconnects free up slots that
         // `poll_discover` can fill in the same poll cycle.
         self.drain_stall_events(&mut peer_cx);
+
+        // Remove banned and outdated connections before they can block admission
+        // of eligible replacements in the same connection-limit group.
+        self.disconnect_from_ineligible_peers();
 
         // Check for new peers, and register a task wakeup when the next new peers arrive. New peers
         // can be infrequent if our connection slots are full, or we're connected to all

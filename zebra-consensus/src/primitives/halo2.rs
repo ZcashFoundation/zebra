@@ -23,14 +23,14 @@ use zebra_chain::{
 
 use crate::{error::TransactionError, BoxError};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tower::Service;
 use tower_batch_control::{Batch, BatchControl, RequestWeight};
 use tower_fallback::Fallback;
 
 use super::{
     cache::{CacheKey, Cached, CachedItem, ShieldedPool, CACHE_CAPACITY},
-    spawn_fifo,
+    spawn_fifo, FALLBACK_PERMITS,
 };
 
 #[cfg(test)]
@@ -275,7 +275,7 @@ impl Service<Item> for OrchardFallback {
     }
 
     fn call(&mut self, item: Item) -> Self::Future {
-        Verifier::verify_single_spawning(item, self.vk).boxed()
+        Verifier::verify_single_spawning(item, self.vk, FALLBACK_PERMITS.clone()).boxed()
     }
 }
 
@@ -295,6 +295,7 @@ fn batch_verifier(vk: &'static ItemVerifyingKey) -> VerifierService {
             HALO2_MAX_BATCH_SIZE,
             None,
             super::MAX_BATCH_LATENCY,
+            super::MAX_BATCH_IDLE,
         ),
         OrchardFallback { vk },
     )
@@ -535,12 +536,25 @@ impl Verifier {
     }
 
     /// Verify a single item against `vk` using a thread pool, and return the result.
+    ///
+    /// The verification waits for one of `permits`, which is [`FALLBACK_PERMITS`] outside tests.
     async fn verify_single_spawning(
         item: Item,
         vk: &'static ItemVerifyingKey,
+        permits: Arc<Semaphore>,
     ) -> Result<(), BoxError> {
+        // Security: see `FALLBACK_PERMITS`.
+        let permit = permits.acquire_owned().await?;
+
         // Correctness: Do CPU-intensive work on a dedicated thread, to avoid blocking other futures.
-        if spawn_fifo(move || item.verify_single(vk)).await? {
+        // The job holds the permit, because dropping this future doesn't cancel the job.
+        let is_valid = spawn_fifo(move || {
+            let _permit = permit;
+            item.verify_single(vk)
+        })
+        .await?;
+
+        if is_valid {
             Ok(())
         } else {
             Err(TransactionError::Halo2VerificationFailed.into())

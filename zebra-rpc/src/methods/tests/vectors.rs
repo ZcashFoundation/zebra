@@ -24,6 +24,7 @@ use zebra_chain::{
     chain_tip::{mock::MockChainTip, NoChainTip},
     history_tree::HistoryTree,
     parameters::{
+        test_networks,
         testnet::{self, Parameters},
         Network::*,
         NetworkKind,
@@ -157,7 +158,11 @@ async fn rpc_getdeprecationinfo() {
         .expect("getdeprecationinfo should succeed");
     assert_eq!(deprecation_info.end_of_service, None);
 
-    let end_of_support_height = 3_546_440;
+    // This node has no tip, so the estimate counts the blocks remaining after the highest
+    // compiled-in checkpoint, not after genesis. Place the end of support after it, so the
+    // test doesn't fail when the checkpoints are updated.
+    let checkpoint_height = Mainnet.checkpoint_list().max_height();
+    let end_of_support_height = checkpoint_height.0 + 20_000;
     let rpc = rpc.with_end_of_support_height(Some(Height(end_of_support_height)));
     let end_of_service = rpc
         .get_deprecation_info()
@@ -167,9 +172,6 @@ async fn rpc_getdeprecationinfo() {
         .expect("end_of_service should be present when an end of support height is set");
 
     assert_eq!(end_of_service.block_height, end_of_support_height);
-    // This node has no tip, so the estimate counts the blocks remaining after the highest
-    // compiled-in checkpoint, not after genesis.
-    let checkpoint_height = Mainnet.checkpoint_list().max_height();
     let remaining_blocks = i64::from(end_of_support_height - checkpoint_height.0);
     let expected_offset = remaining_blocks * 75 - 24 * 60 * 60;
     assert!(end_of_service.estimated_time > Utc::now().timestamp());
@@ -384,6 +386,66 @@ async fn get_block_data(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn rpc_getblock_rejects_incomplete_stored_bodies() {
+    use zebra_state::{BlockReadError, DiskWriteBatch, TransactionLocation, WriteDisk};
+
+    let _init_guard = zebra_test::init();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let blocks: Vec<Arc<Block>> = zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS
+            .values()
+            .take(2)
+            .map(|bytes| bytes.zcash_deserialize_into().unwrap())
+            .collect();
+        let block = blocks.last().unwrap().clone();
+        let height = block.coinbase_height().unwrap();
+        let unknown_height = height.next().unwrap();
+        let (state, read_state, tip, _) =
+            zebra_state::populated_state_with_debug(blocks, &Mainnet, true).await;
+        let mut batch = DiskWriteBatch::new();
+        batch.zs_delete_range(
+            &read_state.db().cf_handle("tx_by_loc").unwrap(),
+            TransactionLocation::min_for_height(height),
+            TransactionLocation::min_for_height(height.next().unwrap()),
+        );
+        read_state.db().write_batch(batch).unwrap();
+
+        let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let (rpc, rpc_tx_queue) = RpcImpl::new(
+            Mainnet,
+            Default::default(),
+            Default::default(),
+            "0.0.1",
+            "RPC test",
+            Buffer::new(mempool, 1),
+            Buffer::new(state, 1),
+            Buffer::new(read_state, 1),
+            MockService::build().for_unit_tests(),
+            MockSyncStatus::default(),
+            tip,
+            MockAddressBookPeers::default(),
+            rx,
+            None,
+        );
+        let expected = BlockReadError::BlockBodyUnavailable { height }.to_string();
+        for verbosity in [0, 2, 3] {
+            for query in [height.0.to_string(), block.hash().to_string()] {
+                let error = rpc.get_block(query, Some(verbosity)).await.unwrap_err();
+                assert_eq!(error.message(), expected);
+            }
+        }
+        let error = rpc
+            .get_block(unknown_height.0.to_string(), Some(0))
+            .await
+            .unwrap_err();
+        assert_eq!(error.message(), "Block not found");
+        rpc_tx_queue.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rpc_getblock() {
     let _init_guard = zebra_test::init();
 
@@ -533,6 +595,12 @@ async fn rpc_getblock() {
                 value_pools: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
+                nsm_value_balance: block_info.as_ref().map(|d| GetBlockchainInfoBalance::nsm(
+                    &Mainnet,
+                    Height(i.try_into().expect("valid u32")),
+                    d.value_pools().nsm_amount(),
+                    delta.map(|delta| delta.nsm_amount())
+                )),
             }))
         );
     }
@@ -588,6 +656,12 @@ async fn rpc_getblock() {
                 chain_supply: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools())),
+                nsm_value_balance: block_info.as_ref().map(|d| GetBlockchainInfoBalance::nsm(
+                    &Mainnet,
+                    Height(i.try_into().expect("valid u32")),
+                    d.value_pools().nsm_amount(),
+                    delta.map(|delta| delta.nsm_amount())
+                )),
                 value_pools: block_info
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
             }))
@@ -635,6 +709,7 @@ async fn rpc_getblock() {
                 solution,
                 chain_supply,
                 value_pools,
+                nsm_value_balance,
             } = &**obj;
             assert_eq!(hash, &block.hash());
             assert_eq!(confirmations, &((blocks.len() - i) as i64));
@@ -667,6 +742,15 @@ async fn rpc_getblock() {
                 block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools()))
+            );
+            assert_eq!(
+                *nsm_value_balance,
+                block_info.as_ref().map(|d| GetBlockchainInfoBalance::nsm(
+                    &Mainnet,
+                    Height(i.try_into().expect("valid u32")),
+                    d.value_pools().nsm_amount(),
+                    delta.map(|delta| delta.nsm_amount())
+                ))
             );
             assert_eq!(
                 *value_pools,
@@ -735,6 +819,7 @@ async fn rpc_getblock() {
                 solution,
                 chain_supply,
                 value_pools,
+                nsm_value_balance,
             } = &**obj;
             assert_eq!(hash, &block.hash());
             assert_eq!(confirmations, &((blocks.len() - i) as i64));
@@ -767,6 +852,15 @@ async fn rpc_getblock() {
                 block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools()))
+            );
+            assert_eq!(
+                *nsm_value_balance,
+                block_info.as_ref().map(|d| GetBlockchainInfoBalance::nsm(
+                    &Mainnet,
+                    Height(i.try_into().expect("valid u32")),
+                    d.value_pools().nsm_amount(),
+                    delta.map(|delta| delta.nsm_amount())
+                ))
             );
             assert_eq!(
                 *value_pools,
@@ -874,6 +968,12 @@ async fn rpc_getblock() {
                 chain_supply: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools())),
+                nsm_value_balance: block_info.as_ref().map(|d| GetBlockchainInfoBalance::nsm(
+                    &Mainnet,
+                    Height(i.try_into().expect("valid u32")),
+                    d.value_pools().nsm_amount(),
+                    delta.map(|delta| delta.nsm_amount())
+                )),
                 value_pools: block_info
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
             }))
@@ -931,6 +1031,12 @@ async fn rpc_getblock() {
                 chain_supply: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools())),
+                nsm_value_balance: block_info.as_ref().map(|d| GetBlockchainInfoBalance::nsm(
+                    &Mainnet,
+                    Height(i.try_into().expect("valid u32")),
+                    d.value_pools().nsm_amount(),
+                    delta.map(|delta| delta.nsm_amount())
+                )),
                 value_pools: block_info
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
             }))
@@ -1170,6 +1276,214 @@ async fn rpc_getblock_side_chain_verbosity2_does_not_panic() {
         };
         assert_eq!(tx_obj.height, Some(-1));
         assert_eq!(tx_obj.confirmations, Some(0));
+    }
+}
+
+/// Returns a balance of `zat` zatoshis.
+fn balance_zat(zat: i64) -> Amount<NonNegative> {
+    Amount::try_from(zat).expect("test balances are valid")
+}
+
+/// Returns a change of `zat` zatoshis.
+fn change_zat(zat: i64) -> Amount<NegativeAllowed> {
+    Amount::try_from(zat).expect("test changes are valid")
+}
+
+/// Returns block balances with the given transparent, Orchard, and NSM amounts, in zatoshis.
+fn block_info_with_balances(transparent_zat: i64, orchard_zat: i64, nsm_zat: i64) -> BlockInfo {
+    let mut value_pools = ValueBalance::from_transparent_amount(balance_zat(transparent_zat));
+    value_pools
+        .set_orchard_value_balance(ValueBalance::from_orchard_amount(balance_zat(orchard_zat)));
+    value_pools.set_nsm_amount(balance_zat(nsm_zat));
+    BlockInfo::new(value_pools, 0)
+}
+
+/// Returns the entry with `id` in a `getblock` response's `valuePools`.
+fn value_pool<'a>(obj: &'a BlockObject, id: &str) -> &'a GetBlockchainInfoBalance {
+    obj.value_pools
+        .as_ref()
+        .expect("the response has value pools")
+        .iter()
+        .find(|pool| pool.id() == id)
+        .expect("the response has every value pool")
+}
+
+/// Calls verbose `getblock` for `block` on Mainnet, with a mock state that reports the block at
+/// `height` in the best chain, and the parent and block balances as `prev_block_info` and
+/// `block_info`.
+async fn getblock_with_block_info(
+    block: Arc<Block>,
+    verbosity: u8,
+    height: Height,
+    prev_block_info: Option<BlockInfo>,
+    block_info: BlockInfo,
+) -> BlockObject {
+    let block_hash = block.hash();
+    let block_size = block.zcash_serialized_size();
+    let previous_block_hash = block.header.previous_block_hash;
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build()
+        .with_max_request_delay(std::time::Duration::from_secs(5))
+        .for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _rpc_tx_queue) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state.clone(), 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let hash_str = block_hash.to_string();
+    let block_future = tokio::spawn(async move { rpc.get_block(hash_str, Some(verbosity)).await });
+
+    read_state
+        .expect_request(ReadRequest::BlockHeader(block_hash.into()))
+        .await
+        .respond(ReadResponse::BlockHeader {
+            header: block.header.clone(),
+            hash: block_hash,
+            height,
+            next_block_hash: None,
+        });
+    read_state
+        .expect_request(ReadRequest::SaplingTree(block_hash.into()))
+        .await
+        .respond(ReadResponse::SaplingTree(Some(Default::default())));
+    read_state
+        .expect_request(ReadRequest::Depth(block_hash))
+        .await
+        .respond(ReadResponse::Depth(Some(0)));
+
+    if verbosity == 3 {
+        read_state
+            .expect_request(ReadRequest::SpentOutputs(block_hash.into()))
+            .await
+            .respond(ReadResponse::SpentOutputs(None));
+    }
+
+    if verbosity == 1 {
+        let tx_ids: Arc<[transaction::Hash]> =
+            block.transactions.iter().map(|tx| tx.hash()).collect();
+        read_state
+            .expect_request(ReadRequest::TransactionIdsForBlock(block_hash.into()))
+            .await
+            .respond(ReadResponse::TransactionIdsForBlock(Some(tx_ids)));
+    } else {
+        read_state
+            .expect_request(ReadRequest::BlockAndSize(block_hash.into()))
+            .await
+            .respond(ReadResponse::BlockAndSize(Some((block, block_size))));
+    }
+    read_state
+        .expect_request(ReadRequest::OrchardTree(block_hash.into()))
+        .await
+        .respond(ReadResponse::OrchardTree(Some(Default::default())));
+    read_state
+        .expect_request(ReadRequest::IronwoodTree(block_hash.into()))
+        .await
+        .respond(ReadResponse::IronwoodTree(Some(Default::default())));
+    read_state
+        .expect_request(ReadRequest::BlockInfo(previous_block_hash.into()))
+        .await
+        .respond(ReadResponse::BlockInfo(prev_block_info));
+    read_state
+        .expect_request(ReadRequest::BlockInfo(block_hash.into()))
+        .await
+        .respond(ReadResponse::BlockInfo(Some(block_info)));
+
+    let GetBlockResponse::Object(obj) = block_future
+        .await
+        .expect("task should not panic")
+        .expect("getblock should succeed")
+    else {
+        panic!("verbose getblock returns an object");
+    };
+
+    *obj
+}
+
+/// If the parent block's balances are missing, for example after a reorg between the state
+/// reads, `getblock` reports the block's balances without changes, rather than reporting each
+/// whole balance as the block's change.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getblock_omits_value_changes_without_parent_balances() {
+    let _init_guard = zebra_test::init();
+
+    let block: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+
+    for verbosity in 1..=3 {
+        let obj = getblock_with_block_info(
+            block.clone(),
+            verbosity,
+            Height(1),
+            None,
+            block_info_with_balances(500_000_000, 300_000_000, 200_000_000),
+        )
+        .await;
+
+        let pools = obj
+            .value_pools
+            .as_ref()
+            .expect("the response has value pools");
+        assert!(pools.iter().all(|pool| pool.value_delta_zat().is_none()));
+        assert!(pools.iter().all(|pool| pool.value_delta().is_none()));
+        assert_eq!(
+            value_pool(&obj, "transparent").chain_value_zat(),
+            balance_zat(500_000_000)
+        );
+
+        let nsm = obj
+            .nsm_value_balance
+            .as_ref()
+            .expect("the response has the NSM balance");
+        assert_eq!(nsm.chain_value_zat(), balance_zat(200_000_000));
+        assert_eq!(nsm.value_delta_zat(), None);
+    }
+}
+
+/// The balances before the genesis block are zero, so the genesis block's changes are its
+/// balances.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getblock_genesis_value_changes_are_its_balances() {
+    let _init_guard = zebra_test::init();
+
+    let block: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+
+    for verbosity in 1..=3 {
+        let obj = getblock_with_block_info(
+            block.clone(),
+            verbosity,
+            Height(0),
+            None,
+            block_info_with_balances(500_000_000, 0, 0),
+        )
+        .await;
+
+        assert_eq!(
+            value_pool(&obj, "transparent").value_delta_zat(),
+            Some(change_zat(500_000_000))
+        );
+        assert_eq!(
+            value_pool(&obj, "orchard").value_delta_zat(),
+            Some(Amount::zero())
+        );
     }
 }
 
@@ -1621,7 +1935,7 @@ async fn rpc_getaddresstxids_invalid_arguments() {
 async fn rpc_getaddresstxids_response() {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         let blocks: Vec<Arc<Block>> = network
             .blockchain_map()
             .values()
@@ -3454,6 +3768,10 @@ async fn getblocktemplate_precomputed() {
         .with_max_request_delay(request_delay)
         .for_unit_tests();
 
+    let mut block_verifier_router: MockService<_, _, _, BoxError> = MockService::build()
+        .with_max_request_delay(request_delay)
+        .for_unit_tests();
+
     let mut mock_sync_status = MockSyncStatus::default();
     mock_sync_status.set_is_close_to_tip(true);
 
@@ -3488,7 +3806,7 @@ async fn getblocktemplate_precomputed() {
         Buffer::new(mempool.clone(), 1),
         state.clone(),
         Buffer::new(read_state.clone(), 1),
-        MockService::build().for_unit_tests(),
+        block_verifier_router.clone(),
         mock_sync_status,
         mock_tip,
         MockAddressBookPeers::default(),
@@ -3525,6 +3843,10 @@ async fn getblocktemplate_precomputed() {
                             })
                         }
                         ReadRequest::Tip => ReadResponse::Tip(Some((tip_height, tip_hash))),
+                        ReadRequest::MiningCandidate => ReadResponse::MiningCandidate(None),
+                        ReadRequest::MiningCandidateChanges => {
+                            ReadResponse::MiningCandidateChanges(Default::default())
+                        }
                         other => panic!("unexpected read state request: {other:?}"),
                     });
             }
@@ -3549,7 +3871,9 @@ async fn getblocktemplate_precomputed() {
     let (read_state_responder, mempool_responder) = spawn_responders(tip_height, tip_hash);
 
     let updater = rpc
-        .spawn_block_template_updater()
+        .spawn_block_template_updater(&zebra_node_services::mempool::MempoolTxSubscriber::new(
+            tokio::sync::broadcast::channel(1).0,
+        ))
         .expect("mining is configured");
 
     // Wait for the updater task to precompute a template for the mock chain tip.
@@ -3570,6 +3894,16 @@ async fn getblocktemplate_precomputed() {
     })
     .await
     .expect("the updater task should precompute a template for the chain tip");
+
+    // Each published template is validated as a block proposal, so the block verifier doesn't
+    // validate it again when a miner submits it with a proof of work.
+    block_verifier_router
+        .expect_request_that(|request| {
+            matches!(request, zebra_consensus::Request::CheckProposal(proposal)
+                if proposal.header.previous_block_hash == tip_hash)
+        })
+        .await
+        .respond(Hash([0; 32]));
 
     // The RPC validates the tip against the state, then must answer from the precomputed template:
     // the mempool never responds again, so selecting transactions for a fresh template would block
@@ -3700,7 +4034,13 @@ async fn getblocktemplate_long_poll_waits_for_a_new_template() {
                 let tip_reads = tip_reads.clone();
                 read_state
                     .expect_request_that(|req| {
-                        matches!(req, ReadRequest::ChainInfo | ReadRequest::Tip)
+                        matches!(
+                            req,
+                            ReadRequest::ChainInfo
+                                | ReadRequest::Tip
+                                | ReadRequest::MiningCandidate
+                                | ReadRequest::MiningCandidateChanges
+                        )
                     })
                     .await
                     .respond_with(move |req| match req {
@@ -3723,6 +4063,10 @@ async fn getblocktemplate_long_poll_waits_for_a_new_template() {
                         ReadRequest::Tip => {
                             tip_reads.fetch_add(1, Ordering::SeqCst);
                             ReadResponse::Tip(Some((tip_height, tip_hash)))
+                        }
+                        ReadRequest::MiningCandidate => ReadResponse::MiningCandidate(None),
+                        ReadRequest::MiningCandidateChanges => {
+                            ReadResponse::MiningCandidateChanges(Default::default())
                         }
                         other => panic!("unexpected read state request: {other:?}"),
                     });
@@ -3788,7 +4132,9 @@ async fn getblocktemplate_long_poll_waits_for_a_new_template() {
     });
 
     let updater = rpc
-        .spawn_block_template_updater()
+        .spawn_block_template_updater(&zebra_node_services::mempool::MempoolTxSubscriber::new(
+            tokio::sync::broadcast::channel(1).0,
+        ))
         .expect("mining is configured");
 
     let template_cache = rpc
@@ -3900,6 +4246,10 @@ async fn getblocktemplate_long_poll_expires_once() {
                             ReadResponse::Tip(Some((chain_info.tip_height, chain_info.tip_hash)))
                         }
                         ReadRequest::ChainInfo => ReadResponse::ChainInfo(chain_info),
+                        ReadRequest::MiningCandidate => ReadResponse::MiningCandidate(None),
+                        ReadRequest::MiningCandidateChanges => {
+                            ReadResponse::MiningCandidateChanges(Default::default())
+                        }
                         other => panic!("unexpected state request: {other:?}"),
                     })
                 }
@@ -4174,6 +4524,10 @@ async fn getblocktemplate_ignores_precomputed_template_when_tip_channel_lags_sta
                             })
                         }
                         ReadRequest::Tip => ReadResponse::Tip(Some((tip_height, tip_hash))),
+                        ReadRequest::MiningCandidate => ReadResponse::MiningCandidate(None),
+                        ReadRequest::MiningCandidateChanges => {
+                            ReadResponse::MiningCandidateChanges(Default::default())
+                        }
                         other => panic!("unexpected read state request: {other:?}"),
                     });
             }
@@ -4199,7 +4553,9 @@ async fn getblocktemplate_ignores_precomputed_template_when_tip_channel_lags_sta
     let (read_state_responder, mempool_responder) = spawn_responders(tip_height, tip_hash);
 
     let updater = rpc
-        .spawn_block_template_updater()
+        .spawn_block_template_updater(&zebra_node_services::mempool::MempoolTxSubscriber::new(
+            tokio::sync::broadcast::channel(1).0,
+        ))
         .expect("mining is configured");
 
     let template_cache = rpc
@@ -4312,6 +4668,340 @@ async fn rpc_submitblock_errors() {
 
     // See zebrad's `integration::regtest::regtest_block_templates_are_valid_block_submissions`
     // for the success case.
+}
+
+/// `submitblock` stops waiting for a block that the block verifier doesn't answer for, like a
+/// block whose parent is still being verified, and reports that the block wasn't validated. The
+/// block's verification carries on, and the block is announced when it is committed.
+#[tokio::test(start_paused = true)]
+async fn rpc_submitblock_stops_waiting_for_the_block_verifier() {
+    use crate::SubmitBlockChannel;
+
+    let _init_guard = zebra_test::init();
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut block_verifier_router: MockService<_, _, _, BoxError> =
+        MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let submitted_blocks = SubmitBlockChannel::new();
+    let (rpc, _) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(mempool, 1),
+        Buffer::new(state, 1),
+        Buffer::new(read_state, 1),
+        block_verifier_router.clone(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        Some(submitted_blocks.sender()),
+    );
+    let mut mined_blocks = submitted_blocks.receiver();
+
+    let block_bytes = zebra_test::vectors::BLOCK_MAINNET_1_BYTES.to_vec();
+    let block: Block = block_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+    let mut submission =
+        tokio::spawn(async move { rpc.submit_block(HexData(block_bytes), None).await });
+
+    // Keep the request without answering it, as the verifier does for a block that waits for
+    // its parent.
+    let pending_request = block_verifier_router
+        .expect_request_that(|request| matches!(request, zebra_consensus::Request::Commit(_)))
+        .await;
+
+    let just_before = SUBMIT_BLOCK_TIMEOUT - Duration::from_secs(1);
+    assert!(
+        tokio::time::timeout(just_before, &mut submission)
+            .await
+            .is_err(),
+        "submitblock waits for the block verifier until its timeout",
+    );
+
+    let response = tokio::time::timeout(Duration::from_secs(2), submission)
+        .await
+        .expect("submitblock answers at its timeout")
+        .expect("the submitblock task doesn't panic");
+    assert_eq!(response, Ok(SubmitBlockErrorResponse::Inconclusive.into()));
+    assert!(
+        mined_blocks.try_recv().is_err(),
+        "a block isn't announced before it is committed",
+    );
+
+    // The request wasn't dropped: the block is committed after the answer, and announced.
+    pending_request.respond(block.hash());
+    let mined_block = tokio::time::timeout(Duration::from_secs(1), mined_blocks.recv())
+        .await
+        .expect("the block is announced once it is committed");
+    assert_eq!(mined_block, Some((block.hash(), Height(1))));
+}
+
+/// `submitblock` gives the block verifier a solved block proposal with the proposal's decoded
+/// transactions, and decodes any other block.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_submitblock_reuses_validated_proposal_transactions() {
+    use crate::{methods::types::get_block_template::BlockProposalResponse, SubmitBlockChannel};
+
+    let _init_guard = zebra_test::init();
+
+    // The verifier accepts every block, and reports the blocks it gets.
+    let (verified_tx, mut verified_rx) = tokio::sync::mpsc::unbounded_channel();
+    let verifier = tower::service_fn(move |request: zebra_consensus::Request| {
+        let block = request.block();
+        let hash = block.hash();
+        verified_tx
+            .send(block)
+            .expect("the test holds the receiver");
+        std::future::ready(Ok::<_, BoxError>(hash))
+    });
+
+    let proposal_bytes = zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES.to_vec();
+    let proposal: Arc<Block> = proposal_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+    let tip_height = Height(1_687_106);
+
+    // The proposal check reads the chain info, to check that the proposal extends the tip.
+    let chain_info = GetBlockTemplateChainInfo {
+        tip_height,
+        tip_hash: proposal.header.previous_block_hash,
+        chain_value_pools: ValueBalance::zero(),
+        expected_difficulty: proposal.header.difficulty_threshold,
+        cur_time: DateTime32::now(),
+        min_time: DateTime32::now(),
+        max_time: DateTime32::now(),
+        chain_history_root: fake_history_tree(&Mainnet).hash(),
+    };
+    let read_state = tower::service_fn(move |request| {
+        assert!(matches!(request, ReadRequest::ChainInfo));
+        std::future::ready(Ok::<_, BoxError>(ReadResponse::ChainInfo(
+            chain_info.clone(),
+        )))
+    });
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (mock_tip, tip_sender) = MockChainTip::new();
+    tip_sender.send_best_tip_height(tip_height);
+    tip_sender.send_best_tip_block_time(chrono::Utc::now());
+    let mut sync_status = MockSyncStatus::default();
+    sync_status.set_is_close_to_tip(true);
+    let submitted_blocks = SubmitBlockChannel::new();
+    let (rpc, _) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        MockService::build().for_unit_tests::<mempool::Request, mempool::Response, BoxError>(),
+        MockService::build()
+            .for_unit_tests::<zebra_state::Request, zebra_state::Response, BoxError>(),
+        read_state,
+        verifier,
+        sync_status,
+        mock_tip,
+        MockAddressBookPeers::default(),
+        rx,
+        Some(submitted_blocks.sender()),
+    );
+
+    let response = rpc
+        .get_block_template(Some(GetBlockTemplateParameters {
+            mode: GetBlockTemplateRequestMode::Proposal,
+            data: Some(HexData(proposal_bytes.clone())),
+            ..Default::default()
+        }))
+        .await
+        .expect("the proposal is checked");
+    assert_eq!(
+        response,
+        GetBlockTemplateResponse::ProposalMode(BlockProposalResponse::Valid),
+    );
+    let proposal = verified_rx.recv().await.expect("the proposal was verified");
+    assert!(proposal.transactions.len() > 1);
+
+    // A refreshed block template with the same transactions only has a new time, which follows
+    // the version and three 32-byte fields in the header. Its proposal has the first proposal's
+    // transaction objects, so the block verifier finds a solved block's transactions in either
+    // proposal by comparing pointers.
+    let mut refreshed_bytes = proposal_bytes.clone();
+    refreshed_bytes[4 + 32 + 32 + 32] ^= 1;
+
+    let response = rpc
+        .get_block_template(Some(GetBlockTemplateParameters {
+            mode: GetBlockTemplateRequestMode::Proposal,
+            data: Some(HexData(refreshed_bytes.clone())),
+            ..Default::default()
+        }))
+        .await
+        .expect("the refreshed proposal is checked");
+    assert_eq!(
+        response,
+        GetBlockTemplateResponse::ProposalMode(BlockProposalResponse::Valid),
+    );
+    let refreshed = verified_rx
+        .recv()
+        .await
+        .expect("the refreshed proposal was verified");
+    assert_ne!(refreshed.header.time, proposal.header.time);
+    assert!(
+        refreshed
+            .transactions
+            .iter()
+            .zip(&proposal.transactions)
+            .all(|(refreshed, proposal)| Arc::ptr_eq(refreshed, proposal)),
+        "a proposal with a validated proposal's transactions isn't decoded again",
+    );
+
+    // Solving a proposal only changes the nonce and solution in its header. The nonce follows
+    // the time and the difficulty threshold.
+    let mut solved_bytes = refreshed_bytes.clone();
+    solved_bytes[4 + 32 + 32 + 32 + 4 + 4] ^= 1;
+
+    let response = rpc.submit_block(HexData(solved_bytes), None).await;
+    assert_eq!(response, Ok(SubmitBlockResponse::Accepted));
+    let solved = verified_rx.recv().await.expect("the block was verified");
+    assert_ne!(solved.hash(), refreshed.hash());
+    assert_eq!(solved.header.time, refreshed.header.time);
+    assert!(
+        solved
+            .transactions
+            .iter()
+            .zip(&refreshed.transactions)
+            .all(|(solved, refreshed)| Arc::ptr_eq(solved, refreshed)),
+        "a solved proposal's transactions aren't decoded again",
+    );
+
+    // A block that wasn't validated as a proposal is decoded.
+    let other_bytes = zebra_test::vectors::BLOCK_MAINNET_1687106_BYTES.to_vec();
+    let other: Arc<Block> = other_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+
+    let response = rpc.submit_block(HexData(other_bytes), None).await;
+    assert_eq!(response, Ok(SubmitBlockResponse::Accepted));
+    let submitted = verified_rx.recv().await.expect("the block was verified");
+    assert_eq!(submitted, other);
+}
+
+/// The bytes after a block proposal aren't kept with its transactions. So proposals that only
+/// differ in those bytes are kept once, and don't take the places of other proposals.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_proposal_transactions_are_kept_without_trailing_bytes() {
+    use crate::methods::types::get_block_template::{
+        proposal::MAX_PROPOSAL_TRANSACTIONS, BlockProposalResponse,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    // The verifier accepts every block.
+    let verifier = tower::service_fn(|request: zebra_consensus::Request| {
+        std::future::ready(Ok::<_, BoxError>(request.block().hash()))
+    });
+
+    let proposal_bytes = zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES.to_vec();
+    let proposal: Arc<Block> = proposal_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+    let tip_height = Height(1_687_106);
+
+    // The proposal check reads the chain info, to check that the proposal extends the tip.
+    let chain_info = GetBlockTemplateChainInfo {
+        tip_height,
+        tip_hash: proposal.header.previous_block_hash,
+        chain_value_pools: ValueBalance::zero(),
+        expected_difficulty: proposal.header.difficulty_threshold,
+        cur_time: DateTime32::now(),
+        min_time: DateTime32::now(),
+        max_time: DateTime32::now(),
+        chain_history_root: fake_history_tree(&Mainnet).hash(),
+    };
+    let read_state = tower::service_fn(move |request| {
+        assert!(matches!(request, ReadRequest::ChainInfo));
+        std::future::ready(Ok::<_, BoxError>(ReadResponse::ChainInfo(
+            chain_info.clone(),
+        )))
+    });
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (mock_tip, tip_sender) = MockChainTip::new();
+    tip_sender.send_best_tip_height(tip_height);
+    tip_sender.send_best_tip_block_time(chrono::Utc::now());
+    let mut sync_status = MockSyncStatus::default();
+    sync_status.set_is_close_to_tip(true);
+    let (rpc, _) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        MockService::build().for_unit_tests::<mempool::Request, mempool::Response, BoxError>(),
+        MockService::build()
+            .for_unit_tests::<zebra_state::Request, zebra_state::Response, BoxError>(),
+        read_state,
+        verifier,
+        sync_status,
+        mock_tip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let check_proposal = |bytes: Vec<u8>| async {
+        let response = rpc
+            .get_block_template(Some(GetBlockTemplateParameters {
+                mode: GetBlockTemplateRequestMode::Proposal,
+                data: Some(HexData(bytes)),
+                ..Default::default()
+            }))
+            .await
+            .expect("the proposal is checked");
+        assert_eq!(
+            response,
+            GetBlockTemplateResponse::ProposalMode(BlockProposalResponse::Valid),
+        );
+    };
+    let is_kept = |bytes: &[u8]| {
+        rpc.gbt
+            .proposal_transactions()
+            .block_with_validated_transactions(bytes)
+            .is_some()
+    };
+
+    // Another proposal's transactions are kept first, so they are the first to be dropped.
+    let mut other_bytes = zebra_test::vectors::BLOCK_MAINNET_1687106_BYTES.to_vec();
+    let other: Arc<Block> = other_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+    rpc.gbt.proposal_transactions().insert(other, &other_bytes);
+    assert!(is_kept(&other_bytes));
+
+    // More proposals than are kept, which only differ in the bytes after the block.
+    for trailing_byte in 0..=MAX_PROPOSAL_TRANSACTIONS {
+        let mut bytes = proposal_bytes.clone();
+        bytes.push(u8::try_from(trailing_byte).expect("the number of kept proposals is small"));
+        check_proposal(bytes).await;
+    }
+
+    assert!(
+        is_kept(&proposal_bytes),
+        "the proposal is found by the block's own bytes"
+    );
+    assert!(
+        is_kept(&other_bytes),
+        "bytes after a proposal don't give it another place"
+    );
+
+    // The same bytes after another block aren't that block's proposal.
+    other_bytes.push(0);
+    assert!(!is_kept(&other_bytes));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5709,4 +6399,138 @@ async fn rpc_getnetworkinfo_does_not_block_on_address_book_contention() {
         .expect("RPC task should not panic")
         .expect("RPC should succeed");
     assert_eq!(response.connections, 0);
+}
+
+/// The NSM value balance is monitored from the block before NU7 activation, also when it is
+/// zero, and not before.
+#[test]
+fn nsm_value_balance_is_monitored_from_the_block_before_nu7_activation() {
+    let nu7 = NetworkUpgrade::Nu7
+        .activation_height(&Mainnet)
+        .expect("NU7 is scheduled on Mainnet");
+    let before_nu7 = nu7.previous().expect("NU7 does not activate at genesis");
+
+    let monitored = |height, zat| {
+        GetBlockchainInfoBalance::nsm(&Mainnet, height, balance_zat(zat), None).monitored()
+    };
+
+    assert!(monitored(nu7, 0));
+    assert!(monitored(before_nu7, 0));
+    assert!(!monitored(before_nu7.previous().expect("valid height"), 0));
+}
+
+/// Verbose `getblock` reports ZIP 237's NSM value balance at NU7 - 1 and NU7, although the state
+/// credits `INITIAL_NSM_VALUE_BALANCE` in the NU7 activation block.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getblock_reports_the_initial_nsm_value_balance_before_nu7_activation() {
+    let _init_guard = zebra_test::init();
+
+    let block: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let nu7 = NetworkUpgrade::Nu7
+        .activation_height(&Mainnet)
+        .expect("NU7 is scheduled on Mainnet");
+    let before_nu7 = nu7.previous().expect("NU7 does not activate at genesis");
+    let initial = i64::from(Mainnet.initial_nsm_value_balance());
+
+    // (height, stored parent NSM, stored block NSM, reported NSM, reported change), in zatoshis.
+    let cases = [
+        (before_nu7, 0, 0, initial, initial),
+        (nu7, 0, initial - 7, initial - 7, -7),
+    ];
+
+    for (height, parent_nsm, nsm, reported, reported_change) in cases {
+        let obj = getblock_with_block_info(
+            block.clone(),
+            1,
+            height,
+            Some(block_info_with_balances(0, 0, parent_nsm)),
+            block_info_with_balances(0, 0, nsm),
+        )
+        .await;
+
+        let nsm_balance = obj.nsm_value_balance.as_ref().expect("has the NSM balance");
+        assert!(nsm_balance.monitored());
+        assert_eq!(nsm_balance.chain_value_zat(), balance_zat(reported));
+        assert_eq!(
+            nsm_balance.value_delta_zat(),
+            Some(change_zat(reported_change))
+        );
+    }
+}
+
+/// Verbose `getblock` reports the block's NSM value balance and its signed change to it, separately
+/// from the value pools' changes, for increases and decreases.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getblock_reports_nonzero_nsm_changes() {
+    let _init_guard = zebra_test::init();
+
+    let block: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let after_nu7 = (NetworkUpgrade::Nu7
+        .activation_height(&Mainnet)
+        .expect("NU7 is scheduled on Mainnet")
+        + 1)
+    .expect("valid height");
+
+    // (parent Orchard, parent NSM, block Orchard, block NSM, NSM change in ZEC), in zatoshis.
+    let cases = [
+        // The NSM value balance increases, and the Orchard pool increases by a different amount.
+        (700_000_000, 100_000_000, 1_000_000_000, 350_000_000, 2.5),
+        // The NSM value balance decreases, and the Orchard pool decreases by a different amount.
+        (1_000_000_000, 350_000_000, 950_000_000, 125_000_000, -2.25),
+    ];
+
+    for (parent_orchard, parent_nsm, orchard, nsm, nsm_change_zec) in cases {
+        for verbosity in 1..=3 {
+            let obj = getblock_with_block_info(
+                block.clone(),
+                verbosity,
+                after_nu7,
+                Some(block_info_with_balances(0, parent_orchard, parent_nsm)),
+                block_info_with_balances(0, orchard, nsm),
+            )
+            .await;
+
+            let nsm_balance = obj
+                .nsm_value_balance
+                .as_ref()
+                .expect("the response has the NSM balance");
+            assert_eq!(nsm_balance.id(), "nsm");
+            assert!(nsm_balance.monitored());
+            assert_eq!(nsm_balance.chain_value_zat(), balance_zat(nsm));
+            assert_eq!(
+                nsm_balance.value_delta_zat(),
+                Some(change_zat(nsm - parent_nsm))
+            );
+
+            let orchard_pool = value_pool(&obj, "orchard");
+            assert_eq!(orchard_pool.chain_value_zat(), balance_zat(orchard));
+            assert_eq!(
+                orchard_pool.value_delta_zat(),
+                Some(change_zat(orchard - parent_orchard))
+            );
+
+            // The NSM value balance is not part of the supply.
+            assert_eq!(
+                obj.chain_supply
+                    .as_ref()
+                    .expect("the response has the chain supply")
+                    .chain_value_zat(),
+                balance_zat(orchard)
+            );
+
+            let json = serde_json::to_value(&obj).expect("the response serializes");
+            let nsm_json = &json["nsmValueBalance"];
+            assert_eq!(nsm_json["chainValueZat"], serde_json::json!(nsm));
+            assert_eq!(
+                nsm_json["valueDeltaZat"],
+                serde_json::json!(nsm - parent_nsm)
+            );
+            assert_eq!(nsm_json["valueDelta"], serde_json::json!(nsm_change_zec));
+            assert_eq!(nsm_json["monitored"], serde_json::json!(true));
+        }
+    }
 }

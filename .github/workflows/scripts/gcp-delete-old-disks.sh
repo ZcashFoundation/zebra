@@ -30,6 +30,7 @@ delete_disks() {
 # Disks from PR jobs and other jobs whose name ends in a run id or a commit hash.
 # Same selector contract as gcp-delete-old-instances.sh: decimal run ids match
 # `[0-9a-f]` only incidentally - do not tighten this to a hex commit hash.
-delete_disks 'name~-[0-9a-f]{7,}$'
+# Never Kubernetes volumes (`pvc-<uuid>`): a claim owns them even while detached.
+delete_disks 'name~-[0-9a-f]{7,}$ AND NOT name~^pvc-'
 # Disks prefixed with "zebrad-", but never the persistent "zebrad-cache-*" chain-state disks.
 delete_disks 'name~^zebrad- AND NOT name~^zebrad-cache'
