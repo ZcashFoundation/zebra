@@ -24,8 +24,7 @@ use tokio::{
 use tokio_stream::wrappers::IntervalStream;
 use tokio_util::{codec::Framed, task::AbortOnDropHandle};
 use tower::Service;
-use tracing::{span, Level, Span};
-use tracing_futures::Instrument;
+use tracing::{span, Instrument, Level, Span};
 
 use zebra_chain::{
     block,
@@ -143,6 +142,12 @@ pub struct ConnectionInfo {
     /// Derived from `remote.version` and the
     /// [current `zebra_network` protocol version](constants::CURRENT_NETWORK_PROTOCOL_VERSION).
     pub negotiated_version: Version,
+
+    /// Whether both ends advertised the compact block relay service bit.
+    ///
+    /// Derived from this connection's version exchange, not gossiped services or user agents.
+    /// This permits compact block relay but does not authenticate or validate any received block.
+    pub early_block_relay: bool,
 }
 
 /// The peer address that we are handshaking with.
@@ -456,7 +461,7 @@ where
         self
     }
 
-    /// Share the live ban list with connection advert delivery.
+    /// Share the live ban list with connection request and advert delivery.
     pub fn with_bans(mut self, bans: tokio::sync::watch::Receiver<crate::BanList>) -> Self {
         self.bans_receiver = Some(bans);
         self
@@ -672,7 +677,7 @@ where
         .is_at_or_near_network_tip(Utc::now());
 
     let network = config.network.clone();
-    let (their_addr, our_services, our_listen_addr) = match connected_addr {
+    let (their_addr, mut our_services, our_listen_addr) = match connected_addr {
         // Version messages require an address, so we use
         // an unspecified address for Isolated connections
         Isolated => {
@@ -696,6 +701,10 @@ where
             (their_addr, our_services, advertise_addr)
         }
     };
+    our_services.set(
+        PeerServices::NODE_COMPACT_BLOCKS,
+        config.compact_block_relay && !matches!(connected_addr, Isolated),
+    );
 
     let start_height = minimum_peer_version
         .chain_tip()
@@ -789,7 +798,7 @@ where
         // Count rejected handshakes by protocol version, without per-peer labels.
         metrics::counter!(
             "zcash.net.peers.obsolete",
-            "remote_version" => remote.version.to_string(),
+            "remote_version" => remote.version.metric_label(),
             "min_version" => min_version.to_string(),
         )
         .increment(1);
@@ -805,8 +814,8 @@ where
 
     // # Security
     //
-    // While syncing, require `NODE_NETWORK` from outbound peers: peers without it can't serve
-    // us historic blocks, but still occupy outbound slots and receive syncer block requests.
+    // While syncing, require `NODE_NETWORK` without `NODE_PRUNED` from outbound peers: other
+    // peers can't serve us historic blocks, but still occupy outbound slots and receive syncer block requests.
     // When many reachable listeners are non-serving, those slots can fill up and stall a fresh
     // sync (#11061). This mirrors Bitcoin Core, which requires block-serving peers during
     // initial block download.
@@ -816,7 +825,7 @@ where
     // connections are always exempt, so light clients can still connect to us.
     if is_syncing
         && matches!(connected_addr, OutboundDirect { .. } | OutboundProxy { .. })
-        && !remote.services.contains(PeerServices::NODE_NETWORK)
+        && !remote.services.serves_full_history()
     {
         debug!(
             remote_ip = ?their_addr,
@@ -825,10 +834,10 @@ where
             "disconnecting from non-serving peer",
         );
 
-        // Count rejected handshakes by advertised services, without per-peer labels.
+        // Peers choose their service bits, so the label names the required service, not the bits.
         metrics::counter!(
             "zcash.net.peers.missing_services",
-            "remote_services" => format!("{:?}", remote.services),
+            "missing_service" => "NODE_NETWORK",
         )
         .increment(1);
 
@@ -841,12 +850,16 @@ where
     }
 
     let negotiated_version = min(constants::CURRENT_NETWORK_PROTOCOL_VERSION, remote.version);
+    let early_block_relay = our_services
+        .intersection(remote.services)
+        .contains(PeerServices::NODE_COMPACT_BLOCKS);
 
     // Limit containing struct size, and avoid multiple duplicates of 300+ bytes of data.
     let connection_info = Arc::new(ConnectionInfo {
         connected_addr: *connected_addr,
         remote,
         negotiated_version,
+        early_block_relay,
     });
 
     debug!(
@@ -861,8 +874,8 @@ where
     // Count connected handshakes by protocol version, without per-peer labels.
     metrics::counter!(
         "zcash.net.peers.connected",
-        "remote_version" => connection_info.remote.version.to_string(),
-        "negotiated_version" => negotiated_version.to_string(),
+        "remote_version" => connection_info.remote.version.metric_label(),
+        "negotiated_version" => negotiated_version.metric_label(),
         "min_version" => min_version.to_string(),
     )
     .increment(1);
@@ -1078,6 +1091,12 @@ where
             let bare_codec = peer_conn.codec_mut();
             bare_codec.reconfigure_version(connection_info.negotiated_version);
             bare_codec.reconfigure_full_body_len();
+            bare_codec.reconfigure_early_block_relay(connection_info.early_block_relay);
+            let compact_recovery = connection_info.early_block_relay.then(|| {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                bare_codec.reconfigure_compact_recovery(receiver);
+                sender
+            });
 
             debug!("constructing client, spawning server");
 
@@ -1120,7 +1139,10 @@ where
             // So we can just track peer activity based on Ping and Pong.
             // (This significantly improves performance, by reducing time system calls.)
             let inbound_ts_collector = address_book_updater.clone();
-            let inbound_inv_collector = inv_collector.clone();
+            let compact_inventory = connection_info
+                .early_block_relay
+                .then(|| inv_collector.clone());
+            let inbound_inv_collector = inv_collector;
             let ts_inner_conn_span = connection_span.clone();
             let inv_inner_conn_span = connection_span.clone();
             let peer_rx = peer_rx
@@ -1148,7 +1170,7 @@ where
                             Err(err) => {
                                 metrics::counter!(
                                     "zebra.net.in.errors",
-                                    "error" => err.to_string(),
+                                    "error" => serialization_error_metric_label(err),
                                 )
                                 .increment(1);
 
@@ -1196,15 +1218,10 @@ where
             let alternate_addrs = connected_addr
                 .get_alternate_addrs(remote_canonical_addr)
                 .map(|addr| {
-                    // Assume the connecting node is a server node, and it's available now.
-                    MetaAddr::new_gossiped_meta_addr(
-                        addr,
-                        PeerServices::NODE_NETWORK,
-                        DateTime32::now(),
-                    )
+                    MetaAddr::new_gossiped_meta_addr(addr, remote_services, DateTime32::now())
                 });
 
-            let server = Connection::new(
+            let mut server = Connection::new(
                 inbound_service,
                 (
                     server_rx,
@@ -1218,6 +1235,8 @@ where
                 connection_info.clone(),
                 alternate_addrs.collect(),
             );
+            server.compact_recovery = compact_recovery;
+            server.compact_inventory = compact_inventory;
 
             let connection_task = tokio::spawn(
                 server
@@ -1242,7 +1261,6 @@ where
                 shutdown_tx: Some(shutdown_tx),
                 server_tx,
                 block_advert_tx,
-                inv_collector,
                 error_slot,
                 connection_task,
                 heartbeat_task,
@@ -1277,7 +1295,26 @@ where
     }
 }
 
+/// Returns a bounded serialization error label without error details.
+fn serialization_error_metric_label(error: &SerializationError) -> &'static str {
+    match error {
+        SerializationError::Io(_) => "io",
+        SerializationError::Parse(_) => "parse",
+        SerializationError::Utf8Error(_) => "utf8_error",
+        SerializationError::TryFromSliceError(_) => "try_from_slice_error",
+        SerializationError::TryFromIntError(_) => "try_from_int_error",
+        SerializationError::FromHexError(_) => "from_hex_error",
+        SerializationError::Amount { .. } => "amount",
+        SerializationError::BadTransactionBalance => "bad_transaction_balance",
+        SerializationError::Script(_) => "script",
+        SerializationError::Opcode(_) => "opcode",
+        SerializationError::Num(_) => "num",
+    }
+}
+
 /// Register any advertised or missing inventory in `msg` for `connected_addr`.
+///
+/// The connection registers compact block announcements itself, once it has screened them.
 pub(crate) async fn register_inventory_status(
     msg: Result<Message, SerializationError>,
     connected_addr: ConnectedAddr,
@@ -1335,6 +1372,7 @@ pub(crate) async fn register_inventory_status(
         }
 
         (Ok(Message::NotFound(missing)), Some(transient_addr)) => {
+            // Only wire messages establish missing inventory; local responses can synthesize IDs.
             // Ignore Errors and the unsupported FilteredBlock type
             let missing = missing.iter().filter(|missing| {
                 missing.unmined_tx_id().is_some() || missing.block_hash().is_some()
@@ -1486,9 +1524,6 @@ async fn send_one_heartbeat(
     match server_tx.try_send(ClientRequest {
         request,
         tx,
-        // we're not requesting inventory, so we don't need to update the registry
-        inv_collector: None,
-        transient_addr: None,
         span: tracing::Span::current(),
     }) {
         Ok(()) => {}

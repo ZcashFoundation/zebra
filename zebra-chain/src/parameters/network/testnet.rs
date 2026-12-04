@@ -1,7 +1,7 @@
 //! Types and implementation for Testnet consensus parameters
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     sync::{Arc, LazyLock},
 };
@@ -27,13 +27,16 @@ use crate::{
             scheduled_block_subsidy, FundingStreamReceiver, FundingStreamRecipient, FundingStreams,
             ParameterSubsidy, LN2_SCALED, TESTNET_INITIAL_NSM_VALUE_BALANCE,
         },
-        Network, NetworkKind, NetworkUpgrade,
+        ConsensusBranchId, Network, NetworkKind, NetworkUpgrade,
     },
     transparent,
     work::difficulty::{ExpandedDifficulty, U256},
 };
 
+mod policies;
+
 use super::magic::Magic;
+use policies::NodePolicies;
 
 /// Reserved network names that should not be allowed for configured Testnets.
 pub const RESERVED_NETWORK_NAMES: [&str; 6] = [
@@ -525,6 +528,20 @@ impl From<bool> for ConfiguredCheckpoints {
     }
 }
 
+/// Returns an error if `upgrade` needs a consensus branch ID and `branch_ids` has none for it.
+///
+/// Every ZIP 221 history tree node commits to its network upgrade's branch ID, so `zebrad` would
+/// panic at the activation block of an upgrade without one. Upgrades before Overwinter need none.
+pub(crate) fn check_branch_id(
+    upgrade: NetworkUpgrade,
+    branch_ids: &HashMap<NetworkUpgrade, ConsensusBranchId>,
+) -> Result<(), ParametersBuilderError> {
+    if upgrade >= NetworkUpgrade::Overwinter && !branch_ids.contains_key(&upgrade) {
+        return Err(ParametersBuilderError::MissingBranchId { upgrade });
+    }
+    Ok(())
+}
+
 /// Builder for the [`Parameters`] struct.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParametersBuilder {
@@ -726,6 +743,7 @@ impl ParametersBuilder {
             .zip(NetworkUpgrade::iter().skip(1))
             .filter_map(|(height, upgrade)| height.map(|height| (height, upgrade)));
 
+            let branch_ids = NetworkUpgrade::branch_id_list();
             let mut previous_height = Height::MIN;
             activation_heights
                 .map(|(h, nu)| {
@@ -737,6 +755,7 @@ impl ParametersBuilder {
                     if height < previous_height {
                         return Err(ParametersBuilderError::OutOfOrderUpgrades);
                     }
+                    check_branch_id(nu, &branch_ids)?;
                     previous_height = height;
                     Ok((height, nu))
                 })
@@ -1085,6 +1104,7 @@ impl ParametersBuilder {
             lockbox_disbursements,
             checkpoints,
             temporary_orchard_disabling_soft_fork_height,
+            node_policies: NodePolicies::default(),
         }
     }
 
@@ -1243,6 +1263,8 @@ pub struct Parameters {
     checkpoints: Arc<CheckpointList>,
     /// Height at which the soft-fork to temporarily disable Orchard in transactions activates
     temporary_orchard_disabling_soft_fork_height: Option<Height>,
+    /// Local network peer and sync policies.
+    node_policies: NodePolicies,
 }
 
 /// Build directly from the uncached builder so initialization never re-enters this cache.
@@ -1322,6 +1344,7 @@ impl Parameters {
         Self {
             network_name: "Regtest".to_string(),
             network_magic: magics::REGTEST,
+            node_policies: NodePolicies::regtest(),
             ..parameters.finish()
         }
         .with_calculated_reissuance_height()
@@ -1362,6 +1385,8 @@ impl Parameters {
             lockbox_disbursements: _,
             checkpoints: _,
             temporary_orchard_disabling_soft_fork_height: _,
+            // Node policies, which don't identify a network
+            node_policies: _,
         } = Self::new_regtest(Default::default()).expect("default regtest parameters are valid");
 
         self.network_name == network_name

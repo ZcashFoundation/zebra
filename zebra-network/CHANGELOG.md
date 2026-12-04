@@ -5,6 +5,65 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [17.0.0] - 2026-12-01
+
+### Breaking Changes
+
+- Added compact block relay, off by default: the `Config::compact_block_relay` field, the `ConnectionInfo::early_block_relay` field, the `PeerServices::NODE_COMPACT_BLOCKS` service bit, the `Request::AdvertiseCompactBlock`, `Request::CheckCompactHeader`, `Request::CompactBlockTransactions` and `Request::CheckCompactBlock` inbound requests, the `Response::CompactBlockTransactions` and `Response::EarlyBlocks` responses, and `PeerError::InboundOnlyRequest`. Block downloads from connections that negotiated compact block relay return `Response::EarlyBlocks` instead of `Response::Blocks`. A block rebuilt from a compact announcement answers an ordinary block download, so it is verified like any other block. Code that builds a `Config` or `ConnectionInfo` with a struct literal must set the new fields, and exhaustive matches must handle the new variants.
+
+### Added
+
+- Added `metrics::describe()`, which describes every metric the crate records, with its unit and a one-line description, and `metrics::LABELS`, which lists the label keys of each labelled metric.
+- Added the `zebra.net.block.decode.wait_seconds` and `zebra.net.block.decode.duration_seconds` histograms, which time decoding received block messages.
+- Added `PeerServices::NODE_PRUNED` (experimental service bit 25, advertised by pruned Zakura nodes) and `PeerServices::serves_full_history()`.
+- Added the `compact` module: the compact block announcement, the request and response for the transactions a receiver is missing, and the reconstruction of a block from candidate transactions. A connection answers at most two of these requests for each block that it announces in compact form, and ignores requests for no transactions.
+- Added `connection_limit_key()`, which returns the peer group that Zebra applies connection limits and bans to: an IPv4 address, or the `/64` prefix of an IPv6 address.
+
+### Changed
+
+- Changed the `zebra.net.connection.state` gauge updates to build each label with one string allocation instead of two. The gauge keeps its name, labels, and values.
+- Changed the `zcash.net.peers.missing_services` label from `remote_services`, the service bits the rejected peer sent, to `missing_service`, the required service it lacks, such as `NODE_NETWORK`. Removed the `cache` label, the peer cache file path, from `zcash.net.peers.initial` and `zcash.net.peers.cache`. The `seed` label of `zcash.net.peers.initial` now names only Zebra's default DNS seeders, and labels every other configured initial peer `custom`. Update dashboards and alerts that select on these labels.
+- The `Codec` decodes the transactions of a block with 64 or more transactions in parallel, for one block at a time.
+
+### Fixed
+
+- Remove banned and outdated connections before admitting new peers, so obsolete connections do not block eligible replacements in the same IPv4 address or IPv6 /64 group ([#12109](https://github.com/ZcashFoundation/zebra/issues/12109)).
+- The `Codec` decodes the messages that are already buffered behind a message it ignores, such as one with an unknown command, instead of waiting for more bytes. After 1,024 ignored messages in a row, it waits for more bytes.
+- Zebra no longer treats peers that advertise `NODE_PRUNED` as able to serve historic blocks. While syncing, it rejects them as new outbound peers, and it stops routing historic block and `getblocks` requests to them. Since Zakura 1.8.8, pruned Zakura nodes advertise `NODE_NETWORK` with `NODE_PRUNED`, and their unanswered `getblocks` replies were stalling Zebra's initial sync.
+- Fixed a panic in the inbound connection limiter when the time limit is longer than the time since the system clock started, which could abort `zebrad` on an early inbound connection on Windows.
+- Fixed peer connection tasks running without yielding to the scheduler while a peer sends a continuous stream of messages that need no reply.
+
+### Security
+
+- Bound the upfront body-capacity reservation in the P2P codec, so a peer can no longer force a reservation near the 2 MiB protocol maximum by sending only a header and withholding the body. The buffer now grows as body bytes arrive, never beyond the declared length. ([#10564](https://github.com/ZcashFoundation/zebra/issues/10564))
+- The peer set marks a block as missing from a peer that answers a request for it with `notfound`, wherever the `notfound` lists the block ([GHSA-65g4-c4v4-9rfq](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-65g4-c4v4-9rfq)).
+- The peer set makes the peers that advertised a block take turns with the other peers once a peer fails to return the block ([GHSA-g9wm-xjq3-x3c2](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9wm-xjq3-x3c2)).
+
+## [16.0.0] - 2026-11-16
+
+### Changed
+
+- Disabled Nagle's algorithm (`TCP_NODELAY`) on inbound and outbound peer TCP connections, including isolated connections from `connect_isolated_tcp_direct`, so a small message sent right after another one no longer waits for the peer to acknowledge the first.
+- The crawler started by `init` now adds the initial peers to the address book again when it has no outbound connections and no peers ready to connect to, at most once every `constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL`, waiting at most `constants::INITIAL_PEER_RECOVERY_TIMEOUT` for them to load ([#11807](https://github.com/ZcashFoundation/zebra/pull/11807)).
+- `AddressBook::update` with a `MetaAddr::new_initial_peer` change for a failed peer now makes the peer eligible for another connection attempt after the usual reconnection delay ([#11807](https://github.com/ZcashFoundation/zebra/pull/11807)).
+- `Config::initial_peers` now reads the disk cache first, and stops retrying failed DNS lookups when there are cached peers ([#11807](https://github.com/ZcashFoundation/zebra/pull/11807)).
+- The `zebra.net.in.errors` `error` label uses the serialization error kind, and handshake `remote_version` and `negotiated_version` labels use known protocol versions or `other` ([#11874](https://github.com/ZcashFoundation/zebra/pull/11874)).
+- Prevent requests from starting wire writes to peers banned, or made obsolete by a network upgrade, after readiness checking, including while waiting for the connection to become writable.
+- Omit addresses with unknown services from `MetaAddr::sanitize()` and preserve handshake services for alternate addresses.
+- Unsolicited transactions no longer interrupt downloads, and only explicit missing-inventory replies affect peer routing. With the `proptest-impl` feature, `test_support::ReceivedClientRequest::respond` no longer records missing inventory for a `NotFoundResponse` error; use the new `test_support::PeerSetHarness::notfound` to report a peer's missing block.
+- Reduce direct build dependencies without changing peer behavior.
+
+### Fixed
+
+- Peer misbehaviour scores are no longer dropped when several arrive while the batched scores are being written to the address book ([#10601](https://github.com/ZcashFoundation/zebra/issues/10601)).
+
+### Security
+
+- Keep at most 500 block hashes from a `FindBlocks` response, the most a peer serves for a `getblocks` request, so a peer can't make the syncer process up to 50,000 hashes per response.
+- Inbound block requests keep at most the first `constants::GETDATA_MAX_BLOCK_COUNT` distinct block hashes before they are dispatched. The limit is now public in `zebra_network::constants`.
+- Send a misbehavior report that bans a peer to the address book right away, instead of at the next batch flush, so requests stop going to that peer before it can serve more invalid data. Each peer address still gets at most one early ban per flush interval ([GHSA-g9rc-89v4-hhvf](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9rc-89v4-hhvf)).
+- Stop preferring the peers that advertised a block once one of them has returned it and the block is requested again. A repeat request means the returned block was rejected, so the peers that returned it are now only asked as a last resort, and the other peers that advertised it take turns with the peers that didn't ([GHSA-g9rc-89v4-hhvf](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9rc-89v4-hhvf)).
+
 ## [15.0.0] - 2026-10-22
 
 ### Breaking Changes

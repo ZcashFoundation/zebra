@@ -16,6 +16,7 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use tower::{Service, ServiceExt};
@@ -29,7 +30,10 @@ use zebra_chain::{
 
 use crate::{error::TransactionError, BoxError};
 
-use super::{batch_fallback_verifier, BatchFallbackService, CacheKey, Cached, CachedItem, Item};
+use super::{
+    batch_fallback_verifier, verify_single, BatchFallbackService, CacheKey, Cached, CachedItem,
+    Item, FALLBACK_PERMITS,
+};
 
 /// The `verifier` label the test caches report their metrics under.
 ///
@@ -351,4 +355,38 @@ async fn a_bundle_verified_under_one_upgrade_is_not_reused_under_another() {
         matches!(*error, TransactionError::SaplingVerificationFailed),
         "expected SaplingVerificationFailed, got: {error:?}"
     );
+}
+
+/// A fallback verification doesn't start while all the fallback permits are taken, so the items of
+/// failed batches can't all use the Rayon pool at once, and nest until a thread's stack overflows.
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_verifications_are_bounded() {
+    let _init_guard = zebra_test::init();
+
+    let (mined_upgrade, tx) = mined_v4_sapling_transaction();
+    let item = item(&tx, mined_upgrade).expect("the transaction has a bundle");
+
+    let permits = FALLBACK_PERMITS
+        .acquire_many(
+            rayon::current_num_threads()
+                .try_into()
+                .expect("thread count fits in u32"),
+        )
+        .await
+        .expect("semaphore is never closed");
+
+    let mut verification = verify_single(item);
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), &mut verification)
+            .await
+            .is_err(),
+        "a fallback verification must wait while all the permits are taken"
+    );
+
+    drop(permits);
+
+    verification
+        .await
+        .expect("a valid bundle verifies once a permit is available");
 }

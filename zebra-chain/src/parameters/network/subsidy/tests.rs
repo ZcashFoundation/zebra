@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use crate::parameters::NetworkUpgrade::*;
 use crate::parameters::{
     network::error::ParametersBuilderError,
+    test_networks,
     testnet::{ConfiguredActivationHeights, Parameters, ParametersBuilder, RegtestParameters},
 };
 use crate::parameters::{subsidy::FundingStreamReceiver, NetworkKind};
@@ -147,7 +148,7 @@ fn test_funding_stream_values() -> Result<(), Report> {
 #[test]
 fn test_funding_stream_addresses() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::all_kinds() {
         for (receiver, recipient) in network
             .all_funding_streams()
             .iter()
@@ -176,7 +177,7 @@ fn test_funding_stream_addresses() -> Result<(), Report> {
 #[test]
 fn test_funding_stream_ranges_dont_overlap() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::all_kinds() {
         let funding_streams = network.all_funding_streams();
         // This is quadratic but it's fine since the number of funding streams is small.
         for i in 0..funding_streams.len() {
@@ -888,5 +889,29 @@ fn zero_subsidy_still_requires_fixed_lockbox_disbursements() -> Result<(), Repor
         deferred,
         &network,
     )?;
+    Ok(())
+}
+
+/// Checks that the founders reward uses truncating division, like zcashd,
+/// when a configured slow-start interval gives a subsidy that is not a multiple of 5.
+#[test]
+fn founders_reward_with_slow_start_interval_three() -> Result<(), Report> {
+    let _init_guard = zebra_test::init();
+    let network = Parameters::build()
+        .with_slow_start_interval(Height(3))
+        .with_funding_streams(Vec::new())
+        .to_network()?;
+
+    let height = Height(1);
+    let subsidy = block_subsidy(height, &network)?;
+    assert_eq!(subsidy.zatoshis(), 833_333_332);
+    assert_ne!(subsidy.zatoshis() % 5, 0);
+
+    assert_eq!(founders_reward(&network, height).zatoshis(), 166_666_666);
+    assert_eq!(
+        miner_subsidy(height, &network, subsidy)?.zatoshis(),
+        833_333_332 - 166_666_666
+    );
+
     Ok(())
 }

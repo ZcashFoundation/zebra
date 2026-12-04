@@ -108,6 +108,27 @@ pub struct Config {
     /// The network to connect to.
     pub network: Network,
 
+    /// Enable compact block relay with peers that also support it.
+    ///
+    /// Disabled by default. Peers that both set this option announce newly committed blocks to
+    /// each other as a header and short transaction IDs, and rebuild the block from their
+    /// mempools instead of downloading its transactions again. Every rebuilt block is still
+    /// verified like any other block, and relay to other peers is unchanged.
+    ///
+    /// Nodes that set it advertise the service bit that the [draft Compact Block Relay ZIP]
+    /// assigns. The option name, the service bit and the messages are the ones Zebra 7.2.0-beta.1
+    /// uses, so the two negotiate compact relay with each other. That release enables the option
+    /// by default, and also relays blocks before it commits them, which this node doesn't do.
+    ///
+    /// The ZIP lets a peer that sets the service bit relay a block before it has validated it,
+    /// once the block passes the ZIP's early relay checks, and its peer misbehaviour rules treat
+    /// the blocks from such a peer differently. So block downloads from connections where both
+    /// peers set the bit return [`Response::EarlyBlocks`](crate::Response::EarlyBlocks) instead
+    /// of [`Response::Blocks`](crate::Response::Blocks).
+    ///
+    /// [draft Compact Block Relay ZIP]: https://github.com/zcash/zips/pull/1429
+    pub compact_block_relay: bool,
+
     /// A list of initial peers for the peerset when operating on
     /// mainnet.
     pub initial_mainnet_peers: IndexSet<String>,
@@ -187,6 +208,10 @@ pub struct Config {
     /// - regularly, every time `crawl_new_peer_interval` elapses, and
     /// - if the peer set is busy, and there aren't any peer addresses for the
     ///   next connection attempt.
+    ///
+    /// When no peer cache file exists on disk yet and this interval is shorter than 20 seconds,
+    /// Zebra makes its first peer cache update attempt after this interval, rather than after
+    /// 20 seconds. Existing cache files and unsuccessful retries still wait 20 seconds.
     #[serde(with = "humantime_serde")]
     pub crawl_new_peer_interval: Duration,
 
@@ -264,7 +289,7 @@ impl Config {
     pub fn initial_peer_hostnames(&self) -> IndexSet<String> {
         match &self.network {
             Network::Mainnet => self.initial_mainnet_peers.clone(),
-            Network::Testnet(params) if params.is_regtest() => self
+            Network::Testnet(params) if params.local_initial_peers_only() => self
                 .initial_testnet_peers
                 .iter()
                 .filter(|peer| !is_default_initial_peer(peer))
@@ -281,30 +306,35 @@ impl Config {
     ///
     /// If a configured address is an invalid [`SocketAddr`] or DNS name.
     pub async fn initial_peers(&self) -> HashSet<PeerSocketAddr> {
-        // TODO: do DNS and disk in parallel if startup speed becomes important
-        let dns_peers =
-            Config::resolve_peers(&self.initial_peer_hostnames().iter().cloned().collect()).await;
+        let hostnames = self.initial_peer_hostnames().iter().cloned().collect();
 
-        if self.network.is_regtest() {
-            // Only return local peer addresses and skip loading the peer cache on Regtest.
-            dns_peers
+        if self.network.local_initial_peers_only() {
+            // Only return localhost seed peer addresses and skip loading the disk peer cache.
+            return Config::resolve_peers(&hostnames, true)
+                .await
                 .into_iter()
                 .filter(PeerSocketAddr::is_localhost)
-                .collect()
-        } else {
-            // Ignore disk errors because the cache is optional and the method already logs them.
-            let disk_peers = self.load_peer_cache().await.unwrap_or_default();
-
-            dns_peers.into_iter().chain(disk_peers).collect()
+                .collect();
         }
+
+        // Load the disk cache first, so that failing DNS can't stop Zebra using cached peers.
+        // Ignore disk errors because the cache is optional and the method already logs them.
+        let disk_peers = self.load_peer_cache().await.unwrap_or_default();
+
+        let dns_peers = Config::resolve_peers(&hostnames, disk_peers.is_empty()).await;
+
+        dns_peers.into_iter().chain(disk_peers).collect()
     }
 
     /// Concurrently resolves `peers` into zero or more IP addresses, with a
     /// timeout of a few seconds on each DNS request.
     ///
-    /// If DNS resolution fails or times out for all peers, continues retrying
-    /// until at least one peer is found.
-    async fn resolve_peers(peers: &HashSet<String>) -> HashSet<PeerSocketAddr> {
+    /// If DNS resolution fails or times out for all peers, and `retry_until_found` is true,
+    /// continues retrying until at least one peer is found.
+    async fn resolve_peers(
+        peers: &HashSet<String>,
+        retry_until_found: bool,
+    ) -> HashSet<PeerSocketAddr> {
         use futures::stream::StreamExt;
 
         if peers.is_empty() {
@@ -329,17 +359,25 @@ impl Config {
                 .concat()
                 .await;
 
-            if peer_addresses.is_empty() {
-                tracing::info!(
-                    ?peers,
-                    ?peer_addresses,
-                    "empty peer list after DNS resolution, retrying after {} seconds",
-                    DNS_LOOKUP_TIMEOUT.as_secs(),
-                );
-                tokio::time::sleep(DNS_LOOKUP_TIMEOUT).await;
-            } else {
+            if !peer_addresses.is_empty() {
                 return peer_addresses;
             }
+
+            if !retry_until_found {
+                tracing::info!(
+                    ?peers,
+                    "empty peer list after DNS resolution, using the cached peers",
+                );
+                return peer_addresses;
+            }
+
+            tracing::info!(
+                ?peers,
+                ?peer_addresses,
+                "empty peer list after DNS resolution, retrying after {} seconds",
+                DNS_LOOKUP_TIMEOUT.as_secs(),
+            );
+            tokio::time::sleep(DNS_LOOKUP_TIMEOUT).await;
         }
     }
 
@@ -401,9 +439,10 @@ impl Config {
                 // Count the initial peers from this seed. If an IP is returned by multiple seeds,
                 // each duplicate adds 1 to the initial peer count. (But we only make one initial
                 // connection attempt to each IP.)
-                metrics::counter!("zcash.net.peers.initial", "seed" => host.to_string()).increment(
-                    u64::try_from(ip_addrs.len()).expect("a peer address count fits in u64"),
-                );
+                metrics::counter!("zcash.net.peers.initial", "seed" => seed_metric_label(host))
+                    .increment(
+                        u64::try_from(ip_addrs.len()).expect("a peer address count fits in u64"),
+                    );
 
                 Ok(ip_addrs.into_iter().collect())
             }
@@ -481,11 +520,8 @@ impl Config {
         // Count the initial peers from the cache. If an IP is returned by DNS seeders and the
         // cache, each duplicate adds 1 to the initial peer count. (But we only make one initial
         // connection attempt to each IP.)
-        metrics::counter!(
-            "zcash.net.peers.initial",
-            "cache" => peer_cache_file.display().to_string(),
-        )
-        .increment(u64::try_from(peer_list.len()).expect("a peer address count fits in u64"));
+        metrics::counter!("zcash.net.peers.initial")
+            .increment(u64::try_from(peer_list.len()).expect("a peer address count fits in u64"));
 
         Ok(peer_list)
     }
@@ -541,11 +577,7 @@ impl Config {
                     "updated cached peer IP addresses"
                 );
 
-                metrics::counter!(
-                    "zcash.net.peers.cache",
-                    "cache" => peer_cache_file.display().to_string(),
-                )
-                .increment(
+                metrics::counter!("zcash.net.peers.cache").increment(
                     u64::try_from(peer_list.len()).expect("a peer address count fits in u64"),
                 );
 
@@ -573,6 +605,7 @@ impl Default for Config {
                 .expect("Hardcoded address should be parseable"),
             external_addr: None,
             network: Network::Mainnet,
+            compact_block_relay: false,
             initial_mainnet_peers: mainnet_peers,
             initial_testnet_peers: testnet_peers,
             cache_dir: CacheDir::default(),
@@ -658,6 +691,7 @@ struct DConfig {
     listen_addr: String,
     external_addr: Option<String>,
     network: DNetwork,
+    compact_block_relay: bool,
 
     /// Legacy testnet parameters, kept for backwards compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -679,6 +713,7 @@ impl Default for DConfig {
             listen_addr: "[::]".to_string(),
             external_addr: None,
             network: Default::default(),
+            compact_block_relay: config.compact_block_relay,
             testnet_parameters: None,
             initial_mainnet_peers: config.initial_mainnet_peers,
             initial_testnet_peers: config.initial_testnet_peers,
@@ -740,6 +775,7 @@ impl From<Config> for DConfig {
             listen_addr,
             external_addr,
             network,
+            compact_block_relay,
             initial_mainnet_peers,
             initial_testnet_peers,
             cache_dir,
@@ -773,6 +809,7 @@ impl From<Config> for DConfig {
             listen_addr: listen_addr.to_string(),
             external_addr: external_addr.map(|addr| addr.to_string()),
             network: dnetwork,
+            compact_block_relay,
             testnet_parameters: None,
             initial_mainnet_peers,
             initial_testnet_peers,
@@ -793,6 +830,7 @@ impl<'de> Deserialize<'de> for Config {
             listen_addr,
             external_addr,
             network: dnetwork,
+            compact_block_relay,
             testnet_parameters,
             initial_mainnet_peers,
             initial_testnet_peers,
@@ -875,6 +913,7 @@ impl<'de> Deserialize<'de> for Config {
             listen_addr: canonical_socket_addr(listen_addr),
             external_addr: external_socket_addr,
             network,
+            compact_block_relay,
             initial_mainnet_peers,
             initial_testnet_peers,
             cache_dir,
@@ -895,6 +934,18 @@ fn is_default_initial_peer(peer: &str) -> bool {
         .iter()
         .chain(&DEFAULT_TESTNET_PEERS)
         .any(|default| peer_host.eq_ignore_ascii_case(hostname(default)))
+}
+
+/// Returns `host` if it is exactly one of the default DNS seeders, and `custom` otherwise.
+///
+/// Operators can configure private peer addresses, which must not reach metrics backends.
+fn seed_metric_label(host: &str) -> &'static str {
+    DEFAULT_MAINNET_PEERS
+        .iter()
+        .chain(&DEFAULT_TESTNET_PEERS)
+        .find(|default| **default == host)
+        .copied()
+        .unwrap_or("custom")
 }
 
 fn build_configured_testnet<'de, D>(

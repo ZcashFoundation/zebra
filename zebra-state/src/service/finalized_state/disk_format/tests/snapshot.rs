@@ -29,7 +29,11 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use zebra_chain::{block::Block, parameters::Network, serialization::ZcashDeserializeInto};
+use zebra_chain::{
+    block::Block,
+    parameters::{test_networks, Network},
+    serialization::ZcashDeserializeInto,
+};
 
 use crate::{
     service::finalized_state::{
@@ -46,7 +50,7 @@ use crate::{
 #[test]
 fn test_raw_rocksdb_column_families() {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         test_raw_rocksdb_column_families_with_network(network);
     }
 }
@@ -58,13 +62,8 @@ fn test_raw_rocksdb_column_families_with_network(network: Network) {
     let mut net_suffix = network.to_string();
     net_suffix.make_ascii_lowercase();
 
-    let mut state = FinalizedState::new(
-        &Config::ephemeral(),
-        &network,
-        #[cfg(feature = "elasticsearch")]
-        false,
-    )
-    .expect("opening an ephemeral database should succeed");
+    let mut state = FinalizedState::new(&Config::ephemeral(), &network)
+        .expect("opening an ephemeral database should succeed");
 
     // Snapshot the column family names
     let mut cf_names = state.db.list_cf().expect("empty database is valid");

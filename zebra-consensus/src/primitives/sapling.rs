@@ -22,7 +22,10 @@ use zebra_chain::transaction::{SigHash, UnminedTxId};
 
 use crate::{error::TransactionError, BoxError};
 
-use super::cache::{CacheKey, Cached, CachedItem, ShieldedPool, CACHE_CAPACITY};
+use super::{
+    cache::{CacheKey, Cached, CachedItem, ShieldedPool, CACHE_CAPACITY},
+    FALLBACK_PERMITS,
+};
 
 #[cfg(test)]
 mod tests;
@@ -232,19 +235,25 @@ pub fn verify_single(
     item: Item,
 ) -> Pin<Box<dyn Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send>> {
     async move {
-        let mut verifier = Verifier::default();
+        // Security: a `Verifier` would validate its batch on the Rayon pool when it is dropped,
+        // without a permit, even after the bundle fails `check_bundle()`.
+        let mut batch = BatchValidator::default();
 
-        let check = verifier
-            .batch
+        let check = batch
             .check_bundle(item.bundle, item.sighash.into())
             .then_some(())
             .ok_or(TransactionError::SaplingVerificationFailed);
         check.map_err(BoxError::from)?;
 
+        // Security: see `FALLBACK_PERMITS`.
+        let permit = FALLBACK_PERMITS.acquire().await?;
+
+        // The task holds the permit, because dropping this future doesn't cancel the task.
         let is_valid = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let (spend_vk, output_vk) = SAPLING.verifying_keys();
 
-            mem::take(&mut verifier.batch).validate(&spend_vk, &output_vk, rand::rng())
+            batch.validate(&spend_vk, &output_vk, rand::rng())
         })
         .await
         .map_err(|_| BoxError::from("Sapling bundle validation thread panicked"))?;
@@ -290,6 +299,7 @@ fn batch_fallback_verifier() -> BatchFallbackService {
             super::MAX_BATCH_SIZE,
             None,
             super::MAX_BATCH_LATENCY,
+            super::MAX_BATCH_IDLE,
         ),
         tower::service_fn(verify_single as fn(Item) -> _),
     )

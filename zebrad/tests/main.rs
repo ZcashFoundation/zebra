@@ -17,9 +17,9 @@
 //!   (30 min – days)
 //!
 //! - **`e2e::`** — Full-system tests that depend on public-network peer
-//!   availability, such as syncs, peer RPCs, trusted-chain checks, checkpoint
-//!   generation, and lightwalletd full syncs. Run on scheduled or manually
-//!   selected GCP jobs. (hours – days)
+//!   availability, such as the live Mainnet handshake, full syncs, trusted-chain
+//!   checks, checkpoint generation, and lightwalletd full syncs. Run in the
+//!   advisory workflow or on scheduled or manually selected GCP jobs.
 //!
 //! ## Running tests
 //!

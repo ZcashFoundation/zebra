@@ -4,7 +4,7 @@
 
 use std::{collections::HashSet, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
-use futures::FutureExt;
+use futures::{FutureExt, Stream};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tower::{buffer::Buffer, builder::ServiceBuilder, util::BoxService, Service, ServiceExt};
 use tracing::{Instrument, Span};
@@ -40,13 +40,13 @@ use crate::{
     components::{
         inbound::{
             downloads::{HeightLimitError, MAX_INBOUND_CONCURRENCY},
-            Inbound, InboundSetupData, GETDATA_MAX_TRANSACTION_COUNT,
+            Inbound, InboundSetupData, Setup, GETDATA_MAX_TRANSACTION_COUNT,
         },
         mempool::{
             gossip_mempool_transaction_id, Config as MempoolConfig, Mempool, MempoolError,
             SameEffectsChainRejectionError, UnboxMempoolError,
         },
-        sync::{self, BlockGossipError, SyncStatus, BLOCK_VERIFY_TIMEOUT, PEER_GOSSIP_DELAY},
+        sync::{self, BlockGossipError, SyncStatus, BLOCK_VERIFY_TIMEOUT},
     },
     BoxError,
 };
@@ -60,6 +60,67 @@ use InventoryResponse::*;
 ///
 /// Increasing this value causes the tests to take longer to complete, so it can't be too large.
 const MAX_PEER_SET_REQUEST_DELAY: Duration = Duration::from_millis(500);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_propagates_incomplete_block_body_errors() {
+    use zebra_state::BlockReadError;
+
+    let _init_guard = zebra_test::init();
+    timeout(Duration::from_secs(30), async {
+        let block: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+            .zcash_deserialize_into()
+            .unwrap();
+        let hash = block.hash();
+        let height = block.coinbase_height().unwrap();
+        let mut state: MockService<_, _, PanicAssertion, BoxError> =
+            MockService::build().for_unit_tests();
+        let state_service = Buffer::new(BoxService::new(state.clone()), 1);
+        let (_tip_sender, tip, _tip_change) = ChainTipSender::new(None, &Mainnet);
+        let (verifier, _calls) = recording_block_verifier();
+        let (mut inbound, _peers, mut misbehavior) =
+            setup_gossiped_block_misbehavior_with_state(verifier, state_service, tip).await;
+
+        for (state_response, expected) in [
+            (
+                Ok(zebra_state::Response::Block(Some(block.clone()))),
+                Ok(Response::Blocks(vec![Available((block.clone(), None))])),
+            ),
+            (
+                Ok(zebra_state::Response::Block(None)),
+                Ok(Response::Blocks(vec![Missing(hash)])),
+            ),
+            (
+                Err(BoxError::from(BlockReadError::BlockBodyUnavailable {
+                    height,
+                })),
+                Err(BlockReadError::BlockBodyUnavailable { height }),
+            ),
+        ] {
+            let request = Request::BlocksByHash([hash].into());
+            let query = async { inbound.ready().await.unwrap().call(request).await };
+            let respond = async {
+                state
+                    .expect_request(zebra_state::Request::Block(hash.into()))
+                    .await
+                    .respond(state_response);
+            };
+            let (response, ()) = tokio::join!(query, respond);
+            match expected {
+                Ok(expected) => assert_eq!(response.unwrap(), expected),
+                Err(expected) => assert_eq!(
+                    response.unwrap_err().downcast_ref::<BlockReadError>(),
+                    Some(&expected),
+                ),
+            }
+            assert!(matches!(
+                misbehavior.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    })
+    .await
+    .unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn empty_mempool_requests_return_empty_inventory() {
@@ -288,14 +349,8 @@ async fn mempool_push_transaction() -> Result<(), crate::BoxError> {
         "`PushTransaction` requests should always respond `Ok(Nil)`",
     );
 
-    // Wait for the mempool to store the transaction
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Use `Request::MempoolTransactionIds` to check the transaction was inserted to mempool
-    let mempool_response = inbound_service
-        .clone()
-        .oneshot(Request::MempoolTransactionIds)
-        .await;
+    let mempool_response =
+        wait_for_mempool_transaction(&inbound_service, test_transaction_id).await;
 
     assert_eq!(
         mempool_response.expect("unexpected error response from mempool"),
@@ -506,14 +561,8 @@ async fn mempool_advertise_transaction_ids() -> Result<(), crate::BoxError> {
         "`AdvertiseTransactionIds` requests should always respond `Ok(Nil)`",
     );
 
-    // Wait for the mempool to store the transaction
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Use `Request::MempoolTransactionIds` to check the transaction was inserted to mempool
-    let mempool_response = inbound_service
-        .clone()
-        .oneshot(Request::MempoolTransactionIds)
-        .await;
+    let mempool_response =
+        wait_for_mempool_transaction(&inbound_service, test_transaction_id).await;
 
     assert_eq!(
         mempool_response.expect("unexpected error response from mempool"),
@@ -607,14 +656,7 @@ async fn mempool_transaction_expiration() -> Result<(), crate::BoxError> {
         "`PushTransaction` requests should always respond `Ok(Nil)`",
     );
 
-    // Wait for the mempool to store the transaction
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Use `Request::MempoolTransactionIds` to check the transaction was inserted to mempool
-    let mempool_response = inbound_service
-        .clone()
-        .oneshot(Request::MempoolTransactionIds)
-        .await;
+    let mempool_response = wait_for_mempool_transaction(&inbound_service, tx1_id).await;
 
     assert_eq!(
         mempool_response.expect("unexpected error response from mempool"),
@@ -638,8 +680,7 @@ async fn mempool_transaction_expiration() -> Result<(), crate::BoxError> {
     let mut hs = HashSet::new();
     hs.insert(tx1_id);
 
-    // Transaction and Block IDs are gossipped, in any order, after waiting for the gossip delay
-    tokio::time::sleep(PEER_GOSSIP_DELAY).await;
+    // Transaction and block IDs are gossiped in either order.
     let possible_requests = &mut [
         Request::AdvertiseTransactionIds(hs, None),
         Request::AdvertiseBlock(block_two.hash(), None),
@@ -699,8 +740,7 @@ async fn mempool_transaction_expiration() -> Result<(), crate::BoxError> {
         .await
         .unwrap();
 
-    // Test the block is gossiped, after waiting for the multi-gossip delay
-    tokio::time::sleep(PEER_GOSSIP_DELAY).await;
+    // Wait for the block gossip request.
     peer_set
         .expect_request(Request::AdvertiseBlock(block_three.hash(), None))
         .await
@@ -737,14 +777,7 @@ async fn mempool_transaction_expiration() -> Result<(), crate::BoxError> {
         "`PushTransaction` requests should always respond `Ok(Nil)`",
     );
 
-    // Wait for the mempool to store the transaction
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Use `Request::MempoolTransactionIds` to check the transaction was inserted to mempool
-    let mempool_response = inbound_service
-        .clone()
-        .oneshot(Request::MempoolTransactionIds)
-        .await;
+    let mempool_response = wait_for_mempool_transaction(&inbound_service, tx2_id).await;
 
     // Only tx2 will be in the mempool while tx1 was expired
     assert_eq!(
@@ -775,8 +808,7 @@ async fn mempool_transaction_expiration() -> Result<(), crate::BoxError> {
         MempoolError::StorageEffectsChain(SameEffectsChainRejectionError::Expired)
     );
 
-    // Test transaction 2 is gossiped, after waiting for the multi-gossip delay
-    tokio::time::sleep(PEER_GOSSIP_DELAY).await;
+    // Wait for transaction 2 to be gossiped.
 
     let mut hs = HashSet::new();
     hs.insert(tx2_id);
@@ -806,8 +838,7 @@ async fn mempool_transaction_expiration() -> Result<(), crate::BoxError> {
             .await
             .unwrap();
 
-        // Test the block is gossiped, after waiting for the multi-gossip delay
-        tokio::time::sleep(PEER_GOSSIP_DELAY).await;
+        // Wait for the block gossip request.
         peer_set
             .expect_request(Request::AdvertiseBlock(block.hash(), None))
             .await
@@ -1058,6 +1089,27 @@ async fn caches_getaddr_response() {
     }
 }
 
+/// Wait for verification results to enter the mempool before checking its exact inventory.
+async fn wait_for_mempool_transaction(
+    inbound: &Buffer<BoxService<Request, Response, BoxError>, Request>,
+    transaction_id: UnminedTxId,
+) -> Result<Response, BoxError> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let response = inbound
+                .clone()
+                .oneshot(Request::MempoolTransactionIds)
+                .await?;
+            if matches!(&response, Response::TransactionIds(ids) if ids == &[transaction_id]) {
+                return Ok(response);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the verified transaction must reach the mempool")
+}
+
 /// Setup a fake Zebra network stack, with fake peer set.
 ///
 /// Adds some initial state blocks, and mempool transactions if `add_transactions` is true.
@@ -1176,7 +1228,7 @@ async fn setup(
     // which is called by the gossip_best_tip_block_hashes task once the chain tip changes.
 
     let (misbehavior_tx, _misbehavior_rx) = tokio::sync::mpsc::channel(1);
-    let (mut mempool_service, transaction_subscriber) = Mempool::new(
+    let (mut mempool_service, transaction_subscriber, _transaction_verified) = Mempool::new(
         &network,
         &MempoolConfig::default(),
         buffered_peer_set.clone(),
@@ -1187,6 +1239,7 @@ async fn setup(
         chain_tip_change.clone(),
         misbehavior_tx,
     );
+    mempool_service.skip_tip_age_check();
 
     // Pretend we're close to tip
     SyncStatus::sync_close_to_tip(&mut recent_syncs);
@@ -1212,8 +1265,6 @@ async fn setup(
     //
     // (The genesis block gets skipped, because block 1 is committed before the task is spawned.)
     for block in committed_blocks.iter().skip(1) {
-        tokio::time::sleep(PEER_GOSSIP_DELAY).await;
-
         peer_set
             .expect_request(Request::AdvertiseBlock(block.hash(), None))
             .await
@@ -1346,6 +1397,24 @@ async fn setup_gossiped_block_misbehavior_with_state(
     MockService<Request, Response, PanicAssertion>,
     tokio::sync::mpsc::Receiver<MisbehaviorReport>,
 ) {
+    let (inbound, peer_set, _mempool, misbehavior_rx) =
+        setup_with_mock_mempool(block_verifier, state_service, latest_chain_tip).await;
+
+    (inbound, peer_set, misbehavior_rx)
+}
+
+/// Like [`setup_gossiped_block_misbehavior_with_state`], and also returns the mock mempool, so a
+/// test can answer the [`Inbound`] service's mempool requests.
+async fn setup_with_mock_mempool(
+    block_verifier: SemanticBlockVerifierStub,
+    state_service: StateService,
+    latest_chain_tip: LatestChainTip,
+) -> (
+    Inbound,
+    MockService<Request, Response, PanicAssertion>,
+    MockService<mempool::Request, mempool::Response, PanicAssertion>,
+    tokio::sync::mpsc::Receiver<MisbehaviorReport>,
+) {
     let network = Mainnet;
 
     let address_book = AddressBook::new(
@@ -1363,7 +1432,7 @@ async fn setup_gossiped_block_misbehavior_with_state(
 
     let mempool_service: MockService<mempool::Request, mempool::Response, PanicAssertion> =
         MockService::build().for_unit_tests();
-    let buffered_mempool = Buffer::new(BoxService::new(mempool_service), 10);
+    let buffered_mempool = Buffer::new(BoxService::new(mempool_service.clone()), 10);
 
     let (setup_tx, setup_rx) = oneshot::channel();
 
@@ -1387,34 +1456,47 @@ async fn setup_gossiped_block_misbehavior_with_state(
     // We can't expect or unwrap because the returned Result does not implement Debug.
     assert!(r.is_ok(), "unexpected setup channel send failure");
 
-    (inbound, peer_set, misbehavior_rx)
+    (inbound, peer_set, mempool_service, misbehavior_rx)
 }
 
-/// Repeatedly polls the [`Inbound`] service, so its gossiped block download cleanup loop
-/// drains any finished downloads, and returns the first misbehaviour report, if any.
+/// Drain completed downloads before checking their misbehaviour reports.
 ///
-/// Asserts that the report has a reason, so the ban can be explained in the logs.
+/// Once the stream is empty, its synchronous cleanup cannot emit any more reports.
 async fn poll_for_misbehavior_report(
     inbound: &mut Inbound,
     misbehavior_rx: &mut tokio::sync::mpsc::Receiver<MisbehaviorReport>,
 ) -> Option<MisbehaviorReport> {
-    for _ in 0..60 {
-        let _ = std::future::poll_fn(|cx| inbound.poll_ready(cx)).await;
+    timeout(
+        Duration::from_secs(3),
+        std::future::poll_fn(|cx| {
+            futures::ready!(inbound.poll_ready(cx))
+                .expect("the initialized inbound service must remain ready");
+            let Setup::Initialized {
+                block_downloads, ..
+            } = &inbound.setup
+            else {
+                panic!("the inbound service must be initialized after serving the block");
+            };
 
-        if let Ok(report) = misbehavior_rx.try_recv() {
-            assert!(
-                report.reason.starts_with("invalid gossiped block: "),
-                "misbehaviour reports must explain why the peer was scored, got: {:?}",
-                report.reason,
-            );
+            if block_downloads.size_hint() == (0, Some(0)) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("the served block download must finish");
 
-            return Some(report);
-        }
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let report = misbehavior_rx.try_recv().ok();
+    if let Some(report) = &report {
+        assert!(
+            report.reason.starts_with("invalid gossiped block: "),
+            "misbehaviour reports must explain why the peer was scored, got: {:?}",
+            report.reason,
+        );
     }
-
-    None
+    report
 }
 
 /// Sends the gossiped block advertisement, and serves the block to the download task.
@@ -1924,4 +2006,906 @@ async fn gossiped_block_genuinely_behind_tip_does_not_score_serving_peer() -> Re
     );
 
     Ok(())
+}
+
+/// Compact reconstruction screens the header before querying the mempool, matches transactions by
+/// their witnessed IDs, and authenticates the reconstructed block's commitments.
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_reconstruction_screening_and_authentication() -> Result<(), BoxError> {
+    use zebra_chain::{
+        block::{self, ChainHistoryBlockTxAuthCommitmentHash},
+        parameters::{testnet::ConfiguredActivationHeights, NetworkUpgrade},
+        serialization::ZcashSerialize,
+        transaction::{LockTime, Transaction},
+        transparent,
+    };
+    use zebra_network::compact::{BlockTransactions, CompactBlock};
+    use zebra_state::{ReadRequest, ReadResponse};
+
+    let _init_guard = zebra_test::init();
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            canopy: Some(1),
+            nu5: Some(1),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let (state, read, latest_chain_tip, _tip_changes) =
+        zebra_state::init(StateConfig::ephemeral(), &network, Height(0), 0).await;
+    let state = Buffer::new(state, 10);
+    let genesis = block::genesis::regtest_genesis_block();
+    state
+        .clone()
+        .oneshot(zebra_state::Request::CommitCheckpointVerifiedBlock(
+            genesis.clone().into(),
+        ))
+        .await?;
+    let ReadResponse::ChainInfo(info) = read.clone().oneshot(ReadRequest::ChainInfo).await? else {
+        panic!("chain-info request must return chain info");
+    };
+    let coinbase = |height| {
+        Arc::new(Transaction::test_v5(
+            NetworkUpgrade::Nu5,
+            vec![transparent::Input::Coinbase {
+                height,
+                data: vec![0],
+                sequence: u32::MAX,
+            }],
+            vec![transparent::Output::new(
+                Amount::try_from(1).unwrap(),
+                transparent::Script::new(&[0x51]),
+            )],
+            LockTime::unlocked(),
+            height,
+        ))
+    };
+    let mut block =
+        zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES.zcash_deserialize_into::<Block>()?;
+    let transaction = block
+        .transactions
+        .iter()
+        .find(|tx| tx.version() == 5 && tx.has_shielded_data())
+        .unwrap()
+        .clone();
+    block.transactions = vec![coinbase(Height(1)), transaction.clone()];
+    let header = Arc::make_mut(&mut block.header);
+    header.previous_block_hash = genesis.hash();
+    header.difficulty_threshold = info.expected_difficulty;
+    header.time = info.cur_time.into();
+    header.merkle_root = block.transactions.iter().map(|tx| tx.hash()).collect();
+    Arc::make_mut(&mut block.header).commitment_bytes =
+        <[u8; 32]>::from(ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
+            &info
+                .chain_history_root
+                .unwrap_or(block::CHAIN_HISTORY_ACTIVATION_RESERVED.into()),
+            &block.auth_data_root(),
+        ))
+        .into();
+    let block = Arc::new(block);
+    let compact = Arc::new(CompactBlock::from_block(&block, 7)?);
+
+    let mut bytes = transaction.zcash_serialize_to_vec()?;
+    let signature_byte = bytes.len() - 1 - usize::from(transaction.orchard_bundle().is_none());
+    bytes[signature_byte] ^= 1;
+    let wrong: UnminedTx = bytes.zcash_deserialize_into::<Arc<Transaction>>()?.into();
+    let correct: UnminedTx = transaction.into();
+    assert_eq!(correct.id.mined_id(), wrong.id.mined_id());
+    assert_ne!(correct.id, wrong.id);
+
+    let (block_verifier, mut verifier_called) = recording_block_verifier();
+    let (inbound, mut peer_set, mut mempool, mut misbehavior) =
+        setup_with_mock_mempool(block_verifier, state.clone(), latest_chain_tip).await;
+    let mut inbound = inbound.with_compact_relay(network.clone(), read.clone());
+
+    let mut malformed = (*compact).clone();
+    malformed.prefilled.clear();
+    let mut wrong_height = (*compact).clone();
+    wrong_height.prefilled[0].1 = coinbase(Height(2));
+    let mut wrong_parent = (*compact).clone();
+    Arc::make_mut(&mut wrong_parent.header).previous_block_hash = block::Hash([0; 32]);
+    let mut wrong_time = (*compact).clone();
+    Arc::make_mut(&mut wrong_time.header).time = genesis.header.time;
+    let mut wrong_difficulty = (*compact).clone();
+    Arc::make_mut(&mut wrong_difficulty.header).difficulty_threshold =
+        zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES
+            .zcash_deserialize_into::<Block>()?
+            .header
+            .difficulty_threshold;
+    for compact in [
+        malformed,
+        wrong_height,
+        wrong_parent,
+        wrong_time,
+        wrong_difficulty,
+    ] {
+        assert!(timeout(
+            Duration::from_secs(5),
+            inbound
+                .ready()
+                .await?
+                .call(Request::CompactBlockTransactions(Arc::new(compact)),)
+        )
+        .await?
+        .is_err());
+    }
+    mempool.expect_no_requests().await;
+    assert_eq!(
+        timeout(
+            Duration::from_secs(5),
+            inbound
+                .ready()
+                .await?
+                .call(Request::CheckCompactHeader(compact.clone()))
+        )
+        .await??,
+        Response::Nil,
+    );
+    mempool.expect_no_requests().await;
+
+    let query = inbound
+        .ready()
+        .await?
+        .call(Request::CompactBlockTransactions(compact.clone()));
+    let serve = async {
+        mempool
+            .expect_request(mempool::Request::TransactionIds)
+            .await
+            .respond(mempool::Response::TransactionIds(HashSet::from([
+                correct.id, wrong.id,
+            ])));
+        mempool
+            .expect_request(mempool::Request::TransactionsById(HashSet::from([
+                correct.id
+            ])))
+            .await
+            .respond(mempool::Response::Transactions(vec![correct]));
+    };
+    let (response, ()) = timeout(Duration::from_secs(5), async {
+        futures::join!(query, serve)
+    })
+    .await?;
+    let Response::CompactBlockTransactions(candidates) = response? else {
+        panic!("compact lookup must return candidates");
+    };
+    let reconstruction = compact.clone().reconstruct(candidates)?;
+    assert!(reconstruction.missing_indexes().is_empty());
+    let reconstructed = reconstruction.finish(BlockTransactions {
+        block_hash: block.hash(),
+        transactions: Vec::new(),
+    })?;
+    assert_eq!(reconstructed, block);
+
+    let mut forged = (*block).clone();
+    forged.transactions[1] = wrong.transaction;
+    assert!(timeout(
+        Duration::from_secs(5),
+        inbound
+            .ready()
+            .await?
+            .call(Request::CheckCompactBlock(Arc::new(forged)),)
+    )
+    .await?
+    .is_err());
+
+    // Header screening fails fast while the compact checks are busy, but the later checks of a
+    // block that the block downloader admitted wait for a permit.
+    let busy = inbound
+        .compact_checks
+        .clone()
+        .acquire_many_owned(u32::try_from(inbound.compact_checks.available_permits())?)
+        .await?;
+    assert!(timeout(
+        Duration::from_secs(5),
+        inbound
+            .ready()
+            .await?
+            .call(Request::CheckCompactHeader(compact.clone()))
+    )
+    .await?
+    .is_err());
+    let check = inbound
+        .ready()
+        .await?
+        .call(Request::CheckCompactBlock(reconstructed));
+    tokio::pin!(check);
+    assert!(
+        timeout(Duration::from_millis(500), &mut check)
+            .await
+            .is_err(),
+        "the check waits for a permit"
+    );
+    drop(busy);
+    assert_eq!(
+        timeout(Duration::from_secs(5), check).await??,
+        Response::Nil
+    );
+    assert!(matches!(
+        read.oneshot(ReadRequest::Block(block.hash().into()))
+            .await?,
+        ReadResponse::Block(None)
+    ));
+    assert!(verifier_called.try_recv().is_err());
+    assert!(misbehavior.try_recv().is_err());
+    mempool.expect_no_requests().await;
+    peer_set.expect_no_requests().await;
+    Ok(())
+}
+
+#[test]
+fn compact_header_screening_checks_proof_of_work_and_shape() {
+    let block = zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES
+        .zcash_deserialize_into::<Block>()
+        .unwrap();
+    let mut compact = zebra_network::compact::CompactBlock::from_block(&block, 0).unwrap();
+    assert!(super::super::screen_compact_header(&compact, &Mainnet).is_ok());
+    Arc::make_mut(&mut compact.header).solution =
+        zebra_chain::work::equihash::Solution::Regtest([0; 36]);
+    assert!(super::super::screen_compact_header(&compact, &Mainnet).is_err());
+    let network = Network::new_regtest(
+        zebra_chain::parameters::testnet::ConfiguredActivationHeights {
+            canopy: Some(1),
+            nu5: Some(1),
+            ..Default::default()
+        }
+        .into(),
+    );
+    assert!(super::super::screen_compact_header(&compact, &network).is_ok());
+    compact.prefilled[0].0 = 1;
+    assert!(super::super::screen_compact_header(&compact, &network).is_err());
+}
+
+/// Until its setup is done, the inbound service fails the compact relay requests of a
+/// connection, which would take `Nil` as a passed check or an admitted download. It still
+/// ignores a peer's other requests.
+#[tokio::test]
+async fn compact_requests_fail_during_setup() -> Result<(), BoxError> {
+    let _init_guard = zebra_test::init();
+
+    let (_setup_tx, setup_rx) = oneshot::channel();
+    let mut inbound = Inbound::new(MAX_INBOUND_CONCURRENCY, setup_rx);
+
+    let block: Arc<Block> =
+        zebra_test::vectors::BLOCK_MAINNET_1687108_BYTES.zcash_deserialize_into()?;
+    let compact = Arc::new(zebra_network::compact::CompactBlock::from_block(&block, 1)?);
+    for request in [
+        zebra_network::Request::CheckCompactHeader(compact.clone()),
+        zebra_network::Request::CompactBlockTransactions(compact),
+        zebra_network::Request::CheckCompactBlock(block.clone()),
+        zebra_network::Request::AdvertiseCompactBlock(block.hash(), None),
+    ] {
+        let name = request.to_string();
+        assert!(
+            inbound.ready().await?.call(request).await.is_err(),
+            "{name} fails during setup"
+        );
+    }
+
+    assert_eq!(
+        inbound
+            .ready()
+            .await?
+            .call(zebra_network::Request::Peers)
+            .await?,
+        zebra_network::Response::Nil
+    );
+
+    Ok(())
+}
+
+/// A stub semantic block verifier that fails every block with `error()`, and records each request
+/// on the returned channel, so a test can check that a block reached it.
+fn failing_block_verifier(
+    error: fn() -> RouterError,
+) -> (SemanticBlockVerifierStub, tokio::sync::mpsc::Receiver<()>) {
+    let (verifier_called_tx, verifier_called_rx) = tokio::sync::mpsc::channel(1);
+
+    let block_verifier = Buffer::new(
+        BoxService::new(tower::service_fn(move |_req: zebra_consensus::Request| {
+            let _ = verifier_called_tx.try_send(());
+            async move { Err::<zebra_chain::block::Hash, RouterError>(error()) }
+        })),
+        10,
+    );
+
+    (block_verifier, verifier_called_rx)
+}
+
+/// A Regtest network where NU5 is active from height 1, so the blocks after genesis commit to their
+/// authorizing data.
+fn regtest_with_nu5() -> Network {
+    Network::new_regtest(
+        zebra_chain::parameters::testnet::ConfiguredActivationHeights {
+            canopy: Some(1),
+            nu5: Some(1),
+            ..Default::default()
+        }
+        .into(),
+    )
+}
+
+/// Returns a state for `network` that has the Regtest genesis block, with its read-only service and
+/// chain tip.
+async fn state_with_regtest_genesis(
+    network: &Network,
+) -> Result<(StateService, zebra_state::ReadStateService, LatestChainTip), BoxError> {
+    let (state, read, latest_chain_tip, _tip_changes) =
+        zebra_state::init(StateConfig::ephemeral(), network, Height(0), 0).await;
+    let state = Buffer::new(state, 10);
+    state
+        .clone()
+        .oneshot(zebra_state::Request::CommitCheckpointVerifiedBlock(
+            zebra_chain::block::genesis::regtest_genesis_block().into(),
+        ))
+        .await?;
+
+    Ok((state, read, latest_chain_tip))
+}
+
+/// Returns a block that extends the best tip of the state that `read` reads, with a coinbase
+/// transaction followed by `transactions`.
+///
+/// The block has the difficulty threshold, time and commitments that the state expects from a
+/// child of the best tip, so it passes the state's part of the checks that authenticate a block for
+/// early relay. Its proof of work isn't valid, which Regtest doesn't check.
+async fn child_of_best_tip(
+    read: &zebra_state::ReadStateService,
+    transactions: Vec<Arc<zebra_chain::transaction::Transaction>>,
+) -> Result<Arc<Block>, BoxError> {
+    use zebra_chain::{
+        block::{self, ChainHistoryBlockTxAuthCommitmentHash},
+        parameters::NetworkUpgrade,
+        transaction::{LockTime, Transaction},
+        transparent,
+    };
+    use zebra_state::{ReadRequest, ReadResponse};
+
+    let ReadResponse::ChainInfo(info) = read.clone().oneshot(ReadRequest::ChainInfo).await? else {
+        panic!("chain-info request must return chain info");
+    };
+    let height = info.tip_height.next()?;
+    let coinbase = Arc::new(Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        vec![transparent::Input::Coinbase {
+            height,
+            data: vec![0],
+            sequence: u32::MAX,
+        }],
+        vec![transparent::Output::new(
+            Amount::try_from(1).unwrap(),
+            transparent::Script::new(&[0x51]),
+        )],
+        LockTime::unlocked(),
+        height,
+    ));
+
+    // The other header fields are replaced below.
+    let mut block =
+        zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES.zcash_deserialize_into::<Block>()?;
+    block.transactions = std::iter::once(coinbase).chain(transactions).collect();
+    let header = Arc::make_mut(&mut block.header);
+    header.previous_block_hash = info.tip_hash;
+    header.difficulty_threshold = info.expected_difficulty;
+    header.time = info.cur_time.into();
+    header.merkle_root = block.transactions.iter().map(|tx| tx.hash()).collect();
+    Arc::make_mut(&mut block.header).commitment_bytes =
+        <[u8; 32]>::from(ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
+            &info
+                .chain_history_root
+                .unwrap_or(block::CHAIN_HISTORY_ACTIVATION_RESERVED.into()),
+            &block.auth_data_root(),
+        ))
+        .into();
+
+    Ok(Arc::new(block))
+}
+
+/// A peer on a connection that negotiated compact block relay can send a block before it has
+/// validated it. When the block passes the checks that authenticate it for early relay, and then
+/// fails later validation, the draft Compact Block Relay ZIP says the node must not penalize the
+/// peer, so the peer isn't scored. The block's hash commits to its authorizing data, so the
+/// downloader ignores the hash after that.
+///
+/// The peer is still scored if it didn't negotiate compact block relay, if the verifier rejected
+/// the block in its part of the early relay checks, or if the state can't authenticate the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn authenticated_early_block_that_fails_later_does_not_score_serving_peer(
+) -> Result<(), BoxError> {
+    use zebra_chain::{
+        block::{self, merkle},
+        parameters::subsidy::SubsidyError,
+        serialization::ZcashSerialize,
+        transaction::Transaction,
+    };
+    use zebra_consensus::{BlockError, VerifyCheckpointError};
+
+    let _init_guard = zebra_test::init();
+
+    // A state with the Regtest genesis block, and a valid NU5 child of genesis, which passes the
+    // state's part of the early relay checks.
+    let network = regtest_with_nu5();
+    let (state, read, latest_chain_tip) = state_with_regtest_genesis(&network).await?;
+    let transaction = zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES
+        .zcash_deserialize_into::<Block>()?
+        .transactions
+        .into_iter()
+        .find(|tx| tx.version() == 5 && tx.has_shielded_data())
+        .unwrap();
+    let block = child_of_best_tip(&read, vec![transaction.clone()]).await?;
+    let hash = block.hash();
+
+    // The same block with one byte of a signature flipped. It has the same hash and Merkle root,
+    // but its authorizing data doesn't match the commitment in its header.
+    let mut bytes = transaction.zcash_serialize_to_vec()?;
+    let signature_byte = bytes.len() - 1 - usize::from(transaction.orchard_bundle().is_none());
+    bytes[signature_byte] ^= 1;
+    let mut forged = (*block).clone();
+    forged.transactions[1] = bytes.zcash_deserialize_into::<Arc<Transaction>>()?;
+    let forged = Arc::new(forged);
+    assert_eq!(forged.hash(), hash);
+    assert_eq!(forged.transactions[1].hash(), transaction.hash());
+    assert_ne!(forged.auth_data_root(), block.auth_data_root());
+
+    let later_failure: fn() -> RouterError =
+        || VerifyBlockError::Transaction(TransactionError::BadBalance).into();
+    let miner_fees: fn() -> RouterError = || {
+        VerifyBlockError::Block {
+            source: BlockError::Transaction(TransactionError::Subsidy(
+                SubsidyError::InvalidMinerFees,
+            )),
+        }
+        .into()
+    };
+    let funding_streams: fn() -> RouterError = || {
+        VerifyBlockError::Block {
+            source: BlockError::Transaction(TransactionError::Subsidy(
+                SubsidyError::FundingStreamNotFound,
+            )),
+        }
+        .into()
+    };
+    let merkle_root: fn() -> RouterError = || {
+        VerifyBlockError::Block {
+            source: BlockError::BadMerkleRoot {
+                actual: merkle::Root([1; 32]),
+                expected: merkle::Root([2; 32]),
+            },
+        }
+        .into()
+    };
+    let checkpoint: fn() -> RouterError = || {
+        VerifyCheckpointError::CoinbaseHeight {
+            hash: block::Hash([0; 32]),
+        }
+        .into()
+    };
+
+    // A description, whether the block came from a negotiated connection, the block, the
+    // verifier's error, and whether the peer is scored.
+    let cases: [(&str, bool, &Arc<Block>, fn() -> RouterError, bool); 7] = [
+        ("later failure", true, &block, later_failure, false),
+        ("miner fees", true, &block, miner_fees, false),
+        ("not negotiated", false, &block, later_failure, true),
+        ("funding streams", true, &block, funding_streams, true),
+        ("merkle root", true, &block, merkle_root, true),
+        ("checkpoint", true, &block, checkpoint, true),
+        ("forged body", true, &forged, later_failure, true),
+    ];
+
+    let peer = PeerSocketAddr::from(([192, 168, 180, 19], 10_000));
+    for (case, early, served, error, scored) in cases {
+        let expected_score = error().misbehavior_score();
+        assert_ne!(expected_score, 0, "{case}: the error must score the peer");
+
+        let (block_verifier, mut verifier_called) = failing_block_verifier(error);
+        let (inbound, mut peer_set, _mempool, mut misbehavior) =
+            setup_with_mock_mempool(block_verifier, state.clone(), latest_chain_tip.clone()).await;
+        let mut inbound = inbound.with_compact_relay(network.clone(), read.clone());
+
+        let response = inbound
+            .ready()
+            .await?
+            .call(Request::AdvertiseBlock(hash, Some(peer)))
+            .await?;
+        assert_eq!(response, Response::Nil, "{case}");
+
+        let blocks = vec![Available((served.clone(), Some(peer)))];
+        peer_set
+            .expect_request(Request::BlockDownload {
+                hash,
+                advertiser: Some(peer),
+            })
+            .await
+            .respond(if early {
+                Response::EarlyBlocks(blocks)
+            } else {
+                Response::Blocks(blocks)
+            });
+
+        let report = poll_for_misbehavior_report(&mut inbound, &mut misbehavior).await;
+        assert!(
+            verifier_called.try_recv().is_ok(),
+            "{case}: the block must reach the verifier",
+        );
+        assert_eq!(
+            report.map(|report| (report.addr, report.score)),
+            scored.then_some((peer, expected_score)),
+            "{case}",
+        );
+
+        if !scored {
+            // The peer can advertise the block again, but it isn't downloaded or verified again.
+            let response = inbound
+                .ready()
+                .await?
+                .call(Request::AdvertiseBlock(hash, Some(peer)))
+                .await?;
+            assert_eq!(response, Response::Nil, "{case}");
+            peer_set.expect_no_requests().await;
+        }
+    }
+
+    Ok(())
+}
+
+/// A peer that negotiated compact block relay can relay a block once its parent is the peer's best
+/// tip, so the block can fail later validation before its parent is committed here. Then the
+/// downloader waits for the parent, and doesn't score the peer if the block passes the checks that
+/// authenticate it for early relay once the parent is the best tip.
+#[tokio::test(flavor = "multi_thread")]
+async fn early_block_that_fails_before_its_parent_commits_does_not_score_serving_peer(
+) -> Result<(), BoxError> {
+    let _init_guard = zebra_test::init();
+
+    let network = regtest_with_nu5();
+
+    // The block's difficulty threshold, time and chain history commitment depend on its parent, so
+    // the block is built on another state that already has the parent.
+    let (scratch_state, scratch_read, _) = state_with_regtest_genesis(&network).await?;
+    let parent = child_of_best_tip(&scratch_read, Vec::new()).await?;
+    // Keep a handle until the test ends: dropping the last one shuts the state down, which can fail
+    // the queued commit before the write task answers.
+    scratch_state
+        .clone()
+        .oneshot(zebra_state::Request::CommitCheckpointVerifiedBlock(
+            parent.clone().into(),
+        ))
+        .await?;
+    let block = child_of_best_tip(&scratch_read, Vec::new()).await?;
+    let hash = block.hash();
+
+    let (state, read, latest_chain_tip) = state_with_regtest_genesis(&network).await?;
+    let (block_verifier, mut verifier_called) = failing_block_verifier(|| {
+        VerifyBlockError::Transaction(TransactionError::BadBalance).into()
+    });
+    let (inbound, mut peer_set, _mempool, mut misbehavior) =
+        setup_with_mock_mempool(block_verifier, state.clone(), latest_chain_tip).await;
+    let mut inbound = inbound.with_compact_relay(network, read);
+
+    let peer = PeerSocketAddr::from(([192, 168, 180, 20], 10_000));
+    let response = inbound
+        .ready()
+        .await?
+        .call(Request::AdvertiseBlock(hash, Some(peer)))
+        .await?;
+    assert_eq!(response, Response::Nil);
+    peer_set
+        .expect_request(Request::BlockDownload {
+            hash,
+            advertiser: Some(peer),
+        })
+        .await
+        .respond(Response::EarlyBlocks(vec![Available((
+            block.clone(),
+            Some(peer),
+        ))]));
+
+    timeout(Duration::from_secs(5), verifier_called.recv())
+        .await?
+        .expect("the block must reach the verifier");
+
+    // The block failed before its parent was committed, so the downloader waits for the parent.
+    let finished = timeout(
+        Duration::from_secs(1),
+        std::future::poll_fn(|cx| {
+            futures::ready!(inbound.poll_ready(cx))
+                .expect("the initialized inbound service must remain ready");
+            let Setup::Initialized {
+                block_downloads, ..
+            } = &inbound.setup
+            else {
+                panic!("the inbound service must be initialized after serving the block");
+            };
+
+            if block_downloads.size_hint() == (0, Some(0)) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await;
+    assert!(
+        finished.is_err(),
+        "the downloader must wait for the block's parent",
+    );
+    assert!(
+        misbehavior.try_recv().is_err(),
+        "the peer must not be scored while the downloader waits for the block's parent",
+    );
+
+    state
+        .clone()
+        .oneshot(zebra_state::Request::CommitCheckpointVerifiedBlock(
+            parent.into(),
+        ))
+        .await?;
+
+    let report = poll_for_misbehavior_report(&mut inbound, &mut misbehavior).await;
+    assert_eq!(
+        report.map(|report| (report.addr, report.score)),
+        None,
+        "a block that passes the checks once its parent is the best tip must not score the peer",
+    );
+
+    Ok(())
+}
+
+/// The block verifier only rejects a block for an invalid transaction after its part of the checks
+/// that authenticate the block for early relay. So a peer that negotiated compact block relay isn't
+/// scored for a block with an invalid transaction that passes those checks, and a peer that didn't
+/// negotiate it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn early_block_with_an_invalid_transaction_does_not_score_serving_peer(
+) -> Result<(), BoxError> {
+    use zebra_chain::{
+        parameters::NetworkUpgrade,
+        transaction::{LockTime, Transaction},
+        transparent,
+    };
+
+    use crate::components::inbound::downloads::is_later_validation_failure;
+
+    let _init_guard = zebra_test::init();
+
+    let network = regtest_with_nu5();
+    let (state, read, latest_chain_tip) = state_with_regtest_genesis(&network).await?;
+    let (block_verifier, _transaction_verifier, _groth16_download_handle, _max_checkpoint_height) =
+        zebra_consensus::router::init_test(ConsensusConfig::default(), &network, state.clone())
+            .await;
+
+    // A transaction without inputs is invalid, and the block verifier only checks that when it
+    // verifies the block's transactions.
+    let no_inputs = Arc::new(Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        Vec::new(),
+        vec![transparent::Output::new(
+            Amount::try_from(1).unwrap(),
+            transparent::Script::new(&[0x51]),
+        )],
+        LockTime::unlocked(),
+        Height(0),
+    ));
+    let block = child_of_best_tip(&read, vec![no_inputs]).await?;
+    let hash = block.hash();
+
+    let error = block_verifier
+        .clone()
+        .oneshot(zebra_consensus::Request::Commit(block.clone()))
+        .await
+        .expect_err("a block with a transaction without inputs is invalid");
+    let Some(RouterError::Block { source }) = error.downcast_ref::<RouterError>() else {
+        panic!("the block verifier must reject the block, got: {error:?}");
+    };
+    assert!(
+        matches!(
+            **source,
+            VerifyBlockError::Transaction(TransactionError::NoInputs)
+        ),
+        "the block verifier must reject the transaction, got: {source:?}",
+    );
+    assert!(
+        is_later_validation_failure(&*error),
+        "an invalid transaction must be a later validation failure",
+    );
+
+    let peer = PeerSocketAddr::from(([192, 168, 180, 21], 10_000));
+    for (early, scored) in [(true, false), (false, true)] {
+        let (inbound, mut peer_set, _mempool, mut misbehavior) = setup_with_mock_mempool(
+            block_verifier.clone(),
+            state.clone(),
+            latest_chain_tip.clone(),
+        )
+        .await;
+        let mut inbound = inbound.with_compact_relay(network.clone(), read.clone());
+
+        let response = inbound
+            .ready()
+            .await?
+            .call(Request::AdvertiseBlock(hash, Some(peer)))
+            .await?;
+        assert_eq!(response, Response::Nil, "early: {early}");
+
+        let blocks = vec![Available((block.clone(), Some(peer)))];
+        peer_set
+            .expect_request(Request::BlockDownload {
+                hash,
+                advertiser: Some(peer),
+            })
+            .await
+            .respond(if early {
+                Response::EarlyBlocks(blocks)
+            } else {
+                Response::Blocks(blocks)
+            });
+
+        let report = poll_for_misbehavior_report(&mut inbound, &mut misbehavior).await;
+        assert_eq!(
+            report.map(|report| (report.addr, report.score)),
+            scored.then_some((peer, 100)),
+            "early: {early}",
+        );
+    }
+
+    Ok(())
+}
+
+/// A peer gets at most one unpenalized later failure per parent block. So a second block on the
+/// same parent from the same peer, which passes the checks that authenticate it for early relay and
+/// then fails later validation, scores the peer. So does the same block again, once the downloader
+/// has forgotten it. A failure from another peer on the same parent, or from the same peer on a new
+/// parent, doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_early_block_failure_on_the_same_parent_scores_serving_peer() -> Result<(), BoxError>
+{
+    use zebra_chain::{
+        parameters::NetworkUpgrade,
+        transaction::{LockTime, Transaction},
+        transparent,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = regtest_with_nu5();
+    let (state, read, latest_chain_tip) = state_with_regtest_genesis(&network).await?;
+    let (block_verifier, _verifier_called) = failing_block_verifier(|| {
+        VerifyBlockError::Transaction(TransactionError::BadBalance).into()
+    });
+    let (inbound, mut peer_set, _mempool, mut misbehavior) =
+        setup_with_mock_mempool(block_verifier, state.clone(), latest_chain_tip).await;
+    let mut inbound = inbound.with_compact_relay(network, read.clone());
+
+    // Different transactions make different children of the best tip.
+    let shielded = zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES
+        .zcash_deserialize_into::<Block>()?
+        .transactions
+        .into_iter()
+        .find(|tx| tx.version() == 5 && tx.has_shielded_data())
+        .unwrap();
+    let no_inputs = Arc::new(Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        Vec::new(),
+        vec![transparent::Output::new(
+            Amount::try_from(1).unwrap(),
+            transparent::Script::new(&[0x51]),
+        )],
+        LockTime::unlocked(),
+        Height(0),
+    ));
+    let first = child_of_best_tip(&read, vec![shielded.clone()]).await?;
+    let sibling = child_of_best_tip(&read, vec![no_inputs.clone()]).await?;
+    let other_sibling = child_of_best_tip(&read, vec![shielded.clone(), no_inputs]).await?;
+
+    let peer = PeerSocketAddr::from(([192, 168, 180, 22], 10_000));
+    let other_peer = PeerSocketAddr::from(([192, 168, 180, 23], 10_000));
+
+    assert_eq!(
+        serve_failing_early_block(
+            &mut inbound,
+            &mut peer_set,
+            &mut misbehavior,
+            first.clone(),
+            peer,
+        )
+        .await?,
+        None,
+        "the first failure must not score the peer",
+    );
+
+    // The downloader ignores the rejected block's hash.
+    let response = inbound
+        .ready()
+        .await?
+        .call(Request::AdvertiseBlock(first.hash(), Some(peer)))
+        .await?;
+    assert_eq!(response, Response::Nil);
+    peer_set.expect_no_requests().await;
+    assert!(
+        misbehavior.try_recv().is_err(),
+        "an ignored block must not score the peer",
+    );
+
+    // Once the downloader has forgotten the block, the same block again is another failure.
+    let Setup::Initialized {
+        block_downloads, ..
+    } = &mut inbound.setup
+    else {
+        panic!("the inbound service must be initialized after serving a block");
+    };
+    block_downloads.forget_rejected_early_blocks();
+    assert_eq!(
+        serve_failing_early_block(&mut inbound, &mut peer_set, &mut misbehavior, first, peer)
+            .await?,
+        Some((peer, 100)),
+        "the same block again on the same parent must score the peer",
+    );
+
+    assert_eq!(
+        serve_failing_early_block(&mut inbound, &mut peer_set, &mut misbehavior, sibling, peer)
+            .await?,
+        Some((peer, 100)),
+        "a second block on the same parent must score the peer",
+    );
+    assert_eq!(
+        serve_failing_early_block(
+            &mut inbound,
+            &mut peer_set,
+            &mut misbehavior,
+            other_sibling,
+            other_peer,
+        )
+        .await?,
+        None,
+        "another peer's failure on the same parent must not score that peer",
+    );
+
+    // Another block becomes the best tip, so the peer has an allowance for its children.
+    let parent = child_of_best_tip(&read, Vec::new()).await?;
+    state
+        .clone()
+        .oneshot(zebra_state::Request::CommitCheckpointVerifiedBlock(
+            parent.into(),
+        ))
+        .await?;
+    let child = child_of_best_tip(&read, vec![shielded]).await?;
+    assert_eq!(
+        serve_failing_early_block(&mut inbound, &mut peer_set, &mut misbehavior, child, peer)
+            .await?,
+        None,
+        "a failure on a new parent must not score the peer",
+    );
+
+    Ok(())
+}
+
+/// Advertises `block` from `peer`, serves it to the download task on a connection that negotiated
+/// compact block relay, and returns the address and score of the misbehaviour report for it, if
+/// there is one.
+///
+/// The inbound service's block verifier must fail the block.
+async fn serve_failing_early_block(
+    inbound: &mut Inbound,
+    peer_set: &mut MockService<Request, Response, PanicAssertion>,
+    misbehavior: &mut tokio::sync::mpsc::Receiver<MisbehaviorReport>,
+    block: Arc<Block>,
+    peer: PeerSocketAddr,
+) -> Result<Option<(PeerSocketAddr, u32)>, BoxError> {
+    let hash = block.hash();
+    let response = inbound
+        .ready()
+        .await?
+        .call(Request::AdvertiseBlock(hash, Some(peer)))
+        .await?;
+    assert_eq!(response, Response::Nil);
+
+    peer_set
+        .expect_request(Request::BlockDownload {
+            hash,
+            advertiser: Some(peer),
+        })
+        .await
+        .respond(Response::EarlyBlocks(vec![Available((block, Some(peer)))]));
+
+    let report = poll_for_misbehavior_report(inbound, misbehavior).await;
+    Ok(report.map(|report| (report.addr, report.score)))
 }

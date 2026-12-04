@@ -11,9 +11,7 @@ use crate::common::regtest::MiningRpcMethods;
 /// exactly 5.  In external mode, skips mining and only cross-checks that both
 /// sides report the same height and hash.
 pub async fn height_and_hash_agree() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if setup.can_mutate() {
         setup.zebra_client.generate(5).await?;
@@ -70,9 +68,7 @@ pub async fn height_and_hash_agree() -> Result<()> {
 /// In managed (regtest) mode, mines 3 blocks and checks heights 1–3.
 /// In external mode, queries the current tip and checks the last 3 block hashes.
 pub async fn getblock_hash_consistent() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     let start_height: u64 = if setup.can_mutate() {
         setup.zebra_client.generate(3).await?;

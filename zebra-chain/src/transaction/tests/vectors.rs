@@ -14,7 +14,7 @@ use crate::{
     amount::MAX_MONEY,
     block::{Block, Height, MAX_BLOCK_BYTES},
     orchard,
-    parameters::Network,
+    parameters::{test_networks, Network},
     primitives::{x25519, zcash_primitives::PrecomputedTxData, Groth16Proof},
     serialization::{
         SerializationError, ZcashDeserialize, ZcashDeserializeInto, ZcashDeserializeWithContext,
@@ -264,9 +264,8 @@ fn v4_transactions_in_one_block_all_round_trip() {
 
 /// The hand-written `serde::Serialize` impl must give V6 its own variant.
 ///
-/// This impl backs the `elasticsearch` feature as well as tests, and V6 transactions have been on
-/// mainnet since NU6.3, so mislabelling them as V5 would silently drop the Ironwood bundle from
-/// indexed output.
+/// V6 transactions have been on mainnet since NU6.3, so mislabelling them as V5 would silently
+/// drop the Ironwood bundle from snapshot output.
 #[test]
 fn serde_serialize_labels_v6_transactions_correctly() {
     use crate::transaction::arbitrary::{fake_bundle_for_branch, fake_v6_transaction};
@@ -593,7 +592,7 @@ fn invalid_orchard_nullifier() {
 #[test]
 fn fake_v5_librustzcash_round_trip() {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         fake_v5_librustzcash_round_trip_for_network(network);
     }
 }
@@ -1074,7 +1073,7 @@ fn zip244_sighash() -> Result<()> {
 fn orchard_proof_size_is_canonical() {
     let mut checked = 0;
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         for tx in v5_transactions(net.block_iter()) {
             let Some(bundle) = tx.orchard_bundle() else {
                 continue;
@@ -1108,7 +1107,7 @@ fn orchard_proof_size_is_canonical() {
 
 #[test]
 fn consensus_branch_id() {
-    for net in Network::iter() {
+    for net in test_networks::public() {
         for tx in v5_transactions(net.block_iter()).filter(|tx| {
             !tx.has_transparent_inputs() && tx.has_shielded_data() && tx.network_upgrade().is_some()
         }) {
@@ -1159,7 +1158,7 @@ fn consensus_branch_id() {
 fn binding_signatures() {
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let sapling_activation_height = NetworkUpgrade::Sapling
             .activation_height(&net)
             .expect("a valid height")
@@ -1758,7 +1757,7 @@ fn sprout_aggregate_value_balance_out_of_range_is_rejected() {
     );
     assert!(
         out_of_range
-            .value_balance(&std::collections::HashMap::new())
+            .value_balance(&std::collections::HashMap::<_, transparent::Utxo>::new())
             .is_err(),
         "the transaction value balance must propagate the error"
     );

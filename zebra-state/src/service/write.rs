@@ -12,7 +12,10 @@ use tokio::sync::{
 };
 
 use tracing::Span;
-use zebra_chain::block::{self, Height};
+use zebra_chain::{
+    block::{self, Height},
+    parallel::tree::NoteCommitmentTrees,
+};
 
 use crate::{
     constants::MAX_BLOCK_REORG_HEIGHT,
@@ -20,10 +23,11 @@ use crate::{
         check,
         finalized_state::{FinalizedState, ZebraDb},
         non_finalized_state::NonFinalizedState,
+        precomputed_trees::PrecomputedTrees,
         queued_blocks::{QueuedCheckpointVerified, QueuedSemanticallyVerified},
-        ChainTipBlock, ChainTipSender, InvalidateError, ReconsiderError,
+        read, ChainTipBlock, ChainTipSender, InvalidateError, ReconsiderError,
     },
-    SemanticallyVerifiedBlock, ValidateContextError,
+    GetBlockTemplateChainInfo, SemanticallyVerifiedBlock, ValidateContextError,
 };
 
 // These types are used in doc links
@@ -66,6 +70,87 @@ pub(crate) fn validate_and_commit_non_finalized(
     Ok(())
 }
 
+/// Finalizes the best chain's root blocks while [`NonFinalizedState::should_finalize_root`].
+fn finalize_root_blocks(
+    finalized_state: &mut FinalizedState,
+    non_finalized_state: &mut NonFinalizedState,
+    prev_finalized_note_commitment_trees: &mut Option<NoteCommitmentTrees>,
+) {
+    while non_finalized_state.should_finalize_root() {
+        tracing::trace!("finalizing a block past the reorg or index entry limit");
+        let contextually_verified_with_trees = non_finalized_state.finalize();
+        *prev_finalized_note_commitment_trees = finalized_state
+            .commit_finalized_direct(
+                contextually_verified_with_trees,
+                prev_finalized_note_commitment_trees.take(),
+                "commit contextually-verified request",
+            )
+            .expect(
+                "unexpected finalized block commit error: note commitment and history trees were \
+                 already checked by the non-finalized state",
+            )
+            .1
+            .into();
+    }
+}
+
+/// What the block write task did with a non-finalized block, so the state service can update the
+/// blocks and outputs it tracks as sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NonFinalizedWriteOutcome {
+    /// The block was rejected, or evicted from every chain, so it isn't in the state.
+    Rejected(block::Hash),
+
+    /// The block was committed, and the state published to readers contains it.
+    Committed(block::Hash),
+}
+
+/// Sends the hashes of blocks evicted from the non-finalized state on `non_finalized_rejected_sender`,
+/// so the state service accepts them again if the network extends their chain.
+///
+/// Returns `true` if any blocks were evicted.
+fn forget_evicted_blocks(
+    non_finalized_state: &mut NonFinalizedState,
+    non_finalized_rejected_sender: &UnboundedSender<NonFinalizedWriteOutcome>,
+) -> bool {
+    let evicted = non_finalized_state.take_evicted_block_hashes();
+    for &hash in &evicted {
+        // If the receiver was dropped, the state service is shutting down.
+        let _ = non_finalized_rejected_sender.send(NonFinalizedWriteOutcome::Rejected(hash));
+    }
+
+    !evicted.is_empty()
+}
+
+/// Finalizes root blocks after a commit, then reports and publishes any forks that finalizing
+/// evicted, because [`NonFinalizedState::finalize`] re-inserts the remaining chains under the
+/// fork limits.
+fn finalize_root_blocks_and_forget_evicted(
+    finalized_state: &mut FinalizedState,
+    non_finalized_state: &mut NonFinalizedState,
+    prev_finalized_note_commitment_trees: &mut Option<NoteCommitmentTrees>,
+    non_finalized_rejected_sender: &UnboundedSender<NonFinalizedWriteOutcome>,
+    chain_tip_sender: &mut ChainTipSender,
+    non_finalized_state_sender: &watch::Sender<NonFinalizedState>,
+    backup_dir_path: Option<&Path>,
+) {
+    finalize_root_blocks(
+        finalized_state,
+        non_finalized_state,
+        prev_finalized_note_commitment_trees,
+    );
+
+    if forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender) {
+        update_latest_chain_channels(
+            non_finalized_state,
+            &finalized_state.db,
+            chain_tip_sender,
+            non_finalized_state_sender,
+            backup_dir_path,
+        );
+    }
+}
+
 /// Update the [`LatestChainTip`], [`ChainTipChange`], and `non_finalized_state_sender`
 /// channels with the latest state. If there is no non-finalized chain, use the
 /// finalized tip.
@@ -92,9 +177,9 @@ fn update_latest_chain_channels(
     non_finalized_state_sender: &watch::Sender<NonFinalizedState>,
     backup_dir_path: Option<&Path>,
 ) -> Option<block::Height> {
+    // The tip only needs the block's transactions and hashes, so don't copy its UTXO maps.
     let non_finalized_tip = non_finalized_state
         .best_tip_block()
-        .cloned()
         .map(ChainTipBlock::from);
     let tip_block_height = if let Some(tip) = &non_finalized_tip {
         Some(tip.height)
@@ -114,6 +199,7 @@ fn update_latest_chain_channels(
     } else {
         let finalized_tip = finalized_state
             .tip_block()
+            .expect("the finalized tip must have a complete stored body")
             .map(crate::CheckpointVerifiedBlock::from)
             .map(ChainTipBlock::from);
         chain_tip_sender.clear_best_non_finalized_tip(finalized_tip);
@@ -139,7 +225,7 @@ struct WriteBlockWorkerTask {
     /// Without this, a rejected same-hash block locks out a later honest
     /// re-delivery of a block at the same hash as a "duplicate" until restart
     /// or reorg.
-    non_finalized_rejected_sender: UnboundedSender<block::Hash>,
+    non_finalized_rejected_sender: UnboundedSender<NonFinalizedWriteOutcome>,
     chain_tip_sender: ChainTipSender,
     non_finalized_state_sender: watch::Sender<NonFinalizedState>,
     /// If `Some`, the non-finalized state is written to this backup directory
@@ -163,6 +249,16 @@ pub enum NonFinalizedWriteMessage {
     Reconsider {
         hash: block::Hash,
         rsp_tx: oneshot::Sender<Result<Vec<block::Hash>, ReconsiderError>>,
+    },
+    /// A block whose proof of work is valid, but which is still being verified.
+    ///
+    /// The block write task computes the chain info for mining on top of it, and keeps the
+    /// block's note commitment trees for its commit. Computing them here, in order with the
+    /// commits, means the work is always based on the latest committed tip, and the commit of
+    /// the same block never computes its trees at the same time.
+    MiningCandidate {
+        block: Arc<block::Block>,
+        rsp_tx: oneshot::Sender<Option<GetBlockTemplateChainInfo>>,
     },
 }
 
@@ -208,7 +304,7 @@ impl BlockWriteSender {
     ) -> (
         Self,
         tokio::sync::mpsc::UnboundedReceiver<(Option<block::Height>, block::Hash)>,
-        tokio::sync::mpsc::UnboundedReceiver<block::Hash>,
+        tokio::sync::mpsc::UnboundedReceiver<NonFinalizedWriteOutcome>,
         Option<Arc<std::thread::JoinHandle<()>>>,
     ) {
         // Security: The number of blocks in these channels is limited by
@@ -319,8 +415,7 @@ impl WriteBlockWorkerTask {
             match finalized_state
                 .commit_finalized(ordered_block, prev_finalized_note_commitment_trees.take())
             {
-                Ok((finalized, note_commitment_trees)) => {
-                    let tip_block = ChainTipBlock::from(finalized);
+                Ok((tip_block, note_commitment_trees)) => {
                     prev_finalized_note_commitment_trees = Some(note_commitment_trees);
                     chain_tip_sender.set_finalized_tip(tip_block);
                 }
@@ -359,12 +454,55 @@ impl WriteBlockWorkerTask {
             return;
         }
 
+        // A restored backup can hold more blocks than the limits allow, so finalize them before
+        // committing any new blocks.
+        let restored_root = non_finalized_state.root_height();
+        finalize_root_blocks(
+            finalized_state,
+            non_finalized_state,
+            &mut prev_finalized_note_commitment_trees,
+        );
+        if non_finalized_state.root_height() != restored_root {
+            forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
+            update_latest_chain_channels(
+                non_finalized_state,
+                &finalized_state.db,
+                chain_tip_sender,
+                non_finalized_state_sender,
+                backup_dir_path.as_deref(),
+            );
+        }
+
         // Save any errors to propagate down to queued child blocks
         let mut parent_error_map: IndexMap<block::Hash, ValidateContextError> = IndexMap::new();
+
+        // The note commitment trees of the latest mining candidate, for its commit to reuse.
+        let mut candidate_trees: Option<PrecomputedTrees> = None;
 
         while let Some(msg) = non_finalized_block_write_receiver.blocking_recv() {
             let queued_child_and_rsp_tx = match msg {
                 NonFinalizedWriteMessage::Commit(queued_child) => Some(queued_child),
+                NonFinalizedWriteMessage::MiningCandidate { block, rsp_tx } => {
+                    let candidate = read::difficulty::mining_candidate_chain_info(
+                        non_finalized_state,
+                        &finalized_state.db,
+                        &block,
+                    );
+
+                    let chain_info = match candidate {
+                        Ok((chain_info, trees)) => {
+                            candidate_trees = Some(trees);
+                            Some(chain_info)
+                        }
+                        Err(error) => {
+                            tracing::debug!(?error, "block can't be used for early mining work");
+                            None
+                        }
+                    };
+
+                    let _ = rsp_tx.send(chain_info);
+                    continue;
+                }
                 NonFinalizedWriteMessage::Invalidate { hash, rsp_tx } => {
                     tracing::info!(?hash, "invalidating a block in the non-finalized state");
                     let _ = rsp_tx.send(non_finalized_state.invalidate_block(hash));
@@ -378,7 +516,8 @@ impl WriteBlockWorkerTask {
                 }
             };
 
-            let Some((queued_child, rsp_tx)) = queued_child_and_rsp_tx else {
+            let Some((queued_child, rsp_tx, contextual)) = queued_child_and_rsp_tx else {
+                forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
                 update_latest_chain_channels(
                     non_finalized_state,
                     &finalized_state.db,
@@ -393,6 +532,15 @@ impl WriteBlockWorkerTask {
             let parent_hash = queued_child.block.header.previous_block_hash;
             let parent_error = parent_error_map.get(&parent_hash);
 
+            // A commit replaces the chain that it extends. The published snapshot can hold the
+            // last reference to that chain. Once the best chain is at the reorg limit, the state
+            // holds it instead, because finalizing a block after each commit copies the chain.
+            // Freeing a chain or a block takes time proportional to its indexes, so what this
+            // commit replaces is kept until its caller has the response.
+            let replaced_snapshot = non_finalized_state_sender.borrow().clone();
+            let replaced_chain = non_finalized_state.best_chain().cloned();
+            let mut replaced_proposal = None;
+
             // If the parent block was marked as rejected, also reject all its children.
             //
             // At this point, we know that all the block's descendants
@@ -404,13 +552,24 @@ impl WriteBlockWorkerTask {
             // parent's misbehaviour score.
             let result = if let Some(parent_error) = parent_error {
                 Err(parent_error.for_descendant(parent_hash))
+            } else if let Some(contextual) = contextual {
+                // The block was validated as a proposal, so only apply it to its parent chain.
+                candidate_trees = None;
+                non_finalized_state
+                    .commit_prevalidated_contextual(*contextual, &finalized_state.db)
+                    .map(|replaced| replaced_proposal = replaced)
             } else {
                 tracing::trace!(?child_hash, "validating queued child");
-                validate_and_commit_non_finalized(
+                // A commit is the only use for a candidate's trees: they are for its own block,
+                // and any other block's commit changes the tip they were computed from.
+                non_finalized_state.precomputed_trees = candidate_trees.take();
+                let result = validate_and_commit_non_finalized(
                     &finalized_state.db,
                     non_finalized_state,
                     queued_child,
-                )
+                );
+                non_finalized_state.precomputed_trees = None;
+                result
             };
 
             // TODO: fix the test timing bugs that require the result to be sent
@@ -436,7 +595,8 @@ impl WriteBlockWorkerTask {
                 // If the receiver was dropped (the StateService is shutting
                 // down), ignore the error: the lockout cannot matter once the
                 // service exits.
-                let _ = non_finalized_rejected_sender.send(child_hash);
+                let _ = non_finalized_rejected_sender
+                    .send(NonFinalizedWriteOutcome::Rejected(child_hash));
 
                 // Update the caller with the error.
                 let _ = rsp_tx.send(result.map(|()| child_hash).map_err(Into::into));
@@ -448,6 +608,8 @@ impl WriteBlockWorkerTask {
             // A successfully committed block supersedes any contextual error
             // recorded for a different block body with the same header hash.
             parent_error_map.shift_remove(&child_hash);
+
+            forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
 
             // Committing blocks to the finalized state keeps the same chain,
             // so we can update the chain seen by the rest of the application now.
@@ -464,22 +626,27 @@ impl WriteBlockWorkerTask {
             )
             .expect("just successfully inserted a non-finalized block above");
 
+            // Readers can now find the block's outputs in the published state, so the state
+            // service doesn't need its own copies.
+            let _ =
+                non_finalized_rejected_sender.send(NonFinalizedWriteOutcome::Committed(child_hash));
+
             // Update the caller with the result.
             let _ = rsp_tx.send(result.map(|()| child_hash).map_err(Into::into));
+            drop((replaced_snapshot, replaced_chain, replaced_proposal));
 
-            while non_finalized_state
-                .best_chain_len()
-                .expect("just successfully inserted a non-finalized block above")
-                > MAX_BLOCK_REORG_HEIGHT
-            {
-                tracing::trace!("finalizing block past the reorg limit");
-                let contextually_verified_with_trees = non_finalized_state.finalize();
-                prev_finalized_note_commitment_trees = finalized_state
-                            .commit_finalized_direct(contextually_verified_with_trees, prev_finalized_note_commitment_trees.take(), "commit contextually-verified request")
-                            .expect(
-                                "unexpected finalized block commit error: note commitment and history trees were already checked by the non-finalized state",
-                            ).1.into();
-            }
+            // A prepared chain that the best chain has passed can't be used any more.
+            non_finalized_state.drop_passed_prepared_chain();
+
+            finalize_root_blocks_and_forget_evicted(
+                finalized_state,
+                non_finalized_state,
+                &mut prev_finalized_note_commitment_trees,
+                non_finalized_rejected_sender,
+                chain_tip_sender,
+                non_finalized_state_sender,
+                backup_dir_path.as_deref(),
+            );
 
             // Update the metrics if semantic and contextual validation passes
             //

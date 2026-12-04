@@ -15,7 +15,7 @@ use zebra_network as zn;
 use zebra_state::ChainTipChange;
 
 use crate::{
-    components::sync::{SyncStatus, PEER_GOSSIP_DELAY, TIPS_RESPONSE_TIMEOUT},
+    components::sync::{SyncStatus, TIPS_RESPONSE_TIMEOUT},
     BoxError,
 };
 
@@ -74,12 +74,6 @@ where
             // TODO: Add a test to check that Zebra does not advertise mined blocks to peers twice.
             const WAIT_FOR_BLOCK_SUBMISSION_DELAY: Duration = Duration::from_micros(100);
 
-            // wait for at least the network timeout between gossips
-            //
-            // in practice, we expect blocks to arrive approximately every 75 seconds,
-            // so waiting 6 seconds won't make much difference
-            tokio::time::sleep(PEER_GOSSIP_DELAY).await;
-
             // wait for at least one tip change, to make sure we have a new block hash to broadcast
             let tip_action = chain_tip.wait_for_tip_change().await.map_err(TipChange)?;
 
@@ -123,6 +117,7 @@ where
             };
 
         chain_state = updated_chain_state;
+        let mut accepted_at = tokio::time::Instant::now();
 
         // TODO: Move logic for calling the peer set to its own method.
 
@@ -161,6 +156,7 @@ where
 
                         (hash, height) = mined_block;
                         is_block_submission = true;
+                        accepted_at = tokio::time::Instant::now();
                     }
                 }
             };
@@ -188,7 +184,25 @@ where
 
             // Await bounded local writes in a spawned task so they don't delay later broadcasts.
             // Errors can represent partial delivery; don't retry and duplicate successful writes.
-            tokio::spawn(broadcast_fut);
+            tokio::spawn(async move {
+                let result = broadcast_fut.await;
+                if is_block_submission {
+                    let outcome = if result.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    };
+                    metrics::counter!(
+                        "sync.mined.block.announcement.outcomes.total",
+                        "outcome" => outcome,
+                    )
+                    .increment(1);
+                    if result.is_ok() {
+                        metrics::histogram!("sync.mined.block.announcement.duration_seconds")
+                            .record(accepted_at.elapsed().as_secs_f64());
+                    }
+                }
+            });
 
             // TODO: Move this logic for marking the last change hash as seen to its own method.
 

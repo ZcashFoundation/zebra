@@ -1,15 +1,16 @@
 //! Integration with sentry.io for event reporting.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env,
     panic::PanicHookInfo,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
-        Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        Mutex, MutexGuard, PoisonError,
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use sentry::{
@@ -29,27 +30,56 @@ use zebra_chain::{
 
 use crate::{
     application::{build_version, ZebradApp},
-    components::sync::progress,
+    components::{
+        metrics::{
+            node_context::{self, ChainPosition},
+            sentry_policy::{SentryPolicy, TRANSPORT_QUEUE_ENVELOPES},
+        },
+        sync::progress,
+    },
 };
+
+mod metrics_adapter;
+
+/// Sends a tip block delay to Sentry with the block's height, so that nodes can be compared block
+/// by block.
+///
+/// The height isn't a label on the `zcash.chain.tip.block_delay_seconds` histogram, because
+/// Prometheus would keep a series per height, so the metrics policy skips that histogram.
+pub(crate) fn send_tip_block_delay(height: Height, seconds: f64) {
+    tip_block_delay(node_context::network(), height, seconds).capture();
+}
+
+/// Returns a tip block delay with the block's height and, once the network is known, its network
+/// upgrade.
+///
+/// The network upgrade comes from the block's own height, because the tip height that the node
+/// context reports lags behind a new tip, which would put an activation block in the previous
+/// upgrade.
+fn tip_block_delay(
+    network: Option<&Network>,
+    height: Height,
+    seconds: f64,
+) -> sentry::metrics::DistributionMetric {
+    let distribution =
+        sentry::metrics::distribution("zcash.chain.tip.block_delay_seconds", seconds)
+            .unit(sentry::protocol::Unit::Second)
+            .attribute("chain.height", height.0);
+
+    match network {
+        Some(network) => distribution.attribute(
+            "chain.network_upgrade",
+            NetworkUpgrade::current(network, height).to_string(),
+        ),
+        None => distribution,
+    }
+}
 
 /// Keeps the Sentry client open until [`end`] drops it.
 ///
 /// `zebrad` exits with `process::exit`, which skips destructors, so the guard must be dropped
 /// explicitly to end the release health session and flush queued events and logs.
 static CLIENT_GUARD: Mutex<Option<ClientInitGuard>> = Mutex::new(None);
-
-/// The network this node runs on, used to find the network upgrade at the tip.
-static NETWORK: OnceLock<Network> = OnceLock::new();
-
-/// The best chain tip height, or [`UNKNOWN_TIP_HEIGHT`] until the progress task records one.
-///
-/// Events and logs read this instead of the chain tip watch channel, because Sentry calls
-/// `before_send` and `before_send_log` from inside tracing, where instrumented chain tip reads
-/// would re-enter the tracing layers.
-static TIP_HEIGHT: AtomicU32 = AtomicU32::new(UNKNOWN_TIP_HEIGHT);
-
-/// Above `Height::MAX`, so it is never a real height.
-const UNKNOWN_TIP_HEIGHT: u32 = u32::MAX;
 
 /// The release health session in progress.
 ///
@@ -135,19 +165,40 @@ impl Metadata {
 
     fn client_options_with_release(&self, release: String) -> ClientOptions {
         let log_attributes = self.log_attributes();
+        let network = self.tags.get("chain.network").cloned();
+        let started_at = Instant::now();
         let options = ClientOptions::new()
             .release(release)
+            // The Sentry metrics flush budget is a share of this queue.
+            .transport_channel_capacity(TRANSPORT_QUEUE_ENVELOPES)
+            .transport(metrics_adapter::transport_factory())
+            // Suspect commits need in-app stack frames. Only ERROR events and panics are sent as
+            // events, so capturing the stack stays off the common paths.
+            .attach_stacktrace(true)
             .before_send(|mut event| {
                 if event.level >= sentry::Level::Error {
                     SESSION_ERRORS.fetch_add(1, Ordering::Relaxed);
                 }
-                add_chain_tags(&mut event, chain_position());
+                mark_zebra_frames_in_app(&mut event);
+                add_chain_tags(&mut event, node_context::chain_position());
                 Some(event)
             })
             .before_send_log(move |mut log| {
                 merge_log_attributes(&mut log, &log_attributes);
-                merge_log_attributes(&mut log, &chain_log_attributes(chain_position()));
+                merge_log_attributes(
+                    &mut log,
+                    &chain_log_attributes(node_context::chain_position()),
+                );
                 Some(log)
+            })
+            .before_send_metric(move |mut metric| {
+                add_metric_attributes(
+                    &mut metric.attributes,
+                    network.as_deref(),
+                    node_context::chain_position(),
+                    started_at.elapsed(),
+                );
+                Some(metric)
             });
 
         match &self.environment {
@@ -190,19 +241,21 @@ impl Metadata {
 
 /// Starts the Sentry client and its release health sessions, which are replaced daily.
 pub(crate) fn init(network: &Network) {
-    let _ = NETWORK.set(network.clone());
-
     let mut metadata = Metadata::from_env();
     metadata.tags.insert("chain.network", network.to_string());
 
     let guard = sentry::init(metadata.client_options());
     sentry::configure_scope(|scope| metadata.apply_to_scope(scope));
 
-    if guard.is_enabled() {
-        start_run_sessions();
+    let enabled = guard.is_enabled();
+    *CLIENT_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+
+    // A disabled client has no sessions to rotate.
+    if !enabled {
+        return;
     }
 
-    *CLIENT_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+    start_run_sessions();
 
     let rotation = thread::Builder::new()
         .name("sentry session rotation".to_owned())
@@ -297,11 +350,17 @@ fn lock_session() -> MutexGuard<'static, Option<SessionUpdate<'static>>> {
     SESSION.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Ends the release health session with `status`, then closes the client.
+/// Ends the release health session with `status`, sends the metrics that are due without waiting
+/// between envelopes, then closes the client.
 ///
-/// Returns `false` if queued events and logs could not be sent before the shutdown timeout.
+/// The session update is queued before the metrics, so metrics can't take its place in the
+/// transport queue.
+///
+/// Returns `false` if queued events, logs, and metrics could not be sent before the shutdown
+/// timeout.
 pub(crate) fn end(status: SessionStatus) -> bool {
     end_session(status);
+    metrics_adapter::flush_at_exit();
 
     let guard = CLIENT_GUARD
         .lock()
@@ -311,79 +370,114 @@ pub(crate) fn end(status: SessionStatus) -> bool {
     guard.is_none_or(|guard| guard.close(None))
 }
 
-/// Records the best chain tip height for the events and logs sent after this call.
-pub(crate) fn record_tip_height(height: Height) {
-    TIP_HEIGHT.store(height.0, Ordering::Relaxed);
-}
-
-/// Returns the best chain tip height and its network upgrade, once both are known.
-fn chain_position() -> Option<(Height, NetworkUpgrade)> {
-    let network = NETWORK.get()?;
-    let height = TIP_HEIGHT.load(Ordering::Relaxed);
-    let height = (height != UNKNOWN_TIP_HEIGHT).then_some(Height(height))?;
-
-    Some((height, NetworkUpgrade::current(network, height)))
-}
-
 /// Adds the chain position to `event`, keeping any tags the event already has.
-fn add_chain_tags(event: &mut Event<'static>, chain_position: Option<(Height, NetworkUpgrade)>) {
-    let Some((height, network_upgrade)) = chain_position else {
+fn add_chain_tags(event: &mut Event<'static>, chain_position: Option<ChainPosition>) {
+    let Some(chain_position) = chain_position else {
         return;
     };
 
     event
         .tags
         .entry("chain.height".to_owned())
-        .or_insert_with(|| height.0.to_string());
+        .or_insert_with(|| chain_position.tip_height.0.to_string());
     event
         .tags
         .entry("chain.network_upgrade".to_owned())
-        .or_insert_with(|| network_upgrade.to_string());
+        .or_insert_with(|| chain_position.network_upgrade.to_string());
 }
 
 /// Returns the chain position as log attributes, with the height as a number so that log
 /// queries can aggregate it.
-fn chain_log_attributes(
-    chain_position: Option<(Height, NetworkUpgrade)>,
-) -> Vec<(String, LogAttribute)> {
-    let Some((height, network_upgrade)) = chain_position else {
+fn chain_log_attributes(chain_position: Option<ChainPosition>) -> Vec<(String, LogAttribute)> {
+    let Some(chain_position) = chain_position else {
         return Vec::new();
     };
 
     vec![
-        ("chain.height".to_owned(), LogAttribute::from(height.0)),
+        (
+            "chain.height".to_owned(),
+            LogAttribute::from(chain_position.tip_height.0),
+        ),
         (
             "chain.network_upgrade".to_owned(),
-            LogAttribute::from(network_upgrade.to_string()),
+            LogAttribute::from(chain_position.network_upgrade.to_string()),
         ),
     ]
 }
 
+/// Adds the network, the network upgrade at the tip, whether the node is near the tip, and the
+/// process uptime to a metric's attributes, keeping any the metric already has.
+///
+/// Unlike events and logs, metrics don't get the tip height, because a block timing value is often
+/// for a block above the tip.
+fn add_metric_attributes(
+    attributes: &mut Map<Cow<'static, str>, LogAttribute>,
+    network: Option<&str>,
+    chain_position: Option<ChainPosition>,
+    uptime: Duration,
+) {
+    if let Some(network) = network {
+        attributes
+            .entry("chain.network".into())
+            .or_insert_with(|| network.to_owned().into());
+    }
+    if let Some(chain_position) = chain_position {
+        attributes
+            .entry("chain.network_upgrade".into())
+            .or_insert_with(|| chain_position.network_upgrade.to_string().into());
+        attributes
+            .entry("chain.near_tip".into())
+            .or_insert_with(|| chain_position.near_tip.into());
+    }
+    attributes
+        .entry("process.uptime_seconds".into())
+        .or_insert_with(|| uptime.as_secs().into());
+}
+
 /// Returns the Sentry tracing layer, or `None` if [`init`] has not bound an enabled client.
 ///
-/// Without a client the layer sends nothing, but it still creates a Sentry span for every
-/// INFO-level span. Must be called after [`init`].
+/// Must be called after [`init`].
 pub(crate) fn tracing_layer<S>() -> Option<impl tracing_subscriber::Layer<S>>
 where
     S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
 {
-    let client_enabled = Hub::current()
-        .client()
-        .is_some_and(|client| client.is_enabled());
-
-    client_enabled.then(|| {
-        sentry::integrations::tracing::layer().event_filter(|metadata| match *metadata.level() {
-            Level::ERROR => EventFilter::Event | EventFilter::Log,
-            Level::WARN => EventFilter::Log | EventFilter::Breadcrumb,
-            // Sync progress is logged once a minute, so sending it gives Sentry each node's
-            // height and network upgrade over time without the volume of all INFO logs.
-            Level::INFO if metadata.target() == progress::LOG_TARGET => {
-                EventFilter::Log | EventFilter::Breadcrumb
-            }
-            Level::INFO => EventFilter::Breadcrumb,
-            _ => EventFilter::Ignore,
-        })
+    is_client_enabled().then(|| {
+        sentry::integrations::tracing::layer()
+            // Zebra doesn't send Sentry traces, so a Sentry span would never be sent, and building
+            // one costs work on every poll of an instrumented future, such as each peer message.
+            .span_filter(|_| false)
+            .event_filter(|metadata| match *metadata.level() {
+                Level::ERROR => EventFilter::Event | EventFilter::Log,
+                Level::WARN => EventFilter::Log | EventFilter::Breadcrumb,
+                // Sync progress is logged once a minute, so sending it gives Sentry each node's
+                // height and network upgrade over time without the volume of all INFO logs.
+                Level::INFO if metadata.target() == progress::LOG_TARGET => {
+                    EventFilter::Log | EventFilter::Breadcrumb
+                }
+                Level::INFO => EventFilter::Breadcrumb,
+                _ => EventFilter::Ignore,
+            })
     })
+}
+
+/// Returns the recorder that sends every metric to Sentry, starting the thread that flushes it on
+/// the first call. Returns `None` if [`init`] has not bound an enabled client, or if that thread
+/// can't start.
+///
+/// Must be called after the tracing subscriber is installed, so a failure to start the thread is
+/// logged.
+pub(crate) fn metrics_recorder() -> Option<&'static SentryPolicy> {
+    if !is_client_enabled() {
+        return None;
+    }
+
+    metrics_adapter::start()
+}
+
+fn is_client_enabled() -> bool {
+    Hub::current()
+        .client()
+        .is_some_and(|client| client.is_enabled())
 }
 
 /// Builds the Sentry event for a panic.
@@ -458,6 +552,54 @@ fn without_panic_handling_frames(mut stacktrace: Stacktrace) -> Stacktrace {
     }
 
     stacktrace
+}
+
+/// Marks the stack frames from Zebra's crates as in-app, and every other frame as not in-app.
+///
+/// The SDK classifies frames by function name, but release builds keep only line tables, so
+/// inlined frames lose their module path. When no frame matches, the SDK marks every frame
+/// in-app. Zebra's frames keep their source file, so Zebra classifies frames by path instead, and
+/// frames without one are not in-app.
+fn mark_zebra_frames_in_app(event: &mut Event<'static>) {
+    let exception_stacktraces = event
+        .exception
+        .values
+        .iter_mut()
+        .filter_map(|exception| exception.stacktrace.as_mut());
+    let thread_stacktraces = event
+        .threads
+        .values
+        .iter_mut()
+        .filter_map(|thread| thread.stacktrace.as_mut());
+
+    for stacktrace in exception_stacktraces
+        .chain(thread_stacktraces)
+        .chain(event.stacktrace.as_mut())
+    {
+        for frame in &mut stacktrace.frames {
+            frame.in_app = Some(frame.abs_path.as_deref().is_some_and(is_zebra_source));
+        }
+    }
+}
+
+/// Returns whether `path` is a source file in one of Zebra's crates.
+///
+/// A crate's sources are in `<crate directory>/src/`. The directory is the crate name in a
+/// checkout, such as `/zebra/zebrad/src/` in the Docker images, and the crate name and version
+/// in the Cargo registry, such as `zebra-chain-14.0.0/src/`.
+fn is_zebra_source(path: &str) -> bool {
+    let is_zebra_crate = |dir: &str| {
+        dir == "zebrad"
+            || ["zebrad-", "zebra-", "tower-batch-control", "tower-fallback"]
+                .iter()
+                .any(|prefix| dir.starts_with(prefix))
+    };
+
+    let dirs = || path.split(['/', '\\']);
+
+    dirs()
+        .zip(dirs().skip(1))
+        .any(|(dir, next)| next == "src" && is_zebra_crate(dir))
 }
 
 /// Merge `attrs` into `log.attributes`, letting existing keys win.
@@ -539,27 +681,55 @@ mod tests {
         collections::{BTreeMap, HashMap},
         panic,
         sync::{Arc, Mutex},
-        time::SystemTime,
+        time::{Duration, SystemTime},
     };
 
     use sentry::{
         protocol::{
-            Context, EnvelopeItem, Event, Frame, Log, LogAttribute, LogLevel, SessionStatus,
-            Stacktrace,
+            Context, EnvelopeItem, Event, Frame, ItemContainer, Log, LogAttribute, LogLevel, Map,
+            Metric, MetricType, SessionStatus, Stacktrace, Unit, Value,
         },
-        test::with_captured_envelopes_options,
+        test::{with_captured_envelopes_options, with_captured_events_options},
         Client, ClientOptions, Hub, Scope,
     };
-    use tracing_subscriber::Registry;
-    use zebra_chain::{block::Height, parameters::NetworkUpgrade};
+    use tracing_subscriber::{layer::SubscriberExt, Registry};
+    use zebra_chain::{
+        block::Height,
+        parameters::{Network, NetworkUpgrade},
+    };
 
-    use crate::application::build_version;
+    use crate::{
+        application::build_version,
+        components::metrics::sentry_policy::{SentryPolicy, TRANSPORT_QUEUE_ENVELOPES},
+    };
 
     use super::{
-        add_chain_tags, chain_log_attributes, end_session, merge_log_attributes, panic_event_from,
-        release_name_from, rotate_session, start_run_sessions, tracing_layer,
-        without_panic_handling_frames, Metadata,
+        add_chain_tags, add_metric_attributes, chain_log_attributes, end_session, is_zebra_source,
+        merge_log_attributes, metrics_adapter, panic_event_from, release_name_from, rotate_session,
+        start_run_sessions, tracing_layer, without_panic_handling_frames, ChainPosition, Metadata,
     };
+
+    /// Returns the metrics that Sentry receives while `send` runs with a client built from
+    /// `metadata`.
+    fn sent_metrics(metadata: &Metadata, send: impl FnOnce()) -> Vec<Metric> {
+        with_captured_envelopes_options(
+            send,
+            metadata.client_options_with_release("zebrad@test".to_string()),
+        )
+        .iter()
+        .flat_map(|envelope| envelope.items())
+        .filter_map(|item| match item {
+            EnvelopeItem::ItemContainer(ItemContainer::Metrics(metrics)) => Some(metrics),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect()
+    }
+
+    fn metric_attribute<'a>(metric: &'a Metric, key: &str) -> Option<&'a Value> {
+        metric.attributes.get(key).map(|attribute| &attribute.0)
+    }
 
     fn tracing_layer_installed_with(client: Option<Client>) -> bool {
         let hub = Hub::new(client.map(Arc::new), Arc::new(Scope::default()));
@@ -585,6 +755,27 @@ mod tests {
         ));
 
         assert!(tracing_layer_installed_with(Some(enabled)));
+    }
+
+    #[test]
+    fn tracing_layer_creates_no_sentry_spans() {
+        let enabled = Client::from(sentry::apply_defaults(
+            ClientOptions::new().dsn("https://public@example.com/1"),
+        ));
+        let hub = Hub::new(Some(Arc::new(enabled)), Arc::new(Scope::default()));
+
+        Hub::run(Arc::new(hub), || {
+            let layer = tracing_layer().expect("an enabled client installs the layer");
+            let subscriber = Registry::default().with(layer);
+
+            tracing::subscriber::with_default(subscriber, || {
+                let _span = tracing::info_span!("work").entered();
+
+                assert!(Hub::current()
+                    .configure_scope(|scope| scope.get_span())
+                    .is_none());
+            });
+        });
     }
 
     #[test]
@@ -734,6 +925,15 @@ mod tests {
         assert!(!options.auto_session_tracking);
         assert_eq!(options.environment.as_deref(), Some("stage"));
         assert_eq!(options.release.as_deref(), Some("zebrad@test"));
+        assert_eq!(
+            options.transport_channel_capacity.map(usize::from),
+            Some(TRANSPORT_QUEUE_ENVELOPES),
+            "the metrics flush budget leaves room in this queue",
+        );
+        assert!(
+            options.transport.is_some(),
+            "metrics flushes check the transport the client sends through",
+        );
     }
 
     #[test]
@@ -828,6 +1028,16 @@ mod tests {
         );
     }
 
+    /// Returns the chain position at `tip_height` on Mainnet.
+    fn chain_position(tip_height: u32, near_tip: bool) -> ChainPosition {
+        let tip_height = Height(tip_height);
+        ChainPosition {
+            tip_height,
+            network_upgrade: NetworkUpgrade::current(&Network::Mainnet, tip_height),
+            near_tip,
+        }
+    }
+
     #[test]
     fn chain_tags_keep_existing_event_tags() {
         let mut event = Event::default();
@@ -835,7 +1045,7 @@ mod tests {
             .tags
             .insert("chain.height".to_owned(), "event-height".to_owned());
 
-        add_chain_tags(&mut event, Some((Height(3_146_400), NetworkUpgrade::Nu7)));
+        add_chain_tags(&mut event, Some(chain_position(3_543_405, true)));
 
         assert_eq!(
             event.tags.get("chain.height").map(String::as_str),
@@ -860,13 +1070,13 @@ mod tests {
     #[test]
     fn chain_log_attributes_report_height_as_a_number() {
         let attrs: BTreeMap<String, LogAttribute> =
-            chain_log_attributes(Some((Height(3_146_400), NetworkUpgrade::Nu7)))
+            chain_log_attributes(Some(chain_position(3_543_405, true)))
                 .into_iter()
                 .collect();
 
         assert_eq!(
             attrs.get("chain.height").and_then(|attr| attr.0.as_u64()),
-            Some(3_146_400),
+            Some(3_543_405),
         );
         assert_eq!(
             attrs
@@ -874,6 +1084,232 @@ mod tests {
                 .and_then(|attr| attr.0.as_str()),
             Some("Nu7"),
         );
+    }
+
+    #[test]
+    fn tip_block_delays_are_sent_with_their_block_height() {
+        let metadata = Metadata::from_lookup(|_: &str| -> Option<String> { None });
+
+        // The Mainnet NU7 activation block, which the tip height read by other metrics often
+        // hasn't reached yet.
+        let height = Height(3_543_405);
+
+        let metrics = sent_metrics(&metadata, || {
+            super::tip_block_delay(Some(&Network::Mainnet), height, 2.0).capture();
+        });
+
+        let [metric] = metrics.as_slice() else {
+            panic!("expected one tip block delay, got {metrics:?}");
+        };
+        assert_eq!(metric.name, "zcash.chain.tip.block_delay_seconds");
+        assert_eq!(metric.r#type, MetricType::Distribution);
+        assert_eq!(metric.value, 2.0);
+        assert_eq!(metric.unit, Some(Unit::Second));
+        assert_eq!(
+            metric_attribute(metric, "chain.height").and_then(Value::as_u64),
+            Some(3_543_405),
+        );
+        assert_eq!(
+            metric_attribute(metric, "chain.network_upgrade").and_then(Value::as_str),
+            Some("Nu7"),
+        );
+    }
+
+    #[test]
+    fn metrics_are_sent_with_their_unit_and_labels() {
+        let mut metadata = Metadata::from_lookup(|_: &str| -> Option<String> { None });
+        metadata.tags.insert("chain.network", "Mainnet".to_owned());
+        let policy = SentryPolicy::default();
+
+        metrics::with_local_recorder(&policy, || {
+            crate::components::metrics::describe_all();
+
+            metrics::histogram!("sync.stage.duration_seconds", "stage" => "obtain_tips")
+                .record(2.0);
+            // Sent directly with its block height, so the policy skips it.
+            metrics::histogram!(
+                "zcash.chain.tip.block_delay_seconds",
+                "chain.network_upgrade" => "Nu7",
+            )
+            .record(2.0);
+            metrics::counter!("sync.block.error.count", "kind" => "not_found").increment(3);
+            metrics::gauge!("zebra.state.rocksdb.total_disk_size_bytes").set(1024.0);
+        });
+        let metrics = sent_metrics(&metadata, || policy.flush(metrics_adapter::send));
+
+        let sent = |name: &str| {
+            metrics
+                .iter()
+                .find(|metric| metric.name == name)
+                .unwrap_or_else(|| panic!("{name} is sent: {metrics:?}"))
+        };
+
+        let stage = sent("sync.stage.duration_seconds");
+        assert_eq!(stage.r#type, MetricType::Distribution);
+        assert_eq!(stage.value, 2.0);
+        assert_eq!(stage.unit, Some(Unit::Second));
+        assert_eq!(
+            metric_attribute(stage, "stage").and_then(Value::as_str),
+            Some("obtain_tips"),
+        );
+        assert_eq!(
+            metric_attribute(stage, "chain.network").and_then(Value::as_str),
+            Some("Mainnet"),
+        );
+        assert!(
+            metrics
+                .iter()
+                .all(|metric| metric.name != "zcash.chain.tip.block_delay_seconds"),
+            "the policy doesn't send the tip block delay a second time",
+        );
+
+        let errors = sent("sync.block.error.count");
+        assert_eq!(errors.r#type, MetricType::Counter);
+        assert_eq!(errors.value, 3.0);
+        assert_eq!(
+            metric_attribute(errors, "kind").and_then(Value::as_str),
+            Some("not_found"),
+        );
+
+        let disk_size = sent("zebra.state.rocksdb.total_disk_size_bytes");
+        assert_eq!(disk_size.r#type, MetricType::Gauge);
+        assert_eq!(disk_size.value, 1024.0);
+        assert_eq!(disk_size.unit, Some(Unit::Byte));
+    }
+
+    #[test]
+    fn metric_attributes_are_added_once_known_and_keep_existing_ones() {
+        let mut attributes = Map::new();
+        add_metric_attributes(&mut attributes, None, None, Duration::ZERO);
+        assert_eq!(
+            attributes.keys().collect::<Vec<_>>(),
+            ["process.uptime_seconds"],
+        );
+
+        let mut attributes = Map::new();
+        attributes.insert("chain.network_upgrade".into(), "metric-upgrade".into());
+        add_metric_attributes(
+            &mut attributes,
+            Some("Mainnet"),
+            Some(chain_position(3_543_405, true)),
+            Duration::from_millis(90_500),
+        );
+        let attribute = |key: &str| attributes.get(key).map(|attr| &attr.0);
+
+        assert_eq!(
+            attribute("chain.network").and_then(|value| value.as_str()),
+            Some("Mainnet"),
+        );
+        assert_eq!(
+            attribute("chain.network_upgrade").and_then(|value| value.as_str()),
+            Some("metric-upgrade"),
+        );
+        assert_eq!(
+            attribute("process.uptime_seconds").and_then(|value| value.as_u64()),
+            Some(90),
+        );
+    }
+
+    #[test]
+    fn metrics_say_whether_the_node_was_near_the_tip() {
+        for near_tip in [false, true] {
+            let mut attributes = Map::new();
+            add_metric_attributes(
+                &mut attributes,
+                None,
+                Some(chain_position(3_000_000, near_tip)),
+                Duration::ZERO,
+            );
+
+            assert_eq!(
+                attributes
+                    .get("chain.near_tip")
+                    .and_then(|attr| attr.0.as_bool()),
+                Some(near_tip),
+            );
+        }
+    }
+
+    #[test]
+    fn memory_metrics_are_sent_with_their_units() {
+        let metadata = Metadata::from_lookup(|_: &str| -> Option<String> { None });
+
+        let policy = metrics_adapter::start().expect("the test can start the flush thread");
+
+        let metrics = sent_metrics(&metadata, || {
+            metrics::with_local_recorder(policy, || {
+                crate::components::metrics::describe_all();
+                metrics::gauge!("state.memory.index.entries").set(2_000_000.0);
+                metrics::gauge!("state.memory.backup.restore.duration_seconds").set(25.0);
+                metrics::counter!("state.memory.fork.evicted.count").increment(2);
+                // Recorded directly, so its unit is checked on every platform.
+                metrics::gauge!("process.memory.rss_fraction").set(0.5);
+                crate::components::metrics::record();
+            });
+
+            super::end(SessionStatus::Crashed);
+        });
+
+        let mut metrics: Vec<_> = metrics
+            .iter()
+            .map(|metric| (metric.name.to_string(), metric.r#type, metric.unit.clone()))
+            .collect();
+        metrics.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut expected = vec![
+            (
+                "state.memory.backup.restore.duration_seconds".to_string(),
+                MetricType::Gauge,
+                Some(Unit::Second),
+            ),
+            (
+                "state.memory.fork.evicted.count".to_string(),
+                MetricType::Counter,
+                None,
+            ),
+            (
+                "state.memory.index.entries".to_string(),
+                MetricType::Gauge,
+                None,
+            ),
+            (
+                "process.memory.rss_fraction".to_string(),
+                MetricType::Gauge,
+                Some(Unit::Ratio),
+            ),
+        ];
+        if cfg!(target_os = "linux") {
+            expected.push((
+                "process.memory.rss_bytes".to_string(),
+                MetricType::Gauge,
+                Some(Unit::Byte),
+            ));
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(metrics, expected);
+    }
+
+    #[test]
+    fn counts_since_the_last_flush_are_sent_at_shutdown() {
+        let metadata = Metadata::from_lookup(|_: &str| -> Option<String> { None });
+
+        let policy = metrics_adapter::start().expect("the test can start the flush thread");
+
+        let metrics = sent_metrics(&metadata, || {
+            metrics::with_local_recorder(policy, || {
+                metrics::counter!("sync.restart.count", "reason" => "sync_step_timeout")
+                    .increment(1);
+            });
+
+            super::end(SessionStatus::Crashed);
+        });
+
+        let [metric] = metrics.as_slice() else {
+            panic!("expected the restart count, got {metrics:?}");
+        };
+
+        assert_eq!(metric.name, "sync.restart.count");
+        assert_eq!(metric.value, 1.0);
     }
 
     #[test]
@@ -1030,5 +1466,92 @@ mod tests {
                 "zebra_network::open_listener",
             ],
         );
+    }
+
+    /// Returns the frames Sentry uses for suspect commits: the exception stack traces, or the
+    /// current thread's stack trace when no exception has one.
+    fn suspect_commit_stacktrace<'a>(event: &'a Event<'static>) -> Option<&'a Stacktrace> {
+        event
+            .exception
+            .iter()
+            .find_map(|exception| exception.stacktrace.as_ref())
+            .or_else(|| {
+                event
+                    .threads
+                    .iter()
+                    .find(|thread| thread.current)
+                    .and_then(|thread| thread.stacktrace.as_ref())
+            })
+    }
+
+    #[test]
+    fn error_events_carry_in_app_frames_for_suspect_commits() {
+        let metadata = Metadata::default();
+
+        let events = with_captured_events_options(
+            || {
+                let layer = tracing_layer().expect("the test client is enabled");
+                let subscriber = Registry::default().with(layer);
+
+                tracing::subscriber::with_default(subscriber, || {
+                    tracing::error!("block commit failed");
+
+                    let error = std::io::Error::other("disk full");
+                    tracing::error!(
+                        error = &error as &dyn std::error::Error,
+                        "block commit failed"
+                    );
+                });
+            },
+            // `sentry::init` adds the default integrations, which capture and classify stacks.
+            sentry::apply_defaults(metadata.client_options_with_release("zebrad@test".to_string())),
+        );
+
+        assert_eq!(events.len(), 2, "both ERROR events are sent: {events:?}");
+
+        for event in &events {
+            let frames = &suspect_commit_stacktrace(event)
+                .expect("ERROR events carry a stack trace")
+                .frames;
+            let in_app_frames: Vec<_> = frames
+                .iter()
+                .filter(|frame| frame.in_app == Some(true))
+                .collect();
+
+            assert!(
+                in_app_frames.iter().any(|frame| frame
+                    .abs_path
+                    .as_deref()
+                    .is_some_and(|path| path.ends_with("zebrad/src/sentry.rs"))),
+                "the code that logged the error is an in-app frame with its source path: {frames:?}",
+            );
+            assert!(
+                in_app_frames.iter().all(|frame| frame
+                    .abs_path
+                    .as_deref()
+                    .is_some_and(|path| path.contains("zebrad/src/"))),
+                "dependency frames are not in-app: {in_app_frames:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn zebra_sources_are_recognized_in_checkouts_and_the_registry() {
+        for zebra_path in [
+            "/zebra/zebrad/src/components/sync.rs",
+            "/home/user/zebra/zebra-network/src/peer_set/initialize.rs",
+            "/root/.cargo/registry/src/index.crates.io-0000/zebra-chain-14.0.0/src/block.rs",
+            "/zebra/tower-batch-control/src/service.rs",
+        ] {
+            assert!(is_zebra_source(zebra_path), "{zebra_path} is Zebra's");
+        }
+
+        for other_path in [
+            "/root/.cargo/registry/src/index.crates.io-0000/tokio-1.47.0/src/runtime/task.rs",
+            "/rustc/f8297e351a40c1439a467bbbb6879088047f50b3/library/std/src/panicking.rs",
+            "/zebra/zebrad/build.rs",
+        ] {
+            assert!(!is_zebra_source(other_path), "{other_path} is not Zebra's");
+        }
     }
 }

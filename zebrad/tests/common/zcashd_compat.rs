@@ -24,10 +24,6 @@ pub mod wallet;
 
 // ── Environment variable constants ───────────────────────────────────────────
 
-/// Enable zcashd-compat integration tests.
-/// Set to any non-empty value (e.g. `1`) to run the suite.
-pub const TEST_ZCASHD_COMPAT: &str = "TEST_ZCASHD_COMPAT";
-
 // NOTE: these test env vars deliberately avoid the `ZEBRA_` prefix, because
 // zebrad parses every inherited `ZEBRA_*` env var as a config override, and
 // `ZebradConfig` rejects unknown fields. A `ZEBRA_`-prefixed test var would
@@ -61,21 +57,6 @@ pub const TEST_ZCASHD_COMPAT_REORG_ITERATIONS: &str = "TEST_ZCASHD_COMPAT_REORG_
 
 /// Enable slow zcashd restart-after-reorg integration probes.
 pub const TEST_ZCASHD_COMPAT_RESTART_AFTER_REORG: &str = "TEST_ZCASHD_COMPAT_RESTART_AFTER_REORG";
-
-// ── Skip guard ────────────────────────────────────────────────────────────────
-
-/// Returns `true` and prints a message if zcashd-compat tests are disabled.
-#[allow(clippy::print_stderr)]
-pub fn zebra_skip_zcashd_compat_tests() -> bool {
-    if std::env::var_os(TEST_ZCASHD_COMPAT).is_none() {
-        eprintln!(
-            "Skipped zcashd-compat integration test; \
-             set {TEST_ZCASHD_COMPAT}=1 to run"
-        );
-        return true;
-    }
-    false
-}
 
 // ── RPC client with HTTP Basic Auth ──────────────────────────────────────────
 
@@ -199,21 +180,32 @@ pub async fn wait_for_zcashd_height(client: &ZcashdRpcClient, height: u64) -> Re
 
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
-/// Sets up the zcashd-compat test environment, dispatching between managed
-/// (regtest) and external (mainnet/testnet) mode based on env vars.
-///
-/// Returns `None` if zcashd-compat tests are disabled (`TEST_ZCASHD_COMPAT` unset).
-pub async fn setup_zcashd_compat() -> Result<Option<launch::ZcashdCompatSetup>> {
-    if zebra_skip_zcashd_compat_tests() {
-        return Ok(None);
-    }
-
+/// Sets up the zcashd-compat test environment in managed Regtest or external mode.
+pub async fn setup_zcashd_compat() -> Result<launch::ZcashdCompatSetup> {
     use zebra_chain::parameters::NetworkKind;
 
-    match config::read_test_network_kind()? {
-        NetworkKind::Regtest => launch::spawn_zebrad_with_zcashd_compat().await.map(Some),
-        kind => launch::connect_to_external_zcashd_compat(kind)
-            .await
-            .map(Some),
+    let network_kind = config::read_test_network_kind()?;
+    let profile = std::env::var("NEXTEST_PROFILE");
+    if profile.as_deref() == Ok("zcashd-compat-external")
+        && matches!(network_kind, NetworkKind::Regtest)
+    {
+        return Err(eyre!(
+            "NEXTEST_PROFILE=zcashd-compat-external requires {TEST_ZCASHD_COMPAT_NETWORK}=Mainnet or Testnet; refusing to fall back to managed Regtest"
+        ));
+    }
+    if matches!(
+        profile.as_deref(),
+        Ok("zcashd-compat-integration" | "zcashd-compat-smoke" | "zcashd-compat-soak")
+    ) && !matches!(network_kind, NetworkKind::Regtest)
+    {
+        let profile = profile.as_deref().unwrap_or_default();
+        return Err(eyre!(
+            "NEXTEST_PROFILE={profile} runs managed Regtest tests; refusing external {TEST_ZCASHD_COMPAT_NETWORK}={network_kind:?}"
+        ));
+    }
+
+    match network_kind {
+        NetworkKind::Regtest => launch::spawn_zebrad_with_zcashd_compat().await,
+        kind => launch::connect_to_external_zcashd_compat(kind).await,
     }
 }

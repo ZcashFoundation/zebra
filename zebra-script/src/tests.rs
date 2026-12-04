@@ -13,6 +13,8 @@ use zebra_test::prelude::*;
 
 use crate::{p2sh_sigop_count, Sigops};
 
+mod interpreter;
+
 lazy_static::lazy_static! {
     pub static ref SCRIPT_PUBKEY: Vec<u8> = <Vec<u8>>::from_hex("76a914f47cac1e6fec195c055994e8064ffccce0044dd788ac")
         .unwrap();
@@ -54,7 +56,7 @@ fn count_legacy_sigops() -> Result<()> {
 
     let tx = SCRIPT_TX.zcash_deserialize_into::<Arc<zebra_chain::transaction::Transaction>>()?;
 
-    assert_eq!(tx.sigops()?, 1);
+    assert_eq!(tx.sigops(), 1);
 
     Ok(())
 }
@@ -889,7 +891,7 @@ fn count_coinbase_legacy_sigops_includes_coinbase_script() -> Result<()> {
     // Before the fix, Zebra's `Sigops` impl skipped the coinbase input and returned 0 for a
     // coinbase with no OP_CHECKSIG in its outputs. After the fix, every OP_CHECKSIG in the coinbase
     // `scriptSig` must be counted.
-    let sigops = tx.sigops().expect("sigop count is finite");
+    let sigops = tx.sigops();
     assert_eq!(
         sigops, 80,
         "coinbase scriptSig OP_CHECKSIG bytes must be counted against \
@@ -1231,8 +1233,8 @@ fn block_sigop_total_includes_coinbase_and_p2sh() -> Result<()> {
     const N_P2SH_TXS: u32 = 1334;
     let spent_outputs = std::slice::from_ref(&p2sh_spent_output);
 
-    let coinbase_legacy = coinbase_tx.sigops().expect("sigop count is finite");
-    let p2sh_legacy = p2sh_tx_template.sigops().expect("sigop count is finite");
+    let coinbase_legacy = coinbase_tx.sigops();
+    let p2sh_legacy = p2sh_tx_template.sigops();
     let p2sh_per_tx = p2sh_sigop_count(&p2sh_tx_template, spent_outputs);
     assert_eq!(coinbase_legacy, 80, "coinbase legacy sigops (Surface A)");
     assert_eq!(p2sh_per_tx, 15, "per-tx P2SH sigops (Surface B)");
@@ -1342,18 +1344,10 @@ fn is_valid_rejects_out_of_range_input_index() {
 ///    SIGHASH_ALL digest from step 1 — accepting a spend that `zcashd`
 ///    rejects and splitting Zebra nodes from `zcashd` nodes.
 ///
-/// With the defense-in-depth fix in `zebra-script::calculate_sighash`, the
-/// callback now returns a per-call CSPRNG-derived sighash when the hash
-/// type would have been rejected, so the second signature fails to verify
-/// and `is_valid` returns an error — matching `zcashd`.
-///
-/// The bypass requires release-grade C++ optimizations in `libzcash_script`
-/// (so the stack buffer is not zero-initialized and the prior digest
-/// lingers between callbacks). The workspace `Cargo.toml` forces
-/// `[profile.dev.package.libzcash_script]` to `opt-level = 3` in all
-/// profiles so that `cargo test` exercises the vulnerable code path and
-/// this regression test catches any re-introduction of the bug in both
-/// dev and release builds.
+/// Zebra now uses the Rust `zcash_script` interpreter, where a `None` sighash
+/// fails only that signature check, so the second signature fails to verify and
+/// `is_valid` returns an error, matching `zcashd`. This test keeps that spend
+/// rejected.
 #[test]
 fn stale_sighash_buffer_v5_two_checksig_rejected() {
     use secp256k1::{Message, SecretKey};

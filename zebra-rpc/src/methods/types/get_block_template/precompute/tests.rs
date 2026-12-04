@@ -6,6 +6,7 @@ use zcash_keys::address::Address;
 
 use zebra_chain::{
     block,
+    chain_tip::mock::{MockChainTip, MockChainTipSender},
     parameters::{Network, NetworkUpgrade},
     serialization::{DateTime32, Duration32},
     work::difficulty::{CompactDifficulty, ExpandedDifficulty, U256},
@@ -66,6 +67,16 @@ fn template_with_max_time(net: &Network, max_time: DateTime32) -> BlockTemplateR
 /// Returns a template for the notification and coinbase tests.
 fn template() -> BlockTemplateResponse {
     template_with_max_time(&Network::Mainnet, DateTime32::from(1654008719))
+}
+
+/// Returns a mock chain tip on the block `tip_hash`, and the sender that changes it.
+///
+/// Keep the sender until the test ends: once it is dropped, waiting for a chain tip change fails.
+fn chain_tip_at(tip_hash: block::Hash) -> (MockChainTip, MockChainTipSender) {
+    let (chain_tip, chain_tip_sender) = MockChainTip::new();
+    chain_tip_sender.send_best_tip_hash(tip_hash);
+
+    (chain_tip, chain_tip_sender)
 }
 
 /// Testnet difficulty changes strictly after max_time; other networks and minimum difficulty
@@ -419,4 +430,358 @@ fn shielded_miner_addresses_wait_longer_for_a_template() {
             "{name} should wait for the updater instead of proving per request"
         );
     }
+}
+
+/// A refreshed template with the same transactions is validated as a proposal that has the
+/// transaction objects of the last validated proposal. The block verifier compares a solved
+/// block's transactions with its proposal's by pointer before it hashes them, and a solved block
+/// gets the transaction objects of the first validated proposal with its transaction bytes.
+#[tokio::test]
+async fn refreshed_template_proposals_share_their_transactions() {
+    let _init_guard = zebra_test::init();
+
+    // The verifier accepts every proposal, and reports the blocks it gets.
+    let (verified_tx, mut verified_rx) = tokio::sync::mpsc::unbounded_channel();
+    let verifier = tower::service_fn(move |request: zebra_consensus::Request| {
+        let block = request.block();
+        let hash = block.hash();
+        verified_tx
+            .send(block)
+            .expect("the test holds the receiver");
+        std::future::ready(Ok::<_, zebra_consensus::BoxError>(hash))
+    });
+
+    let cache = TemplateCache::default();
+    let (chain_tip, _chain_tip_sender) = chain_tip_at(template().previous_block_hash);
+    let validator = tokio::spawn(validate_templates(
+        cache.subscribe(),
+        Network::Mainnet,
+        verifier,
+        ProposalTransactions::default(),
+        chain_tip,
+    ));
+
+    let first_template = template();
+    let mut refreshed_template = first_template.clone();
+    refreshed_template.cur_time = DateTime32::from(first_template.cur_time.timestamp() + 1);
+
+    let mut proposals = Vec::new();
+    for template in [first_template, refreshed_template] {
+        cache.publish(template);
+
+        let proposal = tokio::time::timeout(Duration::from_secs(10), verified_rx.recv())
+            .await
+            .expect("each published template is validated")
+            .expect("the validator holds the sender");
+        proposals.push(proposal);
+    }
+    validator.abort();
+
+    assert_ne!(proposals[0].header.time, proposals[1].header.time);
+    assert!(
+        proposals[0]
+            .transactions
+            .iter()
+            .zip(&proposals[1].transactions)
+            .all(|(first, refreshed)| Arc::ptr_eq(first, refreshed)),
+        "a refreshed proposal reuses the transactions of the proposal it refreshes",
+    );
+}
+
+/// Returns a block verifier that reports the proposals it gets, and never answers them.
+fn stuck_verifier() -> (
+    impl BlockVerifierService,
+    tokio::sync::mpsc::UnboundedReceiver<Arc<block::Block>>,
+) {
+    let (verified_tx, verified_rx) = tokio::sync::mpsc::unbounded_channel();
+    let verifier = tower::service_fn(move |request: zebra_consensus::Request| {
+        verified_tx
+            .send(request.block())
+            .expect("the test holds the receiver");
+        std::future::pending::<Result<block::Hash, zebra_consensus::BoxError>>()
+    });
+
+    (verifier, verified_rx)
+}
+
+/// A template on another block replaces a validation that is still running, so a validation that
+/// is stuck on the old chain tip doesn't hold up the templates on the new one.
+#[tokio::test]
+async fn template_on_another_block_replaces_a_running_validation() {
+    let _init_guard = zebra_test::init();
+
+    let (verifier, mut verified_rx) = stuck_verifier();
+    let cache = TemplateCache::default();
+    let (chain_tip, chain_tip_sender) = MockChainTip::new();
+    let validator = tokio::spawn(validate_templates(
+        cache.subscribe(),
+        Network::Mainnet,
+        verifier,
+        ProposalTransactions::default(),
+        chain_tip,
+    ));
+
+    let first_template = template();
+    let mut next_tip_template = first_template.clone();
+    next_tip_template.previous_block_hash = block::Hash([0xcd; 32]);
+
+    let mut proposals = Vec::new();
+    for template in [first_template, next_tip_template] {
+        // Like the updater, publish a template on the chain tip after the tip changes.
+        chain_tip_sender.send_best_tip_hash(template.previous_block_hash);
+        cache.publish(template);
+
+        // The verifier never answers, so the second proposal only reaches it if the first
+        // validation was dropped, well before the validation timeout.
+        let proposal = tokio::time::timeout(TEMPLATE_VALIDATION_TIMEOUT / 3, verified_rx.recv())
+            .await
+            .expect("a template on another block is validated without waiting")
+            .expect("the validator holds the sender");
+        proposals.push(proposal);
+    }
+    validator.abort();
+
+    assert_ne!(
+        proposals[0].header.previous_block_hash,
+        proposals[1].header.previous_block_hash
+    );
+}
+
+/// A refreshed template on the same block waits for the running validation, which is dropped
+/// after the validation timeout.
+#[tokio::test(start_paused = true)]
+async fn stuck_validation_is_dropped_after_its_timeout() {
+    let _init_guard = zebra_test::init();
+
+    let (verifier, mut verified_rx) = stuck_verifier();
+    let cache = TemplateCache::default();
+    let (chain_tip, _chain_tip_sender) = chain_tip_at(template().previous_block_hash);
+    let validator = tokio::spawn(validate_templates(
+        cache.subscribe(),
+        Network::Mainnet,
+        verifier,
+        ProposalTransactions::default(),
+        chain_tip,
+    ));
+
+    let first_template = template();
+    let mut refreshed_template = first_template.clone();
+    refreshed_template.cur_time = DateTime32::from(first_template.cur_time.timestamp() + 1);
+
+    cache.publish(first_template);
+    let first = verified_rx
+        .recv()
+        .await
+        .expect("the validator holds the sender");
+    let first_validation_started = tokio::time::Instant::now();
+
+    // The clock is paused, and only moves when every task is waiting. So the refreshed proposal
+    // reaches the verifier at the time the first validation is dropped.
+    cache.publish(refreshed_template);
+    let refreshed = tokio::time::timeout(TEMPLATE_VALIDATION_TIMEOUT * 2, verified_rx.recv())
+        .await
+        .expect("a stuck validation is dropped after its timeout")
+        .expect("the validator holds the sender");
+    validator.abort();
+
+    assert_ne!(first.header.time, refreshed.header.time);
+    assert_eq!(
+        first.header.previous_block_hash,
+        refreshed.header.previous_block_hash
+    );
+    assert!(
+        first_validation_started.elapsed() >= TEMPLATE_VALIDATION_TIMEOUT - Duration::from_secs(1),
+        "a refreshed template on the same block waits for the running validation",
+    );
+}
+
+/// Returns a block verifier that, like the state, only accepts a proposal on the block that
+/// `chain_tip` reports, and reports the proposals it accepts.
+fn tip_checking_verifier(
+    chain_tip: MockChainTip,
+) -> (
+    impl BlockVerifierService,
+    tokio::sync::mpsc::UnboundedReceiver<Arc<block::Block>>,
+) {
+    let (accepted_tx, accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let verifier = tower::service_fn(move |request: zebra_consensus::Request| {
+        let block = request.block();
+        let result: Result<block::Hash, zebra_consensus::BoxError> =
+            if chain_tip.best_tip_hash() == Some(block.header.previous_block_hash) {
+                let hash = block.hash();
+                accepted_tx
+                    .send(block)
+                    .expect("the test holds the receiver");
+                Ok(hash)
+            } else {
+                Err("proposal is not based on the current best chain tip".into())
+            };
+
+        std::future::ready(result)
+    });
+
+    (verifier, accepted_rx)
+}
+
+/// A template on a block that `latest_chain_tip` doesn't report yet is validated once it does,
+/// because the state rejects a proposal that isn't on its tip. On an empty mempool, the next
+/// template on the block can have the same long poll ID, so a long polling miner keeps working on
+/// the first template, and submits it when it solves it.
+#[tokio::test(start_paused = true)]
+async fn template_on_a_block_the_chain_tip_doesnt_report_yet_is_validated_once_it_does() {
+    let _init_guard = zebra_test::init();
+
+    let first_template = template();
+    let mut next_template = first_template.clone();
+    next_template.cur_time = DateTime32::from(first_template.cur_time.timestamp() + 1);
+
+    // The chain tip is the parent of the block that the templates are on.
+    let (chain_tip, chain_tip_sender) = chain_tip_at(block::Hash([0x01; 32]));
+    let (verifier, mut accepted_rx) = tip_checking_verifier(chain_tip.clone());
+    let cache = TemplateCache::default();
+    let validator = tokio::spawn(validate_templates(
+        cache.subscribe(),
+        Network::Mainnet,
+        verifier,
+        ProposalTransactions::default(),
+        chain_tip,
+    ));
+
+    cache.publish(first_template.clone());
+
+    // The clock is paused, and only moves when every task is waiting. So the validator has taken
+    // the first template when this sleep ends.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // The chain tip reports the block, and then the updater publishes the next template on it.
+    chain_tip_sender.send_best_tip_hash(first_template.previous_block_hash);
+    cache.publish(next_template.clone());
+
+    let mut validated_times = Vec::new();
+    for _ in 0..2 {
+        let proposal = tokio::time::timeout(Duration::from_secs(10), accepted_rx.recv())
+            .await
+            .expect("both templates are validated")
+            .expect("the validator holds the sender");
+        validated_times.push(proposal.header.time);
+    }
+    validator.abort();
+
+    assert_eq!(
+        validated_times,
+        [first_template.cur_time, next_template.cur_time]
+            .map(chrono::DateTime::<chrono::Utc>::from),
+        "the first template is validated first, and then the next one",
+    );
+}
+
+/// A template on another block ends the wait for the chain tip, so a template on a block that
+/// doesn't become the chain tip doesn't hold up the chain tip's template.
+#[tokio::test(start_paused = true)]
+async fn template_on_another_block_ends_the_wait_for_the_chain_tip() {
+    let _init_guard = zebra_test::init();
+
+    let other_block_template = template();
+    let mut tip_template = other_block_template.clone();
+    tip_template.previous_block_hash = block::Hash([0x01; 32]);
+
+    let (chain_tip, _chain_tip_sender) = chain_tip_at(tip_template.previous_block_hash);
+    let (verifier, mut accepted_rx) = tip_checking_verifier(chain_tip.clone());
+    let cache = TemplateCache::default();
+    let validator = tokio::spawn(validate_templates(
+        cache.subscribe(),
+        Network::Mainnet,
+        verifier,
+        ProposalTransactions::default(),
+        chain_tip,
+    ));
+
+    cache.publish(other_block_template);
+
+    // The clock is paused, so the validator is waiting for the block when this sleep ends.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // The block doesn't become the chain tip, and the updater publishes a template on the tip.
+    cache.publish(tip_template.clone());
+
+    // The block is never the chain tip, so the proposal on the tip only reaches the verifier if
+    // the wait for the block was dropped, well before the validation timeout.
+    let proposal = tokio::time::timeout(TEMPLATE_VALIDATION_TIMEOUT / 3, accepted_rx.recv())
+        .await
+        .expect("a template on another block is validated without waiting")
+        .expect("the validator holds the sender");
+    validator.abort();
+
+    assert_eq!(
+        proposal.header.previous_block_hash,
+        tip_template.previous_block_hash
+    );
+}
+
+/// A template on a block that the state was still verifying is kept while the chain tip is the
+/// block's parent, dropped when the chain tip is another block, and published once the chain tip
+/// is the block, unless the cache already has a template on the block.
+#[test]
+fn early_template_is_kept_dropped_or_published_by_the_chain_tip() {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let template = template();
+    let block_hash = template.previous_block_hash;
+    let parent_hash = block::Hash([0x01; 32]);
+    let other_block_hash = block::Hash([0x02; 32]);
+    let early_template = || {
+        Some(EarlyTemplate {
+            parent_hash: Some(parent_hash),
+            template: template.clone(),
+        })
+    };
+    let cached_time = |cache: &TemplateCache| {
+        cache
+            .template_for_tip(block_hash, &network, template.max_time)
+            .map(|template| template.cur_time)
+    };
+
+    let cache = TemplateCache::default();
+    let mut kept = early_template();
+    publish_early_template(&mut kept, Some(parent_hash), &cache);
+    assert!(
+        kept.is_some(),
+        "the template is kept while its block can still be committed"
+    );
+    assert!(cache.is_empty(), "the template isn't published");
+
+    publish_early_template(&mut kept, Some(other_block_hash), &cache);
+    assert!(
+        kept.is_none(),
+        "the template is dropped when another block is the chain tip"
+    );
+    assert!(cache.is_empty(), "the template isn't published");
+
+    let mut kept = early_template();
+    publish_early_template(&mut kept, Some(block_hash), &cache);
+    assert!(kept.is_none(), "a published template isn't kept");
+    assert_eq!(
+        cached_time(&cache),
+        Some(template.cur_time),
+        "the template is published once its block is the chain tip",
+    );
+
+    // A template with mempool transactions on the block can be built before this task sees the
+    // block become the chain tip.
+    let mut full_template = template.clone();
+    full_template.cur_time = DateTime32::from(template.cur_time.timestamp() + 1);
+    cache.publish(full_template.clone());
+
+    let mut kept = early_template();
+    publish_early_template(&mut kept, Some(block_hash), &cache);
+    assert!(
+        kept.is_none(),
+        "the template isn't kept once its block is the chain tip"
+    );
+    assert_eq!(
+        cached_time(&cache),
+        Some(full_template.cur_time),
+        "the template doesn't replace a template the cache already has on the block",
+    );
 }
