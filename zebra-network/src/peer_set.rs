@@ -208,7 +208,7 @@ impl<C: ChainTip + Clone + Send + 'static> Service<Request> for AdvertisePeers<C
 }
 
 fn broadcast_peer_count(network: &Network, peers: usize) -> usize {
-    if network.is_regtest() {
+    if network.broadcast_to_all_peers() {
         peers
     } else {
         peers.div_ceil(3)

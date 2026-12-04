@@ -1351,7 +1351,7 @@ impl DiskDb {
     }
 
     /// Returns the database options for the finalized state database.
-    fn options() -> rocksdb::Options {
+    pub(crate) fn options() -> rocksdb::Options {
         let mut opts = rocksdb::Options::default();
         let mut block_based_opts = rocksdb::BlockBasedOptions::default();
 

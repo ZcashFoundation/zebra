@@ -14,7 +14,8 @@ pub struct Config {
     ///
     /// Used by `/healthy`.
     pub min_connected_peers: usize,
-    /// Maximum allowed estimated blocks behind the network tip for readiness.
+    /// Maximum estimated blocks behind the network tip when the node started waiting for its
+    /// latest block, at most `ready_max_tip_age` before that block arrived.
     ///
     /// Used by `/ready`. Negative estimates are treated as 0.
     pub ready_max_blocks_behind: i64,
@@ -22,7 +23,9 @@ pub struct Config {
     ///
     /// If `false`, `/ready` always returns 200 on regtest and testnets.
     pub enforce_on_test_networks: bool,
-    /// Maximum age of the last committed block before readiness fails.
+    /// Maximum time since the node last added a block before readiness fails.
+    ///
+    /// Used by `/ready`. Lower it to detect a stalled node sooner.
     #[serde(with = "humantime_serde")]
     pub ready_max_tip_age: Duration,
 }

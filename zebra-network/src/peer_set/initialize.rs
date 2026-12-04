@@ -1152,9 +1152,9 @@ where
 
     let mut crawl_timer = IntervalStream::new(crawl_timer).map(|tick| TimerCrawl { tick });
 
-    // On Regtest, or without any configured peers or disk cache, there is nothing to re-add.
+    // With only local initial peers, or without any configured peers or disk cache, there is nothing to re-add.
     let has_initial_peer_sources = !config.initial_peer_hostnames().is_empty()
-        || (config.cache_dir.is_enabled() && !config.network.is_regtest());
+        || (config.cache_dir.is_enabled() && !config.network.local_initial_peers_only());
     let mut last_initial_peer_readd: Option<Instant> = None;
 
     // # Concurrency

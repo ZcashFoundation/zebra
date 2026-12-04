@@ -239,8 +239,7 @@ pub async fn raw_future_blocks(
 
     let should_sync = true;
     let zebrad =
-        spawn_zebrad_for_rpc_with_opts(network.clone(), test_name, test_type, should_sync, false)?
-            .ok_or_else(|| eyre!("raw_future_blocks requires a cached state"))?;
+        spawn_zebrad_for_rpc_with_opts(network.clone(), test_name, test_type, should_sync, false)?;
 
     let (mut zebrad, rpc_address) = check_sync_logs_until(
         zebrad,
@@ -298,9 +297,7 @@ pub async fn raw_future_blocks(
     zebrad.wait_with_output()?;
     std::thread::sleep(Duration::from_secs(3));
 
-    let zebrad_state_path = test_type
-        .zebrad_state_path(test_name)
-        .expect("already checked that there is a cached state path");
+    let zebrad_state_path = TestType::zebrad_state_path(test_name, network)?;
 
     let Height(finalized_tip_height) =
         load_finalized_tip_height_from_state_directory(network, zebrad_state_path.as_ref()).await?;

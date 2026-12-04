@@ -13,9 +13,7 @@ use crate::common::regtest::MiningRpcMethods;
 /// Calls `getblockchaininfo` on both clients and asserts the `chain` field
 /// matches the expected value for the test network.
 pub async fn both_processes_start() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     let expected_zebrad_chain = expected_zebrad_chain_name(&setup.network);
     let expected_zcashd_chain = expected_zcashd_chain_name(&setup.network);
@@ -57,9 +55,7 @@ pub async fn both_processes_start() -> Result<()> {
 /// "connect only to Zebra, listen for nothing", so a second peer is a
 /// misconfiguration even on live networks.
 pub async fn sidecar_follows_tip() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if setup.can_mutate() {
         setup.zebra_client.generate(5).await?;
@@ -110,9 +106,7 @@ pub async fn sidecar_follows_tip() -> Result<()> {
 /// "Method not found" on zcashd, and (in managed mode) that Zebra's
 /// `getblocktemplate` succeeds.
 pub async fn miner_rpcs_disabled() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     for method in ["getblocktemplate", "submitblock", "generate"] {
         let error = setup

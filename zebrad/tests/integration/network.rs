@@ -24,60 +24,12 @@ use zebra_network::constants::PORT_IN_USE_ERROR;
 use crate::common::{
     config::{
         default_test_config, os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir,
-        use_live_peers,
     },
-    launch::{
-        can_spawn_zebrad_for_test_type, wait_for_mempool_activation, ZebradTestDirExt, LAUNCH_DELAY,
-    },
+    launch::{wait_for_mempool_activation, wait_for_outbound_peer, ZebradTestDirExt, LAUNCH_DELAY},
     test_type::TestType::*,
 };
 
 use crate::integration::database::check_config_conflict_with_running_node;
-
-/// The maximum startup observation time for a completed live Mainnet peer handshake.
-const LIVE_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Check that `zebrad` resolves the default DNS seeders and completes a handshake with at least
-/// one live Mainnet peer before the startup deadline.
-///
-/// This is the only zebrad test that checks the default seeders and real peer handshakes on every
-/// PR: other zebrad tests don't use live peers unless they call `use_live_peers()`.
-#[tokio::test]
-async fn live_mainnet_peer_handshake() -> Result<()> {
-    let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return Ok(());
-    }
-
-    let mut config = os_assigned_rpc_port_config(false, &Mainnet)?;
-    use_live_peers(&mut config);
-
-    let mut child = testdir()?
-        .with_config(&mut config)?
-        .spawn_child(args!["start"])?
-        .with_timeout(LIVE_PEER_HANDSHAKE_TIMEOUT)?;
-
-    let deadline = child
-        .deadline()
-        .expect("the child observation timeout was configured");
-    let rpc_address = read_listen_addr_from_logs(&mut child, OPENED_RPC_ENDPOINT_MSG)?;
-    let rpc_client = RpcRequestClient::new(rpc_address);
-    let peer_result =
-        tokio::time::timeout_at(deadline.into(), wait_for_outbound_peer(&rpc_client)).await;
-
-    child.kill(false)?;
-    let output = child.wait_with_output()?;
-    output.assert_was_killed()?;
-
-    assert_with_context!(
-        matches!(&peer_result, Ok(Ok(_))),
-        &output,
-        "no live Mainnet handshake was observed before the startup deadline: {peer_result:?}"
-    );
-
-    Ok(())
-}
 
 /// Test will start 2 zebrad nodes one after the other using the same Zcash listener.
 /// It is expected that the first node spawned will get exclusive use of the port.
@@ -236,15 +188,7 @@ async fn disconnects_from_misbehaving_peers_impl() -> Result<()> {
     };
     let test_name = "disconnects_from_misbehaving_peers_test";
 
-    if !can_spawn_zebrad_for_test_type(test_name, test_type, false) {
-        tracing::warn!("skipping disconnects_from_misbehaving_peers test");
-        return Ok(());
-    }
-
-    // Get the zebrad config
-    let mut config = test_type
-        .zebrad_config(test_name, false, None, &network1)
-        .expect("already checked config")?;
+    let mut config = test_type.zebrad_config(test_name, false, None, &network1)?;
 
     config.network.cache_dir = false.into();
     config.network.listen_addr = "127.0.0.1:0".parse()?;
@@ -542,31 +486,6 @@ async fn synced_node_keeps_upstream_peer_connected_impl() -> Result<()> {
     internal.wait_with_output()?.assert_was_killed()?;
 
     Ok(())
-}
-
-async fn wait_for_outbound_peer(rpc_client: &RpcRequestClient) -> Result<Vec<PeerInfo>> {
-    tokio::time::timeout(Duration::from_secs(2 * 60), async {
-        loop {
-            match rpc_client
-                .json_result_from_call::<Vec<PeerInfo>>("getpeerinfo", "[]")
-                .await
-            {
-                Ok(peer_info) if !peer_info.is_empty() => {
-                    return Ok::<Vec<PeerInfo>, color_eyre::eyre::Report>(peer_info);
-                }
-                Ok(_) => {
-                    tracing::info!("waiting for outbound peer");
-                }
-                Err(err) => {
-                    tracing::info!(?err, "waiting for RPC endpoint and outbound peer");
-                }
-            }
-
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    })
-    .await
-    .wrap_err("timed out waiting for outbound peer")?
 }
 
 struct FinishOnDrop(Arc<AtomicBool>);

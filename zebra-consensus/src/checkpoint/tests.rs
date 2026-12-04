@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use tracing::Instrument;
 
 use zebra_chain::{
-    parameters::{Network::*, NetworkUpgrade},
+    parameters::{test_networks, Network::*, NetworkUpgrade},
     serialization::{ZcashDeserialize, ZcashSerialize},
 };
 use zebra_test::mock_service::MockService;
@@ -382,7 +382,7 @@ async fn multi_item_checkpoint_list() -> Result<(), Report> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn continuous_blockchain_no_restart() -> Result<(), Report> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         continuous_blockchain(None, network).await?;
     }
     Ok(())

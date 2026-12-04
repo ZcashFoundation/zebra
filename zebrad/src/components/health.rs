@@ -91,13 +91,13 @@ where
     num_live_peer_receiver: watch::Receiver<usize>,
 }
 
-/// Metrics tracking how long it's been since
+/// Chain tip measurements that `/ready` checks.
 #[derive(Debug, Clone, PartialEq, Eq, new)]
 pub struct ChainTipMetrics {
     /// Last time the chain tip height increased.
     pub last_chain_tip_grow_time: Instant,
-    /// Estimated distance between Zebra's chain tip and the network chain tip.
-    pub remaining_sync_blocks: Option<i64>,
+    /// Estimated blocks behind the network tip when Zebra started waiting for its latest block.
+    pub blocks_behind_at_tip_growth: Option<i64>,
 }
 
 impl ChainTipMetrics {
@@ -105,7 +105,7 @@ impl ChainTipMetrics {
     pub fn channel() -> (watch::Sender<Self>, watch::Receiver<Self>) {
         watch::channel(Self {
             last_chain_tip_grow_time: Instant::now(),
-            remaining_sync_blocks: None,
+            blocks_behind_at_tip_growth: None,
         })
     }
 }
@@ -249,10 +249,10 @@ where
 
     let ChainTipMetrics {
         last_chain_tip_grow_time,
-        remaining_sync_blocks,
+        blocks_behind_at_tip_growth,
     } = ctx.chain_tip_metrics_receiver.borrow().clone();
 
-    let Some(remaining_sync_blocks) = remaining_sync_blocks else {
+    let Some(blocks_behind) = blocks_behind_at_tip_growth else {
         tracing::warn!("syncer is getting block hashes from peers, but state is empty");
         return simple_response(StatusCode::SERVICE_UNAVAILABLE, "no tip");
     };
@@ -265,12 +265,12 @@ where
         );
     }
 
-    if remaining_sync_blocks <= ctx.config.ready_max_blocks_behind {
+    if blocks_behind <= ctx.config.ready_max_blocks_behind {
         simple_response(StatusCode::OK, "ok")
     } else {
         simple_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            &format!("lag={remaining_sync_blocks} blocks"),
+            &format!("lag={blocks_behind} blocks"),
         )
     }
 }

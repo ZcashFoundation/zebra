@@ -73,7 +73,7 @@ jobs:
     permissions:
       contents: read
       statuses: write
-    # Most of this job is the release build of the workspace crates, which a 4-CPU runner limits.
+    # Most of this job is building the workspace crates, which a 4-CPU runner limits.
     # The organisation's larger runner is billed, so only the merge queue and pushes to `main` use
     # it. Pull requests and forks use the standard runner, which is free for this public repository.
     runs-on: >-
@@ -81,12 +81,11 @@ jobs:
       && 'ubuntu-latest-xl' || 'ubuntu-26.04' }}
     timeout-minutes: 120
     env:
-      # Thin LTO roughly doubles the time to link the release test binaries and
-      # makes no difference to what the tests check, so it stays on only for the
-      # binaries Zebra ships. This is job-level so the Rust cache key includes
-      # it, and dependencies built with and without LTO are never mixed.
-      CARGO_PROFILE_RELEASE_LTO: "false"
       JUNIT_REPORT: target/nextest/ci/junit.xml
+      JUNIT_UNIT_REPORT: target/nextest/ci/junit-unit.xml
+      JUNIT_INDEXER_REPORT: target/nextest/ci/junit-indexer.xml
+      # Compile feature-gated tests so their selectors can be checked too.
+      TEST_FEATURES: default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -95,7 +94,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
         with:
           toolchain: 1.100.0
-          cache-key: unit-tests-1.100.0-default-release-binaries
+          cache-key: unit-tests-1.100.0-ci-test
           cache-on-failure: true
           # Restore on every ref, but only write from main. This is the longest
           # job in CI, so it is the one that suffers most when PR-scoped caches
@@ -104,24 +103,68 @@ jobs:
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
           tool: cargo-nextest
-      - uses: ./.github/actions/setup-zebra-build
+      - id: setup
+        uses: ./.github/actions/setup-zebra-build
 
       - name: Run unit tests
         # Many of the slowest tests wait on timers or peers rather than the CPU, so run twice as many
         # tests as the runner has CPUs.
         run: |
-          profile_args=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request &&
-                "$GITHUB_REPOSITORY" == ZcashFoundation/zebra ]]; then
-            metadata=$(cargo metadata --locked --no-deps --format-version=1)
-            packages=$(jq -er '.packages[].name' <<< "$metadata")
-            while IFS= read -r package; do
-              profile_args+=(--config "profile.release.package.\"$package\".opt-level=0")
-            done <<< "$packages"
-            echo "Using opt-level=0 for workspace tests; dependency profiles are unchanged"
+          cpus=$(nproc)
+          # Up to two grouped proof-heavy test processes can run at once.
+          export RAYON_NUM_THREADS=$((cpus > 4 ? cpus / 2 : cpus))
+          echo "Running the tests on $cpus CPUs"
+          rm -f "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
+          status=0
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features "$TEST_FEATURES" --run-ignored=all || status=$?
+          if [ -f "$JUNIT_REPORT" ]; then
+            mv "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
           fi
-          echo "Running the tests on $(nproc) CPUs"
-          NEXTEST_TEST_THREADS=$((2 * $(nproc))) cargo nextest run --profile ci --locked --release --features default-release-binaries --run-ignored=all "${profile_args[@]}"
+          exit "$status"
+
+      - name: Check exact Nextest selectors
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+
+          with open(".config/nextest.toml", "rb") as config_file:
+              profiles = tomllib.load(config_file)["profile"]
+
+          selectors = set()
+          for profile in profiles.values():
+              filters = [profile.get("default-filter", "")]
+              filters.extend(override.get("filter", "") for override in profile.get("overrides", []))
+              for expression in filters:
+                  selectors.update(re.findall(r"\btest\(\s*=\s*([^\s)]+)\s*\)", expression))
+
+          inventory = json.loads(subprocess.check_output([
+              "cargo", "nextest", "list", "--profile", "ci", "--cargo-profile", "ci-test",
+              "--locked", "--features", os.environ["TEST_FEATURES"], "--run-ignored=all",
+              "--ignore-default-filter", "--message-format", "json",
+          ]))
+          tests = {name for suite in inventory["rust-suites"].values() for name in suite["testcases"]}
+          missing = sorted(selectors - tests)
+          if missing:
+              raise SystemExit("Exact Nextest selectors missing from the test inventory:\n" + "\n".join(missing))
+          print(f"Checked {len(selectors)} exact Nextest selectors.")
+          PY
+
+      - name: Run zebra-state indexer tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          cpus=$(nproc)
+          rm -f "$JUNIT_REPORT" "$JUNIT_INDEXER_REPORT"
+          status=0
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked -p zebra-state --features indexer -E 'test(/indexer|intra_block_self_spend_chain/)' || status=$?
+          if [ -f "$JUNIT_REPORT" ]; then
+            mv "$JUNIT_REPORT" "$JUNIT_INDEXER_REPORT"
+          fi
+          exit "$status"
 
       - name: Summarize flaky and failed unit tests
         if: always()
@@ -131,22 +174,35 @@ jobs:
           import os
           import xml.etree.ElementTree as ET
 
+          reports = [
+              ("unit", os.environ["JUNIT_UNIT_REPORT"]),
+              ("indexer", os.environ["JUNIT_INDEXER_REPORT"]),
+          ]
+          found_reports = 0
           rows = []
-          for case in ET.parse(os.environ["JUNIT_REPORT"]).iter("testcase"):
-              tags = {child.tag for child in case}
-              if tags & {"failure", "error"}:
-                  status = "Failed"
-              elif tags & {"flakyFailure", "flakyError"}:
-                  status = "Flaky"
-              else:
+          for suite, path in reports:
+              if not os.path.isfile(path):
                   continue
-              # Each flaky or rerun element is one attempt before the final result.
-              attempts = 1 + sum(child.tag.startswith(("flaky", "rerun")) for child in case)
-              rows.append(f"| {status} | `{case.get('classname')} {case.get('name')}` | {attempts} |")
+              found_reports += 1
+              for case in ET.parse(path).iter("testcase"):
+                  tags = {child.tag for child in case}
+                  if tags & {"failure", "error"}:
+                      status = "Failed"
+                  elif tags & {"flakyFailure", "flakyError"}:
+                      status = "Flaky"
+                  else:
+                      continue
+                  # Each flaky or rerun element is one attempt before the final result.
+                  attempts = 1 + sum(child.tag.startswith(("flaky", "rerun")) for child in case)
+                  rows.append(
+                      f"| {status} | {suite} | `{case.get('classname')} {case.get('name')}` | {attempts} |"
+                  )
 
           print("## Unit test retries and failures\n")
-          if rows:
-              print("| Result | Test | Attempts |\n| --- | --- | ---: |")
+          if found_reports == 0:
+              print("No JUnit reports were generated.")
+          elif rows:
+              print("| Result | Suite | Test | Attempts |\n| --- | --- | --- | ---: |")
               print("\n".join(rows))
           else:
               print("No flaky or failed tests.")

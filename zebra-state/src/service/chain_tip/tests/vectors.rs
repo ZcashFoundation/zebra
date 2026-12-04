@@ -16,6 +16,7 @@ fn current_best_tip_is_initially_empty() {
 
     assert_eq!(latest_chain_tip.best_tip_height(), None);
     assert_eq!(latest_chain_tip.best_tip_hash(), None);
+    assert_eq!(latest_chain_tip.best_tip_block(), None);
     assert_eq!(
         latest_chain_tip.best_tip_mined_transaction_ids(),
         iter::empty().collect()

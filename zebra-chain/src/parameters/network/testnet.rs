@@ -33,7 +33,10 @@ use crate::{
     work::difficulty::{ExpandedDifficulty, U256},
 };
 
+mod policies;
+
 use super::magic::Magic;
+use policies::NodePolicies;
 
 /// Reserved network names that should not be allowed for configured Testnets.
 pub const RESERVED_NETWORK_NAMES: [&str; 6] = [
@@ -1101,6 +1104,7 @@ impl ParametersBuilder {
             lockbox_disbursements,
             checkpoints,
             temporary_orchard_disabling_soft_fork_height,
+            node_policies: NodePolicies::default(),
         }
     }
 
@@ -1259,6 +1263,8 @@ pub struct Parameters {
     checkpoints: Arc<CheckpointList>,
     /// Height at which the soft-fork to temporarily disable Orchard in transactions activates
     temporary_orchard_disabling_soft_fork_height: Option<Height>,
+    /// Local network peer and sync policies.
+    node_policies: NodePolicies,
 }
 
 /// Build directly from the uncached builder so initialization never re-enters this cache.
@@ -1338,6 +1344,7 @@ impl Parameters {
         Self {
             network_name: "Regtest".to_string(),
             network_magic: magics::REGTEST,
+            node_policies: NodePolicies::regtest(),
             ..parameters.finish()
         }
         .with_calculated_reissuance_height()
@@ -1378,6 +1385,8 @@ impl Parameters {
             lockbox_disbursements: _,
             checkpoints: _,
             temporary_orchard_disabling_soft_fork_height: _,
+            // Node policies, which don't identify a network
+            node_policies: _,
         } = Self::new_regtest(Default::default()).expect("default regtest parameters are valid");
 
         self.network_name == network_name
