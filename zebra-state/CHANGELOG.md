@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [19.0.0] - 2026-12-04
+
+### Breaking Changes
+
+- Added `ReadRequest::RawBlock`, `ReadRequest::AnyChainRawTransaction`, `ReadResponse::RawBlock`, and `ReadResponse::RawTransaction`. Code matching exhaustively on `ReadRequest` or `ReadResponse` must handle the new variants.
+
+### Added
+
+- Added `ReadRequest::RawBlock`, `ReadRequest::AnyChainRawTransaction`, `ReadResponse::RawBlock`, `ReadResponse::RawTransaction`, `ZebraDb::serialized_block`, `ZebraDb::serialized_transaction`, and `RawBytes::into_raw_bytes` to serve finalized blocks and transactions directly from stored bytes without deserializing them.
+- Added `LatestChainTip::best_tip_block`, which returns the best chain tip block, including its parent hash.
+
+### Changed
+
+- Raised the ideal process open file descriptor limit (`IDEAL_OPEN_FILE_LIMIT`) from 1024 to 16384 so RocksDB `max_open_files` and P2P/RPC/gRPC sockets are not capped to 488 each on Linux hosts with a 1024 default soft limit ([#12661](https://github.com/ZcashFoundation/zebra/issues/12661)).
+
+### Fixed
+
+- Bounded state database format upgrades and detailed format validation to the running database version
+
 ## [18.0.0] - 2026-12-01
 
 ### Breaking Changes

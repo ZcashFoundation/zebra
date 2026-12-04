@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [21.0.0] - 2026-12-04
+
+### Changed
+
+- Updated the following local packages: zebra-script, zebra-state, zebra-node-services, zebra-chain
+
 ## [20.0.0] - 2026-12-01
 
 ### Breaking Changes

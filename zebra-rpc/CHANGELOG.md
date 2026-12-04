@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [22.0.0] - 2026-12-04
+
+### Changed
+
+- Served `getblock` verbosity 0, `getrawtransaction` verbosity 0, and indexer gRPC `GetBlock` from stored raw bytes via `ReadRequest::RawBlock` and `ReadRequest::AnyChainRawTransaction`, and switched `z_gettreestate` to `ReadRequest::BlockHeader` while returning "the requested block is not in the main chain" if an active pool tree is missing after its header.
+- Enabled `TCP_NODELAY` on the indexer and lightwalletd gRPC servers to avoid Nagle and delayed-ACK stalls on small RPC responses.
+- Use table-driven hex encoding for RPC block and transaction responses and verbose transaction byte fields, and serialize each transaction once when building `TransactionObject` without changing RPC output or errors.
+- Forwarded canonical JSON-RPC 2.0 requests and their responses through the HTTP compatibility middleware unchanged, and converted JSON-RPC 1.0 responses by splicing only their head and tail instead of re-parsing large results.
+
 ## [21.0.0] - 2026-12-01
 
 ### Breaking Changes
