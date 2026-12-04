@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Zebra now warns at startup when `mining.miner_address` or `mining.miner_memo` is invalid, for example an address for another network or a memo longer than 512 bytes. Previously the mining configuration was dropped silently and `getblocktemplate` only reported that miner parameters were required.
+time: 2026-11-29T10:05:00.000000Z

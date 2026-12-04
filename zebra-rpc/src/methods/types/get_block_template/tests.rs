@@ -5,7 +5,7 @@ use std::iter;
 use zebra_chain::amount::Amount;
 
 use strum::IntoEnumIterator;
-use zcash_keys::address::Address;
+use zcash_keys::address::{Address, UnifiedAddress};
 
 use zebra_chain::parameters::testnet::ConfiguredFundingStreamRecipient;
 
@@ -648,6 +648,60 @@ fn coinbase_at_nu6_3_routes_shielded_output_to_ironwood() {
     );
     zebra_consensus::transaction::check::coinbase_outputs_are_decryptable(&coinbase, &net, height)
         .expect("Ironwood coinbase output is recoverable with the zero outgoing viewing key");
+}
+
+/// A miner address pays a Sapling coinbase only when Sapling is the receiver the coinbase uses,
+/// and the coinbase that Zebra builds for it agrees.
+#[test]
+fn pays_sapling_coinbase_follows_the_coinbase_receiver() {
+    let net = Network::new_default_testnet();
+    let height = NetworkUpgrade::Nu6_3
+        .activation_height(&net)
+        .expect("Nu6.3 is scheduled on Testnet");
+    let decode = |addr_type| {
+        Address::decode(&net, default_miner_address(net.kind(), &addr_type))
+            .expect("hard-coded miner address is valid")
+    };
+
+    let Address::Unified(unified) = decode(MinerAddressType::Unified) else {
+        panic!("hard-coded Unified address decodes as a unified address");
+    };
+    let without_orchard = UnifiedAddress::from_receivers(
+        None,
+        unified.sapling().copied(),
+        unified.transparent().copied(),
+        None,
+        None,
+    )
+    .expect("the hard-coded Unified address has Sapling and transparent receivers");
+
+    for (addr, pays_sapling, name) in [
+        (decode(MinerAddressType::Sapling), true, "Sapling"),
+        (decode(MinerAddressType::Unified), false, "full unified"),
+        (decode(MinerAddressType::Transparent), false, "transparent"),
+        (
+            Address::Unified(Box::new(without_orchard)),
+            true,
+            "unified without an Orchard receiver",
+        ),
+    ] {
+        let miner_params = MinerParams::from(addr);
+        assert_eq!(
+            miner_params.pays_sapling_coinbase(),
+            pays_sapling,
+            "a {name} miner address"
+        );
+
+        let template =
+            TransactionTemplate::new_coinbase(&net, height, &miner_params, Amount::zero())
+                .expect("valid coinbase tx");
+        let coinbase: Transaction = template.data.as_ref().zcash_deserialize_into().unwrap();
+        assert_eq!(
+            coinbase.sapling_outputs().count() > 0,
+            pays_sapling,
+            "the coinbase built for a {name} miner address"
+        );
+    }
 }
 
 /// Coinbase fee metadata reports the value collected, with ZIP 235 rounded once per block.

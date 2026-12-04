@@ -562,6 +562,21 @@ impl MinerParams {
         }
     }
 
+    /// Returns `true` if the coinbase transaction that pays these parameters is expected to have
+    /// a Sapling output.
+    ///
+    /// This follows the receiver that `TransactionTemplate::new_coinbase()` tries first: a
+    /// unified address pays its Orchard receiver, and its Sapling receiver only when it has no
+    /// Orchard receiver. It does not cover the builder falling back to the Sapling receiver
+    /// because it failed to add the Orchard or Ironwood output.
+    pub(crate) fn pays_sapling_coinbase(&self) -> bool {
+        match &self.addr {
+            Address::Unified(addr) => addr.orchard().is_none() && addr.sapling().is_some(),
+            Address::Sapling(_) => true,
+            _ => false,
+        }
+    }
+
     /// Randomizes the memo.
     pub fn randomize_memo(&mut self) {
         let mut random = [0u8; 512];
@@ -745,8 +760,36 @@ where
         sync_status: SyncStatus,
         mined_block_sender: Option<mpsc::Sender<(block::Hash, block::Height)>>,
     ) -> Self {
+        let miner_params = match MinerParams::new(net, conf) {
+            Ok(miner_params) => Some(miner_params),
+            // Mining is optional, so a node without a miner address is not misconfigured.
+            Err(MinerParamsError::MissingAddr) => None,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "ignoring the `mining` configuration because it is invalid: \
+                     Zebra can't build block templates until it is fixed"
+                );
+                None
+            }
+        };
+
+        if let Some(miner_params) = miner_params
+            .as_ref()
+            .filter(|miner_params| miner_params.pays_sapling_coinbase())
+        {
+            tracing::warn!(
+                miner_address = %miner_params.addr().encode(net),
+                "`mining.miner_address` pays block rewards to a Sapling receiver. \
+                 The draft ZIP \"Disabling Sapling Pool Deposits\" proposes to disallow \
+                 Sapling outputs in coinbase transactions from a future network upgrade. \
+                 To receive rewards in the Ironwood pool, use a unified address with an \
+                 Orchard receiver."
+            );
+        }
+
         Self {
-            miner_params: MinerParams::new(net, conf).ok(),
+            miner_params,
             block_verifier_router,
             sync_status,
             mined_block_sender: mined_block_sender
