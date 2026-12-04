@@ -20,7 +20,10 @@ use derive_new::new;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee_types::{ErrorCode, ErrorObject};
 use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    OwnedSemaphorePermit, Semaphore, TryAcquireError,
+};
 use tower::{Service, ServiceExt};
 use zcash_keys::address::Address;
 use zcash_protocol::memo::MemoBytes;
@@ -695,6 +698,108 @@ impl CoinbaseCache {
     }
 }
 
+/// The number of permits held for each long poll ID.
+type ParkedLongPollIds = Arc<Mutex<HashMap<LongPollId, usize>>>;
+
+/// Bounds the number of concurrent parked `getblocktemplate` long-poll requests.
+#[derive(Clone, Debug)]
+pub(crate) struct LongPollLimiter {
+    permits: Arc<Semaphore>,
+    /// The long poll IDs that permit holders are waiting on, so a request can tell whether it
+    /// would park on the same work before it reads the state.
+    parked_ids: ParkedLongPollIds,
+    #[cfg(test)]
+    max_permits: usize,
+}
+
+impl Default for LongPollLimiter {
+    fn default() -> Self {
+        Self::new(config::rpc::DEFAULT_MAX_LONG_POLLS)
+    }
+}
+
+impl LongPollLimiter {
+    /// Creates a new limiter allowing up to `max_permits` concurrent parked long polls.
+    pub(crate) fn new(max_permits: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_permits)),
+            parked_ids: ParkedLongPollIds::default(),
+            #[cfg(test)]
+            max_permits,
+        }
+    }
+
+    /// Acquires a permit to park a `getblocktemplate` long poll on `long_poll_id`, or returns
+    /// `ErrorCode::ServerIsBusy` (`-32009`) if the cap is reached.
+    pub(crate) fn try_acquire(&self, long_poll_id: LongPollId) -> RpcResult<LongPollPermit> {
+        match Arc::clone(&self.permits).try_acquire_owned() {
+            Ok(permit) => {
+                metrics::gauge!("rpc.getblocktemplate.active_long_polls").increment(1.0);
+                *lock_parked_ids(&self.parked_ids)
+                    .entry(long_poll_id)
+                    .or_default() += 1;
+                Ok(LongPollPermit {
+                    _permit: permit,
+                    long_poll_id,
+                    parked_ids: Arc::clone(&self.parked_ids),
+                })
+            }
+            Err(TryAcquireError::NoPermits) => Err(ErrorObject::owned(
+                ErrorCode::ServerIsBusy.code(),
+                "too many active getblocktemplate long polls, try again later",
+                None::<()>,
+            )),
+            Err(TryAcquireError::Closed) => {
+                unreachable!("the long-poll semaphore is never closed")
+            }
+        }
+    }
+
+    /// Returns `true` if a permit holder is parked on `long_poll_id`.
+    pub(crate) fn is_currently_parked(&self, long_poll_id: LongPollId) -> bool {
+        lock_parked_ids(&self.parked_ids).contains_key(&long_poll_id)
+    }
+
+    /// Returns the number of currently active parked long-poll permits.
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        self.max_permits
+            .saturating_sub(self.permits.available_permits())
+    }
+}
+
+/// Locks `parked_ids`, recovering the map if a previous holder panicked.
+///
+/// Every update leaves the map consistent, so a poisoned lock holds valid counts.
+fn lock_parked_ids(
+    parked_ids: &ParkedLongPollIds,
+) -> std::sync::MutexGuard<'_, HashMap<LongPollId, usize>> {
+    parked_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// RAII guard for a parked `getblocktemplate` long-poll slot.
+#[derive(Debug)]
+pub(crate) struct LongPollPermit {
+    _permit: OwnedSemaphorePermit,
+    long_poll_id: LongPollId,
+    parked_ids: ParkedLongPollIds,
+}
+
+impl Drop for LongPollPermit {
+    fn drop(&mut self) {
+        metrics::gauge!("rpc.getblocktemplate.active_long_polls").decrement(1.0);
+        let mut parked_ids = lock_parked_ids(&self.parked_ids);
+        if let Some(count) = parked_ids.get_mut(&self.long_poll_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                parked_ids.remove(&self.long_poll_id);
+            }
+        }
+    }
+}
+
 /// Handler for the `getblocktemplate` RPC.
 #[derive(Clone)]
 pub struct GetBlockTemplateHandler<BlockVerifierRouter, SyncStatus>
@@ -730,6 +835,9 @@ where
     /// The decoded transactions of the block proposals that Zebra has validated, so a solved
     /// proposal is submitted without decoding them again.
     proposal_transactions: proposal::ProposalTransactions,
+
+    /// Semaphore limiting the number of concurrently parked long-polling requests.
+    long_poll_limiter: LongPollLimiter,
 }
 
 impl<BlockVerifierRouter, SyncStatus> GetBlockTemplateHandler<BlockVerifierRouter, SyncStatus>
@@ -754,7 +862,32 @@ where
             coinbase_cache: CoinbaseCache::default(),
             template_cache: Some(precompute::TemplateCache::default()),
             proposal_transactions: proposal::ProposalTransactions::default(),
+            long_poll_limiter: LongPollLimiter::default(),
         }
+    }
+
+    /// Replaces the long-poll limiter with a fresh semaphore sized to `max_long_polls`.
+    pub(crate) fn set_max_long_polls(&mut self, max_long_polls: usize) {
+        self.long_poll_limiter = LongPollLimiter::new(max_long_polls);
+    }
+
+    /// Attempts to acquire a permit to park a `getblocktemplate` long poll on `long_poll_id`.
+    pub(crate) fn try_acquire_long_poll_permit(
+        &self,
+        long_poll_id: LongPollId,
+    ) -> RpcResult<LongPollPermit> {
+        self.long_poll_limiter.try_acquire(long_poll_id)
+    }
+
+    /// Returns the parked `getblocktemplate` long-poll limiter.
+    pub(crate) fn long_poll_limiter(&self) -> &LongPollLimiter {
+        &self.long_poll_limiter
+    }
+
+    /// Returns the number of currently parked `getblocktemplate` long polls.
+    #[cfg(test)]
+    pub(crate) fn active_long_polls(&self) -> usize {
+        self.long_poll_limiter.active()
     }
 
     /// Returns the miner parameters, including the address, data, and memo.
@@ -836,6 +969,7 @@ where
         // Skip fields without debug impls
         f.debug_struct("GetBlockTemplateHandler")
             .field("miner_params", &self.miner_params)
+            .field("long_poll_limiter", &self.long_poll_limiter)
             .finish()
     }
 }
