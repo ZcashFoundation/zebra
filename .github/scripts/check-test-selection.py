@@ -102,29 +102,33 @@ def profile_homes(list_args: list[str]) -> tuple[set[Test], dict[Test, set[str]]
     return inventory, homes
 
 
-def is_missing(selector: str, alternatives: list[str], names: Collection[str]) -> bool:
+def resolve(selector: str, names: Collection[str]) -> list[str]:
+    """Return the test names that a selector can select."""
+    return [name for name in expand(selector) if name in names]
+
+
+def is_missing(selector: str, names: Collection[str]) -> bool:
     # A templated selector only needs one alternative to exist, because
     # comparisons in its expression also contribute quoted literals.
     if "${{" in selector:
-        return not alternatives
+        return not resolve(selector, names)
     return selector not in names
 
 
-def add_workflow_homes(inventory: set[Test], homes: dict[Test, set[str]]) -> list[str]:
-    """Add the tests that workflow selectors select, and return selectors that name no test."""
-    tests_by_name: dict[str, list[Test]] = {}
-    for test in inventory:
-        tests_by_name.setdefault(test[1], []).append(test)
-
-    missing = [name for name in config_selectors() if name not in tests_by_name]
-    for selector, workflows in workflow_selectors().items():
-        alternatives = [name for name in expand(selector) if name in tests_by_name]
-        if is_missing(selector, alternatives, tests_by_name.keys()):
-            missing.append(selector)
-        selected = [test for name in alternatives for test in tests_by_name[name]]
-        for test in selected:
-            homes.setdefault(test, set()).update(f"selected in {w}" for w in workflows)
+def missing_selectors(names: Collection[str]) -> list[str]:
+    """Return the selectors in the Nextest config and workflows that name no test."""
+    missing = [name for name in config_selectors() if name not in names]
+    missing += [selector for selector in workflow_selectors() if is_missing(selector, names)]
     return sorted(missing)
+
+
+def add_workflow_homes(tests_by_name: dict[str, list[Test]], homes: dict[Test, set[str]]) -> None:
+    """Add the workflows that select each test by name."""
+    for selector, workflows in workflow_selectors().items():
+        labels = {f"selected in {workflow}" for workflow in workflows}
+        names = resolve(selector, tests_by_name)
+        for test in itertools.chain.from_iterable(tests_by_name[name] for name in names):
+            homes.setdefault(test, set()).update(labels)
 
 
 def summarize(homes: dict[Test, set[str]], unselected_count: int) -> list[str]:
@@ -139,6 +143,13 @@ def summarize(homes: dict[Test, set[str]], unselected_count: int) -> list[str]:
     return summary
 
 
+def write_summary(summary: list[str]) -> None:
+    print("\n".join(summary))
+    if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary_path, "a") as summary_file:
+            summary_file.write("### Test selection\n\n" + "\n".join(summary) + "\n")
+
+
 def report_error(headline: str, lines: list[str]) -> None:
     if os.environ.get("GITHUB_ACTIONS"):
         headline = f"::error::{headline}"
@@ -147,14 +158,14 @@ def report_error(headline: str, lines: list[str]) -> None:
 
 def main() -> int:
     inventory, homes = profile_homes(sys.argv[1:])
-    missing = add_workflow_homes(inventory, homes)
-    unselected = sorted(inventory - homes.keys())
+    tests_by_name: dict[str, list[Test]] = {}
+    for test in inventory:
+        tests_by_name.setdefault(test[1], []).append(test)
 
-    summary = summarize(homes, len(unselected))
-    print("\n".join(summary))
-    if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(summary_path, "a") as summary_file:
-            summary_file.write("### Test selection\n\n" + "\n".join(summary) + "\n")
+    add_workflow_homes(tests_by_name, homes)
+    missing = missing_selectors(tests_by_name)
+    unselected = sorted(inventory - homes.keys())
+    write_summary(summarize(homes, len(unselected)))
 
     if missing:
         report_error(
