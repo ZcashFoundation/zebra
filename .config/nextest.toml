@@ -5,6 +5,7 @@
 #   ci            CI unit tests: same scope, CI-tuned scheduling and output
 #   ci-stateful   GCP: runs stateful tests selected by --filter-expr
 #   ci-e2e        GCP: runs E2E tests selected by --filter-expr
+#   manual-only   Tests that no workflow runs yet, run by hand
 #   check-no-git-dependencies  Special CI release check
 
 [profile.default]
@@ -157,6 +158,28 @@ slow-timeout = { period = "1500m", terminate-after = 1 }
 [[profile.ci-e2e.overrides]]
 filter = 'test(=e2e::checkpoints::generate_checkpoints_mainnet) or test(=e2e::checkpoints::generate_checkpoints_testnet)'
 slow-timeout = { period = "90m", terminate-after = 1 }
+
+# --- Manual-Only Profile ---
+# Tests that no workflow runs yet. `.github/scripts/check-test-selection.py`
+# fails on any test that no workflow selects and this list leaves out.
+
+[profile.manual-only]
+fail-fast = false
+failure-output = "immediate"
+success-output = "immediate"
+slow-timeout = { period = "60m", terminate-after = 2 }
+# These need lightwalletd or a synced Mainnet state, which only the GCP stateful
+# jobs provide. Schedule them once the GKE `stateJob` replaces those jobs.
+# `has_spending_transaction_ids` also needs `--features indexer`.
+default-filter = '''
+    test(=stateful::lightwalletd::lwd_integration)
+    or test(=stateful::rpc::fully_synced_rpc_z_getsubtreesbyindex_snapshot_test)
+    or test(=stateful::indexer::has_spending_transaction_ids)
+'''
+
+[[profile.manual-only.overrides]]
+filter = 'all()'
+test-group = 'serial-state'
 
 # --- Special Profile ---
 

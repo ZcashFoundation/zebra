@@ -86,6 +86,7 @@ jobs:
       JUNIT_INDEXER_REPORT: target/nextest/ci/junit-indexer.xml
       # Compile feature-gated tests so their selectors can be checked too.
       TEST_FEATURES: default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload
+      INDEXER_TEST_FILTER: test(/indexer|intra_block_self_spend_chain/)
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -122,49 +123,24 @@ jobs:
           fi
           exit "$status"
 
-      - name: Check exact Nextest selectors
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import tomllib
-
-          with open(".config/nextest.toml", "rb") as config_file:
-              profiles = tomllib.load(config_file)["profile"]
-
-          selectors = set()
-          for profile in profiles.values():
-              filters = [profile.get("default-filter", "")]
-              filters.extend(override.get("filter", "") for override in profile.get("overrides", []))
-              for expression in filters:
-                  selectors.update(re.findall(r"\btest\(\s*=\s*([^\s)]+)\s*\)", expression))
-
-          inventory = json.loads(subprocess.check_output([
-              "cargo", "nextest", "list", "--profile", "ci", "--cargo-profile", "ci-test",
-              "--locked", "--features", os.environ["TEST_FEATURES"], "--run-ignored=all",
-              "--ignore-default-filter", "--message-format", "json",
-          ]))
-          tests = {name for suite in inventory["rust-suites"].values() for name in suite["testcases"]}
-          missing = sorted(selectors - tests)
-          if missing:
-              raise SystemExit("Exact Nextest selectors missing from the test inventory:\n" + "\n".join(missing))
-          print(f"Checked {len(selectors)} exact Nextest selectors.")
-          PY
-
       - name: Run zebra-state indexer tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           cpus=$(nproc)
           rm -f "$JUNIT_REPORT" "$JUNIT_INDEXER_REPORT"
           status=0
-          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked -p zebra-state --features indexer -E 'test(/indexer|intra_block_self_spend_chain/)' || status=$?
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked -p zebra-state --features indexer -E "$INDEXER_TEST_FILTER" || status=$?
           if [ -f "$JUNIT_REPORT" ]; then
             mv "$JUNIT_REPORT" "$JUNIT_INDEXER_REPORT"
           fi
           exit "$status"
+
+      # Fails when a test runs in no workflow or a selector names no test, and
+      # summarizes where each test runs. It lists the builds of the two test
+      # steps above, so it runs after both.
+      - name: Check Nextest test selection
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: python3 .github/scripts/check-test-selection.py --cargo-profile ci-test --locked
 
       - name: Summarize flaky and failed unit tests
         if: always()
