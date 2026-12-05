@@ -26,21 +26,52 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Collection
+from typing import NamedTuple
 from pathlib import Path
 
 FEATURES = ["--features", os.environ["TEST_FEATURES"]]
-INDEXER_RUN = [
-    "-p", "zebra-state", "--features", "indexer", "-E", os.environ["INDEXER_TEST_FILTER"],
-]
 
-# The workflow runs that select tests through a profile's default filter, as
-# `(profile, where it runs, build and filter arguments)`.
+
+class Run(NamedTuple):
+    """A workflow run that selects tests through a profile's default filter."""
+
+    profile: str
+    home: str
+    # `--run-ignored` value, build, and filter arguments, matching the run's command.
+    run_ignored: str
+    args: list[str]
+    # The files that must invoke the run, with text from each invoking command.
+    invocations: list[tuple[str, str]]
+
+
 RUNS = [
-    ("ci", "PRs and merge queue (tests-unit.yml)", FEATURES),
-    ("ci", "PRs and merge queue (tests-unit.yml, indexer)", INDEXER_RUN),
-    ("check-no-git-dependencies", "release PRs (tests-unit.yml)", FEATURES),
-    ("zcashd-compat-integration", "weekly (zcashd-compat-regtest.yml)", FEATURES),
-    ("manual-only", "manual only (manual-only profile)", FEATURES),
+    Run(
+        "ci", "PRs and merge queue (tests-unit.yml)", "all", FEATURES,
+        [(".github/workflows/tests-unit.yml", '--profile ci --cargo-profile ci-test --locked --features "$TEST_FEATURES" --run-ignored=all')],
+    ),
+    Run(
+        "ci", "PRs and merge queue (tests-unit.yml, indexer)", "default",
+        ["-p", "zebra-state", "--features", "indexer", "-E", os.environ["INDEXER_TEST_FILTER"]],
+        [(".github/workflows/tests-unit.yml", '--profile ci --cargo-profile ci-test --locked -p zebra-state --features indexer -E "$INDEXER_TEST_FILTER"')],
+    ),
+    Run(
+        "check-no-git-dependencies", "release PRs (tests-unit.yml)", "only", FEATURES,
+        [(".github/workflows/tests-unit.yml", "--profile check-no-git-dependencies --locked --run-ignored=only")],
+    ),
+    # The weekly suite builds with default features. `TEST_FEATURES` is a
+    # superset, so listing it here avoids a second build.
+    Run(
+        "zcashd-compat-integration", "weekly (zcashd-compat-regtest.yml)", "only",
+        [*FEATURES, "-p", "zebrad", "--test", "zebrad-tests"],
+        [
+            (".github/workflows/zcashd-compat-regtest.yml", "make compat-test-regtest"),
+            ("make/zcashd-compat.mk", "--profile zcashd-compat-integration"),
+        ],
+    ),
+    Run(
+        "manual-only", "manual only (manual-only profile)", "all", FEATURES,
+        [(".config/nextest.toml", "[profile.manual-only]")],
+    ),
 ]
 
 # A selector name may embed workflow expressions, such as
@@ -52,14 +83,14 @@ WORKFLOWS = Path(".github/workflows")
 NEXTEST_CONFIG = Path(".config/nextest.toml")
 
 
-def list_tests(profile: str, list_args: list[str]) -> dict[tuple[str, str], bool]:
+def list_tests(profile: str, run_ignored: str, list_args: list[str]) -> dict[tuple[str, str], bool]:
     """Return every test as `(binary, name)`, mapped to whether `profile` selects it.
 
     Nextest leaves out binaries that a profile's filter excludes by package.
     """
     output = subprocess.check_output(
         [
-            "cargo", "nextest", "list", "--profile", profile, "--run-ignored=all",
+            "cargo", "nextest", "list", "--profile", profile, f"--run-ignored={run_ignored}",
             "--message-format", "json", *list_args,
         ]
     )
@@ -95,14 +126,27 @@ def config_selectors() -> set[str]:
     return {name for expression in expressions for name in EXACT_SELECTOR.findall(expression)}
 
 
+def uncommented(path: Path) -> str:
+    """Return a file's text without comment lines, since a commented-out command doesn't run."""
+    lines = path.read_text().splitlines()
+    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+
+def uninvoked_runs() -> list[str]:
+    """Return the runs whose invoking command is missing from their file."""
+    return [
+        f"{run.home}: `{text}` in {path}"
+        for run in RUNS
+        for path, text in run.invocations
+        if text not in uncommented(Path(path))
+    ]
+
+
 def workflow_selectors() -> dict[str, set[str]]:
     """Map each selector in the workflows to the workflow files that contain it."""
     selectors: dict[str, set[str]] = {}
     for workflow in sorted(WORKFLOWS.glob("*.yml")):
-        # A commented-out command doesn't run its tests.
-        lines = workflow.read_text().splitlines()
-        text = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
-        for selector in EXACT_SELECTOR.findall(text):
+        for selector in EXACT_SELECTOR.findall(uncommented(workflow)):
             selectors.setdefault(selector, set()).add(workflow.name)
     return selectors
 
@@ -114,11 +158,12 @@ def profile_homes(list_args: list[str]) -> tuple[set[Test], dict[Test, set[str]]
     """Return every test as `(binary, name)`, and the runs that select each one."""
     inventory: set[Test] = set()
     homes: dict[Test, set[str]] = {}
-    for profile, home, run_args in RUNS:
-        for test, selected in list_tests(profile, [*list_args, *run_args]).items():
+    for run in RUNS:
+        tests = list_tests(run.profile, run.run_ignored, [*list_args, *run.args])
+        for test, selected in tests.items():
             inventory.add(test)
             if selected:
-                homes.setdefault(test, set()).add(home)
+                homes.setdefault(test, set()).add(run.home)
     return inventory, homes
 
 
@@ -198,7 +243,13 @@ def main() -> int:
             "`manual-only` profile in .config/nextest.toml:",
             [f"{binary}: {name}" for binary, name in unselected],
         )
-    return 1 if missing or unselected else 0
+    if uninvoked := uninvoked_runs():
+        report_error(
+            "These runs are no longer invoked. Update RUNS in "
+            ".github/scripts/check-test-selection.py to match the workflows:",
+            uninvoked,
+        )
+    return 1 if missing or unselected or uninvoked else 0
 
 
 if __name__ == "__main__":

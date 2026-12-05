@@ -50,6 +50,7 @@ unit_tests:
   - ".github/workflows/advisory.yml"
   - ".github/workflows/zcashd-compat-regtest.yml"
   - ".github/workflows/zfnd-ci-integration-tests-gcp.yml"
+  - "make/zcashd-compat.mk"
   - ".github/actions/setup-zebra-build/**"
   - ".github/scripts/apt-install.sh"
   - ".github/path-filters.yml"
