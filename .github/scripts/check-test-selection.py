@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Collection
 from pathlib import Path
 
 # Profiles that a workflow runs without narrowing their default filter.
@@ -101,7 +102,7 @@ def profile_homes(list_args: list[str]) -> tuple[set[Test], dict[Test, set[str]]
     return inventory, homes
 
 
-def is_missing(selector: str, alternatives: list[str], names: set[str]) -> bool:
+def is_missing(selector: str, alternatives: list[str], names: Collection[str]) -> bool:
     # A templated selector only needs one alternative to exist, because
     # comparisons in its expression also contribute quoted literals.
     if "${{" in selector:
@@ -111,15 +112,18 @@ def is_missing(selector: str, alternatives: list[str], names: set[str]) -> bool:
 
 def add_workflow_homes(inventory: set[Test], homes: dict[Test, set[str]]) -> list[str]:
     """Add the tests that workflow selectors select, and return selectors that name no test."""
-    names = {name for _, name in inventory}
-    missing = [name for name in config_selectors() if name not in names]
+    tests_by_name: dict[str, list[Test]] = {}
+    for test in inventory:
+        tests_by_name.setdefault(test[1], []).append(test)
+
+    missing = [name for name in config_selectors() if name not in tests_by_name]
     for selector, workflows in workflow_selectors().items():
-        alternatives = {name for name in expand(selector) if name in names}
-        if is_missing(selector, list(alternatives), names):
+        alternatives = [name for name in expand(selector) if name in tests_by_name]
+        if is_missing(selector, alternatives, tests_by_name.keys()):
             missing.append(selector)
-        for test in inventory:
-            if test[1] in alternatives:
-                homes.setdefault(test, set()).update(f"selected in {w}" for w in workflows)
+        selected = [test for name in alternatives for test in tests_by_name[name]]
+        for test in selected:
+            homes.setdefault(test, set()).update(f"selected in {w}" for w in workflows)
     return sorted(missing)
 
 
