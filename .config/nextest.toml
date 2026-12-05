@@ -168,11 +168,13 @@ fail-fast = false
 failure-output = "immediate"
 success-output = "immediate"
 slow-timeout = { period = "60m", terminate-after = 2 }
-# Both need lightwalletd or a synced Mainnet state, which only the GCP stateful
+# These need lightwalletd or a synced Mainnet state, which only the GCP stateful
 # jobs provide. Schedule them once the GKE `stateJob` replaces those jobs.
+# `has_spending_transaction_ids` also needs `--features indexer`.
 default-filter = '''
     test(=stateful::lightwalletd::lwd_integration)
     or test(=stateful::rpc::fully_synced_rpc_z_getsubtreesbyindex_snapshot_test)
+    or test(=stateful::indexer::has_spending_transaction_ids)
 '''
 
 [[profile.manual-only.overrides]]

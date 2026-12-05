@@ -3,15 +3,19 @@
 
 A test is selected when one of these selects it:
 
-- a Nextest profile that a workflow runs without narrowing its default filter
-  (`FULL_PROFILES`)
+- a workflow run listed in `RUNS`, with the same profile, build, and filter
 - an exact `test(=name)` selector in a workflow, such as a GCP stateful job
 - the `manual-only` profile, which lists the tests that only run by hand
 
+The inventory is every test in the `RUNS` builds. A test that only compiles
+under other features is outside it, so list it in `manual-only` with the
+features it needs.
+
 Usage: check-test-selection.py [cargo nextest list arguments...]
 
-The arguments must select the same build that CI tests, for example
-`--cargo-profile ci-test --locked --features "$TEST_FEATURES"`.
+The arguments select the Cargo build profile, for example
+`--cargo-profile ci-test --locked`. `TEST_FEATURES` and `INDEXER_TEST_FILTER`
+come from the environment of the unit test job in tests-unit.yml.
 """
 
 import itertools
@@ -24,13 +28,20 @@ import tomllib
 from collections.abc import Collection
 from pathlib import Path
 
-# Profiles that a workflow runs without narrowing their default filter.
-FULL_PROFILES = {
-    "ci": "PRs and merge queue (tests-unit.yml)",
-    "check-no-git-dependencies": "release PRs (tests-unit.yml)",
-    "zcashd-compat-integration": "weekly (zcashd-compat-regtest.yml)",
-    "manual-only": "manual only (manual-only profile)",
-}
+FEATURES = ["--features", os.environ["TEST_FEATURES"]]
+INDEXER_RUN = [
+    "-p", "zebra-state", "--features", "indexer", "-E", os.environ["INDEXER_TEST_FILTER"],
+]
+
+# The workflow runs that select tests through a profile's default filter, as
+# `(profile, where it runs, build and filter arguments)`.
+RUNS = [
+    ("ci", "PRs and merge queue (tests-unit.yml)", FEATURES),
+    ("ci", "PRs and merge queue (tests-unit.yml, indexer)", INDEXER_RUN),
+    ("check-no-git-dependencies", "release PRs (tests-unit.yml)", FEATURES),
+    ("zcashd-compat-integration", "weekly (zcashd-compat-regtest.yml)", FEATURES),
+    ("manual-only", "manual only (manual-only profile)", FEATURES),
+]
 
 # A selector name may embed workflow expressions, such as
 # `sync_to_mandatory_checkpoint_${{ ... && 'mainnet' || 'testnet' }}`.
@@ -69,8 +80,14 @@ def expand(selector: str) -> list[str]:
 
 
 def config_selectors() -> set[str]:
+    """Return the exact selectors in the Nextest config.
+
+    `manual-only` may name tests outside the inventory, such as feature-gated
+    ones. A misspelled entry still fails, because its test stays unselected.
+    """
     with NEXTEST_CONFIG.open("rb") as config_file:
         profiles = tomllib.load(config_file)["profile"]
+    profiles.pop("manual-only", None)
     expressions = []
     for profile in profiles.values():
         expressions.append(profile.get("default-filter", ""))
@@ -82,7 +99,10 @@ def workflow_selectors() -> dict[str, set[str]]:
     """Map each selector in the workflows to the workflow files that contain it."""
     selectors: dict[str, set[str]] = {}
     for workflow in sorted(WORKFLOWS.glob("*.yml")):
-        for selector in EXACT_SELECTOR.findall(workflow.read_text()):
+        # A commented-out command doesn't run its tests.
+        lines = workflow.read_text().splitlines()
+        text = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+        for selector in EXACT_SELECTOR.findall(text):
             selectors.setdefault(selector, set()).add(workflow.name)
     return selectors
 
@@ -91,11 +111,11 @@ Test = tuple[str, str]
 
 
 def profile_homes(list_args: list[str]) -> tuple[set[Test], dict[Test, set[str]]]:
-    """Return every test as `(binary, name)`, and the full profiles that select each one."""
+    """Return every test as `(binary, name)`, and the runs that select each one."""
     inventory: set[Test] = set()
     homes: dict[Test, set[str]] = {}
-    for profile, home in FULL_PROFILES.items():
-        for test, selected in list_tests(profile, list_args).items():
+    for profile, home, run_args in RUNS:
+        for test, selected in list_tests(profile, [*list_args, *run_args]).items():
             inventory.add(test)
             if selected:
                 homes.setdefault(test, set()).add(home)
