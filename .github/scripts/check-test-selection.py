@@ -228,28 +228,23 @@ def main() -> int:
         tests_by_name.setdefault(test[1], []).append(test)
 
     add_workflow_homes(tests_by_name, homes)
-    missing = missing_selectors(tests_by_name)
     unselected = sorted(inventory - homes.keys())
     write_summary(summarize(homes, len(unselected)))
 
-    if missing:
-        report_error(
-            "These exact selectors in .config/nextest.toml or .github/workflows name no test:",
-            missing,
-        )
-    if unselected:
-        report_error(
-            "No CI run selects these tests. Select them in a workflow, or list them in the "
-            "`manual-only` profile in .config/nextest.toml:",
+    errors = {
+        "These exact selectors in .config/nextest.toml or .github/workflows name no test:":
+            missing_selectors(tests_by_name),
+        "No CI run selects these tests. Select them in a workflow, or list them in the "
+        "`manual-only` profile in .config/nextest.toml:":
             [f"{binary}: {name}" for binary, name in unselected],
-        )
-    if uninvoked := [missing for run in RUNS for missing in missing_invocations(run)]:
-        report_error(
-            "These runs are no longer invoked. Update RUNS in "
-            ".github/scripts/check-test-selection.py to match the workflows:",
-            uninvoked,
-        )
-    return 1 if missing or unselected or uninvoked else 0
+        "These runs are no longer invoked. Update RUNS in "
+        ".github/scripts/check-test-selection.py to match the workflows:":
+            [missing for run in RUNS for missing in missing_invocations(run)],
+    }
+    for headline, lines in errors.items():
+        if lines:
+            report_error(headline, lines)
+    return 1 if any(errors.values()) else 0
 
 
 if __name__ == "__main__":
