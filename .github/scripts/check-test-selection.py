@@ -132,11 +132,10 @@ def uncommented(path: Path) -> str:
     return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
 
 
-def uninvoked_runs() -> list[str]:
-    """Return the runs whose invoking command is missing from their file."""
+def missing_invocations(run: Run) -> list[str]:
+    """Return the commands that should invoke `run` but are missing from their files."""
     return [
         f"{run.home}: `{text}` in {path}"
-        for run in RUNS
         for path, text in run.invocations
         if text not in uncommented(Path(path))
     ]
@@ -159,10 +158,11 @@ def profile_homes(list_args: list[str]) -> tuple[set[Test], dict[Test, set[str]]
     inventory: set[Test] = set()
     homes: dict[Test, set[str]] = {}
     for run in RUNS:
+        invoked = not missing_invocations(run)
         tests = list_tests(run.profile, run.run_ignored, [*list_args, *run.args])
         for test, selected in tests.items():
             inventory.add(test)
-            if selected:
+            if selected and invoked:
                 homes.setdefault(test, set()).add(run.home)
     return inventory, homes
 
@@ -243,7 +243,7 @@ def main() -> int:
             "`manual-only` profile in .config/nextest.toml:",
             [f"{binary}: {name}" for binary, name in unselected],
         )
-    if uninvoked := uninvoked_runs():
+    if uninvoked := [missing for run in RUNS for missing in missing_invocations(run)]:
         report_error(
             "These runs are no longer invoked. Update RUNS in "
             ".github/scripts/check-test-selection.py to match the workflows:",

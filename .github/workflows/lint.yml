@@ -292,6 +292,8 @@ jobs:
         run: .github/scripts/test-validate-pr-changelogs.sh
       - name: Test checkpoint artifact merging
         run: .github/scripts/test-merge-checkpoint-artifact.sh
+      - name: Test Nextest test selection check
+        run: python3 .github/scripts/test-check-test-selection.py
       # No `args`, so this only installs changie and puts it on PATH, which is
       # what the test needs. Pinned to the version release.yml batches with.
       - uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
