@@ -13,27 +13,36 @@ the full test suite including block mining and wallet sends, then tears
 everything down.  No external infrastructure is required.
 
 ```
-TEST_ZCASHD_COMPAT=1                          (required)
 TEST_ZCASHD_PATH=/path/to/zcashd        (optional — uses embedded download if unset)
 ```
 
 Run:
 
 ```console
-# Via make
+# Via make (full regtest suite)
 make compat-test-regtest TEST_ZCASHD_PATH=/path/to/zcashd
 
+# Via make (fast PR smoke subset: startup, chain agreement, wallet, depth-1 reorg)
+make compat-test-smoke TEST_ZCASHD_PATH=/path/to/zcashd
+
 # Via cargo directly
-TEST_ZCASHD_COMPAT=1 \
-  TEST_ZCASHD_PATH=/path/to/zcashd \
-  cargo nextest run --profile zcashd-compat-integration --run-ignored=only
+TEST_ZCASHD_PATH=/path/to/zcashd \
+  cargo nextest run --profile zcashd-compat-integration --cargo-profile ci-test --locked -p zebrad --test zebrad-tests --run-ignored=only
+
+TEST_ZCASHD_PATH=/path/to/zcashd \
+  cargo nextest run --profile zcashd-compat-smoke --cargo-profile ci-test --locked -p zebrad --test zebrad-tests --run-ignored=only
 ```
 
-The suite is **opt-in**: every test is `#[ignore]`d and skipped unless
-`TEST_ZCASHD_COMPAT=1` is set. In CI it runs on a weekly schedule and on
-manual dispatch — see
+The tests are ignored by default. Select them with a zcashd-compat Nextest
+profile (`zcashd-compat-integration` for the full suite, or
+`zcashd-compat-smoke` for the fast 7-test smoke subset) and `--run-ignored=only`.
+The managed Regtest profiles (`zcashd-compat-integration`, `zcashd-compat-smoke`,
+and `zcashd-compat-soak`) fail loudly if `TEST_ZCASHD_COMPAT_NETWORK` is set to
+an external network (`Mainnet` or `Testnet`).
+In CI, pull requests targeting `main` or `next` that modify zcashd-compat files
+run `make compat-test-smoke`, while weekly scheduled runs and manual dispatches
+run the full `make compat-test-regtest` suite. See
 [`.github/workflows/zcashd-compat-regtest.yml`](../../../../.github/workflows/zcashd-compat-regtest.yml).
-It is not a required PR check yet.
 
 ### Reorg Stress Tests
 
@@ -88,7 +97,6 @@ All tests that require block mining or wallet spends skip automatically.
 No writes are performed on a live network.
 
 ```
-TEST_ZCASHD_COMPAT=1                          (required)
 TEST_ZCASHD_COMPAT_NETWORK=Mainnet      (or Testnet)
 TEST_ZEBRAD_RPC_ADDR=127.0.0.1:8232    (zebrad main RPC)
 TEST_ZCASHD_RPC_ADDR=127.0.0.1:28232    (zcashd own RPC)
@@ -114,28 +122,22 @@ make compat-test-testnet \
   TEST_ZCASHD_COOKIE_FILE=/home/user/.zcash/testnet3/.cookie
 
 # Via cargo directly (mainnet example)
-TEST_ZCASHD_COMPAT=1 \
-  TEST_ZCASHD_COMPAT_NETWORK=Mainnet \
+TEST_ZCASHD_COMPAT_NETWORK=Mainnet \
   TEST_ZEBRAD_RPC_ADDR=127.0.0.1:8232 \
   TEST_ZCASHD_RPC_ADDR=127.0.0.1:28232 \
   TEST_ZCASHD_COOKIE_FILE=/home/user/.zcash/.cookie \
-  cargo nextest run --profile zcashd-compat-external --run-ignored=only
+  cargo nextest run --profile zcashd-compat-external -p zebrad --test zebrad-tests --run-ignored=only
 ```
 
-### Skip behaviour
+### Missing prerequisites
 
-If `TEST_ZCASHD_COMPAT` is not set, every test prints a message and exits
-`Ok(())` immediately.  The skip is silent in CI output — no failures, no noise.
-
-If `TEST_ZCASHD_COMPAT_NETWORK` is set to `Mainnet` or `Testnet` but
-the required address or auth variables are missing, the test suite returns an
-error (misconfiguration, not a skip).
+A selected test fails if the managed sidecar cannot start or the external
+mode is missing an RPC address or authentication configuration.
 
 ## Environment Variables
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `TEST_ZCASHD_COMPAT` | Always | Enable the suite (set to any non-empty value) |
 | `TEST_ZCASHD_PATH` | No | Path to a zcashd binary; uses embedded download if absent |
 | `TEST_ZCASHD_COMPAT_NETWORK` | External only | `Mainnet` or `Testnet`; absent = Regtest/managed |
 | `TEST_ZEBRAD_RPC_ADDR` | External only | zebrad main RPC (`host:port`) |
@@ -155,7 +157,7 @@ error (misconfiguration, not a skip).
 | `zcashd_compat_miner_rpcs_disabled` | startup | Asserts `getblocktemplate` returns method-not-found on the sidecar | Same read-only check |
 | `zcashd_compat_height_and_hash_agree` | chain | Mines 5, asserts count == 5 on both sides | Cross-checks current tip (no mining) |
 | `zcashd_compat_getblock_hash_consistent` | chain | Mines 3, checks heights 1–3 | Checks last 3 blocks at current tip |
-| `zcashd_compat_wallet_address_generation` | wallet | `z_getnewaccount` + `z_getaddressforaccount` return a non-empty unified address | Same check |
+| `zcashd_compat_wallet_address_generation` | wallet | `z_getnewaccount` + `z_getaddressforaccount` return a non-empty unified address | **Skipped** (mutates wallet) |
 | `zcashd_compat_wallet_initial_balance_zero` | wallet | Asserts `getbalance` is zero | **Skipped** (live wallet may have funds) |
 | `zcashd_compat_getwalletinfo_fields_present` | wallet | Full check | Full check |
 | `zcashd_compat_shielded_tx_in_mempool` | tx_flow | Mines coinbase to the account's Sapling receiver, `z_sendmany`s, polls zebrad mempool | Validates `getmempoolinfo` structure only |
@@ -199,7 +201,7 @@ straightforward way to authenticate.
 
 ```
 zebrad/tests/common/
-├── zcashd_compat.rs          module root — skip guard, ZcashdRpcClient,
+├── zcashd_compat.rs          module root — ZcashdRpcClient,
 │                              env var constants, setup_zcashd_compat()
 └── zcashd_compat/
     ├── config.rs              build_zcashd_compat_config() (regtest only),
@@ -238,9 +240,7 @@ Entry points are the `#[tokio::test] #[ignore]` functions in
 
    ```rust
    pub async fn my_test() -> Result<()> {
-       let Some(setup) = setup_zcashd_compat().await? else {
-           return Ok(());   // TEST_ZCASHD_COMPAT unset — silent skip
-       };
+       let setup = setup_zcashd_compat().await?;
 
        if !setup.can_mutate() {
            // On mainnet/testnet: read-only check or skip
@@ -256,7 +256,7 @@ Entry points are the `#[tokio::test] #[ignore]` functions in
    }
    ```
 
-3. Add a corresponding entry point in `zebrad/tests/acceptance.rs`:
+3. Add a corresponding entry point in `zebrad/tests/integration/zcashd_compat.rs`:
 
    ```rust
    #[tokio::test]
@@ -269,5 +269,5 @@ Entry points are the `#[tokio::test] #[ignore]` functions in
 Key rules:
 
 - Call `setup.teardown()` on every exit path that owns a managed process.
-- Guard all writes (`generate`, `sendtoaddress`, `z_sendmany`) behind `setup.can_mutate()`.
+- Guard all writes (`generate`, `sendtoaddress`, `z_sendmany`, `z_getnewaccount`, `z_getaddressforaccount`) behind `setup.can_mutate()`.
 - Use `setup.zebra_client` (unauthenticated) for zebrad and `setup.zcashd_client` (Basic Auth) for zcashd.

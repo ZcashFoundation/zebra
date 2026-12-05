@@ -54,6 +54,14 @@ jobs:
     timeout-minutes: 5
     outputs:
       api_diff: ${{ steps.filter.outputs.api_diff || 'true' }}
+      diff_event: >-
+        ${{
+          github.event_name == 'pull_request' &&
+          ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+          github.event.label.name == 'release') &&
+          (github.event.action != 'edited' ||
+          github.event.changes.title != null || github.event.changes.base != null)
+        }}
       breaking: ${{ steps.title.outputs.breaking }}
       type: ${{ steps.title.outputs.type }}
       conventional: ${{ steps.title.outputs.conventional }}
@@ -108,17 +116,11 @@ jobs:
     needs: changes
     # Real work runs only on pull requests that change Rust. A declared break runs too: the diff is
     # the evidence a reviewer needs to judge what the `!` actually covers. Merge groups and pushes
-    # skip it because each queued pull request already passed it against its own fork point.
+    # skip it because each pull request runs it against its own fork point.
     # An unrelated label, or an edit that leaves the title and the base branch alone, cannot change the
     # API delta of a head commit that did not move, so it must not spend runner time.
-    # `pr-gate-result` tolerates the resulting skip.
-    if: >-
-      github.event_name == 'pull_request' &&
-      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-      github.event.label.name == 'release') &&
-      (github.event.action != 'edited' ||
-      github.event.changes.title != null || github.event.changes.base != null) &&
-      needs.changes.outputs.api_diff == 'true'
+    # Advisory only; `pr-gate-result` does not wait on it.
+    if: needs.changes.outputs.diff_event == 'true' && needs.changes.outputs.api_diff == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -228,12 +230,9 @@ jobs:
   # reviewers can check each crate's bump. Like `api-diff`, it skips labels and edits that cannot
   # change the diff.
   release-api-diff:
+    needs: changes
     if: >-
-      github.event_name == 'pull_request' &&
-      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-      github.event.label.name == 'release') &&
-      (github.event.action != 'edited' ||
-      github.event.changes.title != null || github.event.changes.base != null) &&
+      needs.changes.outputs.diff_event == 'true' &&
       startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
       contains(github.event.pull_request.labels.*.name, 'release')
     runs-on: ubuntu-26.04
@@ -416,7 +415,7 @@ jobs:
     # reported the raw expression text.
     runs-on: ubuntu-26.04
     if: always()
-    needs: [changes, api-diff, changelog-gate, changelog-fragments, release-readiness]
+    needs: [changes, changelog-gate, changelog-fragments, release-readiness]
     timeout-minutes: 5
     steps:
       - name: Decide whether the needed jobs succeeded or failed
@@ -427,9 +426,10 @@ jobs:
           # entries are good enough. `allowed-failures` also tolerates a skip, and
           # must not be combined with `allowed-skips`: alls-green requires every
           # `allowed-skips` job to be skipped or successful, even a failure-allowed one.
-          # `api-diff` stays advisory until after the NU7 Mainnet decision on 2026-10-20, so a
-          # new blocking check cannot stall merges before then. When it becomes required, move it
-          # to `allowed-skips` instead of dropping it from both lists: no-op label and edit runs
-          # skip it, and an intolerant list would turn each of them into a failed required check.
-          allowed-failures: changelog-gate, api-diff
+          # `api-diff` is advisory and omitted from `needs:` (like `api-diff-warm` and
+          # `release-api-diff`) so `pr-gate-result` reports in seconds instead of waiting
+          # ~11 min for `zc` rustdoc. When `api-diff` becomes required, add it back to
+          # both `needs:` and `allowed-skips:` (not `allowed-failures:`), because no-op
+          # label and edit runs skip it and an intolerant list would fail the required check.
+          allowed-failures: changelog-gate
           allowed-skips: release-readiness

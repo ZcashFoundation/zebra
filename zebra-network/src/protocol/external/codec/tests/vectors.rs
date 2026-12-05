@@ -67,6 +67,48 @@ fn version_message_round_trip() {
     assert_eq!(*v, v_parsed);
 }
 
+/// Check that a pruned peer's `NODE_PRUNED` bit survives decoding, so it isn't mistaken for a
+/// full node.
+#[test]
+fn version_message_keeps_node_pruned() {
+    let (rt, _init_guard) = zebra_test::init_async();
+
+    let mut v = VERSION_TEST_VECTOR.clone();
+    let services = PeerServices::NODE_NETWORK | PeerServices::NODE_PRUNED;
+    match &mut v {
+        Message::Version(version) => version.services = services,
+        _ => unreachable!("const is the Message::Version variant"),
+    }
+
+    use tokio_util::codec::{FramedRead, FramedWrite};
+    let v_bytes = rt.block_on(async {
+        let mut bytes = Vec::new();
+        {
+            let mut fw = FramedWrite::new(&mut bytes, Codec::builder().finish());
+            fw.send(v.clone())
+                .await
+                .expect("message should be serialized");
+        }
+        bytes
+    });
+
+    let v_parsed = rt.block_on(async {
+        let mut fr = FramedRead::new(Cursor::new(&v_bytes), Codec::builder().finish());
+        fr.next()
+            .await
+            .expect("a next message should be available")
+            .expect("that message should deserialize")
+    });
+
+    match v_parsed {
+        Message::Version(version) => {
+            assert_eq!(version.services, services);
+            assert!(!version.services.serves_full_history());
+        }
+        other => panic!("expected a version message, got {other:?}"),
+    }
+}
+
 /// Check that version deserialization rejects out-of-range timestamps with
 /// an error.
 #[test]
@@ -899,4 +941,176 @@ fn multi_chunk_block_delivery_round_trips() {
         msg,
         "message decoded from chunked delivery should match the original"
     );
+}
+
+/// Messages that Zebra ignores don't hold up the messages behind them. The reader only decodes
+/// again when the peer sends more bytes, so a message that is already buffered must be decoded
+/// in the same call, unless more messages than the limit are ignored before it.
+#[tokio::test]
+async fn messages_after_ignored_messages_are_decoded() {
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::codec::FramedRead;
+
+    let _init_guard = zebra_test::init();
+
+    // An empty message with a command that Zebra doesn't know.
+    let mut ignored = Vec::new();
+    ignored.extend_from_slice(&Network::Mainnet.magic().0);
+    ignored.extend_from_slice(b"notacommand\0");
+    ignored.extend_from_slice(&0u32.to_le_bytes());
+    ignored.extend_from_slice(&sha256d::Checksum::from(&[][..]).0);
+
+    let ping = Message::Ping(Nonce(7));
+    let mut ping_bytes = BytesMut::new();
+    Codec::builder()
+        .finish()
+        .encode(ping.clone(), &mut ping_bytes)
+        .expect("encoding a ping succeeds");
+
+    // One call decodes the message behind the ignored ones.
+    let mut bytes = BytesMut::from(ignored.repeat(3).as_slice());
+    bytes.extend_from_slice(&ping_bytes);
+    let mut codec = Codec::builder().finish();
+    assert_eq!(
+        codec.decode(&mut bytes).expect("the bytes are valid"),
+        Some(ping.clone())
+    );
+    assert!(bytes.is_empty());
+
+    // With compact block relay, a compact message that the connection isn't waiting for is
+    // ignored in the same way.
+    let mut unexpected = Vec::new();
+    unexpected.extend_from_slice(&Network::Mainnet.magic().0);
+    unexpected.extend_from_slice(b"blocktxn\0\0\0\0");
+    unexpected.extend_from_slice(&0u32.to_le_bytes());
+    unexpected.extend_from_slice(&sha256d::Checksum::from(&[][..]).0);
+
+    let mut bytes = BytesMut::from(unexpected.as_slice());
+    bytes.extend_from_slice(&ping_bytes);
+    let mut codec = Codec::builder().finish();
+    codec.reconfigure_early_block_relay(true);
+    assert_eq!(
+        codec.decode(&mut bytes).expect("the bytes are valid"),
+        Some(ping.clone())
+    );
+    assert!(bytes.is_empty());
+
+    // One call ignores a limited number of messages, and the next call goes on from there.
+    let limit = MAX_IGNORED_MESSAGES_PER_DECODE;
+    for (ignored_count, first) in [(limit - 1, Some(ping.clone())), (limit, None)] {
+        let mut bytes = BytesMut::from(ignored.repeat(ignored_count).as_slice());
+        bytes.extend_from_slice(&ping_bytes);
+        let mut codec = Codec::builder().finish();
+
+        assert_eq!(
+            codec.decode(&mut bytes).expect("the bytes are valid"),
+            first
+        );
+        if first.is_none() {
+            assert_eq!(bytes, ping_bytes, "the ping is still in the buffer");
+            assert_eq!(
+                codec.decode(&mut bytes).expect("the bytes are valid"),
+                Some(ping.clone())
+            );
+        }
+        assert!(bytes.is_empty());
+    }
+
+    // A peer that sends ignored messages and then a ping, and then waits, gets the ping decoded
+    // without sending anything else.
+    let flood = ignored.repeat(limit - 1);
+    let (mut writer, reader) = tokio::io::duplex(flood.len() + ping_bytes.len());
+    let mut messages = FramedRead::new(reader, Codec::builder().finish());
+    writer.write_all(&flood).await.expect("the pipe is open");
+    writer
+        .write_all(&ping_bytes)
+        .await
+        .expect("the pipe is open");
+
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), messages.next())
+        .await
+        .expect("the ping is decoded from the bytes already received")
+        .expect("the connection is open")
+        .expect("the bytes are valid");
+    assert_eq!(message, ping);
+
+    drop(writer);
+}
+
+/// Messages that Zebra ignores don't grow the reader's buffer, however many of them a peer sends.
+/// One decode call ignores a limited number of them, so a read can leave more of them in the
+/// buffer, but the codec reserves room for each header it reads, so the reader never has to grow
+/// a buffer that they filled.
+#[tokio::test]
+async fn ignored_messages_do_not_grow_the_read_buffer() {
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::codec::FramedRead;
+
+    let _init_guard = zebra_test::init();
+
+    // An empty message with a command that Zebra doesn't know.
+    let mut ignored = Vec::new();
+    ignored.extend_from_slice(&Network::Mainnet.magic().0);
+    ignored.extend_from_slice(b"notacommand\0");
+    ignored.extend_from_slice(&0u32.to_le_bytes());
+    ignored.extend_from_slice(&sha256d::Checksum::from(&[][..]).0);
+
+    // The buffer holds more ignored messages than one decode call ignores, so reads leave some
+    // of them behind that limit.
+    const READ_CAPACITY: usize = 64 * 1024;
+    let chunk = ignored.repeat(READ_CAPACITY / HEADER_LEN);
+    assert!(chunk.len() / HEADER_LEN > MAX_IGNORED_MESSAGES_PER_DECODE);
+
+    let (mut writer, reader) = tokio::io::duplex(chunk.len());
+    let mut messages = FramedRead::with_capacity(reader, Codec::builder().finish(), READ_CAPACITY);
+
+    // A few mebibytes of ignored messages, read one chunk at a time. Each read is polled
+    // without the task budget, so it reads everything that was written.
+    for _ in 0..64 {
+        tokio::time::timeout(Duration::from_secs(5), writer.write_all(&chunk))
+            .await
+            .expect("the reader read the previous chunk, so the pipe has room")
+            .expect("the pipe is open");
+        assert!(
+            tokio::task::unconstrained(messages.next())
+                .now_or_never()
+                .is_none(),
+            "ignored messages aren't returned",
+        );
+        assert!(
+            messages.read_buffer().capacity() <= READ_CAPACITY,
+            "ignored messages grew the read buffer from {READ_CAPACITY} to {} bytes",
+            messages.read_buffer().capacity(),
+        );
+    }
+
+    // A message that Zebra decodes is still delivered after them. The ignored messages left in
+    // the buffer are decoded as the peer sends more bytes.
+    let ping = Message::Ping(Nonce(7));
+    let mut ping_bytes = BytesMut::new();
+    Codec::builder()
+        .finish()
+        .encode(ping.clone(), &mut ping_bytes)
+        .expect("encoding a ping succeeds");
+    let mut sent = ping_bytes.to_vec();
+
+    let mut message = None;
+    for _ in 0..=READ_CAPACITY / HEADER_LEN / MAX_IGNORED_MESSAGES_PER_DECODE {
+        tokio::time::timeout(Duration::from_secs(5), writer.write_all(&sent))
+            .await
+            .expect("the reader read the previous bytes, so the pipe has room")
+            .expect("the pipe is open");
+        if let Some(decoded) = tokio::task::unconstrained(messages.next()).now_or_never() {
+            message = decoded;
+            break;
+        }
+        sent.clone_from(&ignored);
+    }
+    let message = message
+        .expect("the ping is decoded once the ignored messages before it are")
+        .expect("the bytes are valid");
+    assert_eq!(message, ping);
+    assert!(messages.read_buffer().capacity() <= READ_CAPACITY);
 }

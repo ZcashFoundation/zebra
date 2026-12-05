@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use crate::parameters::NetworkUpgrade::*;
 use crate::parameters::{
     network::error::ParametersBuilderError,
+    test_networks,
     testnet::{ConfiguredActivationHeights, Parameters, ParametersBuilder, RegtestParameters},
 };
 use crate::parameters::{subsidy::FundingStreamReceiver, NetworkKind};
@@ -147,7 +148,7 @@ fn test_funding_stream_values() -> Result<(), Report> {
 #[test]
 fn test_funding_stream_addresses() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::all_kinds() {
         for (receiver, recipient) in network
             .all_funding_streams()
             .iter()
@@ -176,7 +177,7 @@ fn test_funding_stream_addresses() -> Result<(), Report> {
 #[test]
 fn test_funding_stream_ranges_dont_overlap() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::all_kinds() {
         let funding_streams = network.all_funding_streams();
         // This is quadratic but it's fine since the number of funding streams is small.
         for i in 0..funding_streams.len() {

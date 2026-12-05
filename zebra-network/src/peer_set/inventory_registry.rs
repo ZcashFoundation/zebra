@@ -126,6 +126,35 @@ pub struct InventoryRegistry {
     /// Map tracking peers that failed to return inventory in the previous interval period.
     failed_prev: IndexMap<InventoryHash, IndexSet<PeerSocketAddr>>,
 
+    /// Map tracking the peers that answered a request for inventory with a `notfound` that
+    /// lists it, in the current interval period. Routing treats these peers as missing it.
+    ///
+    /// # Security
+    ///
+    /// The inventory collector only keeps the first [`MAX_INV_PER_MAP`] hashes of a `notfound`,
+    /// and any peer can evict the oldest inventory statuses by sending that many new hashes, then
+    /// advertise the inventory again. So refusals are tracked separately, and only the peer set
+    /// records them. Otherwise, a peer that advertises a block and refuses it could get every
+    /// retry for it (GHSA-65g4-c4v4-9rfq).
+    ///
+    /// This map is limited like `failed_current`.
+    refused_current: IndexMap<InventoryHash, IndexSet<PeerSocketAddr>>,
+
+    /// Map tracking the peers that refused inventory in the previous interval period.
+    refused_prev: IndexMap<InventoryHash, IndexSet<PeerSocketAddr>>,
+
+    /// The blocks that some peer failed to return or refused in the current interval period, see
+    /// [`InventoryRegistry::is_repeat_request()`].
+    ///
+    /// # Security
+    ///
+    /// These records are kept per block, not per peer, so a peer can't remove them by
+    /// disconnecting or reconnecting. This set is limited using [`MAX_INV_PER_MAP`].
+    unanswered_current: IndexSet<InventoryHash>,
+
+    /// The blocks that some peer failed to return or refused in the previous interval period.
+    unanswered_prev: IndexSet<InventoryHash>,
+
     /// Map tracking the peers that returned a block they were asked for because the block was
     /// advertised, in the current interval period.
     ///
@@ -213,8 +242,9 @@ impl InventoryChange {
 
         // # Security
         //
-        // Don't send more hashes than we're going to store.
-        // It doesn't matter which hashes we choose, because this is an efficiency optimisation.
+        // Don't send more hashes than we're going to store. The peer set records refusals of the
+        // blocks it requests itself, so it doesn't matter which hashes we choose: this is an
+        // efficiency optimisation.
         hashes.truncate(MAX_INV_PER_MAP);
 
         let hashes = hashes.try_into().ok();
@@ -266,6 +296,10 @@ impl InventoryRegistry {
             prev: Default::default(),
             failed_current: Default::default(),
             failed_prev: Default::default(),
+            refused_current: Default::default(),
+            refused_prev: Default::default(),
+            unanswered_current: Default::default(),
+            unanswered_prev: Default::default(),
             served_current: Default::default(),
             served_prev: Default::default(),
             repeat_current: Default::default(),
@@ -275,16 +309,45 @@ impl InventoryRegistry {
         }
     }
 
-    /// Returns an iterator over addrs of peers that have recently advertised `hash` in their inventory.
+    /// Returns an iterator over addrs of peers that have recently advertised `hash` in their
+    /// inventory, and haven't refused it since.
     pub fn advertising_peers(&self, hash: InventoryHash) -> impl Iterator<Item = &PeerSocketAddr> {
         self.status_peers(hash)
             .filter_map(|addr_status| addr_status.available())
+            .filter(move |addr| !self.has_refused(hash, addr))
     }
 
-    /// Returns an iterator over addrs of peers that have recently missed `hash` in their inventory.
+    /// Returns an iterator over addrs of peers that have recently missed `hash` in their
+    /// inventory, or refused it.
+    ///
+    /// Can include the same peer twice, if it refused `hash` in the current and previous interval.
     pub fn missing_peers(&self, hash: InventoryHash) -> impl Iterator<Item = &PeerSocketAddr> {
+        let refused = self
+            .refused_current
+            .get(&hash)
+            .into_iter()
+            .chain(self.refused_prev.get(&hash))
+            .flatten();
+
         self.status_peers(hash)
             .filter_map(|addr_status| addr_status.missing())
+            .filter(move |addr| !self.has_refused(hash, addr))
+            .chain(refused)
+    }
+
+    /// Records that `peer` answered a request for `hash` with a `notfound` that lists it.
+    ///
+    /// These records expire after the registry rotates twice, like inventory statuses. Unlike
+    /// failures, they are about the peer's address, not its connection.
+    pub fn register_refused(&mut self, hash: InventoryHash, peer: PeerSocketAddr) {
+        Self::register_peer(&mut self.refused_current, hash, peer);
+    }
+
+    /// Returns true if `peer` recently refused `hash`.
+    fn has_refused(&self, hash: InventoryHash, peer: &PeerSocketAddr) -> bool {
+        [&self.refused_current, &self.refused_prev]
+            .into_iter()
+            .any(|map| map.get(&hash).is_some_and(|peers| peers.contains(peer)))
     }
 
     /// Returns an iterator over addrs of peers that recently failed to return `hash`.
@@ -303,6 +366,40 @@ impl InventoryRegistry {
     /// Failures expire after the registry rotates twice, like inventory statuses.
     pub fn register_failed(&mut self, hash: InventoryHash, peer: PeerSocketAddr) {
         Self::register_peer(&mut self.failed_current, hash, peer);
+    }
+
+    /// Records that a peer failed to return `hash` or answered `notfound` for it, whether or not
+    /// that peer is still connected.
+    ///
+    /// These records expire after the registry rotates twice, like inventory statuses.
+    pub fn register_unanswered(&mut self, hash: InventoryHash) {
+        let (index, _) = self.unanswered_current.insert_full(hash);
+        self.unanswered_current
+            .move_index(index, self.unanswered_current.len() - 1);
+
+        // # Security
+        //
+        // Limit the number of stored hashes, removing the oldest entries, like `register_peer()`.
+        if self.unanswered_current.len() > MAX_INV_PER_MAP {
+            // Performance: `MAX_INV_PER_MAP` is small, so O(n) performance is acceptable.
+            self.unanswered_current.shift_remove_index(0);
+        }
+    }
+
+    /// Returns true if a request for `hash` is a repeat: a peer recently failed to return
+    /// `hash`, refused it, or returned it after it was chosen for an advertisement or in a repeat request.
+    ///
+    /// # Security
+    ///
+    /// The advertisements for a block can't be trusted once a request for it didn't deliver a
+    /// block the caller accepted. A peer can advertise a block and serve its header with other
+    /// transactions (GHSA-g9rc-89v4-hhvf), or advertise it from many addresses and never answer
+    /// or answer `notfound` (GHSA-g9wm-xjq3-x3c2). Advertising is free, so in both cases the peers that advertised
+    /// the block must not get every request for it. See [`InventoryRegistry::repeat_requests()`].
+    pub fn is_repeat_request(&self, hash: InventoryHash) -> bool {
+        self.unanswered_current.contains(&hash)
+            || self.unanswered_prev.contains(&hash)
+            || self.served_peers(hash).next().is_some()
     }
 
     /// Returns an iterator over addrs of peers that recently returned `hash` when they were asked
@@ -624,6 +721,8 @@ impl InventoryRegistry {
     fn rotate(&mut self) {
         self.prev = std::mem::take(&mut self.current);
         self.failed_prev = std::mem::take(&mut self.failed_current);
+        self.refused_prev = std::mem::take(&mut self.refused_current);
+        self.unanswered_prev = std::mem::take(&mut self.unanswered_current);
         self.served_prev = std::mem::take(&mut self.served_current);
         self.repeat_prev = std::mem::take(&mut self.repeat_current);
     }

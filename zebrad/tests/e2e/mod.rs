@@ -1,4 +1,4 @@
-pub mod rpc;
+pub mod network;
 pub mod sync;
 pub mod trusted_chain;
 

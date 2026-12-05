@@ -48,7 +48,7 @@ use hex::{FromHex, ToHex};
 use indexmap::IndexMap;
 use jsonrpsee::core::{async_trait, RpcResult as Result};
 use jsonrpsee_proc_macros::rpc;
-use jsonrpsee_types::{ErrorCode, ErrorObject};
+use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned};
 use schemars::JsonSchema;
 use tokio::{
     sync::{broadcast, mpsc, watch},
@@ -72,8 +72,7 @@ use zebra_chain::{
         ConsensusBranchId, Network, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
     serialization::{
-        BytesInDisplayOrder, DateTime32, Duration32, ZcashDeserialize, ZcashDeserializeInto,
-        ZcashSerialize,
+        BytesInDisplayOrder, DateTime32, Duration32, ZcashDeserialize, ZcashSerialize,
     },
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, SerializedTransaction, Transaction, UnminedTx},
@@ -86,7 +85,7 @@ use zebra_chain::{
 };
 use zebra_consensus::{router::service_trait::BlockVerifierService, RouterError};
 use zebra_network::{address_book_peers::AddressBookPeers, types::PeerServices, PeerSocketAddr};
-use zebra_node_services::mempool::{self, CreatedOrSpent, MempoolService};
+use zebra_node_services::mempool::{self, CreatedOrSpent, MempoolService, MempoolTxSubscriber};
 use zebra_state::{
     AnyTx, HashOrHeight, OutputLocation, ReadRequest, ReadResponse, ReadState as ReadStateService,
     State as StateService, TransactionLocation,
@@ -130,7 +129,10 @@ use types::{
     long_poll::{LongPollId, LongPollInput},
     network_info::{GetNetworkInfoResponse, NetworkInfo},
     peer_info::PeerInfo,
-    submit_block::{SubmitBlockErrorResponse, SubmitBlockParameters, SubmitBlockResponse},
+    submit_block::{
+        SubmitBlockErrorResponse, SubmitBlockParameters, SubmitBlockResponse, SUBMIT_BLOCK_TIMEOUT,
+        SUBMIT_BLOCK_VERIFY_TIMEOUT,
+    },
     subsidy::GetBlockSubsidyResponse,
     transaction::TransactionObject,
     unified_address::ZListUnifiedReceiversResponse,
@@ -171,6 +173,10 @@ pub(super) const PARAM_VERBOSITY_DESC: &str = "Whether to include verbose output
 pub(super) const PARAM_N_DESC: &str = "The output index in the transaction.";
 pub(super) const PARAM_INCLUDE_MEMPOOL_DESC: &str =
     "Whether to include mempool transactions in the response.";
+
+/// The `z_gettreestate` error for a block that isn't in the main chain, or that left it while the
+/// request was answered.
+const BLOCK_NOT_IN_MAIN_CHAIN: &str = "the requested block is not in the main chain";
 
 #[cfg(test)]
 mod tests;
@@ -585,6 +591,9 @@ pub trait Rpc {
     /// # Notes
     ///
     ///  - `jsonparametersobject` holds a single field, workid, that must be included in submissions if provided by the server.
+    ///  - Returns `inconclusive` if the block isn't verified and committed within 30 seconds, for
+    ///    example because its parent block is still being verified, or never arrives. Zebra keeps
+    ///    verifying the block, and commits and announces it if it is valid.
     #[method(name = "submitblock")]
     async fn submit_block(
         &self,
@@ -711,7 +720,7 @@ pub trait Rpc {
 
     /// Returns the recommended standard fee per logical action, in zatoshis.
     ///
-    /// Currently returns the ZIP 317 marginal fee for the next block, with `version` 0:
+    /// Currently returns a fixed fee for the next block, with `version` 0:
     /// 5000 zatoshis before Mainnet height 3,590,000, and 1000 zatoshis from that height
     /// and on test networks. This will be replaced by a dynamic estimate without changing
     /// the parameters or result shape.
@@ -1107,22 +1116,46 @@ where
     /// `getblocktemplate` calls only validate the tip against the state instead of reading the
     /// mempool, selecting transactions, and building a coinbase transaction.
     ///
+    /// The task also rebuilds the template when `mempool_changes` reports a newly verified
+    /// transaction, and validates each template as a block proposal, so a solved template is
+    /// not validated again when it is submitted.
+    ///
     /// Returns `None` if mining isn't configured.
-    pub fn spawn_block_template_updater(&self) -> Option<JoinHandle<()>> {
+    pub fn spawn_block_template_updater(
+        &self,
+        mempool_changes: &MempoolTxSubscriber,
+    ) -> Option<JoinHandle<()>> {
         let miner_params = self.gbt.miner_params()?.clone();
         let template_cache = self.gbt.template_cache()?.clone();
 
+        // Subscribe before the updater starts, so its first template is validated too.
+        let validate_templates = precompute::validate_templates(
+            template_cache.subscribe(),
+            self.network.clone(),
+            self.gbt.block_verifier_router(),
+            self.gbt.proposal_transactions().clone(),
+            self.latest_chain_tip.clone(),
+        );
+        let update_templates = precompute::run(
+            self.network.clone(),
+            miner_params,
+            self.gbt.coinbase_cache(),
+            template_cache,
+            self.mempool.clone(),
+            mempool_changes.subscribe(),
+            self.read_state.clone(),
+            self.latest_chain_tip.clone(),
+            self.gbt.sync_status(),
+        );
+
         Some(tokio::spawn(
-            precompute::run(
-                self.network.clone(),
-                miner_params,
-                self.gbt.coinbase_cache(),
-                template_cache,
-                self.mempool.clone(),
-                self.read_state.clone(),
-                self.latest_chain_tip.clone(),
-                self.gbt.sync_status(),
-            )
+            async move {
+                // The validation only ends with the task, so the task ends with the updater.
+                tokio::select! {
+                    () = update_templates => {}
+                    () = validate_templates => {}
+                }
+            }
             .in_current_span(),
         ))
     }
@@ -1285,6 +1318,90 @@ where
     ) -> Self {
         self.max_address_query_results = max_address_query_results;
         self
+    }
+
+    async fn get_raw_transaction_bytes(
+        &self,
+        txid: transaction::Hash,
+    ) -> Result<GetRawTransactionResponse> {
+        match self
+            .read_state
+            .clone()
+            .oneshot(zebra_state::ReadRequest::AnyChainRawTransaction(txid))
+            .await
+            .map_misc_error()?
+        {
+            zebra_state::ReadResponse::RawTransaction(Some(hex)) => {
+                Ok(GetRawTransactionResponse::Raw(hex))
+            }
+            zebra_state::ReadResponse::RawTransaction(None) => {
+                Err("Transaction not found in mempool or best chain")
+                    .map_error(server::error::LegacyCode::InvalidAddressOrKey)
+            }
+            _ => unreachable!("unmatched response to an `AnyChainRawTransaction` request"),
+        }
+    }
+
+    async fn fetch_treestate_header(
+        &self,
+        hash_or_height: HashOrHeight,
+    ) -> Result<(Arc<block::Header>, block::Hash, Height)> {
+        let header_response = match self
+            .read_state
+            .clone()
+            .ready()
+            .and_then(|service| service.call(zebra_state::ReadRequest::BlockHeader(hash_or_height)))
+            .await
+        {
+            Ok(response) => response,
+            // `ReadStateService` signals an unknown header with this message rather than an
+            // `Option`; preserve operational and corruption errors as `LegacyCode::Misc` (-1).
+            Err(error) if error.to_string() == "block hash or height not found" => {
+                // Reference for the legacy error code:
+                // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/blockchain.cpp#L629>
+                return Err(BLOCK_NOT_IN_MAIN_CHAIN)
+                    .map_error(server::error::LegacyCode::InvalidParameter);
+            }
+            Err(error) => return Err(error).map_misc_error(),
+        };
+        let zebra_state::ReadResponse::BlockHeader {
+            header,
+            hash,
+            height,
+            ..
+        } = header_response
+        else {
+            unreachable!("unmatched response to a BlockHeader request");
+        };
+
+        Ok((header, hash, height))
+    }
+
+    async fn fetch_active_pool_treestate(
+        &self,
+        upgrade: consensus::NetworkUpgrade,
+        height: Height,
+        request: zebra_state::ReadRequest,
+        extract: fn(zebra_state::ReadResponse) -> Option<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if !self.network.is_nu_active(upgrade, height.into()) {
+            return Ok(None);
+        }
+
+        let response = self
+            .read_state
+            .clone()
+            .ready()
+            .and_then(|service| service.call(request))
+            .await
+            .map_misc_error()?;
+
+        let Some(treestate) = extract(response) else {
+            return Err(BLOCK_NOT_IN_MAIN_CHAIN)
+                .map_error(server::error::LegacyCode::InvalidParameter);
+        };
+
+        Ok(Some(treestate))
     }
 }
 
@@ -1632,7 +1749,7 @@ where
                 .map_error(server::error::LegacyCode::InvalidParameter)?;
 
         if verbosity == 0 {
-            let request = zebra_state::ReadRequest::Block(hash_or_height);
+            let request = zebra_state::ReadRequest::RawBlock(hash_or_height);
             let response = self
                 .read_state
                 .clone()
@@ -1641,10 +1758,10 @@ where
                 .map_misc_error()?;
 
             match response {
-                zebra_state::ReadResponse::Block(Some(block)) => {
-                    Ok(GetBlockResponse::Raw(block.into()))
+                zebra_state::ReadResponse::RawBlock(Some(block)) => {
+                    Ok(GetBlockResponse::Raw(block))
                 }
-                zebra_state::ReadResponse::Block(None) => {
+                zebra_state::ReadResponse::RawBlock(None) => {
                     Err("Block not found").map_error(server::error::LegacyCode::InvalidParameter)
                 }
                 _ => unreachable!("unmatched response to a block request"),
@@ -2242,6 +2359,11 @@ where
             None
         };
 
+        // Serve raw transactions from the state's stored bytes, without deserializing them.
+        if !verbose {
+            return self.get_raw_transaction_bytes(txid).await;
+        }
+
         // If the tx wasn't in the mempool, check the state.
         match self
             .read_state
@@ -2250,7 +2372,7 @@ where
             .await
             .map_misc_error()?
         {
-            zebra_state::ReadResponse::AnyChainTransaction(Some(tx)) => Ok(if verbose {
+            zebra_state::ReadResponse::AnyChainTransaction(Some(tx)) => Ok(
                 if let Some((caller_block_hash, in_best_chain)) = caller_block_context {
                     // Use the caller-provided block context to avoid TOCTOU races
                     // between the validation query and the transaction fetch.
@@ -2325,12 +2447,8 @@ where
                             )),
                         ),
                     }
-                }
-            } else {
-                let tx: Arc<Transaction> = tx.into();
-                let hex = tx.into();
-                GetRawTransactionResponse::Raw(hex)
-            }),
+                },
+            ),
 
             zebra_state::ReadResponse::AnyChainTransaction(None) => {
                 Err("Transaction not found in mempool or best chain")
@@ -2342,108 +2460,72 @@ where
     }
 
     async fn z_get_treestate(&self, hash_or_height: String) -> Result<GetTreestateResponse> {
-        let mut read_state = self.read_state.clone();
-        let network = self.network.clone();
-
         let hash_or_height =
             HashOrHeight::new(&hash_or_height, self.latest_chain_tip.best_tip_height())
                 // Reference for the legacy error code:
                 // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/blockchain.cpp#L629>
                 .map_error(server::error::LegacyCode::InvalidParameter)?;
 
-        // Fetch the block referenced by [`hash_or_height`] from the state.
+        // Fetch the block header referenced by [`hash_or_height`] from the state.
         //
         // # Concurrency
         //
         // For consistency, this lookup must be performed first, then all the other lookups must
         // be based on the hash. The tree lookups check every chain, so a reorg that moves the
-        // block onto a side chain after this lookup can't make its treestate disappear.
+        // block onto a side chain after this lookup can't make its treestate disappear. If the
+        // block is invalidated, or reorged away and pruned, before the tree lookups, they find
+        // nothing, and the request fails as if the block were missing.
         //
-        // TODO: If this RPC is called a lot, just get the block header, rather than the whole block.
-        let block = match read_state
-            .ready()
-            .and_then(|service| service.call(zebra_state::ReadRequest::Block(hash_or_height)))
-            .await
-            .map_misc_error()?
-        {
-            zebra_state::ReadResponse::Block(Some(block)) => block,
-            zebra_state::ReadResponse::Block(None) => {
-                // Reference for the legacy error code:
-                // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/blockchain.cpp#L629>
-                return Err("the requested block is not in the main chain")
-                    .map_error(server::error::LegacyCode::InvalidParameter);
-            }
-            _ => unreachable!("unmatched response to a block request"),
-        };
+        let (header, hash, height) = self.fetch_treestate_header(hash_or_height).await?;
 
-        let hash = hash_or_height
-            .hash_or_else(|_| Some(block.hash()))
-            .expect("block hash");
+        let time = u32::try_from(header.time.timestamp())
+            .expect("timestamps of valid blocks always fit into u32");
 
-        let height = hash_or_height
-            .height_or_else(|_| block.coinbase_height())
-            .expect("verified blocks have a coinbase height");
-
-        let time = u32::try_from(block.header.time.timestamp())
-            .expect("Timestamps of valid blocks always fit into u32.");
-
-        let sapling = if network.is_nu_active(consensus::NetworkUpgrade::Sapling, height.into()) {
-            match read_state
-                .ready()
-                .and_then(|service| {
-                    service.call(zebra_state::ReadRequest::AnyChainSaplingTree(hash))
-                })
-                .await
-                .map_misc_error()?
-            {
-                zebra_state::ReadResponse::SaplingTree(tree) => {
-                    tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
-                }
-                _ => unreachable!("unmatched response to a Sapling tree request"),
-            }
-        } else {
-            None
-        };
+        let sapling = self
+            .fetch_active_pool_treestate(
+                consensus::NetworkUpgrade::Sapling,
+                height,
+                zebra_state::ReadRequest::AnyChainSaplingTree(hash),
+                |response| match response {
+                    zebra_state::ReadResponse::SaplingTree(tree) => {
+                        tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
+                    }
+                    _ => unreachable!("unmatched response to a Sapling tree request"),
+                },
+            )
+            .await?;
         let (sapling_tree, sapling_root) =
             sapling.map_or((None, None), |(tree, root)| (Some(tree), Some(root)));
 
-        let orchard = if network.is_nu_active(consensus::NetworkUpgrade::Nu5, height.into()) {
-            match read_state
-                .ready()
-                .and_then(|service| {
-                    service.call(zebra_state::ReadRequest::AnyChainOrchardTree(hash))
-                })
-                .await
-                .map_misc_error()?
-            {
-                zebra_state::ReadResponse::OrchardTree(tree) => {
-                    tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
-                }
-                _ => unreachable!("unmatched response to an Orchard tree request"),
-            }
-        } else {
-            None
-        };
+        let orchard = self
+            .fetch_active_pool_treestate(
+                consensus::NetworkUpgrade::Nu5,
+                height,
+                zebra_state::ReadRequest::AnyChainOrchardTree(hash),
+                |response| match response {
+                    zebra_state::ReadResponse::OrchardTree(tree) => {
+                        tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
+                    }
+                    _ => unreachable!("unmatched response to an Orchard tree request"),
+                },
+            )
+            .await?;
         let (orchard_tree, orchard_root) =
             orchard.map_or((None, None), |(tree, root)| (Some(tree), Some(root)));
 
-        let ironwood = if network.is_nu_active(consensus::NetworkUpgrade::Nu6_3, height.into()) {
-            match read_state
-                .ready()
-                .and_then(|service| {
-                    service.call(zebra_state::ReadRequest::AnyChainIronwoodTree(hash))
-                })
-                .await
-                .map_misc_error()?
-            {
-                zebra_state::ReadResponse::IronwoodTree(tree) => {
-                    tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
-                }
-                _ => unreachable!("unmatched response to an Ironwood tree request"),
-            }
-        } else {
-            None
-        };
+        let ironwood = self
+            .fetch_active_pool_treestate(
+                consensus::NetworkUpgrade::Nu6_3,
+                height,
+                zebra_state::ReadRequest::AnyChainIronwoodTree(hash),
+                |response| match response {
+                    zebra_state::ReadResponse::IronwoodTree(tree) => {
+                        tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
+                    }
+                    _ => unreachable!("unmatched response to an Ironwood tree request"),
+                },
+            )
+            .await?;
         // Only present from NU6.3, so pre-NU6.3 responses keep the sprout/sapling/orchard shape.
         let ironwood = ironwood
             .map(|(tree, root)| Treestate::new(trees::Commitments::new(Some(root), Some(tree))));
@@ -2807,6 +2889,7 @@ where
                 &self.network,
                 latest_chain_tip,
                 sync_status,
+                self.gbt.proposal_transactions(),
             )
             .await;
         }
@@ -3067,8 +3150,23 @@ where
     ) -> Result<SubmitBlockResponse> {
         let mut block_verifier_router = self.gbt.block_verifier_router();
 
-        let block: Block = match block_bytes.zcash_deserialize_into() {
-            Ok(block_bytes) => block_bytes,
+        // A solved block template has the transaction bytes of a block proposal that Zebra has
+        // validated, so its transactions are already decoded. Large blocks decode their
+        // transactions on Rayon, so keep that off the async executor.
+        let block = match self
+            .gbt
+            .proposal_transactions()
+            .block_with_validated_transactions(&block_bytes)
+        {
+            Some(block) => Ok(block),
+            None => tokio::task::spawn_blocking(move || {
+                Block::zcash_deserialize_parallel(&mut block_bytes.as_slice())
+            })
+            .await
+            .map_misc_error()?,
+        };
+        let block: Block = match block {
+            Ok(block) => block,
             Err(error) => {
                 tracing::info!(
                     ?error,
@@ -3086,14 +3184,50 @@ where
             .ok_or_error(0, "coinbase height not found")?;
         let block_hash = block.hash();
 
-        let block_verifier_router_response = block_verifier_router
-            .ready()
-            .await
-            .map_err(|error| ErrorObject::owned(0, error.to_string(), None::<()>))?
-            .call(zebra_consensus::Request::Commit(Arc::new(block)))
-            .await;
+        // The request is boxed, so it can move to another task if it outlasts this call.
+        let mut commit = Box::pin(async move {
+            let response = block_verifier_router
+                .ready()
+                .await
+                .map_err(|error| ErrorObject::owned(0, error.to_string(), None::<()>))?
+                .call(zebra_consensus::Request::Commit(Arc::new(block)))
+                .await;
 
-        let chain_error = match block_verifier_router_response {
+            Ok::<_, ErrorObjectOwned>(response)
+        });
+
+        // The verifier doesn't answer for a block while its parent is being verified, or if its
+        // parent never arrives.
+        let Ok(block_verifier_router_response) =
+            tokio::time::timeout(SUBMIT_BLOCK_TIMEOUT, &mut commit).await
+        else {
+            tracing::info!(
+                ?block_hash,
+                ?height,
+                "submit block is still being verified, answering before it is committed"
+            );
+
+            // Dropping the request would stop the verification of a block that hasn't reached
+            // the state yet. So it carries on in the background, and the block is announced
+            // like any other mined block if it is committed.
+            let gbt = self.gbt.clone();
+            tokio::spawn(async move {
+                if let Ok(Ok(Ok(hash))) =
+                    tokio::time::timeout(SUBMIT_BLOCK_VERIFY_TIMEOUT, commit).await
+                {
+                    tracing::info!(?hash, ?height, "submit block accepted after its answer");
+
+                    // The gossip task announces the block as a new chain tip if this fails.
+                    let _ = gbt.advertise_mined_block(hash, height);
+                }
+            });
+
+            return Ok(
+                SubmitBlockResponse::from(SubmitBlockErrorResponse::Inconclusive).with_metrics(),
+            );
+        };
+
+        let chain_error = match block_verifier_router_response? {
             // Currently, this match arm returns `null` (Accepted) for blocks committed
             // to any chain, but Accepted is only for blocks in the best chain.
             //
@@ -4556,7 +4690,7 @@ impl SendRawTransactionResponse {
 #[serde(untagged)]
 pub enum GetBlockResponse {
     /// The request block, hex-encoded.
-    Raw(#[serde(with = "hex")] SerializedBlock),
+    Raw(#[serde(with = "hex_data")] SerializedBlock),
     /// The block object.
     Object(Box<BlockObject>),
 }
@@ -4934,7 +5068,7 @@ impl Default for GetBlockHashResponse {
 #[serde(untagged)]
 pub enum GetRawTransactionResponse {
     /// The raw transaction, encoded as hex bytes.
-    Raw(#[serde(with = "hex")] SerializedTransaction),
+    Raw(#[serde(with = "hex_data")] SerializedTransaction),
     /// The transaction object.
     Object(Box<TransactionObject>),
 }
@@ -5443,8 +5577,7 @@ pub mod arrayhex {
     where
         S: Serializer,
     {
-        let hex_string = hex::encode(data);
-        serializer.serialize_str(&hex_string)
+        serializer.serialize_str(&super::hex_data::encode(data))
     }
 
     #[allow(missing_docs)]

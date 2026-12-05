@@ -7,14 +7,14 @@ use once_cell::sync::Lazy;
 use tower::{buffer::Buffer, util::BoxService};
 
 use zebra_chain::{
-    amount::{DeferredPoolBalanceChange, MAX_MONEY},
+    amount::{Amount, DeferredPoolBalanceChange, MAX_MONEY},
     block::{
         tests::generate::{
             large_multi_transaction_block, large_single_transaction_block_many_inputs,
         },
         Block, Height,
     },
-    parameters::NetworkUpgrade,
+    parameters::{test_networks, NetworkUpgrade},
     serialization::{ZcashDeserialize, ZcashDeserializeInto},
     transaction::{arbitrary::transaction_to_fake_v5, LockTime, Transaction},
     work::difficulty::{ParameterDifficulty as _, INVALID_COMPACT_DIFFICULTY},
@@ -27,7 +27,10 @@ use crate::transaction;
 use super::check::{miner_fees_are_valid, subsidy_is_valid};
 use super::*;
 
+mod mempool_reuse;
+mod mining_candidate;
 mod nu7;
+mod proposals;
 
 static VALID_BLOCK_TRANSCRIPT: Lazy<Vec<(Request, Result<block::Hash, ExpectedTranscriptError>)>> =
     Lazy::new(|| {
@@ -182,7 +185,7 @@ fn coinbase_is_first_for_historical_blocks() -> Result<(), Report> {
 #[test]
 fn difficulty_is_valid_for_historical_blocks() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         difficulty_is_valid_for_network(network)?;
     }
 
@@ -286,7 +289,7 @@ fn equihash_is_valid_for_historical_blocks() -> Result<(), Report> {
 #[test]
 fn subsidy_is_valid_for_historical_blocks() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         subsidy_is_valid_for_network(network)?;
     }
 
@@ -425,7 +428,7 @@ fn coinbase_validation_failure() -> Result<(), Report> {
 #[test]
 fn funding_stream_validation() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         funding_stream_validation_for_network(network)?;
     }
 
@@ -515,7 +518,7 @@ fn funding_stream_validation_failure() -> Result<(), Report> {
 #[test]
 fn miner_fees_validation_success() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         miner_fees_validation_for_network(network)?;
     }
 
@@ -715,12 +718,12 @@ fn merkle_root_is_valid() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
     // test all original blocks available, all blocks validate
-    for network in Network::iter() {
+    for network in test_networks::public() {
         merkle_root_is_valid_for_network(network)?;
     }
 
     // create and test fake blocks with v5 transactions, all blocks fail validation
-    for network in Network::iter() {
+    for network in test_networks::public() {
         merkle_root_fake_v5_for_network(network)?;
     }
 
@@ -841,7 +844,7 @@ fn legacy_sigops_count_for_large_generated_blocks() {
     let block = large_single_transaction_block_many_inputs();
     let mut legacy_sigop_count = 0;
     for tx in block.transactions {
-        let tx_sigop_count = tx.sigops().expect("unexpected invalid sigop count");
+        let tx_sigop_count = tx.sigops();
         assert_eq!(tx_sigop_count, 0);
         legacy_sigop_count += tx_sigop_count;
     }
@@ -851,7 +854,7 @@ fn legacy_sigops_count_for_large_generated_blocks() {
     let block = large_multi_transaction_block();
     let mut sigops = 0;
     for tx in block.transactions {
-        let tx_sigop_count = tx.sigops().expect("unexpected invalid sigop count");
+        let tx_sigop_count = tx.sigops();
         assert_eq!(tx_sigop_count, 1);
         sigops += tx_sigop_count;
     }
@@ -872,7 +875,7 @@ fn legacy_sigops_count_for_historic_blocks() {
             .zcash_deserialize_into()
             .expect("block test vector is valid");
         for tx in block.transactions {
-            sigops += tx.sigops().expect("unexpected invalid sigop count");
+            sigops += tx.sigops();
         }
 
         // Test that historic blocks pass the sigops check.
@@ -884,7 +887,7 @@ fn legacy_sigops_count_for_historic_blocks() {
 fn transaction_expiration_height_validation() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         transaction_expiration_height_for_network(&network)?;
     }
 
@@ -1116,6 +1119,10 @@ async fn nsm_block_verifier_leaves_subsidy_checks_to_the_state() -> Result<(), R
             .expect_request(zs::Request::KnownBlock(hash))
             .await
             .respond(zs::Response::KnownBlock(None));
+        state
+            .expect_request(zs::Request::MiningCandidate(block.clone()))
+            .await
+            .respond(zs::Response::MiningCandidate(None));
 
         transaction_verifier
             .expect_request_that(|_| true)

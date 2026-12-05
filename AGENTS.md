@@ -119,7 +119,7 @@ cargo nextest run -p zebra-state
 cargo nextest run -p zebra-chain test_name
 
 # CI-like nextest profile (unit + integration, excludes stateful and E2E)
-cargo nextest run --profile ci --locked --release --features default-release-binaries --run-ignored=all
+cargo nextest run --profile ci --cargo-profile ci-test --locked --features default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload --run-ignored=all
 
 # Zebrad test category and GCP profile examples are maintained in zebrad/tests/main.rs.
 ```
@@ -151,7 +151,7 @@ Zebra is a Zcash full node implementation in Rust. It is a validator node — it
 ```text
 zebrad (CLI orchestration)
   ├── zebra-consensus (block/transaction verification)
-  │     └── zebra-script (script validation via FFI)
+  │     └── zebra-script (transparent script validation)
   ├── zebra-state (finalized + non-finalized storage)
   ├── zebra-network (P2P, peer management)
   └── zebra-rpc (JSON-RPC + gRPC)
@@ -176,7 +176,7 @@ zebrad (CLI orchestration)
 | `zebra-consensus` | Verification completeness, error handling, checkpoint vs semantic paths |
 | `zebra-state`     | Read/write separation (`ReadRequest` vs `Request`), database migrations |
 | `zebra-rpc`       | zcashd compatibility, error responses, timeout handling                 |
-| `zebra-script`    | FFI safety, memory management, lifetime/ownership across boundaries     |
+| `zebra-script`    | zcashd script compatibility, sighash computation, sigop counting        |
 
 ## Coding Style & Naming Conventions
 

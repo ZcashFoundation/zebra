@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Fixed `/ready` returning 503 on a node at the chain tip while it waits for a slow block. A node that stops receiving blocks is now reported not ready after `ready_max_tip_age` (default 5 minutes).
+time: 2026-12-01T15:08:57.383592475Z

@@ -88,6 +88,12 @@ impl fmt::Display for ChainTipBlock {
 
 impl From<ContextuallyVerifiedBlock> for ChainTipBlock {
     fn from(contextually_valid: ContextuallyVerifiedBlock) -> Self {
+        Self::from(&contextually_valid)
+    }
+}
+
+impl From<&ContextuallyVerifiedBlock> for ChainTipBlock {
+    fn from(contextually_valid: &ContextuallyVerifiedBlock) -> Self {
         let ContextuallyVerifiedBlock {
             block,
             hash,
@@ -97,11 +103,11 @@ impl From<ContextuallyVerifiedBlock> for ChainTipBlock {
         } = contextually_valid;
 
         Self {
-            hash,
-            height,
+            hash: *hash,
+            height: *height,
             time: block.header.time,
             transactions: block.transactions.clone(),
-            transaction_hashes,
+            transaction_hashes: transaction_hashes.clone(),
             previous_block_hash: block.header.previous_block_hash,
         }
     }
@@ -334,6 +340,13 @@ impl LatestChainTip {
         Self {
             receiver: WatchReceiver::new(receiver),
         }
+    }
+
+    /// Returns the best chain tip block, including its parent's hash.
+    ///
+    /// Does not mark the best tip as seen.
+    pub fn best_tip_block(&self) -> Option<ChainTipBlock> {
+        self.with_chain_tip_block(ChainTipBlock::clone)
     }
 
     /// Maps the current data `ChainTipData` to `Option<U>`

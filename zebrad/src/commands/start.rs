@@ -393,10 +393,13 @@ impl StartCmd {
             .load_shed()
             .buffer(inbound::downloads::MAX_INBOUND_CONCURRENCY)
             .timeout(MAX_INBOUND_RESPONSE_TIME)
-            .service(Inbound::new(
-                config.sync.full_verify_concurrency_limit,
-                setup_rx,
-            ));
+            .service(
+                Inbound::new(config.sync.full_verify_concurrency_limit, setup_rx)
+                    .with_compact_relay(
+                        config.network.network.clone(),
+                        read_only_state_service.clone(),
+                    ),
+            );
 
         let (peer_set, address_book, misbehavior_sender, block_advertiser) =
             zebra_network::init_with_block_gossip_peer_ips(
@@ -434,7 +437,7 @@ impl StartCmd {
         );
 
         info!("initializing mempool");
-        let (mempool, mempool_transaction_subscriber) = Mempool::new(
+        let (mempool, mempool_transaction_subscriber, mempool_transaction_verified) = Mempool::new(
             &config.network.network,
             &config.mempool,
             peer_set.background_service(),
@@ -511,7 +514,7 @@ impl StartCmd {
         let block_template_task_handle =
             if config.rpc.listen_addr.is_some() || is_internal_miner_enabled {
                 rpc_impl
-                    .spawn_block_template_updater()
+                    .spawn_block_template_updater(&mempool_transaction_subscriber)
                     .inspect(|_| info!("spawned block template updater task"))
             } else {
                 None
@@ -637,7 +640,8 @@ impl StartCmd {
             };
 
         info!("spawning mempool queue checker task");
-        let mempool_queue_checker_task_handle = mempool::QueueChecker::spawn(mempool.clone());
+        let mempool_queue_checker_task_handle =
+            mempool::QueueChecker::spawn(mempool.clone(), mempool_transaction_verified);
 
         info!("spawning mempool transaction gossip task");
         let tx_gossip_task_handle = tokio::spawn(
@@ -660,6 +664,7 @@ impl StartCmd {
                 latest_chain_tip.clone(),
                 sync_status.clone(),
                 chain_tip_metrics_sender,
+                config.health.ready_max_tip_age,
             )
             .in_current_span(),
         );
@@ -713,7 +718,7 @@ impl StartCmd {
         // download, which requires a connected peer). Then run the syncer normally so
         // that multi-hop block propagation works: gossiped blocks that arrive out of
         // order (e.g. only the latest tip hash was gossiped) will be recovered by the
-        // syncer using block locators within REGTEST_SYNC_RESTART_DELAY (2 seconds).
+        // syncer using block locators within Regtest's sync restart delay (2 seconds).
         if is_regtest
             && !syncer
                 .state_contains(config.network.network.genesis_hash())
@@ -863,7 +868,7 @@ impl StartCmd {
                 state_checkpoint_verify_result = &mut state_checkpoint_verify_handle_fused => {
                     state_checkpoint_verify_result
                         .unwrap_or_else(|_| panic!(
-                            "unexpected panic checking previous state followed the best chain"));
+                            "unexpected panic in checkpoint validation or Orchard tree precomputation"));
 
                     exit_when_task_finishes = false;
                     Ok(())

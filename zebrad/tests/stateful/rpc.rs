@@ -24,16 +24,8 @@ async fn rpc_get_block_from_cached_state() -> Result<()> {
     let test_type = TestType::UpdateZebraCachedStateWithRpc;
     let network = Network::Mainnet;
 
-    let mut zebrad = if let Some(zebrad) =
-        spawn_zebrad_for_rpc(network, "rpc_get_block_from_cached_state", test_type, false)?
-    {
-        tracing::info!("running fully synced zebrad RPC test");
-
-        zebrad
-    } else {
-        // Skip the test, we don't have the required cached state
-        return Ok(());
-    };
+    let mut zebrad =
+        spawn_zebrad_for_rpc(network, "rpc_get_block_from_cached_state", test_type, false)?;
 
     let zebra_rpc_address = read_listen_addr_from_logs(&mut zebrad, OPENED_RPC_ENDPOINT_MSG)?;
 
@@ -69,19 +61,12 @@ async fn fully_synced_rpc_z_getsubtreesbyindex_snapshot_test() -> Result<()> {
     let test_type = TestType::UpdateZebraCachedStateWithRpc;
     let network = Network::Mainnet;
 
-    let mut zebrad = if let Some(zebrad) = spawn_zebrad_for_rpc(
+    let mut zebrad = spawn_zebrad_for_rpc(
         network,
         "rpc_z_getsubtreesbyindex_sync_snapshots",
         test_type,
         true,
-    )? {
-        tracing::info!("running fully synced zebrad z_getsubtreesbyindex RPC test");
-
-        zebrad
-    } else {
-        // Skip the test, we don't have the required cached state
-        return Ok(());
-    };
+    )?;
 
     // Store the state version message so we can wait for the upgrade later if needed.
     let state_version_message = wait_for_state_version_message(&mut zebrad)?;

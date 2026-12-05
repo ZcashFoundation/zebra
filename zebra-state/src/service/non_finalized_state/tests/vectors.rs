@@ -8,7 +8,7 @@ use zebra_chain::{
     history_tree::NonEmptyHistoryTree,
     orchard,
     parallel::tree::NoteCommitmentTrees,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{test_networks, Network, NetworkUpgrade},
     primitives::zcash_history::BlockCommitmentTreeRoots,
     serialization::ZcashDeserializeInto,
     subtree::NoteCommitmentSubtree,
@@ -207,7 +207,7 @@ fn ord_matches_work() -> Result<()> {
 fn best_chain_wins() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         best_chain_wins_for_network(network)?;
     }
 
@@ -242,7 +242,7 @@ fn best_chain_wins_for_network(network: Network) -> Result<()> {
 fn finalize_pops_from_best_chain() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         finalize_pops_from_best_chain_for_network(network)?;
     }
 
@@ -285,7 +285,7 @@ fn finalize_pops_from_best_chain_for_network(network: Network) -> Result<()> {
 fn invalidate_block_removes_block_and_descendants_from_chain() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         invalidate_block_removes_block_and_descendants_from_chain_for_network(network)?;
     }
 
@@ -617,7 +617,7 @@ fn reconsider_block_and_reconsider_chain_correctly_reconsiders_blocks_and_descen
 {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         reconsider_block_inserts_block_and_descendants_into_chain_for_network(network.clone())?;
     }
 
@@ -696,7 +696,7 @@ fn reconsider_block_inserts_block_and_descendants_into_chain_for_network(
 fn commit_block_extending_best_chain_doesnt_drop_worst_chains() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         commit_block_extending_best_chain_doesnt_drop_worst_chains_for_network(network)?;
     }
 
@@ -738,7 +738,7 @@ fn commit_block_extending_best_chain_doesnt_drop_worst_chains_for_network(
 #[test]
 fn shorter_chain_can_be_best_chain() -> Result<()> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         shorter_chain_can_be_best_chain_for_network(network)?;
     }
     Ok(())
@@ -776,7 +776,7 @@ fn shorter_chain_can_be_best_chain_for_network(network: Network) -> Result<()> {
 #[test]
 fn longer_chain_with_more_work_wins() -> Result<()> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         longer_chain_with_more_work_wins_for_network(network)?;
     }
 
@@ -820,7 +820,7 @@ fn longer_chain_with_more_work_wins_for_network(network: Network) -> Result<()> 
 fn equal_length_goes_to_more_work() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         equal_length_goes_to_more_work_for_network(network)?;
     }
 
@@ -856,7 +856,7 @@ fn equal_length_goes_to_more_work_for_network(network: Network) -> Result<()> {
 
 #[test]
 fn history_tree_is_updated() -> Result<()> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         history_tree_is_updated_for_network_upgrade(network, NetworkUpgrade::Heartwood)?;
     }
     // TODO: we can't test other upgrades until we have a method for creating a FinalizedState
@@ -957,9 +957,193 @@ fn history_tree_is_updated_for_network_upgrade(
     Ok(())
 }
 
+/// The early mining work on a block is the chain info the state reports once that block is
+/// committed, apart from the value pools, which are only known after the block's transactions
+/// are verified. That holds for the block that starts the history tree, and for its child, whose
+/// early work has a chain history root.
+#[test]
+fn mining_candidate_chain_info_is_the_chain_info_after_the_commit() {
+    use crate::service::read::difficulty::{
+        get_block_template_chain_info, mining_candidate_chain_info,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let height = NetworkUpgrade::Heartwood
+        .activation_height(&network)
+        .expect("Heartwood has an activation height")
+        .0;
+    let prev_block: Arc<Block> = network
+        .block_map()
+        .get(&(height - 1))
+        .expect("test vector exists")
+        .zcash_deserialize_into()
+        .expect("block is structurally valid");
+
+    let mut state = NonFinalizedState::new(&network);
+    let finalized_state = FinalizedState::new(&Config::ephemeral(), &network)
+        .expect("opening an ephemeral database should succeed");
+    state
+        .commit_new_chain(prev_block.clone().prepare(), &finalized_state)
+        .expect("the block is valid");
+
+    let mut parent = prev_block;
+    for history_root_is_some in [false, true] {
+        // Give the candidate a header that is valid on the best tip, as a block template has.
+        let context = get_block_template_chain_info(&state, &finalized_state.db, &network)
+            .expect("the state has a context for the next block");
+        assert_eq!(context.chain_history_root.is_some(), history_root_is_some);
+        // The Heartwood activation block has an all-zero commitment.
+        let commitment = context.chain_history_root.map_or([0; 32], Into::into);
+        let mut candidate = (*parent.make_fake_child().set_block_commitment(commitment)).clone();
+        let header = Arc::make_mut(&mut candidate.header);
+        header.time = context.min_time.into();
+        header.difficulty_threshold = context.expected_difficulty;
+        let candidate = Arc::new(candidate);
+
+        let (early, _trees) = mining_candidate_chain_info(&state, &finalized_state.db, &candidate)
+            .expect("the candidate extends the best tip");
+
+        state
+            .commit_block(candidate.clone().prepare(), &finalized_state)
+            .expect("the block is valid");
+        let committed = get_block_template_chain_info(&state, &finalized_state.db, &network)
+            .expect("the state has a context for the next block");
+
+        assert_eq!(early.tip_hash, candidate.hash());
+        assert_eq!(early.tip_hash, committed.tip_hash);
+        assert_eq!(early.tip_height, committed.tip_height);
+        assert_eq!(early.expected_difficulty, committed.expected_difficulty);
+        assert_eq!(early.min_time, committed.min_time);
+        assert_eq!(early.max_time, committed.max_time);
+        assert_eq!(early.chain_history_root, committed.chain_history_root);
+        assert!(committed.chain_history_root.is_some());
+
+        parent = candidate;
+    }
+}
+
+/// Rebinding the chain of a validated proposal to the solved block gives the same chain as
+/// committing the solved block, for a tip with a history tree, which depends on the block hash.
+/// That also holds when the proposal's chain still has a root block that the state has finalized.
+#[test]
+fn rebound_chain_is_the_chain_of_the_committed_block() {
+    let _init_guard = zebra_test::init();
+
+    for finalize_root in [false, true] {
+        let network = Network::Mainnet;
+        let height = NetworkUpgrade::Heartwood
+            .activation_height(&network)
+            .expect("Heartwood has an activation height")
+            .0;
+        let prev_block: Arc<Block> = network
+            .block_map()
+            .get(&(height - 1))
+            .expect("test vector exists")
+            .zcash_deserialize_into()
+            .expect("block is structurally valid");
+
+        let mut state = NonFinalizedState::new(&network);
+        let finalized_state = FinalizedState::new(&Config::ephemeral(), &network)
+            .expect("opening an ephemeral database should succeed");
+
+        // The Heartwood activation block has an all-zero commitment.
+        let activation_block = prev_block.make_fake_child().set_block_commitment([0u8; 32]);
+        state
+            .commit_new_chain(prev_block.prepare(), &finalized_state)
+            .expect("the block is valid");
+        state
+            .commit_block(activation_block.clone().prepare(), &finalized_state)
+            .expect("the block is valid");
+
+        let chain = state.best_chain().expect("the state has a chain");
+        let history_tree = NonEmptyHistoryTree::from_block(
+            &network,
+            activation_block.clone(),
+            BlockCommitmentTreeRoots {
+                sapling: &chain.sapling_note_commitment_tree_for_tip().root(),
+                orchard: &chain.orchard_note_commitment_tree_for_tip().root(),
+                ironwood: &chain.ironwood_note_commitment_tree_for_tip().root(),
+            },
+        )
+        .expect("the activation block starts a history tree");
+        let proposal = activation_block
+            .make_fake_child()
+            .set_block_commitment(history_tree.hash().into());
+
+        // Validate the proposal on a copy of the state, like the read state service does.
+        let mut proposal_state = state.clone();
+        proposal_state
+            .commit_block(proposal.clone().prepare(), &finalized_state)
+            .expect("the proposal is valid");
+        let prepared_chain = proposal_state
+            .remove_chain_with_tip(proposal.hash())
+            .expect("validation adds the proposal to a chain");
+        let contextual = prepared_chain
+            .tip_block()
+            .expect("the proposal is the chain's tip")
+            .clone();
+        state.store_prepared_chain(prepared_chain);
+
+        if finalize_root {
+            state.finalize();
+        }
+
+        // A solved proposal only differs in its nonce and solution.
+        let mut solved = (*proposal).clone();
+        Arc::make_mut(&mut solved.header).nonce = [0xff; 32].into();
+        let solved = Arc::new(solved);
+        assert_ne!(solved.hash(), proposal.hash());
+
+        let received_time = std::time::Instant::now();
+        let mut expected = state.clone();
+        let mut pushed = solved.clone().prepare();
+        pushed.received_time = Some(received_time);
+        expected
+            .commit_block(pushed, &finalized_state)
+            .expect("the solved block is valid");
+
+        let mut rebound = contextual;
+        rebound.rebind(solved.clone(), received_time);
+        state
+            .commit_prevalidated_contextual(rebound, &finalized_state)
+            .expect("the solved block is valid");
+        assert!(
+            !state.has_prepared_chain(),
+            "the commit rebinds the proposal's chain instead of pushing the block",
+        );
+
+        let (rebound_chain, expected_chain) = (
+            state.best_chain().expect("the state has a chain"),
+            expected.best_chain().expect("the state has a chain"),
+        );
+        assert_eq!(rebound_chain.non_finalized_tip_hash(), solved.hash());
+        assert!(
+            rebound_chain
+                .history_block_commitment_tree()
+                .as_ref()
+                .is_some(),
+            "the tip has a history tree",
+        );
+        assert!(
+            rebound_chain.eq_internal_state(expected_chain),
+            "rebinding gives the same chain as committing the solved block \
+             (finalize_root: {finalize_root})",
+        );
+        // A root block that the prepared chain removes on its own is no longer shared with the
+        // chain set, so the chain counts that block's index entries as its own.
+        assert_eq!(
+            rebound_chain.detached_index_entry_count() > 0,
+            finalize_root,
+            "only a separately removed root block detaches index entries",
+        );
+    }
+}
+
 #[test]
 fn commitment_is_validated() {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         commitment_is_validated_for_network_upgrade(network, NetworkUpgrade::Heartwood);
     }
     // TODO: we can't test other upgrades until we have a method for creating a FinalizedState

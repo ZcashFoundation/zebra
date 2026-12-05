@@ -57,9 +57,9 @@ sapling-crypto = "0.9"
 zcash_address = "0.14.0"
 zcash_history = "0.6.0"
 zcash_keys = "0.17.0"
-zcash_primitives = "0.31.0"
+zcash_primitives = "0.31.1"
 zcash_proofs = "0.31.0"
-zcash_transparent = "0.11.0"
+zcash_transparent = "0.11.1"
 zcash_protocol = "0.11.0"
 abscissa_core = "0.7"
 base64 = "0.22.1"
@@ -71,7 +71,7 @@ bitflags-serde-legacy = "0.1.1"
 bitvec = "1.0"
 blake2b_simd = "1.0"
 blake2s_simd = "1.0"
-bls12_381 = "0.9"
+bls12_381 = "0.9.2"
 bounded-vec = "0.9.0"
 bs58 = "0.5"
 byteorder = "1.5"
@@ -86,13 +86,13 @@ derive-getters = "0.5"
 derive-new = "0.5"
 dirs = "6.0"
 ed25519-zebra = "5.0.0"
-equihash = "0.3"
+equihash = { version = "0.3.1", features = ["unsafe-verifier"] }
 futures = "0.3.32"
 futures-core = "0.3.31"
 futures-util = "0.3.31"
-groth16 = "0.2"
+groth16 = "0.2.2"
 group = "0.14"
-halo2 = { package = "halo2_proofs", version = "0.4" }
+halo2 = { package = "halo2_proofs", version = "0.4.2" }
 hex = "0.4.3"
 hex-literal = "0.4"
 howudoin = "0.1"
@@ -116,6 +116,7 @@ jubjub = "0.11"
 lazy_static = "1.4"
 libzcash_script = "0.2"
 log = "0.4.27"
+memchr = "2.8"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 metrics-process = { version = "2.4", default-features = false }
@@ -152,7 +153,8 @@ serde-big-array = "0.5"
 serde_json = "1.0.140"
 serde_with = "3.12"
 sha2 = "0.10"
-sinsemilla = "0.2"
+siphasher = "1.0"
+sinsemilla = "0.2.1"
 schemars = "1"
 spandoc = "0.2"
 anyhow = "1.0"
@@ -189,7 +191,7 @@ uint = "0.10"
 vergen-git2 = { version = "9", default-features = false }
 x25519-dalek = "3.0.0"
 zcash_note_encryption = "0.5.1"
-zcash_script = "0.6"
+zcash_script = "0.6.1"
 config = { version = "0.15.14", default-features = false, features = ["toml"] }
 which = "8.0.0"
 
@@ -307,20 +309,6 @@ overflow-checks = false
 incremental = false
 codegen-units = 16
 
-# The advisory
-# https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-gq4h-3grw-2rhv
-# only reproduces reliably when the bundled libzcash_script C++ code is compiled
-# in release mode since it relies on a buffer to not be zeroed out (arrays in
-# C++ are usually zeroed out when allocated in debug mode). To reliably test
-# against that issue, and to also better simulate real-world usage of
-# libzcash_script, we enable optimizations for it in dev builds.
-[profile.dev.package.libzcash_script]
-opt-level = 3
-debug-assertions = false
-overflow-checks = false
-incremental = false
-codegen-units = 16
-
 [profile.release]
 panic = "abort"
 
@@ -341,6 +329,33 @@ debug = "line-tables-only"
 [profile.release.package."*"]
 # Disable debug info for dependencies to reduce binary size.
 debug = false
+
+[profile.ci-test]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+[profile.ci-test.build-override]
+# Keep external build scripts and proc-macros fast to compile on cold builds.
+opt-level = 0
+
+# Build workspace crates at opt-level 1 while external runtime dependencies inherit
+# opt-level 3 (and debug = false) from `release`, avoiding a `package."*"` override
+# that would take precedence over `build-override`.
+[profile.ci-test.package]
+zebrad = { opt-level = 1 }
+zebra-chain = { opt-level = 1 }
+zebra-network = { opt-level = 1 }
+zebra-state = { opt-level = 1 }
+zebra-script = { opt-level = 1 }
+zebra-consensus = { opt-level = 1 }
+zebra-rpc = { opt-level = 1 }
+zebra-node-services = { opt-level = 1 }
+zebra-test = { opt-level = 1 }
+zebra-utils = { opt-level = 1 }
+tower-batch-control = { opt-level = 1 }
+tower-fallback = { opt-level = 1 }
+zebra-fuzz-targets = { opt-level = 1 }
 
 [workspace.lints.rust]
 # The linter should ignore these expected config flags/values

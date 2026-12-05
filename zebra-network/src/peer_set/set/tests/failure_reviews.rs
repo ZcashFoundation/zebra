@@ -9,7 +9,10 @@ use zebra_test::mock_service::{MockService, PanicAssertion};
 use crate::{
     constants::REQUEST_TIMEOUT,
     peer::{register_inventory_status, Connection, ErrorSlot},
-    peer_set::{inventory_registry::RepeatRequests, ActiveConnectionCounter},
+    peer_set::{
+        inventory_registry::{RepeatRequests, MAX_INV_PER_MAP},
+        ActiveConnectionCounter,
+    },
     protocol::{external::Message, internal::InventoryResponse},
 };
 
@@ -97,6 +100,132 @@ async fn carried_advertiser_respects_missing_and_failed_candidates() {
         );
         finish_download(&mut handles[0], request, response, download).await;
     }
+}
+
+/// Returns which of three serving peers gets the first download of a block that all of them
+/// advertised, when the request carries the last peer as its advertiser.
+///
+/// `advertiser_services` are the services the last peer advertises as well as serving blocks.
+async fn first_download_peer(advertiser_services: PeerServices) -> usize {
+    let services = [
+        PeerServices::NODE_NETWORK,
+        PeerServices::NODE_NETWORK,
+        PeerServices::NODE_NETWORK | advertiser_services,
+    ];
+    let (discovered_peers, addrs, mut handles) = mock_peers_with_services(&services);
+    let (minimum_peer_version, _best_tip) =
+        MinimumPeerVersion::with_mock_chain_tip(&Network::Mainnet);
+    let (mut peer_set, mut guard) = PeerSetBuilder::new()
+        .with_discover(discovered_peers)
+        .with_minimum_peer_version(minimum_peer_version)
+        .max_conns_per_ip(max(services.len(), DEFAULT_MAX_CONNS_PER_IP))
+        .build();
+
+    let (_, inventory, _response) = block_download();
+    let InventoryHash::Block(hash) = inventory else {
+        unreachable!("the helper constructs block inventory");
+    };
+    let request = Request::BlockDownload {
+        hash,
+        advertiser: Some(addrs[2]),
+    };
+
+    // The test inventory channel holds one change, so the peer set reads each one before the next.
+    for addr in &addrs[..2] {
+        send_inventory(&mut guard, InventoryStatus::new_available(inventory, *addr));
+        peer_set
+            .ready()
+            .await
+            .expect("the peer set has ready peers");
+    }
+
+    let download = peer_set
+        .ready()
+        .await
+        .expect("the peer set has ready peers")
+        .call(request.clone());
+
+    let peer = (0..handles.len())
+        .find(|&index| received_request(&mut handles[index]).is_some())
+        .expect("a peer gets the download");
+    drop(download);
+    peer
+}
+
+/// The first download of a block goes to the peer that announced it, if that peer negotiated
+/// compact block relay, because only its connection can rebuild the block from its announcement.
+/// For any other advertiser, the choice among the block's advertisers stays random, so a peer
+/// can't take every first download by announcing each block first.
+#[tokio::test(start_paused = true)]
+async fn compact_relay_sends_the_first_download_to_the_advertiser() {
+    let _init_guard = zebra_test::init();
+
+    for _ in 0..20 {
+        assert_eq!(
+            first_download_peer(PeerServices::NODE_COMPACT_BLOCKS).await,
+            2,
+        );
+    }
+
+    let mut other_peer = false;
+    for _ in 0..60 {
+        other_peer |= first_download_peer(PeerServices::empty()).await != 2;
+    }
+    assert!(
+        other_peer,
+        "the carried advertiser is one of three advertisers, so it rarely gets every download",
+    );
+}
+
+/// An advertiser that negotiated compact block relay, and failed to return the block, gets no
+/// preference.
+#[tokio::test(start_paused = true)]
+async fn compact_relay_does_not_prefer_a_failed_advertiser() {
+    let _init_guard = zebra_test::init();
+
+    let services = [
+        PeerServices::NODE_NETWORK,
+        PeerServices::NODE_COMPACT_BLOCKS,
+    ];
+    let (discovered_peers, addrs, mut handles) = mock_peers_with_services(&services);
+    let (minimum_peer_version, _best_tip) =
+        MinimumPeerVersion::with_mock_chain_tip(&Network::Mainnet);
+    let (mut peer_set, _guard) = PeerSetBuilder::new()
+        .with_discover(discovered_peers)
+        .with_minimum_peer_version(minimum_peer_version)
+        .max_conns_per_ip(max(services.len(), DEFAULT_MAX_CONNS_PER_IP))
+        .build();
+
+    let (_, inventory, response) = block_download();
+    let InventoryHash::Block(hash) = inventory else {
+        unreachable!("the helper constructs block inventory");
+    };
+    let request = Request::BlockDownload {
+        hash,
+        advertiser: Some(addrs[1]),
+    };
+
+    // The advertiser gets the first request, and fails it.
+    assert!(respond_to_request(
+        &mut peer_set,
+        &mut handles[1],
+        request.clone(),
+        Err(PeerError::ConnectionReceiveTimeout.into()),
+    )
+    .await
+    .is_err());
+
+    let download = peer_set
+        .ready()
+        .await
+        .expect("the healthy serving connection remains ready")
+        .call(request.clone());
+    assert_eq!(
+        received_request(&mut handles[1]),
+        None,
+        "a failed advertiser is only asked again as a last resort",
+    );
+    finish_download(&mut handles[0], request, response, download).await;
 }
 
 /// N7: a failed connected advertisement must not redirect historic work to unrelated peers.
@@ -271,7 +400,9 @@ async fn caller_drop_does_not_record_block_failure() {
 }
 
 /// Feed a real peer response (or silence) through Connection, Client, and PeerSet accounting.
-async fn connection_block_error_attribution(not_found: bool) {
+///
+/// A `notfound` response lists `notfound_padding` other hashes before the requested block.
+async fn connection_block_error_attribution(not_found: bool, notfound_padding: usize) {
     let _init_guard = zebra_test::init();
     let (mut peer_set, mut guard, addrs, mut handles, _best_tip) =
         peer_set_with_services(&SERVING_AND_NON_SERVING);
@@ -324,8 +455,10 @@ async fn connection_block_error_attribution(not_found: bool) {
         Some(Message::GetData(vec![hash])),
     );
     if not_found {
+        let mut missing = vec![InventoryHash::Block([0x5a; 32].into()); notfound_padding];
+        missing.push(hash);
         remote_tx
-            .try_send(Ok(Message::NotFound(vec![hash])))
+            .try_send(Ok(Message::NotFound(missing)))
             .expect("the peer response channel has room");
     }
     let error = timeout(REQUEST_TIMEOUT + Duration::from_secs(1), pending)
@@ -370,13 +503,82 @@ async fn connection_block_error_attribution(not_found: bool) {
 /// Preservation: an explicit wire notfound records missing inventory, never a peer failure.
 #[tokio::test(start_paused = true)]
 async fn explicit_notfound_records_missing_without_block_failure() {
-    connection_block_error_attribution(true).await;
+    connection_block_error_attribution(true, 0).await;
+}
+
+/// A `notfound` records the requested block as missing, even if it comes after the entries that
+/// the inventory collector keeps. Otherwise, a peer that advertised the block gets every retry.
+#[tokio::test(start_paused = true)]
+async fn oversized_notfound_records_requested_block_as_missing() {
+    connection_block_error_attribution(true, MAX_INV_PER_MAP).await;
+}
+
+/// A peer can't undo its refusal of a block by evicting the inventory statuses with other hashes
+/// and advertising the block again. Otherwise, it could get every retry for the block.
+#[tokio::test(start_paused = true)]
+async fn refusal_survives_inventory_eviction_and_new_advertisement() {
+    let _init_guard = zebra_test::init();
+    let (mut peer_set, mut guard, addrs, mut handles, _best_tip) =
+        peer_set_with_services(&[PeerServices::NODE_NETWORK; 2]);
+    let (request, hash, response) = block_download();
+    send_inventory(&mut guard, InventoryStatus::new_available(hash, addrs[0]));
+    assert!(respond_to_request(
+        &mut peer_set,
+        &mut handles[0],
+        request.clone(),
+        Err(PeerError::NotFoundResponse(vec![hash]).into()),
+    )
+    .await
+    .is_err());
+
+    // The test inventory channel holds one change, so register each change before the next.
+    let other_hashes: Vec<_> = (0_u32..)
+        .take(MAX_INV_PER_MAP)
+        .map(|i| {
+            let mut bytes = [0xa5; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            InventoryHash::Block(block::Hash(bytes))
+        })
+        .collect();
+    peer_set.ready().await.expect("the peers are ready");
+    send_inventory(
+        &mut guard,
+        InventoryStatus::new_missing_multi(&other_hashes, addrs[0]).expect("hashes are listed"),
+    );
+    peer_set.ready().await.expect("the peers are ready");
+    assert_eq!(peer_set.inventory_registry.status_peers(hash).count(), 0);
+    send_inventory(&mut guard, InventoryStatus::new_available(hash, addrs[0]));
+
+    // A retry after a `notfound` goes to a peer that didn't advertise the block first, so the
+    // routing below doesn't show whether the refusal was kept. Check the records as well.
+    peer_set.ready().await.expect("the peers are ready");
+    assert_eq!(peer_set.inventory_registry.status_peers(hash).count(), 1);
+    assert_eq!(
+        peer_set.inventory_registry.advertising_peers(hash).count(),
+        0
+    );
+    assert_eq!(
+        peer_set
+            .inventory_registry
+            .missing_peers(hash)
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![addrs[0]],
+    );
+
+    let retry = peer_set
+        .ready()
+        .await
+        .expect("the peers are ready")
+        .call(request.clone());
+    assert_eq!(received_request(&mut handles[0]), None);
+    finish_download(&mut handles[1], request, response, retry).await;
 }
 
 /// Preservation/N13 control: real response-deadline expiry still records a genuine failure.
 #[tokio::test(start_paused = true)]
 async fn connection_timeout_records_block_failure_without_missing() {
-    connection_block_error_attribution(false).await;
+    connection_block_error_attribution(false, 0).await;
 }
 
 /// N14: busy non-serving failed peers have the same last-resort eligibility as ready ones.
@@ -818,6 +1020,145 @@ async fn repeat_request_reaches_an_honest_advertiser() {
     }
 }
 
+/// Regression test for GHSA-g9wm-xjq3-x3c2: once a peer failed to return a block, the next request
+/// for that block goes to a peer that didn't advertise it, even if other peers that advertised it
+/// are still connected and ready.
+///
+/// Advertising a block is free, and a peer that doesn't answer a request is only skipped for that
+/// block afterwards. So if advertisers kept their preference, a peer with enough addresses could
+/// advertise a block from all of them, never answer, and get the first request and every retry.
+/// The honest peers that have the block would never be asked for it.
+#[tokio::test(start_paused = true)]
+async fn repeat_request_for_withheld_advertised_block_asks_another_peer_first() {
+    let _init_guard = zebra_test::init();
+
+    // The syncer asks for a block once, then at most 3 more times.
+    const REQUESTS: usize = 4;
+    // The reporters measured that 16 to 24 withholding advertisers took every request.
+    const ADVERTISERS: usize = 24;
+
+    // The advertisers let the request time out, disconnect without answering, or answer
+    // `notfound`. A `notfound` isn't a failure, but it leaves the request unanswered as well.
+    for (disconnect, not_found) in [(false, false), (true, false), (false, true)] {
+        // Peer 0 is honest: it has the block, but didn't advertise it. The others advertise the
+        // block and never return it.
+        let services = vec![PeerServices::NODE_NETWORK; 1 + ADVERTISERS];
+        let (initial_peers, addrs, mut handles) = mock_peers_with_services(&services);
+        let (mut discovery_tx, discovery_rx) = mpsc::channel(1);
+        let (minimum_peer_version, _best_tip) =
+            MinimumPeerVersion::with_mock_chain_tip(&Network::Mainnet);
+        let (mut peer_set, mut guard) = PeerSetBuilder::new()
+            .with_discover(stream::select(initial_peers, discovery_rx))
+            .with_minimum_peer_version(minimum_peer_version)
+            .max_conns_per_ip(max(services.len(), DEFAULT_MAX_CONNS_PER_IP))
+            .build();
+        let (_, inventory, response) = block_download();
+        let InventoryHash::Block(hash) = inventory else {
+            unreachable!("the helper constructs block inventory");
+        };
+        // The syncer doesn't know who advertised the block.
+        let request = Request::BlockDownload {
+            hash,
+            advertiser: None,
+        };
+
+        for advertiser in &addrs[1..] {
+            send_inventory(
+                &mut guard,
+                InventoryStatus::new_available(inventory, *advertiser),
+            );
+            peer_set.ready().await.expect("the peers are ready");
+        }
+
+        let mut recipients = Vec::new();
+        let mut delivered = false;
+        for _ in 0..REQUESTS {
+            let download = peer_set
+                .ready()
+                .await
+                .expect("the peers are ready")
+                .call(request.clone());
+            let recipient = handles
+                .iter_mut()
+                .enumerate()
+                .find_map(|(index, handle)| {
+                    let client_request =
+                        handle.try_to_receive_outbound_client_request().request()?;
+                    if index == 0 {
+                        let _ = client_request.tx.send(Ok(response.clone()));
+                    } else if not_found {
+                        let _ = client_request
+                            .tx
+                            .send(Err(PeerError::NotFoundResponse(vec![inventory]).into()));
+                    } else if !disconnect {
+                        let _ = client_request
+                            .tx
+                            .send(Err(PeerError::ConnectionReceiveTimeout.into()));
+                    }
+                    // Otherwise, the advertiser disconnects without answering, which drops
+                    // `client_request`.
+                    Some(index)
+                })
+                .expect("a peer received the request");
+            recipients.push(recipient);
+
+            if disconnect && recipient != 0 {
+                // The request fails after the peer is removed, so the failure isn't recorded
+                // against its address.
+                discovery_tx
+                    .try_send(Ok(Change::Remove(addrs[recipient])))
+                    .expect("the discovery channel has room");
+                peer_set.ready().await.expect("the other peers are ready");
+            }
+            delivered = download.await.is_ok();
+            peer_set.ready().await.expect("the peers are ready");
+
+            if disconnect && recipient != 0 {
+                assert_eq!(
+                    peer_set.inventory_registry.failed_peers(inventory).count(),
+                    0,
+                    "a disconnected peer's failure isn't recorded against its address",
+                );
+            }
+
+            if delivered {
+                break;
+            }
+        }
+
+        assert_ne!(
+            recipients[0], 0,
+            "the first request must prefer an advertiser (disconnect: {disconnect}, not_found: {not_found})",
+        );
+        assert_eq!(
+            recipients.get(1),
+            Some(&0),
+            "the first request after a failure must go to a peer that didn't advertise the \
+             block, but the requests went to peers {recipients:?} (disconnect: {disconnect}, not_found: {not_found})",
+        );
+        assert!(
+            delivered,
+            "the honest peer returned the block (disconnect: {disconnect}, not_found: {not_found})",
+        );
+        assert_eq!(
+            peer_set.inventory_registry.repeat_requests(inventory),
+            RepeatRequests {
+                advertisers: 0,
+                other_peers: 1,
+            },
+        );
+
+        // Control: the record expires with the advertisements, after two rotations.
+        tokio::time::advance(2 * crate::constants::INVENTORY_ROTATION_INTERVAL).await;
+        for _ in 0..2 {
+            peer_set.ready().await.expect("the peers are ready");
+            tokio::time::advance(crate::constants::INVENTORY_ROTATION_INTERVAL).await;
+        }
+        peer_set.ready().await.expect("the peers are ready");
+        assert!(!peer_set.inventory_registry.is_repeat_request(inventory));
+    }
+}
+
 /// Answers the block request that one of the peers in `handles` received with `answer`, and
 /// returns the index of that peer.
 fn answer_request(
@@ -875,6 +1216,50 @@ async fn served_block_without_advertisement_keeps_advertiser_preference() {
         .call(request.clone());
     assert_eq!(received_request(&mut handles[0]), None);
     finish_download(&mut handles[1], request, response, download).await;
+}
+
+/// A block from a connection that negotiated compact block relay is recorded like any other block
+/// that an advertiser returned, so the next request for it asks another peer first.
+#[tokio::test(start_paused = true)]
+async fn served_early_block_from_advertiser_is_recorded() {
+    let _init_guard = zebra_test::init();
+    let (mut peer_set, mut guard, addrs, mut handles, _best_tip) =
+        peer_set_with_services(&[PeerServices::NODE_NETWORK, PeerServices::empty()]);
+    let (_, inventory, response) = block_download();
+    let Response::Blocks(blocks) = response else {
+        unreachable!("the helper constructs a block response");
+    };
+    let response = Response::EarlyBlocks(blocks);
+    let InventoryHash::Block(hash) = inventory else {
+        unreachable!("the helper constructs block inventory");
+    };
+    let request = Request::BlockDownload {
+        hash,
+        advertiser: None,
+    };
+
+    // Only the non-serving peer advertises the block, so it gets the request.
+    send_inventory(
+        &mut guard,
+        InventoryStatus::new_available(inventory, addrs[1]),
+    );
+    let download = peer_set
+        .ready()
+        .await
+        .expect("the peers are ready")
+        .call(request.clone());
+    assert_eq!(received_request(&mut handles[0]), None);
+    finish_download(&mut handles[1], request, response, download).await;
+    peer_set.ready().await.expect("the peers are ready");
+
+    assert_eq!(
+        peer_set
+            .inventory_registry
+            .served_peers(inventory)
+            .collect::<Vec<_>>(),
+        vec![&addrs[1]],
+        "a block from a connection that negotiated compact block relay must be recorded",
+    );
 }
 
 /// Regression test for GHSA-g9rc-89v4-hhvf: repeat requests that are in flight at the same time

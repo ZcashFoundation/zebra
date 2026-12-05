@@ -16,7 +16,7 @@ mod tests;
 #[derive(Clone, Debug)]
 pub struct SyncStatus {
     latest_sync_length: watch::Receiver<Vec<usize>>,
-    is_regtest: bool,
+    always_close_to_tip: bool,
     diagnostics: watch::Receiver<SyncDiagnostics>,
 }
 
@@ -31,14 +31,16 @@ impl SyncStatus {
     /// Create an instance of [`SyncStatus`] for a specific network.
     ///
     /// The status is determined based on the latest counts of synchronized blocks, observed
-    /// through `latest_sync_length`. In regtest, [`ChainSyncStatus::is_close_to_tip`] always returns `true`.
+    /// through `latest_sync_length`. If the network sets
+    /// [`Network::always_close_to_tip`](zebra_chain::parameters::Network::always_close_to_tip),
+    /// [`ChainSyncStatus::is_close_to_tip`] always returns `true`.
     pub fn new_for_network(
         network: &zebra_chain::parameters::Network,
     ) -> (Self, RecentSyncLengths) {
         let (recent_sync_lengths, latest_sync_length) = RecentSyncLengths::new();
         let status = SyncStatus {
             latest_sync_length,
-            is_regtest: network.is_regtest(),
+            always_close_to_tip: network.always_close_to_tip(),
             diagnostics: watch::channel(SyncDiagnostics::default()).1,
         };
 
@@ -53,7 +55,7 @@ impl SyncStatus {
         let (recent_sync_lengths, latest_sync_length) = RecentSyncLengths::new();
         let status = SyncStatus {
             latest_sync_length,
-            is_regtest: false,
+            always_close_to_tip: false,
             diagnostics: watch::channel(SyncDiagnostics::default()).1,
         };
 
@@ -88,7 +90,7 @@ impl SyncStatus {
 impl ChainSyncStatus for SyncStatus {
     /// Check if the synchronization is likely close to the chain tip.
     fn is_close_to_tip(&self) -> bool {
-        if self.is_regtest {
+        if self.always_close_to_tip {
             return true;
         }
 

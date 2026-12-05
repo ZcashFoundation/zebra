@@ -24,7 +24,7 @@ use std::{
 };
 
 use futures::future::FutureExt;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tower::{util::BoxService, Service, ServiceExt};
 use tracing::{instrument, Instrument, Span};
 
@@ -48,7 +48,7 @@ use crate::{
         ValidateContextError,
     },
     request::TimedSpan,
-    response::NonFinalizedBlocksListener,
+    response::{MiningCandidateChanges, MiningCandidateGuard, NonFinalizedBlocksListener},
     service::{
         block_iter::any_ancestor_blocks,
         chain_tip::{ChainTipBlock, ChainTipChange, ChainTipSender, LatestChainTip},
@@ -60,8 +60,8 @@ use crate::{
         watch_receiver::WatchReceiver,
     },
     AwaitUtxoError, BoxError, CheckpointVerifiedBlock, CommitSemanticallyVerifiedError, Config,
-    KnownBlock, ReadRequest, ReadResponse, Request, Response, SemanticallyVerifiedBlock,
-    StateInitError,
+    GetBlockTemplateChainInfo, KnownBlock, ReadRequest, ReadResponse, Request, Response,
+    SemanticallyVerifiedBlock, StateInitError,
 };
 
 pub mod block_iter;
@@ -73,6 +73,7 @@ pub mod check;
 pub(crate) mod finalized_state;
 pub(crate) mod non_finalized_state;
 mod pending_utxos;
+mod precomputed_trees;
 mod queued_blocks;
 pub(crate) mod read;
 mod traits;
@@ -197,6 +198,13 @@ pub(crate) struct StateService {
     /// TODO: move users of read [`Request`]s to [`ReadStateService`], and remove `read_service`.
     read_service: ReadStateService,
 
+    /// The task that publishes and withdraws the current mining candidate's early work.
+    ///
+    /// The state handles one candidate at a time, until this task finishes. That bounds the
+    /// work that blocks with a valid proof of work can queue on the block write task, and means
+    /// a published candidate is never replaced by another block while it is being verified.
+    mining_candidate_task: Option<tokio::task::JoinHandle<()>>,
+
     // Metrics
     //
     /// A metric tracking the maximum height that's currently in `finalized_state_queued_blocks`
@@ -247,6 +255,75 @@ pub struct ReadStateService {
     ///
     /// Used to check for panics when writing blocks.
     block_write_task: Option<Arc<std::thread::JoinHandle<()>>>,
+
+    /// The early mining work on a block that is still being verified, if there is any.
+    ///
+    /// The state only computes it while there are subscribers to this channel.
+    mining_candidate: watch::Sender<Option<MiningCandidate>>,
+}
+
+/// Early mining work on a block whose proof of work is valid, but which is still being verified.
+#[derive(Clone, Debug)]
+pub(crate) struct MiningCandidate {
+    /// The hash of the block's parent, which was the best tip when the work was computed.
+    parent_hash: block::Hash,
+
+    /// The state information for building a block template on top of the block.
+    chain_info: GetBlockTemplateChainInfo,
+}
+
+#[cfg(any(test, feature = "proptest-impl"))]
+impl MiningCandidate {
+    /// Returns early mining work for tests.
+    pub(crate) fn new_for_tests(
+        parent_hash: block::Hash,
+        chain_info: GetBlockTemplateChainInfo,
+    ) -> Self {
+        Self {
+            parent_hash,
+            chain_info,
+        }
+    }
+}
+
+/// How long early mining work on a block stays available while the block is being verified.
+///
+/// Blocks are verified in well under a second. This bounds how long miners build on a block with
+/// a valid proof of work whose verification has stalled, for example on a transparent input that
+/// doesn't exist. A block that takes longer to verify is mined on once it is committed, as it
+/// would be without early work.
+const MINING_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Publishes the early mining work on a block to `candidates`, and withdraws the work when the
+/// verifier's guard is dropped, or after [`MINING_CANDIDATE_TIMEOUT`].
+///
+/// `chain_info` is the block write task's answer for the block, and `verification` is the
+/// receiver for the verifier's [`MiningCandidateGuard`].
+async fn publish_mining_candidate(
+    chain_info: oneshot::Receiver<Option<GetBlockTemplateChainInfo>>,
+    parent_hash: block::Hash,
+    mut verification: watch::Receiver<()>,
+    candidates: watch::Sender<Option<MiningCandidate>>,
+) {
+    let Ok(Some(chain_info)) = chain_info.await else {
+        return;
+    };
+
+    // The verifier drops the guard when the block is committed or rejected. If it did that
+    // while the work was being computed, there is nothing to publish.
+    if verification.has_changed().is_err() {
+        return;
+    }
+
+    candidates.send_replace(Some(MiningCandidate {
+        parent_hash,
+        chain_info,
+    }));
+
+    let verified = async { while verification.changed().await.is_ok() {} };
+    let _ = tokio::time::timeout(MINING_CANDIDATE_TIMEOUT, verified).await;
+
+    candidates.send_replace(None);
 }
 
 impl Drop for StateService {
@@ -480,6 +557,7 @@ impl StateService {
             pending_utxos,
             last_prune: Instant::now(),
             read_service: read_service.clone(),
+            mining_candidate_task: None,
             max_finalized_queue_height: f64::NAN,
         };
         timer.finish_desc("initializing state service");
@@ -804,7 +882,7 @@ impl StateService {
         queued: QueuedSemanticallyVerified,
         error: impl Into<CommitSemanticallyVerifiedError>,
     ) {
-        let (finalized, rsp_tx) = queued;
+        let (finalized, rsp_tx, _) = queued;
 
         // The block sender might have already given up on this block,
         // so ignore any channel send errors.
@@ -819,10 +897,14 @@ impl StateService {
     /// in RFC0005.
     ///
     /// [1]: https://zebra.zfnd.org/dev/rfcs/0005-state-updates.html#committing-non-finalized-blocks
-    #[instrument(level = "debug", skip(self, semantically_verified))]
+    ///
+    /// `contextual` is the block's contextual validation result, if it was already validated as
+    /// a block proposal.
+    #[instrument(level = "debug", skip(self, semantically_verified, contextual))]
     fn queue_and_commit_to_non_finalized_state(
         &mut self,
         mut semantically_verified: SemanticallyVerifiedBlock,
+        contextual: Option<Box<crate::ContextuallyVerifiedBlock>>,
     ) -> oneshot::Receiver<Result<block::Hash, CommitSemanticallyVerifiedError>> {
         tracing::debug!(block = %semantically_verified.block, "queueing block for contextual verification");
         let parent_hash = semantically_verified.block.header.previous_block_hash;
@@ -902,9 +984,17 @@ impl StateService {
             );
         }
 
+        // The write task commits the validation result instead of the block, so the result gets
+        // the block's receipt time, which can be an earlier copy's.
+        let mut contextual = contextual;
+        if let Some(contextual) = contextual.as_mut() {
+            contextual.received_time = semantically_verified.received_time;
+        }
+        let hash = semantically_verified.hash;
+
         let (rsp_tx, rsp_rx) = oneshot::channel();
         self.non_finalized_state_queued_blocks
-            .queue((semantically_verified, rsp_tx));
+            .queue((semantically_verified, rsp_tx, contextual));
 
         // We've finished sending checkpoint verified blocks when:
         // - we've sent the verified block for the last checkpoint, and
@@ -947,6 +1037,11 @@ impl StateService {
             self.non_finalized_block_write_sent_hashes
                 .prune_by_height(finalized_tip_height);
         }
+
+        // A block that is still queued is waiting for its parent, and is validated as usual when
+        // the parent arrives.
+        self.non_finalized_state_queued_blocks
+            .drop_proposal_result(&hash);
 
         // Limit the queue after sending the blocks that are ready, so it can't fail them.
         self.non_finalized_state_queued_blocks.prune_overflow();
@@ -1039,7 +1134,7 @@ impl StateService {
                     .dequeue_children(parent_hash);
 
                 for queued_child in queued_children {
-                    let (SemanticallyVerifiedBlock { hash, .. }, _) = queued_child;
+                    let (SemanticallyVerifiedBlock { hash, .. }, _, _) = queued_child;
 
                     self.non_finalized_block_write_sent_hashes
                         .add(&queued_child.0);
@@ -1068,6 +1163,57 @@ impl StateService {
     /// Return the tip of the current best chain.
     pub fn best_tip(&self) -> Option<(block::Height, block::Hash)> {
         self.read_service.best_tip()
+    }
+
+    /// Starts computing early mining work on `block`, which has a valid proof of work but is
+    /// still being verified. Returns a guard that keeps the work available.
+    ///
+    /// Returns `None` if nothing is subscribed to early mining work, if the state is already
+    /// handling another mining candidate, or if the block write task isn't taking non-finalized
+    /// blocks yet. That task only starts taking them when the first non-finalized block after a
+    /// restart is committed, so that block doesn't get early work.
+    fn start_mining_candidate(&mut self, block: Arc<block::Block>) -> Option<MiningCandidateGuard> {
+        let candidates = self.read_service.mining_candidate.clone();
+
+        // Nodes that aren't mining don't need this work.
+        if candidates.receiver_count() == 0 {
+            return None;
+        }
+
+        if self
+            .mining_candidate_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return None;
+        }
+
+        // The block write task is still waiting for finalized blocks, so it wouldn't answer
+        // until this block's commit arrives.
+        if self.block_write_sender.finalized.is_some() {
+            return None;
+        }
+
+        let parent_hash = block.header.previous_block_hash;
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+        self.block_write_sender
+            .non_finalized
+            .as_ref()?
+            .send(NonFinalizedWriteMessage::MiningCandidate { block, rsp_tx })
+            .ok()?;
+
+        let (guard, verification) = watch::channel(());
+
+        // This task runs until the block write task has answered, so only one candidate is ever
+        // queued, and then until the work is withdrawn.
+        self.mining_candidate_task = Some(tokio::spawn(publish_mining_candidate(
+            rsp_rx,
+            parent_hash,
+            verification,
+            candidates,
+        )));
+
+        Some(MiningCandidateGuard(guard))
     }
 
     fn send_invalidate_block(
@@ -1152,6 +1298,7 @@ impl ReadStateService {
             db: finalized_state.db.clone(),
             non_finalized_state_receiver,
             block_write_task,
+            mining_candidate: watch::Sender::new(None),
         };
 
         tracing::debug!("created new read-only state service");
@@ -1233,6 +1380,34 @@ impl Service<Request> for StateService {
         req.count_metric();
         let span = Span::current();
 
+        // A validated proposal is queued and committed like any other non-finalized block, but
+        // it keeps its contextual validation result.
+        let (req, contextual) = match req {
+            Request::CommitContextuallyVerifiedBlock(contextual) => {
+                let semantically_verified = SemanticallyVerifiedBlock {
+                    block: contextual.block.clone(),
+                    hash: contextual.hash,
+                    height: contextual.height,
+                    // The queue makes the new outputs available to other blocks' verifiers. The
+                    // result shares its outputs with the chain that validating the proposal
+                    // built, so the queue gets a copy.
+                    new_outputs: contextual
+                        .new_outputs
+                        .iter()
+                        .map(|(outpoint, utxo)| (*outpoint, utxo.as_ref().clone()))
+                        .collect(),
+                    transaction_hashes: contextual.transaction_hashes.clone(),
+                    received_time: contextual.received_time,
+                };
+
+                (
+                    Request::CommitSemanticallyVerifiedBlock(semantically_verified),
+                    Some(contextual),
+                )
+            }
+            req => (req, None),
+        };
+
         match req {
             // Uses non_finalized_state_queued_blocks and pending_utxos in the StateService
             // Accesses shared writeable state in the StateService, NonFinalizedState, and ZebraDb.
@@ -1258,7 +1433,10 @@ impl Service<Request> for StateService {
 
                 let rsp_rx = tokio::task::block_in_place(move || {
                     span.in_scope(|| {
-                        self.queue_and_commit_to_non_finalized_state(semantically_verified)
+                        self.queue_and_commit_to_non_finalized_state(
+                            semantically_verified,
+                            contextual,
+                        )
                     })
                 });
 
@@ -1500,6 +1678,16 @@ impl Service<Request> for StateService {
                 .boxed()
             }
 
+            Request::CommitContextuallyVerifiedBlock(_) => {
+                unreachable!("converted to a semantically verified commit above")
+            }
+
+            Request::MiningCandidate(block) => {
+                let guard = self.start_mining_candidate(block);
+
+                async move { Ok(Response::MiningCandidate(guard)) }.boxed()
+            }
+
             // Runs concurrently using the ReadStateService
             Request::Tip
             | Request::Depth(_)
@@ -1592,6 +1780,27 @@ impl Service<ReadRequest> for ReadStateService {
         };
 
         let request_handler = move || match req {
+            ReadRequest::CheckBestTipHeader { header, height } => {
+                read::difficulty::check_best_tip_header(
+                    &state.latest_non_finalized_state(),
+                    &state.db,
+                    &state.network,
+                    &header,
+                    height,
+                )?;
+                Ok(ReadResponse::ValidBestTipHeader)
+            }
+
+            ReadRequest::CheckBestTipBlockCommitments(block) => {
+                read::difficulty::check_best_tip_block_commitments(
+                    &state.latest_non_finalized_state(),
+                    &state.db,
+                    &state.network,
+                    block,
+                )?;
+                Ok(ReadResponse::ValidBestTipBlockCommitments)
+            }
+
             // Used by the `getblockchaininfo` RPC.
             ReadRequest::UsageInfo => Ok(ReadResponse::UsageInfo(state.db.size())),
 
@@ -1651,6 +1860,13 @@ impl Service<ReadRequest> for ReadStateService {
                 read::block_and_size(state.latest_best_chain(), &state.db, hash_or_height)?,
             )),
 
+            // Used by the get_block (verbosity 0) and indexer::GetBlock RPCs.
+            ReadRequest::RawBlock(hash_or_height) => Ok(ReadResponse::RawBlock(read::raw_block(
+                state.latest_best_chain(),
+                &state.db,
+                hash_or_height,
+            )?)),
+
             // Used by the get_block (verbosity 3) RPC.
             ReadRequest::SpentOutputs(hash_or_height) => {
                 Ok(ReadResponse::SpentOutputs(read::spent_outputs_for_block(
@@ -1661,35 +1877,11 @@ impl Service<ReadRequest> for ReadStateService {
             }
 
             // Used by the get_block (verbose) RPC and the StateService.
-            ReadRequest::BlockHeader(hash_or_height) => {
-                let best_chain = state.latest_best_chain();
-
-                let height = hash_or_height
-                    .height_or_else(|hash| {
-                        read::find::height_by_hash(best_chain.clone(), &state.db, hash)
-                    })
-                    .ok_or_else(|| BoxError::from("block hash or height not found"))?;
-
-                let hash = hash_or_height
-                    .hash_or_else(|height| {
-                        read::find::hash_by_height(best_chain.clone(), &state.db, height)
-                    })
-                    .ok_or_else(|| BoxError::from("block hash or height not found"))?;
-
-                let next_height = height.next()?;
-                let next_block_hash =
-                    read::find::hash_by_height(best_chain.clone(), &state.db, next_height);
-
-                let header = read::block_header(best_chain, &state.db, height.into())
-                    .ok_or_else(|| BoxError::from("block hash or height not found"))?;
-
-                Ok(ReadResponse::BlockHeader {
-                    header,
-                    hash,
-                    height,
-                    next_block_hash,
-                })
-            }
+            ReadRequest::BlockHeader(hash_or_height) => read::block::block_header_response(
+                state.latest_best_chain(),
+                &state.db,
+                hash_or_height,
+            ),
 
             // For the get_raw_transaction RPC and the StateService.
             ReadRequest::Transaction(hash) => Ok(ReadResponse::Transaction(
@@ -1702,6 +1894,15 @@ impl Service<ReadRequest> for ReadStateService {
                     &state.db,
                     hash,
                 )))
+            }
+
+            // Used by the get_raw_transaction (verbosity 0) RPC.
+            ReadRequest::AnyChainRawTransaction(hash) => {
+                Ok(ReadResponse::RawTransaction(read::any_raw_transaction(
+                    state.latest_non_finalized_state().chain_iter(),
+                    &state.db,
+                    hash,
+                )?))
             }
 
             // Used by the getblock (verbose) RPC.
@@ -1964,6 +2165,26 @@ impl Service<ReadRequest> for ReadStateService {
                 .map(ReadResponse::ChainInfo)
             }
 
+            // Used by the `getblocktemplate` RPC.
+            ReadRequest::MiningCandidate => {
+                // Early work is only useful while its block's parent is still the best tip.
+                // After that, either the block was committed, and work on it is ordinary work
+                // on the best tip, or another block was, and the block is on a side chain.
+                let candidate = state.mining_candidate.borrow().clone();
+                let tip_hash = state.best_tip().map(|(_, hash)| hash);
+
+                Ok(ReadResponse::MiningCandidate(
+                    candidate
+                        .filter(|candidate| Some(candidate.parent_hash) == tip_hash)
+                        .map(|candidate| candidate.chain_info),
+                ))
+            }
+
+            // Used by the block template updater task.
+            ReadRequest::MiningCandidateChanges => Ok(ReadResponse::MiningCandidateChanges(
+                MiningCandidateChanges(state.mining_candidate.subscribe()),
+            )),
+
             // Used by getmininginfo, getnetworksolps, and getnetworkhashps RPCs.
             ReadRequest::SolutionRate { num_blocks, height } => {
                 let latest_non_finalized_state = state.latest_non_finalized_state();
@@ -2036,13 +2257,25 @@ impl Service<ReadRequest> for ReadStateService {
                 // TODO: Convert `CommitSemanticallyVerifiedError` to a new `ValidateProposalError`?
                 latest_non_finalized_state.disable_metrics();
 
+                let hash = semantically_verified.hash;
                 write::validate_and_commit_non_finalized(
                     &state.db,
                     &mut latest_non_finalized_state,
                     semantically_verified,
                 )?;
 
-                Ok(ReadResponse::ValidBlockProposal)
+                // Keep the chain with the proposal on top, so a commit of the solved proposal
+                // can use it instead of applying the block to its parent chain again.
+                let chain = latest_non_finalized_state
+                    .remove_chain_with_tip(hash)
+                    .expect("successful proposal validation inserted its block");
+                let contextual = chain
+                    .tip_block()
+                    .expect("the chain has the proposal at its tip")
+                    .clone();
+                latest_non_finalized_state.store_prepared_chain(chain);
+
+                Ok(ReadResponse::ValidBlockProposal(Box::new(contextual)))
             }
 
             ReadRequest::TipBlockSize => {

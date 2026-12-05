@@ -12,11 +12,18 @@ disabled by default and can be enabled via configuration.
   - `503 Service Unavailable`: not enough peers
 
 - `GET /ready`
-  - `200 OK`: node is near the network tip, the estimated block lag is within
-    the configured threshold (default: 2 blocks), and the tip is recent enough
-    (default: 5 minutes)
-  - `503 Service Unavailable`: still syncing, lag exceeds threshold, tip is too
-    old, or insufficient peers
+  - `200 OK`: node is near the network tip, it added its latest block within
+    `ready_max_tip_age` (default: 5 minutes), and its block lag is within
+    `ready_max_blocks_behind` (default: 2 blocks)
+  - `503 Service Unavailable`: insufficient peers, still syncing, tip is too
+    old, or lag exceeds threshold
+
+The block lag is how far behind the network tip the node was when it started
+waiting for its latest block, but no earlier than `ready_max_tip_age` before
+that block arrived. Waiting for the next block doesn't increase it.
+
+A node that stops receiving blocks is reported not ready after
+`ready_max_tip_age`. Lower it to detect stalls sooner.
 
 ## Configuration
 
@@ -64,7 +71,6 @@ readinessProbe:
 
 ## Notes
 
-- Readiness combines a moving‑average “near tip” signal with a hard block‑lag cap.
 - Adjust thresholds based on your SLA and desired routing behavior.
 
 [health_config]: https://docs.rs/zebrad/latest/zebrad/components/health/struct.Config.html

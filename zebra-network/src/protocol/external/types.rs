@@ -156,6 +156,11 @@ impl Version {
             // ZIP 204 assigns distinct Testnet and Mainnet versions from NU7 onward.
             (Testnet(params), Nu7) if params.is_default_testnet() || params.is_regtest() => 170_180,
             (Mainnet, Nu7) => 170_190,
+            // TODO(NU8): use the NU8 versions once they are specified. Until then NU8 keeps NU7's
+            // minimums: anything above `CURRENT_NETWORK_PROTOCOL_VERSION` would make
+            // `min_remote_for_height` panic on networks that configure an NU8 activation height.
+            (Testnet(params), Nu8) if params.is_default_testnet() || params.is_regtest() => 170_180,
+            (Mainnet, Nu8) => 170_190,
 
             // It should be fine to reject peers with earlier network protocol versions on custom testnets for now.
             (Testnet(_), _) => CURRENT_NETWORK_PROTOCOL_VERSION.0,
@@ -179,6 +184,26 @@ bitflags! {
         /// blocks, as opposed to a light client that makes network requests but
         /// does not provide network services.
         const NODE_NETWORK = 1;
+
+        /// NODE_PRUNED means the node may have deleted historic block bodies.
+        ///
+        /// Zakura pruned nodes advertise it alongside `NODE_NETWORK` (experimental bit 25).
+        /// They don't answer `getblocks` for heights below what they keep.
+        const NODE_PRUNED = 1 << 25;
+
+        /// Support compact block relay.
+        ///
+        /// Both ends must advertise this bit, assigned by the [draft Compact Block Relay ZIP].
+        ///
+        /// [draft Compact Block Relay ZIP]: https://github.com/zcash/zips/pull/1429
+        const NODE_COMPACT_BLOCKS = 1 << 16;
+    }
+}
+
+impl PeerServices {
+    /// Returns true if these services say the peer can serve every historic block.
+    pub fn serves_full_history(&self) -> bool {
+        self.contains(PeerServices::NODE_NETWORK) && !self.contains(PeerServices::NODE_PRUNED)
     }
 }
 

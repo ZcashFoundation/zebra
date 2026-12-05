@@ -29,6 +29,9 @@ use crate::constants;
 
 use super::{
     addr::{AddrInVersion, AddrV1, AddrV2},
+    compact::{
+        BlockTransactions, BlockTransactionsRequest, CompactBlock, ExpectedBlockTransactions,
+    },
     message::{
         Message, RejectReason, VersionMessage, MAX_REJECT_MESSAGE_LENGTH, MAX_REJECT_REASON_LENGTH,
         MAX_USER_AGENT_LENGTH,
@@ -41,6 +44,12 @@ mod tests;
 
 /// The length of a Bitcoin message header.
 const HEADER_LEN: usize = 24usize;
+
+/// The number of messages in a row that one [`Decoder::decode`] call ignores.
+///
+/// The messages behind them in the buffer are decoded when the peer sends more bytes. Peers
+/// don't send this many ignored messages in a row in normal operation.
+pub(super) const MAX_IGNORED_MESSAGES_PER_DECODE: usize = 1024;
 
 /// The maximum body length allowed before the handshake completes.
 ///
@@ -58,6 +67,10 @@ const INITIAL_BODY_RESERVATION_STEP: usize = 16 * 1024;
 pub struct Codec {
     builder: Builder,
     state: DecodeState,
+    early_block_relay: bool,
+    compact_sent: bool,
+    compact_receive: bool,
+    compact_recovery: Option<tokio::sync::watch::Receiver<Option<ExpectedBlockTransactions>>>,
 }
 
 /// A builder for specifying [`Codec`] options.
@@ -92,6 +105,19 @@ impl Codec {
     pub fn reconfigure_full_body_len(&mut self) {
         self.builder.max_len = MAX_PROTOCOL_MESSAGE_LEN;
     }
+
+    /// Enables compact negotiation only after both ends advertised the service bit.
+    pub(crate) fn reconfigure_early_block_relay(&mut self, enabled: bool) {
+        self.early_block_relay = enabled;
+    }
+
+    /// Track the connection's live recovery request independently of announcement preferences.
+    pub(crate) fn reconfigure_compact_recovery(
+        &mut self,
+        recovery: tokio::sync::watch::Receiver<Option<ExpectedBlockTransactions>>,
+    ) {
+        self.compact_recovery = Some(recovery);
+    }
 }
 
 impl Builder {
@@ -100,6 +126,10 @@ impl Builder {
         Codec {
             builder: self,
             state: DecodeState::Head,
+            early_block_relay: false,
+            compact_sent: false,
+            compact_receive: false,
+            compact_recovery: None,
         }
     }
 
@@ -132,10 +162,20 @@ impl Encoder<Message> for Codec {
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), Self::Error> {
         use Error::Parse;
 
-        let body_length = self.body_length(&item);
+        let body_length = self.body_length(&item)?;
 
         if body_length > self.builder.max_len {
             return Err(Parse("body length exceeded maximum size"));
+        }
+        match &item {
+            Message::SendCompact {
+                high_bandwidth,
+                version,
+            } => {
+                self.compact_receive = self.early_block_relay && *high_bandwidth && *version == 1;
+            }
+            Message::CompactBlock(_) => self.compact_sent = true,
+            _ => {}
         }
 
         // The bounded message length plus its header fits in u64.
@@ -156,6 +196,10 @@ impl Encoder<Message> for Codec {
             Addr { .. } => b"addr\0\0\0\0\0\0\0\0",
             GetAddr => b"getaddr\0\0\0\0\0",
             Block { .. } => b"block\0\0\0\0\0\0\0",
+            SendCompact { .. } => b"sendcmpct\0\0\0",
+            CompactBlock { .. } => b"cmpctblock\0\0",
+            GetBlockTransactions { .. } => b"getblocktxn\0",
+            BlockTransactions { .. } => b"blocktxn\0\0\0\0",
             GetBlocks { .. } => b"getblocks\0\0\0",
             Headers { .. } => b"headers\0\0\0\0\0",
             GetHeaders { .. } => b"getheaders\0\0",
@@ -199,12 +243,10 @@ impl Codec {
     //
     // If this code shows up in profiles, replace with a size estimate or cached size,
     // to avoid multiple serializations for large data structures like lists, blocks, and transactions.
-    fn body_length(&self, msg: &Message) -> usize {
+    fn body_length(&self, msg: &Message) -> Result<usize, Error> {
         let mut writer = FakeWriter(0);
-
-        self.write_body(msg, &mut writer)
-            .expect("writer should never fail");
-        writer.0
+        self.write_body(msg, &mut writer)?;
+        Ok(writer.0)
     }
 
     /// Write the body of the message into the given writer. This allows writing
@@ -297,6 +339,16 @@ impl Codec {
             }
             Message::GetAddr => { /* Empty payload -- no-op */ }
             Message::Block(block) => block.zcash_serialize(&mut writer)?,
+            Message::SendCompact {
+                high_bandwidth,
+                version,
+            } => {
+                writer.write_u8(u8::from(*high_bandwidth))?;
+                writer.write_u64::<LittleEndian>(*version)?;
+            }
+            Message::CompactBlock(block) => block.zcash_serialize(&mut writer)?,
+            Message::GetBlockTransactions(request) => request.zcash_serialize(&mut writer)?,
+            Message::BlockTransactions(response) => response.zcash_serialize(&mut writer)?,
             Message::GetBlocks { known_blocks, stop } => {
                 writer.write_u32::<LittleEndian>(self.builder.version.0)?;
                 known_blocks.zcash_serialize(&mut writer)?;
@@ -364,12 +416,46 @@ impl fmt::Debug for DecodeState {
     }
 }
 
+/// The result of decoding the next message in a buffer.
+enum Decoded {
+    /// A message.
+    Message(Message),
+
+    /// A message that Zebra ignores, which has been consumed from the buffer.
+    Ignored,
+
+    /// The buffer doesn't hold the whole message yet.
+    Incomplete,
+}
+
 impl Decoder for Codec {
     type Item = Message;
     type Error = Error;
 
-    #[allow(clippy::unwrap_in_result)]
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        // The reader only calls this again once the peer has sent more bytes, so after an ignored
+        // message, decode the messages behind it that are already in the buffer. Each message
+        // consumes at least a header, so this ends when the buffer runs out.
+        //
+        // An ignored message can be as small as its header, so a full buffer can hold tens of
+        // thousands of them. This stops after `MAX_IGNORED_MESSAGES_PER_DECODE` of them, so the
+        // connection's task goes back to the reader, where it can yield to other tasks.
+        for _ in 0..MAX_IGNORED_MESSAGES_PER_DECODE {
+            match self.decode_message(src)? {
+                Decoded::Message(message) => return Ok(Some(message)),
+                Decoded::Ignored => {}
+                Decoded::Incomplete => return Ok(None),
+            }
+        }
+
+        Ok(None)
+    }
+}
+
+impl Codec {
+    /// Decodes the next message in `src`, if `src` holds all of it.
+    #[allow(clippy::unwrap_in_result)]
+    fn decode_message(&mut self, src: &mut BytesMut) -> Result<Decoded, Error> {
         use Error::Parse;
         match self.state {
             DecodeState::Head => {
@@ -377,7 +463,7 @@ impl Decoder for Codec {
                 if src.len() < HEADER_LEN {
                     trace!(?self.state, "src buffer does not have an entire header, waiting");
                     // Signal that decoding requires more data.
-                    return Ok(None);
+                    return Ok(Decoded::Incomplete);
                 }
 
                 // Now that we know that src contains a header, split off the header section.
@@ -426,7 +512,7 @@ impl Decoder for Codec {
                 };
 
                 // Now that the state is updated, recurse to attempt body decoding.
-                self.decode(src)
+                self.decode_message(src)
             }
             DecodeState::Body {
                 body_len,
@@ -452,7 +538,7 @@ impl Decoder for Codec {
                     }
 
                     trace!(?self.state, len = src.len(), "src buffer does not have an entire body, waiting");
-                    return Ok(None);
+                    return Ok(Decoded::Incomplete);
                 }
 
                 // Now that we know we have the full body, split off the body,
@@ -460,6 +546,27 @@ impl Decoder for Codec {
                 // we will attempt to read the next header as the current body.
                 let body = src.split_to(body_len);
                 self.state = DecodeState::Head;
+
+                // With compact relay, ignore the compact messages this connection isn't waiting
+                // for, before hashing or deserializing their bodies. Without it, they are unknown
+                // commands, which are ignored below, after their checksum is checked.
+                let expected = match &command {
+                    b"cmpctblock\0\0" => self.compact_receive,
+                    // The connection checks the retained block and its serving deadline.
+                    b"getblocktxn\0" => self.compact_sent,
+                    // Only the response to the live request, with the number of transactions it
+                    // asked for, is decoded.
+                    b"blocktxn\0\0\0\0" => self.compact_recovery.as_ref().is_some_and(|recovery| {
+                        recovery.has_changed().is_ok()
+                            && recovery
+                                .borrow()
+                                .is_some_and(|expected| expected.matches(&body))
+                    }),
+                    _ => true,
+                };
+                if self.early_block_relay && !expected {
+                    return Ok(Decoded::Ignored);
+                }
 
                 if checksum != sha256d::Checksum::from(&body[..]) {
                     return Err(Parse(
@@ -478,6 +585,30 @@ impl Decoder for Codec {
                     b"addrv2\0\0\0\0\0\0" => self.read_addrv2(&mut body_reader),
                     b"getaddr\0\0\0\0\0" => self.read_getaddr(&mut body_reader),
                     b"block\0\0\0\0\0\0\0" => self.read_block(&mut body_reader),
+                    b"sendcmpct\0\0\0" if self.early_block_relay => {
+                        let high_bandwidth = match body_reader.read_u8()? {
+                            0 => false,
+                            1 => true,
+                            _ => return Err(Parse("invalid sendcmpct boolean")),
+                        };
+                        let version = body_reader.read_u64::<LittleEndian>()?;
+                        Ok(Message::SendCompact {
+                            high_bandwidth,
+                            version,
+                        })
+                    }
+                    b"cmpctblock\0\0" if self.early_block_relay => {
+                        Self::deserialize_spawning::<CompactBlock, _>(&mut body_reader)
+                            .map(|block| Message::CompactBlock(Arc::new(block)))
+                    }
+                    b"getblocktxn\0" if self.early_block_relay => {
+                        BlockTransactionsRequest::zcash_deserialize(&mut body_reader)
+                            .map(Message::GetBlockTransactions)
+                    }
+                    b"blocktxn\0\0\0\0" if self.early_block_relay => {
+                        Self::deserialize_spawning::<BlockTransactions, _>(&mut body_reader)
+                            .map(Message::BlockTransactions)
+                    }
                     b"getblocks\0\0\0" => self.read_getblocks(&mut body_reader),
                     b"headers\0\0\0\0\0" => self.read_headers(&mut body_reader),
                     b"getheaders\0\0" => self.read_getheaders(&mut body_reader),
@@ -500,10 +631,9 @@ impl Decoder for Codec {
                         // Since we can't verify their source, Zebra needs to ignore unexpected messages,
                         // because closing the connection could cause a denial of service or eclipse attack.
                         debug!(?command, %command_string, "unknown message command from peer");
-                        return Ok(None);
+                        return Ok(Decoded::Ignored);
                     }
                 }
-                // We need Ok(Some(msg)) to signal that we're done decoding.
                 // This is also convenient for tracing the parse result.
                 .map(|msg| {
                     // bitcoin allows extra data at the end of most messages,
@@ -517,7 +647,7 @@ impl Decoder for Codec {
                         // upgrade message formats
                         debug!(?extra_bytes, %msg, "extra data after decoding message");
                     }
-                    Some(msg)
+                    Decoded::Message(msg)
                 })
             }
         }
@@ -683,11 +813,50 @@ impl Codec {
         Ok(Message::GetAddr)
     }
 
-    fn read_block<R: Read + std::marker::Send>(&self, reader: R) -> Result<Message, Error> {
+    /// Decodes the block at the reader's position as a job in the Rayon thread pool, parsing and
+    /// hashing a large block's transactions in parallel, and moves the reader past the block.
+    #[allow(clippy::unwrap_in_result)]
+    fn read_block(&self, body_reader: &mut Cursor<&BytesMut>) -> Result<Message, Error> {
         let decode_start = Instant::now();
-        let (result, wait) = Self::deserialize_block_spawning(reader);
+        let body: &BytesMut = body_reader.get_ref();
+        // A position past the end of the body leaves no bytes to decode.
+        let position = usize::try_from(body_reader.position())
+            .map_or(body.len(), |position| position.min(body.len()));
+        let mut unread = &body[position..];
+        let mut result = None;
+        let mut wait = Duration::ZERO;
+
+        // Correctness: decoding is CPU-intensive, so it runs as a job in the Rayon pool. The
+        // other blocks wait as message bytes, however many connections receive one.
+        //
+        // A worker that waits for the tasks of a parallel decode can start another queued
+        // decode. The decoder only decodes one block at a time in parallel, for peers and RPCs
+        // together, and decodes the others serially, as they are without the parallel decoder.
+        // Each worker then has at most one serial decode in progress, and the pool has at most
+        // one block more than its threads. The decoder checks for another parallel decode inside
+        // this job, so a block that waits for a worker doesn't keep others from the parallel
+        // decoder.
+        //
+        // Since we use `block_in_place()`, other futures running on the connection task will be
+        // blocked: https://docs.rs/tokio/latest/tokio/task/fn.block_in_place.html
+        let wait_start = Instant::now();
+        tokio::task::block_in_place(|| {
+            rayon::in_place_scope_fifo(|s| {
+                s.spawn_fifo(|_s| {
+                    wait = wait_start.elapsed();
+                    result = Some(Block::zcash_deserialize_parallel(&mut unread))
+                })
+            })
+        });
         metrics::histogram!("zebra.net.block.decode.wait_seconds").record(wait.as_secs_f64());
-        let message = Message::Block(result?.into());
+        let block = result.expect("scope has already finished")?;
+
+        // The decoder reads from the message bytes, so tell the reader how far it got.
+        let read = body.len() - unread.len();
+        body_reader
+            .set_position(u64::try_from(read).expect("a message is smaller than 2^64 bytes"));
+
+        let message = Message::Block(block.into());
         metrics::histogram!("zebra.net.block.decode.duration_seconds")
             .record(decode_start.elapsed().as_secs_f64());
         Ok(message)
@@ -757,7 +926,7 @@ impl Codec {
     }
 
     fn read_tx<R: Read + std::marker::Send>(&self, reader: R) -> Result<Message, Error> {
-        let result = Self::deserialize_transaction_spawning(reader);
+        let result = Self::deserialize_spawning::<Transaction, _>(reader);
         Ok(Message::Tx(Arc::new(result?).into()))
     }
 
@@ -807,11 +976,11 @@ impl Codec {
         Ok(Message::FilterClear)
     }
 
-    /// Given the reader, deserialize the transaction in the rayon thread pool.
+    /// Deserializes transaction-bearing messages on the existing blocking Rayon path.
     #[allow(clippy::unwrap_in_result)]
-    fn deserialize_transaction_spawning<R: Read + std::marker::Send>(
+    fn deserialize_spawning<T: ZcashDeserialize + Send, R: Read + Send>(
         reader: R,
-    ) -> Result<Transaction, Error> {
+    ) -> Result<T, Error> {
         let mut result = None;
 
         // Correctness: Do CPU-intensive work on a dedicated thread, to avoid blocking other futures.
@@ -824,41 +993,10 @@ impl Codec {
         // - There is no way to check the blocking task's future for panics
         tokio::task::block_in_place(|| {
             rayon::in_place_scope_fifo(|s| {
-                s.spawn_fifo(|_s| result = Some(Transaction::zcash_deserialize(reader)))
+                s.spawn_fifo(|_s| result = Some(T::zcash_deserialize(reader)))
             })
         });
 
         result.expect("scope has already finished")
-    }
-
-    /// Given the reader, deserialize the block in the rayon thread pool.
-    ///
-    /// Also returns how long the parse waited for a rayon thread to start it.
-    #[allow(clippy::unwrap_in_result)]
-    fn deserialize_block_spawning<R: Read + std::marker::Send>(
-        reader: R,
-    ) -> (Result<Block, Error>, Duration) {
-        let mut result = None;
-        let mut wait = Duration::ZERO;
-
-        // Correctness: Do CPU-intensive work on a dedicated thread, to avoid blocking other futures.
-        //
-        // Since we use `block_in_place()`, other futures running on the connection task will be blocked:
-        // https://docs.rs/tokio/latest/tokio/task/fn.block_in_place.html
-        //
-        // We can't use `spawn_blocking()` because:
-        // - The `reader` has a lifetime (but we could replace it with a `Vec` of message data)
-        // - There is no way to check the blocking task's future for panics
-        let wait_start = Instant::now();
-        tokio::task::block_in_place(|| {
-            rayon::in_place_scope_fifo(|s| {
-                s.spawn_fifo(|_s| {
-                    wait = wait_start.elapsed();
-                    result = Some(Block::zcash_deserialize(reader))
-                })
-            })
-        });
-
-        (result.expect("scope has already finished"), wait)
     }
 }

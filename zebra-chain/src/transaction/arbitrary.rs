@@ -857,7 +857,7 @@ impl Arbitrary for Transaction {
             ]
             .boxed(),
             // ZIP 2003 removes V4 from NU7 onward.
-            NetworkUpgrade::Nu7 => prop_oneof![
+            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => prop_oneof![
                 Self::v5_strategy(ledger_state.clone()),
                 Self::v6_strategy(ledger_state)
             ]

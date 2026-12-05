@@ -124,9 +124,7 @@ async fn send_shielded(setup: &ZcashdCompatSetup, from_ua: &str, to_ua: &str) ->
 /// In external mode: skips the send and instead validates the structural shape
 /// of `getmempoolinfo` on zebrad.
 pub async fn shielded_tx_in_mempool() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         // On live networks, just check that getmempoolinfo has the expected fields.
@@ -185,9 +183,7 @@ async fn wait_for_zebra_mempool_tx(setup: &ZcashdCompatSetup, txid: &str) -> Res
 ///
 /// Only runs in managed (regtest) mode; skipped on external networks.
 pub async fn shielded_tx_confirms() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();

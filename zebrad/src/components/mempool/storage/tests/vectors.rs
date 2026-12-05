@@ -10,7 +10,7 @@ use transparent::OutPoint;
 use zebra_chain::{
     amount::{Amount, NonNegative},
     block::Block,
-    parameters::Network,
+    parameters::{test_networks, Network},
 };
 
 use zebra_chain::transparent;
@@ -101,7 +101,7 @@ fn mempool_storage_basic() -> Result<()> {
 
     // Test multiple times to catch intermittent bugs since eviction is randomized
     for _ in 0..10 {
-        for network in Network::iter() {
+        for network in test_networks::public() {
             mempool_storage_basic_for_network(network)?;
         }
     }
@@ -284,7 +284,7 @@ fn mempool_storage_crud_same_effects_mainnet() {
 #[test]
 fn mempool_expired_basic() -> Result<()> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         mempool_expired_basic_for_network(network)?;
     }
     Ok(())

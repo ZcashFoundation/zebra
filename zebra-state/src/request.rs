@@ -513,6 +513,24 @@ impl From<&SemanticallyVerifiedBlock> for SemanticallyVerifiedBlock {
 // This allows moving work out of the single-threaded state service.
 
 impl ContextuallyVerifiedBlock {
+    /// Rebinds the result of validating a block proposal to `block`, the solved proposal.
+    ///
+    /// The caller must check `block`'s proof of work, and that `block` is the same as the
+    /// proposal apart from its nonce and Equihash solution. That includes the authorizing data
+    /// of its transactions, which transaction and block equality don't compare. The receipt
+    /// time is the solved block's, not the proposal's.
+    ///
+    /// # Correctness
+    ///
+    /// Nothing checks the result after this, so a mismatched block would be committed with a
+    /// validation result that isn't its own. This is only for the block verifier's solved
+    /// proposal path; see [`Request::CommitContextuallyVerifiedBlock`].
+    pub fn rebind(&mut self, block: Arc<Block>, received_time: Instant) {
+        self.hash = block.hash();
+        self.block = block;
+        self.received_time = Some(received_time);
+    }
+
     /// Create a block that's ready for non-finalized `Chain` contextual validation,
     /// using a [`SemanticallyVerifiedBlock`] and the UTXOs it spends.
     ///
@@ -1179,6 +1197,42 @@ pub enum Request {
     /// Returns [`Response::ValidBlockProposal`] when successful.
     /// See `[ReadRequest::CheckBlockProposalValidity]` for details.
     CheckBlockProposalValidity(SemanticallyVerifiedBlock),
+
+    /// Commits a block that was validated as a block proposal, and then solved, without
+    /// repeating its contextual validation.
+    ///
+    /// The block is the result of a successful [`Request::CheckBlockProposalValidity`], rebound
+    /// to the solved block with [`ContextuallyVerifiedBlock::rebind`]. The caller must check the
+    /// solved block's proof of work, and that it is the same as the proposal apart from its
+    /// nonce and Equihash solution, including the authorizing data of its transactions.
+    ///
+    /// # Correctness
+    ///
+    /// The state trusts the caller: it doesn't validate the block's transactions, and it doesn't
+    /// check that the result belongs to the block. It only compares the block with the last
+    /// proposal to decide whether it can reuse the chain that validating that proposal built.
+    /// Only send this request with a result that the block verifier has matched to the solved
+    /// block.
+    ///
+    /// The proposal was validated on a snapshot of the state, and the block is committed later.
+    /// That is still valid, because a block's parent hash fixes every block below it, and the
+    /// result's contextual checks only depend on those blocks.
+    ///
+    /// Returns [`Response::Committed`], and is queued like
+    /// [`Request::CommitSemanticallyVerifiedBlock`].
+    CommitContextuallyVerifiedBlock(Box<ContextuallyVerifiedBlock>),
+
+    /// Starts computing early mining work on a block that is still being verified, so miners
+    /// can build on it before its transactions are verified.
+    ///
+    /// The caller must have checked the block's proof of work and transaction Merkle root, and
+    /// that its shielded data is within the block limits. The state checks the block's header
+    /// against the best tip.
+    ///
+    /// Returns [`Response::MiningCandidate`] straight away. The work is published once it is
+    /// computed. It is withdrawn when the guard is dropped, which the caller does when the block
+    /// is committed or rejected, and after a timeout.
+    MiningCandidate(Arc<Block>),
 }
 
 impl Request {
@@ -1186,6 +1240,7 @@ impl Request {
     pub fn variant_name(&self) -> &'static str {
         match self {
             Request::CommitSemanticallyVerifiedBlock(_) => "commit_semantically_verified_block",
+            Request::CommitContextuallyVerifiedBlock(_) => "commit_contextually_verified_block",
             Request::CommitCheckpointVerifiedBlock(_) => "commit_checkpoint_verified_block",
             Request::AwaitUtxo(_) => "await_utxo",
             Request::Depth(_) => "depth",
@@ -1209,6 +1264,7 @@ impl Request {
             Request::InvalidateBlock(_) => "invalidate_block",
             Request::ReconsiderBlock(_) => "reconsider_block",
             Request::CheckBlockProposalValidity(_) => "check_block_proposal_validity",
+            Request::MiningCandidate(_) => "mining_candidate",
         }
     }
 
@@ -1294,6 +1350,19 @@ pub enum ReadRequest {
     /// Returns `None` for incomplete secondary views.
     BlockAndSize(HashOrHeight),
 
+    /// Looks up a serialized block by hash or height in the current best chain.
+    ///
+    /// Returns
+    ///
+    /// * [`ReadResponse::RawBlock(Some(SerializedBlock))`](ReadResponse::RawBlock) if the block is in the best chain;
+    /// * [`ReadResponse::RawBlock(None)`](ReadResponse::RawBlock) otherwise.
+    ///
+    /// Finalized blocks are served from their stored bytes, without deserializing them.
+    ///
+    /// Returns [`crate::BlockReadError`] for incomplete primary data.
+    /// Returns `None` for incomplete secondary views.
+    RawBlock(HashOrHeight),
+
     /// Looks up a block header by hash or height in the current best chain.
     ///
     /// Returns
@@ -1340,6 +1409,20 @@ pub enum ReadRequest {
     /// * [`ReadResponse::AnyChainTransaction(None)`](ReadResponse::AnyChainTransaction)
     ///   otherwise.
     AnyChainTransaction(transaction::Hash),
+
+    /// Looks up a serialized transaction by hash in any chain.
+    ///
+    /// Returns
+    ///
+    /// * [`ReadResponse::RawTransaction(Some(SerializedTransaction))`](ReadResponse::RawTransaction)
+    ///   if the transaction is in any chain;
+    /// * [`ReadResponse::RawTransaction(None)`](ReadResponse::RawTransaction) otherwise.
+    ///
+    /// Finalized transactions are served from their stored bytes, without deserializing them.
+    ///
+    /// Returns [`crate::BlockReadError`] for incomplete primary data.
+    /// Returns `None` for incomplete secondary views.
+    AnyChainRawTransaction(transaction::Hash),
 
     /// Looks up the transaction IDs for a block, using a block hash or height.
     ///
@@ -1661,6 +1744,19 @@ pub enum ReadRequest {
     /// best chain state information.
     ChainInfo,
 
+    /// Get the state information for mining on top of a block that is still being verified,
+    /// if there is one whose parent is still the best tip.
+    ///
+    /// Returns [`ReadResponse::MiningCandidate`].
+    MiningCandidate,
+
+    /// Subscribe to publications and withdrawals of early mining work.
+    ///
+    /// The state only computes early mining work while there is a subscription.
+    ///
+    /// Returns [`ReadResponse::MiningCandidateChanges`].
+    MiningCandidateChanges,
+
     /// Get the average solution rate in the best chain.
     ///
     /// Returns [`ReadResponse::SolutionRate`]
@@ -1685,6 +1781,26 @@ pub enum ReadRequest {
     /// Returns [`ReadResponse::TipBlockSize(usize)`](ReadResponse::TipBlockSize)
     /// with the current best chain tip block size in bytes.
     TipBlockSize,
+
+    /// Checks the height and the contextual difficulty and time of a header that is a direct child
+    /// of the committed best tip.
+    ///
+    /// Returns [`ReadResponse::ValidBestTipHeader`] or an error, without caching a verdict.
+    /// Callers must independently check proof of work and bound compact block resources.
+    CheckBestTipHeader {
+        /// The candidate header.
+        header: Arc<block::Header>,
+        /// The height from the candidate's coinbase transaction.
+        height: block::Height,
+    },
+
+    /// Checks the history and authorizing data commitments of an NU5 or later block that is a
+    /// direct child of the committed best tip.
+    ///
+    /// Callers must first bound the block and check its transaction Merkle root.
+    /// Returns [`ReadResponse::ValidBestTipBlockCommitments`] or an error, without caching a
+    /// verdict. Success does not imply the block or its transactions are valid.
+    CheckBestTipBlockCommitments(Arc<Block>),
 
     /// Returns [`ReadResponse::NonFinalizedBlocksListener`] with a channel receiver
     /// allowing the caller to listen for new blocks in the non-finalized state.
@@ -1715,10 +1831,12 @@ impl ReadRequest {
             ReadRequest::Block(_) => "block",
             ReadRequest::AnyChainBlock(_) => "any_chain_block",
             ReadRequest::BlockAndSize(_) => "block_and_size",
+            ReadRequest::RawBlock(_) => "raw_block",
             ReadRequest::SpentOutputs(_) => "spent_outputs",
             ReadRequest::BlockHeader(_) => "block_header",
             ReadRequest::Transaction(_) => "transaction",
             ReadRequest::AnyChainTransaction(_) => "any_chain_transaction",
+            ReadRequest::AnyChainRawTransaction(_) => "any_chain_raw_transaction",
             ReadRequest::TransactionIdsForBlock(_) => "transaction_ids_for_block",
             ReadRequest::AnyChainTransactionIdsForBlock(_) => "any_chain_transaction_ids_for_block",
             ReadRequest::UnspentBestChainUtxo { .. } => "unspent_best_chain_utxo",
@@ -1747,9 +1865,13 @@ impl ReadRequest {
             #[cfg(feature = "indexer")]
             ReadRequest::SpendingTransactionId(_) => "spending_transaction_id",
             ReadRequest::ChainInfo => "chain_info",
+            ReadRequest::MiningCandidate => "mining_candidate",
+            ReadRequest::MiningCandidateChanges => "mining_candidate_changes",
             ReadRequest::SolutionRate { .. } => "solution_rate",
             ReadRequest::CheckBlockProposalValidity(_) => "check_block_proposal_validity",
             ReadRequest::TipBlockSize => "tip_block_size",
+            ReadRequest::CheckBestTipHeader { .. } => "check_best_tip_header",
+            ReadRequest::CheckBestTipBlockCommitments(_) => "check_best_tip_block_commitments",
             ReadRequest::NonFinalizedBlocksListener { .. } => "non_finalized_blocks_listener",
             ReadRequest::IsTransparentOutputSpent(_) => "is_transparent_output_spent",
         }
@@ -1804,9 +1926,11 @@ impl TryFrom<Request> for ReadRequest {
             }
 
             Request::CommitSemanticallyVerifiedBlock(_)
+            | Request::CommitContextuallyVerifiedBlock(_)
             | Request::CommitCheckpointVerifiedBlock(_)
             | Request::InvalidateBlock(_)
-            | Request::ReconsiderBlock(_) => Err("ReadService does not write blocks"),
+            | Request::ReconsiderBlock(_)
+            | Request::MiningCandidate(_) => Err("ReadService does not write blocks"),
 
             Request::AwaitUtxo(_) => Err("ReadService does not track pending UTXOs. \
                      Manually convert the request to ReadRequest::AnyChainUtxo, \
