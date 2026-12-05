@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: breaking
+body: '`sapling_prover()` returns a `CoinbaseProver`, which is only available when the Sapling proving parameters are. The new `sapling-coinbase` feature bundles them; Sapling proofs are verified with embedded verifying keys either way.'
+time: 2026-12-02T14:59:15.000000000Z

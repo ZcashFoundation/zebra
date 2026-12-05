@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'Release builds no longer bundle the ~50 MB Sapling proving parameters: Sapling proofs are verified with embedded verifying keys. A miner address the coinbase can pay through Sapling needs a build with `--features sapling-coinbase`; without it, zebrad refuses to start. That includes a unified address with Orchard and Sapling receivers on the default Regtest, which never activates NU5.'
+time: 2026-12-02T14:48:25.000000000Z

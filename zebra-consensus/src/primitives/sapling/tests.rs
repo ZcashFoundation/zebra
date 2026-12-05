@@ -390,3 +390,30 @@ async fn fallback_verifications_are_bounded() {
         .await
         .expect("a valid bundle verifies once a permit is available");
 }
+
+/// The embedded verifying keys are the ones in the Sapling proving parameters.
+#[test]
+fn embedded_verifying_keys_match_parameters() {
+    let (spend_vk, output_vk) = zcash_proofs::prover::LocalTxProver::bundled().verifying_keys();
+
+    let mut spend = vec![];
+    spend_vk
+        .write(&mut spend)
+        .expect("writing to a Vec succeeds");
+    let mut output = vec![];
+    output_vk
+        .write(&mut output)
+        .expect("writing to a Vec succeeds");
+
+    assert_eq!(spend, super::SPEND_VK_BYTES);
+    assert_eq!(output, super::OUTPUT_VK_BYTES);
+}
+
+/// The coinbase prover is available exactly when this build bundles the proving parameters.
+#[test]
+fn coinbase_prover_matches_sapling_coinbase_feature() {
+    assert_eq!(
+        super::prover().is_available(),
+        cfg!(feature = "sapling-coinbase")
+    );
+}

@@ -15,7 +15,15 @@ use tower::{util::ServiceFn, Service};
 use tower_batch_control::{Batch, BatchControl, RequestWeight};
 use tower_fallback::Fallback;
 
-use sapling_crypto::{bundle::Authorized, BatchValidator, Bundle};
+use rand::Rng;
+use sapling_crypto::{
+    bundle::{Authorized, GrothProofBytes},
+    circuit::{self, OutputVerifyingKey, SpendVerifyingKey},
+    keys::EphemeralSecretKey,
+    prover::{OutputProver, SpendProver},
+    value::{NoteValue, ValueCommitTrapdoor},
+    BatchValidator, Bundle, Diversifier, MerklePath, PaymentAddress, ProofGenerationKey, Rseed,
+};
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::value::ZatBalance;
 use zebra_chain::transaction::{SigHash, UnminedTxId};
@@ -30,20 +38,125 @@ use super::{
 #[cfg(test)]
 mod tests;
 
-/// Sapling prover containing spend and output params for the Sapling circuit.
+/// Sapling prover containing spend and output params for the Sapling circuit, if this build has them.
 ///
-/// Used to:
-///
-/// - construct Sapling outputs in coinbase txs, and
-/// - verify Sapling shielded data in the tx verifier.
-static SAPLING: Lazy<LocalTxProver> = Lazy::new(LocalTxProver::bundled);
+/// Used to construct Sapling outputs in coinbase txs.
+static SAPLING: Lazy<Option<LocalTxProver>> = Lazy::new(load_proving_parameters);
 
-/// Returns the shared Sapling prover.
+/// Returns the Sapling proving parameters bundled into this build.
+#[cfg(feature = "sapling-coinbase")]
+fn load_proving_parameters() -> Option<LocalTxProver> {
+    Some(LocalTxProver::bundled())
+}
+
+/// Returns `None`: this build has no Sapling proving parameters.
+#[cfg(not(feature = "sapling-coinbase"))]
+fn load_proving_parameters() -> Option<LocalTxProver> {
+    None
+}
+
+/// The encoded Sapling Spend verifying key, from the Sapling proving parameters.
+const SPEND_VK_BYTES: &[u8] = include_bytes!("sapling/spend.vk");
+
+/// The encoded Sapling Output verifying key, from the Sapling proving parameters.
+const OUTPUT_VK_BYTES: &[u8] = include_bytes!("sapling/output.vk");
+
+/// The Sapling verifying keys, so verification doesn't need the proving parameters.
+static VERIFYING_KEYS: Lazy<(SpendVerifyingKey, OutputVerifyingKey)> = Lazy::new(|| {
+    (
+        SpendVerifyingKey::read(SPEND_VK_BYTES).expect("embedded Spend verifying key is valid"),
+        OutputVerifyingKey::read(OUTPUT_VK_BYTES).expect("embedded Output verifying key is valid"),
+    )
+});
+
+/// Returns the shared Sapling prover for coinbase outputs.
 ///
-/// Parsing the bundled Sapling parameters takes time, so callers that build Sapling
+/// Parsing the Sapling parameters takes time, so callers that build Sapling
 /// outputs share this prover instead of parsing the parameters again.
-pub fn prover() -> &'static LocalTxProver {
-    &SAPLING
+pub fn prover() -> CoinbaseProver {
+    CoinbaseProver(SAPLING.as_ref())
+}
+
+/// Creates Sapling coinbase output proofs, if the Sapling proving parameters are available.
+///
+/// Callers must check [`CoinbaseProver::is_available`] before adding Sapling outputs.
+#[derive(Clone, Copy)]
+pub struct CoinbaseProver(Option<&'static LocalTxProver>);
+
+impl CoinbaseProver {
+    /// Returns `true` if this prover can create Sapling proofs.
+    pub fn is_available(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn params(&self) -> &'static LocalTxProver {
+        self.0
+            .expect("callers check is_available before adding Sapling outputs")
+    }
+}
+
+impl SpendProver for CoinbaseProver {
+    type Proof = GrothProofBytes;
+
+    fn prepare_circuit(
+        proof_generation_key: ProofGenerationKey,
+        diversifier: Diversifier,
+        rseed: Rseed,
+        value: NoteValue,
+        alpha: jubjub::Fr,
+        rcv: ValueCommitTrapdoor,
+        anchor: bls12_381::Scalar,
+        merkle_path: MerklePath,
+    ) -> Option<circuit::Spend> {
+        <LocalTxProver as SpendProver>::prepare_circuit(
+            proof_generation_key,
+            diversifier,
+            rseed,
+            value,
+            alpha,
+            rcv,
+            anchor,
+            merkle_path,
+        )
+    }
+
+    fn create_proof<R: Rng>(&self, circuit: circuit::Spend, rng: &mut R) -> Self::Proof {
+        <LocalTxProver as SpendProver>::encode_proof(SpendProver::create_proof(
+            self.params(),
+            circuit,
+            rng,
+        ))
+    }
+
+    fn encode_proof(proof: Self::Proof) -> GrothProofBytes {
+        proof
+    }
+}
+
+impl OutputProver for CoinbaseProver {
+    type Proof = GrothProofBytes;
+
+    fn prepare_circuit(
+        esk: &EphemeralSecretKey,
+        payment_address: PaymentAddress,
+        rcm: jubjub::Fr,
+        value: NoteValue,
+        rcv: ValueCommitTrapdoor,
+    ) -> circuit::Output {
+        <LocalTxProver as OutputProver>::prepare_circuit(esk, payment_address, rcm, value, rcv)
+    }
+
+    fn create_proof<R: Rng>(&self, circuit: circuit::Output, rng: &mut R) -> Self::Proof {
+        <LocalTxProver as OutputProver>::encode_proof(OutputProver::create_proof(
+            self.params(),
+            circuit,
+            rng,
+        ))
+    }
+
+    fn encode_proof(proof: Self::Proof) -> GrothProofBytes {
+        proof
+    }
 }
 
 /// A Sapling verification item, used as the request type of the service.
@@ -142,10 +255,10 @@ impl Drop for Verifier {
 
         // The validation is CPU-intensive; do it on a dedicated thread so it does not block.
         rayon::spawn_fifo(move || {
-            let (spend_vk, output_vk) = SAPLING.verifying_keys();
+            let (spend_vk, output_vk) = &*VERIFYING_KEYS;
 
             // Validate the batch and send the result through the channel.
-            let res = batch.validate(&spend_vk, &output_vk, rand::rng());
+            let res = batch.validate(spend_vk, output_vk, rand::rng());
             let _ = tx.send(Some(res));
         });
     }
@@ -202,8 +315,8 @@ impl Service<BatchControl<Item>> for Verifier {
                 async move {
                     let start = std::time::Instant::now();
                     let spawn_result = tokio::task::spawn_blocking(move || {
-                        let (spend_vk, output_vk) = SAPLING.verifying_keys();
-                        batch.validate(&spend_vk, &output_vk, rand::rng())
+                        let (spend_vk, output_vk) = &*VERIFYING_KEYS;
+                        batch.validate(spend_vk, output_vk, rand::rng())
                     })
                     .await;
                     let duration = start.elapsed().as_secs_f64();
@@ -251,9 +364,9 @@ pub fn verify_single(
         // The task holds the permit, because dropping this future doesn't cancel the task.
         let is_valid = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (spend_vk, output_vk) = SAPLING.verifying_keys();
+            let (spend_vk, output_vk) = &*VERIFYING_KEYS;
 
-            batch.validate(&spend_vk, &output_vk, rand::rng())
+            batch.validate(spend_vk, output_vk, rand::rng())
         })
         .await
         .map_err(|_| BoxError::from("Sapling bundle validation thread panicked"))?;

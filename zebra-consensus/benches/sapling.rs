@@ -35,8 +35,11 @@ use zebra_chain::{
     transparent,
 };
 
-use sapling_crypto::{bundle::Authorized, BatchValidator, Bundle};
-use zcash_proofs::prover::LocalTxProver;
+use sapling_crypto::{
+    bundle::Authorized,
+    circuit::{OutputVerifyingKey, SpendVerifyingKey},
+    BatchValidator, Bundle,
+};
 use zcash_protocol::value::ZatBalance;
 
 /// A Sapling bundle paired with its transaction sighash, ready for verification.
@@ -97,8 +100,13 @@ fn extract_sapling_items_from_blocks() -> Vec<SaplingItem> {
 }
 
 fn bench_sapling_verify(c: &mut Criterion) {
-    let sapling = LocalTxProver::bundled();
-    let (spend_vk, output_vk) = sapling.verifying_keys();
+    // The verifying keys zebrad embeds.
+    let spend_vk =
+        SpendVerifyingKey::read(&include_bytes!("../src/primitives/sapling/spend.vk")[..])
+            .expect("embedded Spend verifying key is valid");
+    let output_vk =
+        OutputVerifyingKey::read(&include_bytes!("../src/primitives/sapling/output.vk")[..])
+            .expect("embedded Output verifying key is valid");
     let source_items = extract_sapling_items_from_blocks();
 
     let mut group = c.benchmark_group("groth16_sapling");

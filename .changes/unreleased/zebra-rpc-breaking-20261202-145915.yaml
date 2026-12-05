@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: breaking
+body: '`MinerParamsError` is now `#[non_exhaustive]`, and has a new `SaplingCoinbaseUnavailable` variant: without the `sapling-coinbase` feature, `MinerParams::new` rejects a miner address the coinbase can pay through Sapling. Enable the feature, or use a transparent address or a unified address without a Sapling receiver.'
+time: 2026-12-02T14:59:15.000000000Z

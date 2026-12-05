@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Added
+body: 'Added a `sapling-coinbase` feature, which bundles the Sapling proving parameters so the coinbase can pay a Sapling receiver.'
+time: 2026-12-02T18:37:22.000000000Z

@@ -515,6 +515,7 @@ impl MinerParams {
             .miner_address
             .map(|addr| Address::try_from_zcash_address(net, addr))
             .ok_or(MinerParamsError::MissingAddr)??;
+        check_sapling_coinbase(net, &addr, zebra_consensus::sapling_prover().is_available())?;
 
         // Always tag the coinbase with the Zebra marker, even without configured
         // `extra_coinbase_data`, so every block Zebra builds is identifiable. The type of
@@ -577,6 +578,8 @@ impl MinerParams {
     }
 }
 
+/// Skips the Sapling prover check in [`MinerParams::new`], so the caller must make sure this build
+/// can pay `addr`.
 impl From<Address> for MinerParams {
     fn from(addr: Address) -> Self {
         Self {
@@ -589,13 +592,53 @@ impl From<Address> for MinerParams {
 
 /// Errors that can occur when creating [`MinerParams`].
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum MinerParamsError {
+    /// No miner address is configured.
     #[error("Missing miner address")]
     MissingAddr,
+    /// The miner address is invalid, or for another network.
     #[error("Invalid miner address: {0}")]
     InvalidAddr(zcash_address::ConversionError<&'static str>),
+    /// The miner memo is invalid.
     #[error(transparent)]
     InvalidMemo(#[from] zcash_protocol::memo::Error),
+    /// The miner address would be paid through Sapling, but this build can't create Sapling proofs.
+    #[error(
+        "the miner address can be paid through Sapling, but this build can't create Sapling \
+         proofs: enable the 'sapling-coinbase' feature, or use a transparent address or a \
+         unified address without a Sapling receiver"
+    )]
+    SaplingCoinbaseUnavailable,
+}
+
+/// Rejects a miner address that the coinbase can pay through Sapling when this build can't create
+/// Sapling proofs. A unified address falls back from Orchard to Sapling at heights before NU5.
+fn check_sapling_coinbase(
+    net: &Network,
+    addr: &Address,
+    sapling_prover_available: bool,
+) -> Result<(), MinerParamsError> {
+    // Mainnet and the default Testnet are mined far above NU5; other networks may be below it.
+    let orchard_always_paid = !net.is_a_test_network()
+        || net.is_default_testnet()
+        || zebra_chain::parameters::NetworkUpgrade::Nu5
+            .activation_height(net)
+            .is_some_and(|height| height <= block::Height(1));
+
+    let pays_sapling = match addr {
+        Address::Sapling(_) => true,
+        Address::Unified(addr) => {
+            addr.sapling().is_some() && (addr.orchard().is_none() || !orchard_always_paid)
+        }
+        _ => false,
+    };
+
+    if pays_sapling && !sapling_prover_available {
+        return Err(MinerParamsError::SaplingCoinbaseUnavailable);
+    }
+
+    Ok(())
 }
 
 impl From<zcash_address::ConversionError<&'static str>> for MinerParamsError {
@@ -746,7 +789,13 @@ where
         mined_block_sender: Option<mpsc::Sender<(block::Hash, block::Height)>>,
     ) -> Self {
         Self {
-            miner_params: MinerParams::new(net, conf).ok(),
+            miner_params: MinerParams::new(net, conf)
+                .inspect_err(|error| {
+                    if matches!(error, MinerParamsError::SaplingCoinbaseUnavailable) {
+                        tracing::warn!(%error, "mining is disabled");
+                    }
+                })
+                .ok(),
             block_verifier_router,
             sync_status,
             mined_block_sender: mined_block_sender

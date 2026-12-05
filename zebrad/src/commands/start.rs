@@ -95,7 +95,8 @@ use tracing::Instrument;
 use zebra_chain::block::genesis::regtest_genesis_block;
 use zebra_consensus::router::BackgroundTaskHandles;
 use zebra_rpc::{
-    config::rpc::StaticCredentialsError, methods::RpcImpl, server::RpcServer, SubmitBlockChannel,
+    config::rpc::StaticCredentialsError, methods::RpcImpl, server::RpcServer, MinerParams,
+    MinerParamsError, SubmitBlockChannel,
 };
 
 use crate::{
@@ -290,6 +291,16 @@ impl StartCmd {
         } else {
             config
         };
+
+        // Fail at startup, rather than at the first block template, on a miner address this build
+        // can't pay.
+        if config.mining.miner_address.is_some() {
+            if let Err(err @ MinerParamsError::SaplingCoinbaseUnavailable) =
+                MinerParams::new(&config.network.network, config.mining.clone())
+            {
+                return Err(eyre!("invalid mining.miner_address: {err}"));
+            }
+        }
 
         let zcashd_compat_block_gossip_peer_ips = if config.zcashd_compat.enabled {
             if config.zcashd_compat.block_gossip_peer_ips.is_empty() {
