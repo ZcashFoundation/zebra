@@ -1,0 +1,4 @@
+project: zebra-test
+kind: Deprecated
+body: Deprecated `net::zebra_skip_network_tests`. Zebra's default tests only use localhost, so no test calls it any more.
+time: 2026-12-05T10:08:05.351035569Z

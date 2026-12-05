@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use color_eyre::eyre::{eyre, Result};
+use color_eyre::eyre::Result;
 use indexmap::IndexSet;
 use tempfile::TempDir;
 
@@ -87,15 +87,6 @@ pub fn use_live_peers(config: &mut ZebradConfig) {
     let defaults = zebra_network::Config::default();
     config.network.initial_mainnet_peers = defaults.initial_mainnet_peers;
     config.network.initial_testnet_peers = defaults.initial_testnet_peers;
-}
-
-/// Fails when an explicitly selected test requires outbound network access.
-pub fn require_live_peers() -> Result<()> {
-    if env::var_os("SKIP_NETWORK_TESTS").is_some() {
-        return Err(eyre!("this test requires live network peers. Unset SKIP_NETWORK_TESTS and ensure outbound network access"));
-    }
-
-    Ok(())
 }
 
 /// Returns the default DNS seeders for `network`.

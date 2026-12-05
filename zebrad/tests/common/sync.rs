@@ -25,10 +25,7 @@ use color_eyre::eyre::eyre;
 use zebra_test::{args, prelude::*};
 
 use super::{
-    config::{
-        live_peers, parse_listen_addr, persistent_test_config, require_live_peers, testdir,
-        use_live_peers,
-    },
+    config::{live_peers, parse_listen_addr, persistent_test_config, testdir, use_live_peers},
     launch::ZebradTestDirExt,
 };
 
@@ -203,8 +200,6 @@ pub fn sync_until(
     checkpoint_sync: bool,
     check_legacy_chain: bool,
 ) -> Result<TempDir> {
-    require_live_peers()?;
-
     sync_until_with_peers(
         height,
         network,
@@ -429,8 +424,6 @@ pub fn cached_mandatory_checkpoint_test_config(network: &Network) -> Result<Zebr
 /// The test passes when `zebrad` logs the `stop_regex`.
 /// Typically this is `STOP_AT_HEIGHT_REGEX`,
 /// with an extra check for checkpoint or full validation.
-///
-/// This test ignores the `SKIP_NETWORK_TESTS` env var.
 ///
 /// # Test Status
 ///
