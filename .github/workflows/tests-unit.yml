@@ -122,37 +122,11 @@ jobs:
           fi
           exit "$status"
 
-      - name: Check exact Nextest selectors
+      # Fails when a test runs in no workflow or a selector names no test, and
+      # summarizes where each test runs.
+      - name: Check Nextest test selection
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import tomllib
-
-          with open(".config/nextest.toml", "rb") as config_file:
-              profiles = tomllib.load(config_file)["profile"]
-
-          selectors = set()
-          for profile in profiles.values():
-              filters = [profile.get("default-filter", "")]
-              filters.extend(override.get("filter", "") for override in profile.get("overrides", []))
-              for expression in filters:
-                  selectors.update(re.findall(r"\btest\(\s*=\s*([^\s)]+)\s*\)", expression))
-
-          inventory = json.loads(subprocess.check_output([
-              "cargo", "nextest", "list", "--profile", "ci", "--cargo-profile", "ci-test",
-              "--locked", "--features", os.environ["TEST_FEATURES"], "--run-ignored=all",
-              "--ignore-default-filter", "--message-format", "json",
-          ]))
-          tests = {name for suite in inventory["rust-suites"].values() for name in suite["testcases"]}
-          missing = sorted(selectors - tests)
-          if missing:
-              raise SystemExit("Exact Nextest selectors missing from the test inventory:\n" + "\n".join(missing))
-          print(f"Checked {len(selectors)} exact Nextest selectors.")
-          PY
+        run: python3 .github/scripts/check-test-selection.py --cargo-profile ci-test --locked --features "$TEST_FEATURES"
 
       - name: Run zebra-state indexer tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}

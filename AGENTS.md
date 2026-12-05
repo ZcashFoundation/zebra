@@ -240,7 +240,7 @@ S::Future: Send + 'static,
 
 - **Unit/property tests**: `src/*/tests/` within each crate (`prop.rs`, `vectors.rs`, `preallocate.rs`)
 - **zebrad tests**: `zebrad/tests/main.rs` is the canonical source for test tiers and local `cargo nextest` examples.
-- **Adding new zebrad tests**: Place the test in the appropriate module tier. No nextest config changes needed.
+- **Adding new zebrad tests**: Place the test in the appropriate module tier. `unit::` and `integration::` tests need no nextest config changes. A `stateful::` or `e2e::` test needs a workflow that selects it, or an entry in the `manual-only` profile in `.config/nextest.toml`; `.github/scripts/check-test-selection.py` fails otherwise.
 - Async tests: `#[tokio::test]` with timeouts for long-running tests
 - Test configs must match real network parameters (don't rely on defaults)
 

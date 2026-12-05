@@ -132,7 +132,7 @@ module mixes runtime-only checks with feature-dependent gRPC or binary checks.
 
 ### Expected Consequences
 
-- Adding a new test requires placing a function in the right module — no nextest or CI config changes.
+- Adding a `unit::` or `integration::` test requires placing a function in the right module, with no nextest or CI config changes. A new `stateful::` or `e2e::` test also needs a workflow that selects it, or an entry in the `manual-only` Nextest profile. The unit test job runs `.github/scripts/check-test-selection.py`, which fails on a test that no workflow selects and on a selector that names no test.
 - The manual exclusion denylist in nextest is eliminated. New stateful and E2E tests are automatically excluded from PR CI by their module path.
 - Test discoverability improves: `cargo nextest list -E 'test(/^stateful::/)'` shows all stateful tests, and `cargo nextest list -E 'test(/^e2e::/)'` shows all E2E tests.
 - The single binary compiles ~4,400 lines of test code regardless of which tests will run. This is acceptable at current scale but should be revisited if the test suite grows 5-10x.
@@ -146,6 +146,8 @@ The shared test helpers (`failure_messages.rs`, `cached_state.rs`, `test_type.rs
 
 - 2026-12-02. Removed the lightwalletd and zcashd-compat suite enable flags and
   moved the live Mainnet handshake to scheduled advisory CI.
+- 2026-12-05. Added the test selection check and the `manual-only` profile,
+  and moved the live Mainnet sync tests to scheduled advisory CI.
 
 ## More Information
 

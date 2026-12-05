@@ -96,9 +96,9 @@ jobs:
         run: cargo nextest run --profile ci --locked --release --features default-release-binaries --run-ignored=all
 
   live-mainnet-peer-handshake:
-    name: Live Mainnet peer handshake
+    name: Live Mainnet peer handshake and sync
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
@@ -115,6 +115,19 @@ jobs:
       - uses: ./.github/actions/setup-zebra-build
       - name: Check DNS seeding and peer handshake
         run: cargo nextest run --profile ci-e2e --cargo-profile ci-test --locked -p zebrad --test zebrad-tests --features default-release-binaries --run-ignored=only -E 'test(=e2e::network::live_mainnet_peer_handshake)'
+
+      # These sync the first Mainnet checkpoints from public peers, so they
+      # check the same paths as PR CI's local-peer syncs against real peers.
+      - name: Sync early Mainnet checkpoints from public peers
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo nextest run --profile ci-e2e --cargo-profile ci-test --locked -p zebrad
+          --test zebrad-tests --features default-release-binaries --run-ignored=only -E '
+          test(=e2e::sync::activate_mempool_mainnet)
+          or test(=e2e::sync::sync_large_checkpoints_empty)
+          or test(=e2e::sync::sync_large_checkpoints_mempool_mainnet)
+          or test(=e2e::trusted_chain::trusted_chain_sync_mainnet_finalized_tip_changes)'
+
 
   nightly-docs:
     name: Nightly documentation
