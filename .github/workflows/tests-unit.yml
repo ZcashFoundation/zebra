@@ -224,10 +224,19 @@ jobs:
       # release also checks the lockfile directly.
       - name: Check no git dependencies
         run: |
-          if grep -n '^source = "git+' Cargo.lock; then
-            echo "::error file=Cargo.lock,title=Git dependency in a release::Each source listed above must come from crates.io before release."
-            exit 1
-          fi
+          status=0
+          grep -n '^source = "git+' Cargo.lock || status=$?
+          case "$status" in
+            0)
+              echo "::error file=Cargo.lock,title=Git dependency in a release::Each source listed above must come from crates.io before release."
+              exit 1
+              ;;
+            1) ;;
+            *)
+              echo "::error file=Cargo.lock::Couldn't read Cargo.lock"
+              exit "$status"
+              ;;
+          esac
 
   unit-tests:
     runs-on: ubuntu-26.04
