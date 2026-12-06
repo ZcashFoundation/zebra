@@ -178,6 +178,9 @@ impl ZebradConfig {
             config::Environment::default()
                 .separator("__")
                 .try_parsing(true)
+                // Only this key is split at commas.
+                .list_separator(",")
+                .with_list_parse_key("mempool.reject_shielded_pools")
                 .source(Some(filtered_env)),
         );
 

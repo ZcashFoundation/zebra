@@ -56,6 +56,8 @@ The mempool has the following configurable parameters:
 
 4. **Max Data Carrier Bytes** (`max_datacarrier_bytes`): Optional maximum size of an `OP_RETURN` output script in bytes. If omitted, defaults to 83 (80-byte payload plus opcode overhead).
 
+5. **Reject Shielded Pools** (`reject_shielded_pools`): A list of the shielded pools (`"sapling"`, `"orchard"`, `"ironwood"`) whose transactions the mempool refuses as non-standard, before verification. Empty by default. See [Rejected shielded pools](../user/mining.md#rejected-shielded-pools).
+
 ## State Management
 
 The mempool maintains an `ActiveState` which can be either:

@@ -62,6 +62,7 @@ fn template_with_max_time(net: &Network, max_time: DateTime32) -> BlockTemplateR
         vec![],
         None,
     )
+    .unwrap()
 }
 
 /// Returns a template for the notification and coinbase tests.
@@ -317,7 +318,7 @@ async fn in_flight_coinbase_is_retained_across_height_changes() {
             proof_released
                 .blocking_recv()
                 .expect("the test releases the proof before awaiting it");
-            coinbase
+            Ok(coinbase)
         }),
     ));
 

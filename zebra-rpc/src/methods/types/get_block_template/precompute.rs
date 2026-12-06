@@ -107,6 +107,9 @@ pub(crate) const TEMPLATE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30)
 /// and the mempool disagree about the tip.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// The task that builds the coinbase transaction [`run()`] precomputes, and its result.
+type CoinbaseBuild = JoinHandle<RpcResult<TransactionTemplate<NegativeOrZero>>>;
+
 /// A block template for the block after the current chain tip, shared between [`run()`] and the
 /// `getblocktemplate` RPC.
 #[derive(Clone)]
@@ -269,7 +272,7 @@ pub(crate) async fn run<Mempool, ReadStateService, Tip, SyncStatus>(
 {
     // The coinbase transaction for a coinbase-only block at this height, built while we're idle. A
     // shielded coinbase takes seconds to prove, which is too slow to do after the tip changes.
-    let mut next_coinbase: Option<(Height, JoinHandle<TransactionTemplate<NegativeOrZero>>)> = None;
+    let mut next_coinbase: Option<(Height, CoinbaseBuild)> = None;
 
     // Whether the last build failed, so a failing spell is logged once rather than every second.
     let mut was_failing = false;
@@ -856,7 +859,8 @@ where
             mempool_tx_deps,
             Some(&coinbase_cache),
             parent_nsm_value_balance,
-        );
+        )
+        .map_misc_error()?;
 
         // `submit_old` depends on the long poll ID the client sent, so the RPC sets it.
         let template = BlockTemplateResponse::new_internal(
@@ -867,19 +871,19 @@ where
             long_poll_id,
             mempool_txs,
             None,
-        );
+        )?;
         metrics::histogram!("rpc.getblocktemplate.build.duration_seconds")
             .record(started.elapsed().as_secs_f64());
-        Some(template)
+        RpcResult::Ok(Some(template))
     })
     .await
-    .map_misc_error()
+    .map_misc_error()?
 }
 
 /// Starts building the coinbase transaction for a coinbase-only block at `height`, unless it is
 /// already built or another coinbase is still being built.
 fn start_precomputing_coinbase(
-    next_coinbase: &mut Option<(Height, JoinHandle<TransactionTemplate<NegativeOrZero>>)>,
+    next_coinbase: &mut Option<(Height, CoinbaseBuild)>,
     network: &Network,
     miner_params: &MinerParams,
     height: Height,
@@ -903,7 +907,7 @@ fn start_precomputing_coinbase(
         height,
         tokio::task::spawn_blocking(move || {
             TransactionTemplate::new_coinbase(&network, height, &miner_params, Amount::zero())
-                .expect("valid coinbase tx")
+                .map_misc_error()
         }),
     ));
 }
@@ -913,7 +917,7 @@ fn start_precomputing_coinbase(
 /// A coinbase built for another height has the wrong BIP-34 height and subsidy. Keep tracking it
 /// until it finishes, so a later precomputation cannot detach an unfinished proof.
 async fn store_precomputed_coinbase(
-    next_coinbase: &mut Option<(Height, JoinHandle<TransactionTemplate<NegativeOrZero>>)>,
+    next_coinbase: &mut Option<(Height, CoinbaseBuild)>,
     height: Height,
     coinbase_cache: &CoinbaseCache,
 ) {
@@ -932,7 +936,8 @@ async fn store_precomputed_coinbase(
     match coinbase.await {
         // A coinbase-only block pays no fees, so this also caches the zero-fee coinbase that
         // ZIP-317 transaction selection needs for its size and sigop limits.
-        Ok(coinbase) => coinbase_cache.store(height, Amount::zero(), None, coinbase),
+        Ok(Ok(coinbase)) => coinbase_cache.store(height, Amount::zero(), None, coinbase),
+        Ok(Err(error)) => tracing::debug!(?error, "failed to precompute a coinbase transaction"),
         Err(error) => tracing::warn!(?error, "precomputed coinbase transaction task failed"),
     }
 }

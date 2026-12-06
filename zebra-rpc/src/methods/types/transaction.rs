@@ -227,12 +227,18 @@ impl TransactionTemplate<NegativeOrZero> {
             )
         };
 
+        use super::get_block_template::ShieldedPool::{Ironwood, Orchard, Sapling};
+        let rejected = |pool| miner_params.rejected_pools.contains(&pool);
+        let orchard_pool = if use_ironwood { Ironwood } else { Orchard };
+
         match miner_params.addr() {
             Address::Unified(addr) => addr
                 .orchard()
+                .filter(|_| !rejected(orchard_pool))
                 .and_then(|addr| add_shielded_reward(&mut builder, addr))
                 .or_else(|| {
                     addr.sapling()
+                        .filter(|_| !rejected(Sapling))
                         .and_then(|addr| add_sapling_reward(&mut builder, addr))
                 })
                 .or_else(|| {
@@ -240,7 +246,7 @@ impl TransactionTemplate<NegativeOrZero> {
                         .and_then(|addr| add_transparent_reward(&mut builder, addr))
                 }),
 
-            Address::Sapling(addr) => add_sapling_reward(&mut builder, addr),
+            Address::Sapling(addr) if !rejected(Sapling) => add_sapling_reward(&mut builder, addr),
 
             Address::Transparent(addr) => add_transparent_reward(&mut builder, addr),
 

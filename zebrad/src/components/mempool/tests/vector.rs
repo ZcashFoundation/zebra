@@ -3215,6 +3215,84 @@ async fn mempool_early_output_check_uses_configured_datacarrier_limit() -> Resul
     Ok(())
 }
 
+/// A transaction with a part in a pool listed in `reject_shielded_pools` is refused before
+/// verification, and it reaches the verifier when another pool is listed instead. The refusal is
+/// cached until the next block, and doesn't change the score of the peer that sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempool_refuses_listed_shielded_pools() {
+    use mempool::config::ShieldedPool::{Ironwood, Orchard, Sapling};
+    use proptest::{prelude::*, strategy::ValueTree, test_runner::TestRunner};
+    use std::task::Poll;
+
+    let _init_guard = zebra_test::init();
+    let mainnet_tx = |is_wanted: fn(&Transaction) -> bool| {
+        Network::Mainnet
+            .unmined_transactions_in_blocks(1..)
+            .map(|tx| tx.transaction)
+            .find(|tx| is_wanted(&tx.transaction))
+            .expect("the Mainnet test blocks have coinbase, Sapling and Orchard transactions")
+    };
+    // The Mainnet test blocks are older than Ironwood, so generate a transaction. It spends a
+    // transparent coinbase output, which Mainnet only allows into a shielded pool.
+    let coinbase_spend = transparent::Input::PrevOut {
+        outpoint: OutPoint::from_usize(mainnet_tx(Transaction::is_coinbase).id.mined_id(), 0),
+        unlock_script: transparent::Script::new(&[]),
+        sequence: u32::MAX,
+    };
+    let ironwood_tx = Transaction::v6_strategy(zebra_chain::LedgerState::default())
+        .prop_filter("the transaction has Ironwood and no Sapling data", |tx| {
+            tx.has_ironwood_shielded_data() && !tx.has_sapling_shielded_data()
+        })
+        .new_tree(&mut TestRunner::deterministic())
+        .expect("the V6 strategy generates Ironwood transactions")
+        .current()
+        .with_transparent_inputs(vec![coinbase_spend])
+        .with_transparent_outputs(Vec::new());
+
+    let sapling_tx = mainnet_tx(|tx| !tx.is_coinbase() && tx.has_sapling_shielded_data());
+    let orchard_tx = mainnet_tx(|tx| !tx.is_coinbase() && tx.has_orchard_shielded_data());
+
+    for (pool, other_pool, tx) in [
+        (Sapling, Ironwood, sapling_tx),
+        (Orchard, Ironwood, orchard_tx),
+        (Ironwood, Sapling, Arc::new(ironwood_tx).into()),
+    ] {
+        for listed in [pool, other_pool] {
+            let config = mempool::Config {
+                reject_shielded_pools: vec![listed],
+                ..Default::default()
+            };
+            let (mut mempool, mut tx_verifier, mut misbehavior_rx) =
+                enabled_mempool_with_mock_verifier(&Network::Mainnet, config).await;
+            let candidates = vec![Gossip::Tx(tx.clone())];
+            let source = "203.0.113.7:8233".parse().unwrap();
+            let request = Request::QueueFromPeer { candidates, source };
+            (&mut mempool).oneshot(request).await.unwrap();
+            let refusal = futures::future::poll_fn(|cx| {
+                let _ = mempool.poll_ready(cx);
+                let refusal = mempool.storage().rejection_error(&tx.id);
+                refusal.map_or(Poll::Pending, Poll::Ready)
+            });
+
+            // The verifier is called first, unless the transaction is refused before it.
+            tokio::select! {
+                request = tx_verifier.expect_request_that(|_| true) => {
+                    assert_eq!(listed, other_pool, "a {pool:?} transaction is refused");
+                    request.respond(Err(TransactionError::NoInputs));
+                }
+                error = refusal => {
+                    let error = error.to_string();
+                    assert_eq!(listed, pool, "a {pool:?} transaction is verified: {error}");
+                    let named = format!("{pool:?} pool, which mempool.reject_shielded_pools");
+                    assert!(error.contains(&named), "{error}");
+                    assert!(error.contains("until the next chain tip block"), "{error}");
+                    assert!(misbehavior_rx.try_recv().is_err(), "a refusal scores no peer");
+                }
+            }
+        }
+    }
+}
+
 /// Queue checks reap abandoned output channels without waiting for a new block.
 #[tokio::test]
 async fn stalled_tip_queue_check_prunes_abandoned_output_waiters() {

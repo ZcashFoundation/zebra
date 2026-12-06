@@ -24,7 +24,7 @@ use zebra_chain::{
 use crate::client::TransactionTemplate;
 use crate::config::mining::{default_miner_address, MinerAddressType};
 
-use super::MinerParams;
+use super::{MinerParams, ShieldedPool::*};
 
 /// PoW test networks can restart a stalled chain, but must still be synchronized.
 #[test]
@@ -160,7 +160,8 @@ fn template_reports_selected_transaction_dependencies() {
         dependencies,
         None,
         Some(Amount::zero()),
-    );
+    )
+    .unwrap();
     let chain_info = GetBlockTemplateChainInfo {
         expected_difficulty: CompactDifficulty::from(ExpandedDifficulty::from(U256::one())),
         chain_value_pools: Default::default(),
@@ -186,7 +187,8 @@ fn template_reports_selected_transaction_dependencies() {
         long_poll_id,
         selected,
         None,
-    );
+    )
+    .unwrap();
     let [parent_index, child_index] = [parent_hash, child_hash].map(|hash| {
         template
             .transactions
@@ -648,6 +650,41 @@ fn coinbase_at_nu6_3_routes_shielded_output_to_ironwood() {
     );
     zebra_consensus::transaction::check::coinbase_outputs_are_decryptable(&coinbase, &net, height)
         .expect("Ironwood coinbase output is recoverable with the zero outgoing viewing key");
+}
+
+/// The coinbase skips each miner address receiver that it would pay into a rejected pool at its
+/// height, ending at the transparent receiver.
+#[test]
+fn coinbase_skips_receivers_in_rejected_pools() {
+    let net = Network::Mainnet;
+    let nu6_3 = NetworkUpgrade::Nu6_3.activation_height(&net).unwrap();
+    let before = nu6_3.previous().unwrap();
+    let unified = default_miner_address(net.kind(), &MinerAddressType::Unified);
+    let sapling_addr = default_miner_address(net.kind(), &MinerAddressType::Sapling);
+
+    for (address, pools, height, paid) in [
+        (unified, vec![Ironwood], before, "orchard"),
+        (unified, vec![Orchard], before, "sapling"),
+        (unified, vec![Orchard], nu6_3, "ironwood"),
+        (unified, vec![Ironwood], nu6_3, "sapling"),
+        (unified, vec![Sapling, Ironwood], nu6_3, "transparent"),
+        (sapling_addr, vec![Orchard, Ironwood], nu6_3, "sapling"),
+        (sapling_addr, vec![Sapling], nu6_3, "no receiver"),
+    ] {
+        let mut params = MinerParams::from(Address::decode(&net, address).unwrap());
+        params.rejected_pools = pools;
+        let coinbase = TransactionTemplate::new_coinbase(&net, height, &params, Amount::zero());
+        let tx: Result<Transaction, _> =
+            coinbase.map(|tx| tx.data.as_ref().zcash_deserialize_into().unwrap());
+        let paid_pool = match &tx {
+            Err(_) => "no receiver",
+            Ok(tx) if tx.has_sapling_shielded_data() => "sapling",
+            Ok(tx) if tx.has_orchard_shielded_data() => "orchard",
+            Ok(tx) if tx.has_ironwood_shielded_data() => "ironwood",
+            Ok(_) => "transparent",
+        };
+        assert_eq!(paid_pool, paid, "{address}, {height:?}");
+    }
 }
 
 /// Coinbase fee metadata reports the value collected, with ZIP 235 rounded once per block.

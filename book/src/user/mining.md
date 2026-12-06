@@ -9,6 +9,7 @@ Contents:
   - [Miner address](#miner-address)
   - [Extra coinbase data](#extra-coinbase-data)
   - [Miner memo](#miner-memo)
+  - [Rejected shielded pools](#rejected-shielded-pools)
   - [RPC section](#rpc-section)
 - [Running zebra](#running-zebra)
 - [Testing the setup](#testing-the-setup)
@@ -91,6 +92,14 @@ miner_memo = "Mined by MyPoolName"
 
 - Like `extra_coinbase_data`, the value is always encoded as raw UTF-8 bytes (no hex-decoding), and is limited to 512 bytes.
 - It only takes effect if the block reward is actually paid to a shielded receiver. That means `miner_address` must be a Sapling address, or a Unified Address whose preferred receiver (per the [miner address](#miner-address) rules above) is Orchard or Sapling. If `miner_address` resolves to a transparent receiver, `miner_memo` is configured but silently has no effect, since there is no shielded output to attach it to.
+
+### Rejected shielded pools
+
+[#rejected-shielded-pools]: #rejected-shielded-pools
+
+`reject_shielded_pools` in the `[mempool]` section lists the shielded pools (`"sapling"`, `"orchard"`, `"ironwood"`) whose transactions this node refuses to accept into its mempool, relay, or mine. A transaction is refused when it has a part in a listed pool. The list is empty by default. `ZEBRA_MEMPOOL__REJECT_SHIELDED_POOLS=sapling,orchard` sets it from the environment, where an empty value is an error. `zebrad start --reject-shielded-pool sapling,orchard` adds pools to the list from the command line, and the flag can be repeated.
+
+This is node policy, not a consensus rule: blocks that contain these transactions stay valid, and Zebra accepts them. It works only on the nodes that set it: a miner without it still mines these transactions, so the effect on the network depends on how many miners and relaying nodes list the pool. The coinbase transaction of the node's block templates skips each `miner_address` receiver that it would pay into a listed pool, and Zebra refuses to start when that leaves no receiver to pay. While the shielded pools are listed, the node does not relay spends of its own transparent coinbase rewards, because a transparent coinbase output can only be spent into a shielded pool.
 
 ### RPC section
 

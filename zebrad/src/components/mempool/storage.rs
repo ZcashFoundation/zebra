@@ -154,6 +154,9 @@ pub enum NonStandardTransactionError {
     TooManySigops,
     #[error("transaction has non-standard inputs")]
     NonStandardInputs,
+    #[error("transaction uses the {0:?} pool, which mempool.reject_shielded_pools refuses")]
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    RejectedShieldedPool(config::ShieldedPool),
 }
 
 /// Checks that a transaction's outputs are standard, like the output checks in zcashd's
