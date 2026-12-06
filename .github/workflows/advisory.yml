@@ -71,6 +71,7 @@ jobs:
           components: clippy
           toolchain: beta
           cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-zebra-build
       - name: Run Clippy
         run: cargo clippy ${{ matrix.args }} --features "${{ matrix.features }}"
@@ -88,6 +89,7 @@ jobs:
           toolchain: beta
           cache-key: advisory-unit-tests-beta
           cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
           tool: cargo-nextest
@@ -128,6 +130,7 @@ jobs:
         with:
           toolchain: nightly
           cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-zebra-build
       - name: Build documentation
         run: cargo doc --no-deps --workspace --all-features --document-private-items --target-dir "$(pwd)"/target/internal
@@ -147,6 +150,7 @@ jobs:
         with:
           toolchain: nightly
           cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
           tool: cargo-hack
@@ -168,6 +172,7 @@ jobs:
         with:
           toolchain: nightly
           cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
           tool: cargo-udeps

@@ -43,6 +43,7 @@ jobs:
           cache-on-failure: true
           # Warnings must not fail this job, which isn't a lint check.
           build-warnings: warn
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-criterion
         run: cargo install cargo-criterion --locked
@@ -121,6 +122,7 @@ jobs:
           cache-on-failure: true
           # Warnings must not fail this job, which isn't a lint check.
           build-warnings: warn
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install critcmp
         run: cargo install critcmp --locked
