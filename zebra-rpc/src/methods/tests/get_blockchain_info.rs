@@ -389,3 +389,88 @@ async fn rpc_getblockchaininfo_mainnet_genesis_future_timestamp_is_not_nan() {
         serde_json::from_str(&json).expect("serialized response parses back cleanly");
     assert_eq!(parsed, info);
 }
+
+/// Spawns an IBD observer on a Mainnet tip at the highest checkpoint with a recent block time.
+fn spawn_mainnet_observer_at_checkpoint(
+    sync_status: &MockSyncStatus,
+) -> (InitialBlockDownloadLatch, MockChainTipSender) {
+    let (mock_tip, tip_sender) = MockChainTip::new();
+    tip_sender.send_best_tip_height(Mainnet.checkpoint_list().max_height());
+    tip_sender.send_best_tip_hash(Hash([0x66; 32]));
+    tip_sender.send_best_tip_block_time(chrono::Utc::now() - chrono::Duration::minutes(10));
+
+    let latch =
+        InitialBlockDownloadLatch::spawn_observer(Mainnet, false, sync_status.clone(), mock_tip);
+
+    (latch, tip_sender)
+}
+
+fn observer_finished(latch: &InitialBlockDownloadLatch) -> bool {
+    latch
+        ._observer
+        .as_ref()
+        .expect("spawn_observer always creates an observer")
+        .0
+        .is_finished()
+}
+
+#[tokio::test(start_paused = true)]
+async fn ibd_observer_stays_incomplete_while_sync_stalls_then_latches() {
+    let _init_guard = zebra_test::init();
+
+    let mut sync_status = MockSyncStatus::default();
+    let (latch, _tip_sender) = spawn_mainnet_observer_at_checkpoint(&sync_status);
+
+    // The syncer stalls short of the network tip for many poll intervals.
+    tokio::time::sleep(IBD_OBSERVER_POLL_INTERVAL * 20).await;
+    assert!(!latch.is_complete());
+    assert!(!observer_finished(&latch));
+
+    // Sync resumes and reaches the tip without a new block, so only the poll notices it.
+    sync_status.set_is_close_to_tip(true);
+    tokio::time::sleep(IBD_OBSERVER_POLL_INTERVAL * 2).await;
+    assert!(latch.is_complete());
+    assert!(observer_finished(&latch));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ibd_observer_exits_when_tip_channel_closes() {
+    let _init_guard = zebra_test::init();
+
+    let mut sync_status = MockSyncStatus::default();
+    let (latch, tip_sender) = spawn_mainnet_observer_at_checkpoint(&sync_status);
+
+    drop(tip_sender);
+    tokio::time::sleep(IBD_OBSERVER_POLL_INTERVAL * 2).await;
+    assert!(observer_finished(&latch));
+    assert!(!latch.is_complete());
+
+    // Without the observer, the latch stays unset until an RPC call evaluates it.
+    sync_status.set_is_close_to_tip(true);
+    tokio::time::sleep(IBD_OBSERVER_POLL_INTERVAL * 2).await;
+    assert!(!latch.is_complete());
+    assert!(latch.is_complete_or_latch(|| true));
+    assert!(latch.is_complete());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ibd_observer_is_aborted_when_last_latch_clone_drops() {
+    let _init_guard = zebra_test::init();
+
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let sync_status = MockSyncStatus::default();
+    let (latch, _tip_sender) = spawn_mainnet_observer_at_checkpoint(&sync_status);
+    let latch_clone = latch.clone();
+
+    tokio::time::sleep(IBD_OBSERVER_POLL_INTERVAL * 2).await;
+    assert_eq!(metrics.num_alive_tasks(), 1);
+
+    drop(latch);
+    tokio::time::sleep(IBD_OBSERVER_POLL_INTERVAL * 2).await;
+    assert_eq!(metrics.num_alive_tasks(), 1);
+    assert!(!observer_finished(&latch_clone));
+
+    drop(latch_clone);
+    tokio::time::sleep(IBD_OBSERVER_POLL_INTERVAL * 2).await;
+    assert_eq!(metrics.num_alive_tasks(), 0);
+}
