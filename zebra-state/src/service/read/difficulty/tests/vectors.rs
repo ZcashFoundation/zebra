@@ -527,6 +527,63 @@ fn next_difficulty_matches_template_and_skips_testnet_wall_clock_override() {
     );
 }
 
+/// With only genesis committed, `next_difficulty` matches the `ChainInfo` difficulty that the
+/// info RPCs previously reported on Mainnet.
+#[test]
+fn next_difficulty_genesis_only_matches_chain_info() {
+    use crate::tests::setup::new_state_with_mainnet_genesis;
+
+    let _init_guard = zebra_test::init();
+    let network = Network::Mainnet;
+    let (finalized_state, non_finalized_state, _genesis) = new_state_with_mainnet_genesis();
+    let db = &finalized_state.db;
+
+    let chain_info_difficulty = get_block_template_chain_info(&non_finalized_state, db, &network)
+        .unwrap()
+        .expected_difficulty;
+
+    assert_eq!(
+        next_difficulty(None, db, &network).unwrap(),
+        Some(chain_info_difficulty)
+    );
+}
+
+/// `next_difficulty` returns an error instead of retargeting a partial window, or reporting an
+/// empty state, when headers in the window are missing for a known tip.
+#[test]
+fn next_difficulty_rejects_incomplete_header_window() {
+    use crate::{
+        tests::setup::new_state_with_mainnet_genesis, CheckpointVerifiedBlock, DiskWriteBatch,
+        WriteDisk,
+    };
+
+    let _init_guard = zebra_test::init();
+    let network = Network::Mainnet;
+    let (mut finalized_state, _non_finalized_state, _genesis) = new_state_with_mainnet_genesis();
+    let block_1 = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into::<Arc<Block>>()
+        .unwrap();
+    finalized_state
+        .commit_finalized_direct(CheckpointVerifiedBlock::from(block_1).into(), None, "test")
+        .unwrap();
+    let db = &finalized_state.db;
+    assert!(next_difficulty(None, db, &network).unwrap().is_some());
+
+    let delete_header = |height: Height| {
+        let mut batch = DiskWriteBatch::new();
+        batch.zs_delete(&db.cf_handle("block_header_by_height").unwrap(), height);
+        db.write_batch(batch).unwrap();
+    };
+
+    // A missing ancestor header shortens the window.
+    delete_header(Height(0));
+    assert!(next_difficulty(None, db, &network).is_err());
+
+    // A missing tip header empties the window.
+    delete_header(Height(1));
+    assert!(next_difficulty(None, db, &network).is_err());
+}
+
 /// Header difficulties and times for template calculation, newest first.
 fn template_block_context(
     network: &Network,
