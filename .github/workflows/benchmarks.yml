@@ -43,6 +43,8 @@ jobs:
           cache-on-failure: true
           # Warnings must not fail this job, which isn't a lint check.
           build-warnings: warn
+          # Both jobs build the same benches, so PR comparisons restore main's cache.
+          cache-shared-key: benchmark
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-criterion
@@ -122,6 +124,8 @@ jobs:
           cache-on-failure: true
           # Warnings must not fail this job, which isn't a lint check.
           build-warnings: warn
+          # Both jobs build the same benches, so PR comparisons restore main's cache.
+          cache-shared-key: benchmark
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install critcmp
