@@ -85,7 +85,7 @@ A `live` test must finish within 10 minutes. A `live` test failure never blocks 
 
 An `e2e` test either builds a chain disk or reads one:
 
-- A **builder** starts from an empty disk and saves a synced chain. Builders run for hours or days. Each builder module holds one test.
+- A **builder** saves a new chain disk. Most builders start from an empty disk, and `lwd_cache` starts from the `tip` disk. Builders run for hours or days. Each builder module holds one test.
 - A **reader** starts from a chain that a builder saved.
 
 Modules are grouped by network, then named after the chain disk:
@@ -96,7 +96,7 @@ Modules are grouped by network, then named after the chain disk:
 | `e2e::mainnet::build::tip` | Builder | `sync_full` |
 | `e2e::mainnet::build::lwd_cache` | Builder | `lwd_sync_full`, which starts from the `tip` disk with an empty lightwalletd cache |
 | `e2e::mainnet::checkpoint` | Reader | `sync_past_mandatory_checkpoint` |
-| `e2e::mainnet::tip` | Reader | `sync_update`, `generate_checkpoints`, `fully_synced_rpc_z_getsubtreesbyindex_snapshot_test` |
+| `e2e::mainnet::tip` | Reader | `sync_update`, `generate_checkpoints`, `rpc_get_block_from_cached_state`, `fully_synced_rpc_z_getsubtreesbyindex_snapshot_test` |
 | `e2e::mainnet::tip_lwd` | Reader | `lwd_sync_update`, `lwd_rpc_send_tx`, `lwd_grpc_wallet` |
 
 `e2e::testnet` follows the same pattern.
@@ -106,7 +106,7 @@ Each `e2e` test runs on its own copy of its starting disk. Separate copies let a
 ### How CI selects tests
 
 - **One test binary**, as in the April 2026 decision.
-- **`#[ignore = "needs <tier>"]`** marks every `live` and `e2e` test, and every test that needs zcashd or Go lightwalletd. Plain `cargo test` skips these tests and prints the reason.
+- **`#[ignore]` with a reason** marks every `live` and `e2e` test, and every test that needs zcashd or Go lightwalletd. The reason names what the test needs, such as `"needs public peers"`. Plain `cargo test` skips these tests and prints the reason.
 - **One nextest profile per tier.** Each profile sets its own default filter. Without one, nextest 0.9.140 uses the `default` profile's filter even when the profile sets `inherits`, while 0.9.152 uses the parent's filter. CI and the Docker image install different nextest versions, so only an explicit filter behaves the same everywhere.
 - **CI jobs select by module, never by test name.** For example, a job may add `-E 'test(/^e2e::mainnet::tip::/)'`. nextest runs only the tests that match both this filter and the profile's default filter.
 - **One command per tier.** CI, forks, and the coverage check run the same command. It sets the profile, the Cargo features, and which ignored tests to run.
