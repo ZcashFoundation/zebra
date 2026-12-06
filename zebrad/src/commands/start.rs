@@ -1365,6 +1365,60 @@ mod tests {
         assert!(parse("start --reject-shielded-pool sprout").is_err());
     }
 
+    /// `--reject-shielded-pool` adds to the pools that `mempool.reject_shielded_pools` already
+    /// lists, also when both name a pool, and the startup check sees the pools of both. A
+    /// transparent miner address starts with every pool listed.
+    #[test]
+    fn reject_shielded_pool_flag_adds_to_the_configured_pools() {
+        use zebra_chain::parameters::NetworkKind::Mainnet;
+        use zebra_rpc::config::mining::{default_miner_address, MinerAddressType};
+
+        use crate::components::mempool::config::ShieldedPool::{self, Ironwood, Orchard, Sapling};
+
+        // A unified address with an Orchard and a Sapling receiver, and no transparent one.
+        const SHIELDED: &str = "u1447hfyu2pd04u5tpxzwt383pnvlvkscun86qjaduvpnk34w2j83usfuyd68s5l7h03x6q5hl0dncgl0js73h5wcw8phcurtp6mue5kegek20me0cql39xh666gn0pp2qv8lcdvvgsqwy5ameux6usxuq88ds0wht0kzu75275cg56cw2";
+        let unified = default_miner_address(Mainnet, &MinerAddressType::Unified);
+        let transparent = default_miner_address(Mainnet, &MinerAddressType::Transparent);
+
+        let start = |flags: &str, address: &str, pools: &[ShieldedPool]| {
+            let mut config = ZebradConfig::default();
+            config.mining.miner_address = Some(address.parse().unwrap());
+            config.mempool.reject_shielded_pools = pools.to_vec();
+            <StartCmd as clap::Parser>::try_parse_from(flags.split(' '))
+                .unwrap()
+                .override_config(config)
+        };
+
+        // Sapling is in the config and in the flag.
+        let config = start(
+            "start --reject-shielded-pool sapling,ironwood",
+            unified,
+            &[Sapling],
+        )
+        .expect("the unified address has a transparent receiver");
+        let pools = config.mempool.reject_shielded_pools;
+        assert!(
+            pools.contains(&Sapling) && pools.contains(&Ironwood),
+            "{pools:?}"
+        );
+        assert!(!pools.contains(&Orchard), "{pools:?}");
+
+        // On Mainnet the Orchard receiver is paid into Ironwood. The config or the flag alone
+        // leaves this address a receiver, and the two together leave it none.
+        assert!(start("start", SHIELDED, &[Sapling]).is_ok());
+        assert!(start("start --reject-shielded-pool ironwood", SHIELDED, &[]).is_ok());
+        let error = start(
+            "start --reject-shielded-pool ironwood",
+            SHIELDED,
+            &[Sapling],
+        )
+        .expect_err("no receiver is left");
+        let error = format!("{error:?}");
+        assert!(error.contains("lists sapling, ironwood, which"), "{error}");
+
+        assert!(start("start", transparent, &[Sapling, Orchard, Ironwood]).is_ok());
+    }
+
     #[test]
     fn zcashd_compat_supervisor_shutdown_timeout_matches_config() {
         let mut config = ZebradConfig::default();
