@@ -2576,7 +2576,8 @@ fn resident_set_size() -> u64 {
 
 /// Returns whether to run a memory measurement test.
 ///
-/// CI also runs ignored tests, so the measurements need `ZEBRA_TEST_MEASURE_MEMORY` as well.
+/// A run of every ignored test, such as `--run-ignored=all`, would otherwise start these slow
+/// measurements, so they also need `ZEBRA_TEST_MEASURE_MEMORY`.
 #[allow(clippy::print_stderr)]
 fn memory_measurement_requested() -> bool {
     let requested = std::env::var_os("ZEBRA_TEST_MEASURE_MEMORY").is_some();
@@ -2593,7 +2594,7 @@ fn memory_measurement_requested() -> bool {
 /// `ZEBRA_TEST_BUSY_OUTPUTS` sets the outputs in the busy block, and `ZEBRA_TEST_BUSY_FORKS` sets
 /// the sibling forks committed on top of it.
 #[test]
-#[ignore]
+#[ignore = "memory measurement, not a correctness test"]
 #[allow(clippy::print_stdout)]
 fn measure_fork_memory_over_busy_block() -> Result<()> {
     let _init_guard = zebra_test::init();
@@ -3017,7 +3018,7 @@ fn address_balance_from_a_height_skips_lower_blocks() -> Result<()> {
 /// Run with `ZEBRA_TEST_MEASURE_MEMORY=1` and `--run-ignored=only --no-capture`.
 /// `ZEBRA_TEST_TX_ENTRIES` sets the transactions, and spent outputs, in the window.
 #[test]
-#[ignore]
+#[ignore = "memory measurement, not a correctness test"]
 #[allow(clippy::print_stdout)]
 fn measure_plain_index_clone_cost() {
     let _init_guard = zebra_test::init();

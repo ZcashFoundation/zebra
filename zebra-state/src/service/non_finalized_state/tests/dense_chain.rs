@@ -230,7 +230,7 @@ fn dense_single_chain_memory_stays_within_limit() -> Result<()> {
 /// `ZEBRA_TEST_DENSE_BLOCKS` dense blocks and writes the backup. Otherwise it restores the
 /// backup in this new process, as a restarted node does.
 #[test]
-#[ignore]
+#[ignore = "memory measurement, not a correctness test"]
 #[allow(clippy::print_stdout)]
 fn measure_dense_chain_restart() -> Result<()> {
     let _init_guard = zebra_test::init();
