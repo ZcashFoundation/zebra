@@ -118,7 +118,7 @@ cargo nextest run -p zebra-state
 # Run a single test by name
 cargo nextest run -p zebra-chain test_name
 
-# CI-like nextest profile (unit + integration, excludes stateful and E2E)
+# CI-like nextest profile (unit + integration, excludes live, e2e, and zcashd tests)
 cargo nextest run --profile ci --cargo-profile ci-test --locked --features default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload
 
 # Zebrad test category and GCP profile examples are maintained in zebrad/tests/main.rs.
@@ -248,7 +248,7 @@ S::Future: Send + 'static,
 # Unit tests (all crates); use nextest, not `cargo test` (see Build, Test, and Development Commands)
 cargo nextest run
 
-# zebrad unit + integration tests (default nextest profile excludes stateful and E2E)
+# zebrad integration tests (default nextest profile excludes live, e2e, and zcashd tests)
 cargo nextest run -p zebrad
 
 # Zebrad test category and GCP profile examples are maintained in zebrad/tests/main.rs.

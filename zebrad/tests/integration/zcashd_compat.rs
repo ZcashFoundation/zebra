@@ -25,7 +25,7 @@ use crate::common;
 ///
 /// See [`common::zcashd_compat::startup::both_processes_start`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_both_processes_start() -> Result<()> {
     common::zcashd_compat::startup::both_processes_start().await
 }
@@ -34,7 +34,7 @@ async fn zcashd_compat_both_processes_start() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::startup::sidecar_follows_tip`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_sidecar_follows_tip() -> Result<()> {
     common::zcashd_compat::startup::sidecar_follows_tip().await
 }
@@ -43,7 +43,7 @@ async fn zcashd_compat_sidecar_follows_tip() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::startup::miner_rpcs_disabled`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_miner_rpcs_disabled() -> Result<()> {
     common::zcashd_compat::startup::miner_rpcs_disabled().await
@@ -53,7 +53,7 @@ async fn zcashd_compat_miner_rpcs_disabled() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::chain::height_and_hash_agree`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_height_and_hash_agree() -> Result<()> {
     common::zcashd_compat::chain::height_and_hash_agree().await
 }
@@ -62,7 +62,7 @@ async fn zcashd_compat_height_and_hash_agree() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::chain::getblock_hash_consistent`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_getblock_hash_consistent() -> Result<()> {
     common::zcashd_compat::chain::getblock_hash_consistent().await
 }
@@ -71,7 +71,7 @@ async fn zcashd_compat_getblock_hash_consistent() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::wallet::address_generation`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_wallet_address_generation() -> Result<()> {
     common::zcashd_compat::wallet::address_generation().await
 }
@@ -80,7 +80,7 @@ async fn zcashd_compat_wallet_address_generation() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::wallet::initial_balance_zero`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_wallet_initial_balance_zero() -> Result<()> {
     common::zcashd_compat::wallet::initial_balance_zero().await
 }
@@ -89,7 +89,7 @@ async fn zcashd_compat_wallet_initial_balance_zero() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::wallet::getwalletinfo_fields_present`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_getwalletinfo_fields_present() -> Result<()> {
     common::zcashd_compat::wallet::getwalletinfo_fields_present().await
 }
@@ -98,7 +98,7 @@ async fn zcashd_compat_getwalletinfo_fields_present() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::tx_flow::shielded_tx_in_mempool`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_shielded_tx_in_mempool() -> Result<()> {
     common::zcashd_compat::tx_flow::shielded_tx_in_mempool().await
 }
@@ -107,7 +107,7 @@ async fn zcashd_compat_shielded_tx_in_mempool() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::tx_flow::shielded_tx_confirms`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_shielded_tx_confirms() -> Result<()> {
     common::zcashd_compat::tx_flow::shielded_tx_confirms().await
 }
@@ -116,7 +116,7 @@ async fn zcashd_compat_shielded_tx_confirms() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::resilience::zebrad_abrupt_kill`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_zebrad_abrupt_kill() -> Result<()> {
     common::zcashd_compat::resilience::zebrad_abrupt_kill().await
 }
@@ -125,7 +125,7 @@ async fn zcashd_compat_zebrad_abrupt_kill() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::resilience::zebrad_graceful_shutdown_stops_zcashd`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_zebrad_graceful_shutdown_stops_zcashd() -> Result<()> {
     common::zcashd_compat::resilience::zebrad_graceful_shutdown_stops_zcashd().await
@@ -135,7 +135,7 @@ async fn zcashd_compat_zebrad_graceful_shutdown_stops_zcashd() -> Result<()> {
 ///
 /// See [`common::zcashd_compat::resilience::zcashd_restarts_after_exit`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_zcashd_restarts_after_exit() -> Result<()> {
     common::zcashd_compat::resilience::zcashd_restarts_after_exit().await
@@ -143,28 +143,28 @@ async fn zcashd_compat_zcashd_restarts_after_exit() -> Result<()> {
 
 /// See [`common::zcashd_compat::network::peer_connectivity`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_peer_connectivity() -> Result<()> {
     common::zcashd_compat::network::peer_connectivity().await
 }
 
 /// See [`common::zcashd_compat::network::mempool_info_valid`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_mempool_info_valid() -> Result<()> {
     common::zcashd_compat::network::mempool_info_valid().await
 }
 
 /// See [`common::zcashd_compat::network::historical_block_consistent`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 async fn zcashd_compat_historical_block_consistent() -> Result<()> {
     common::zcashd_compat::network::historical_block_consistent().await
 }
 
 /// See [`common::zcashd_compat::reorg::basic_depth1`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_basic_depth1() -> Result<()> {
     common::zcashd_compat::reorg::basic_depth1().await
@@ -172,7 +172,7 @@ async fn zcashd_compat_reorg_basic_depth1() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::equal_work_race`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_equal_work_race() -> Result<()> {
     common::zcashd_compat::reorg::equal_work_race().await
@@ -180,7 +180,7 @@ async fn zcashd_compat_reorg_equal_work_race() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::deep_reorg_depth33`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_deep_depth33() -> Result<()> {
     common::zcashd_compat::reorg::deep_reorg_depth33().await
@@ -188,7 +188,7 @@ async fn zcashd_compat_reorg_deep_depth33() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::deep_reorg_depth80`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_deep_depth80() -> Result<()> {
     common::zcashd_compat::reorg::deep_reorg_depth80().await
@@ -196,7 +196,7 @@ async fn zcashd_compat_reorg_deep_depth80() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::deep_reorg_depth150`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_deep_depth150() -> Result<()> {
     common::zcashd_compat::reorg::deep_reorg_depth150().await
@@ -204,7 +204,7 @@ async fn zcashd_compat_reorg_deep_depth150() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::deep_reorg_restart_recovers`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_deep_restart_recovers() -> Result<()> {
     common::zcashd_compat::reorg::deep_reorg_restart_recovers().await
@@ -212,7 +212,7 @@ async fn zcashd_compat_reorg_deep_restart_recovers() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::restart_after_reorg`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_restart_after_reorg() -> Result<()> {
     common::zcashd_compat::reorg::restart_after_reorg().await
@@ -220,7 +220,7 @@ async fn zcashd_compat_reorg_restart_after_reorg() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::restart_cycles`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_restart_cycles() -> Result<()> {
     common::zcashd_compat::reorg::restart_cycles().await
@@ -228,7 +228,7 @@ async fn zcashd_compat_reorg_restart_cycles() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::restart_deep_chain`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_restart_deep_chain() -> Result<()> {
     common::zcashd_compat::reorg::restart_deep_chain().await
@@ -236,7 +236,7 @@ async fn zcashd_compat_reorg_restart_deep_chain() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::zebra_tip_behind_local`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_zebra_tip_behind_local() -> Result<()> {
     common::zcashd_compat::reorg::zebra_tip_behind_local().await
@@ -244,7 +244,7 @@ async fn zcashd_compat_reorg_zebra_tip_behind_local() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::reorg_context_zebra_tip_behind_recovers`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_context_zebra_tip_behind_recovers() -> Result<()> {
     common::zcashd_compat::reorg::reorg_context_zebra_tip_behind_recovers().await
@@ -252,7 +252,7 @@ async fn zcashd_compat_reorg_context_zebra_tip_behind_recovers() -> Result<()> {
 
 /// See [`common::zcashd_compat::reorg::churn`] for details.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs zcashd"]
 #[cfg(unix)]
 async fn zcashd_compat_reorg_churn() -> Result<()> {
     common::zcashd_compat::reorg::churn().await

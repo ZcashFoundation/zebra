@@ -113,7 +113,7 @@ test)
     shift
     exec_as_user zebrad "${CONFIG_ARGS[@]}" "$@"
   elif [[ -n "${NEXTEST_PROFILE}" ]]; then
-    if [[ "${NEXTEST_PROFILE}" =~ ^ci-(stateful|e2e)$ && -z "${NEXTEST_FILTER}" ]]; then
+    if [[ "${NEXTEST_PROFILE}" == "e2e" && -z "${NEXTEST_FILTER}" ]]; then
       exit_error "NEXTEST_FILTER is required when NEXTEST_PROFILE=${NEXTEST_PROFILE}"
     fi
 

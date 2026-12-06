@@ -243,7 +243,7 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Security Analysis** (`zizmor.yml`): GitHub Actions security lint (SARIF)
 - **Release** (`release.yml`): Creates or updates Release PRs with release-plz, then uses `ZcashFoundation/cargo-release` and native Cargo to reconcile crates, tags, and one `zebrad` GitHub Release. See the [release process](../../book/src/dev/release-process.md#release-candidate--release-process) for operational instructions.
 - **Release Binaries** (`release-binaries.yml`): Orchestrates release images, prepares and attaches downloadable binaries, and supports manual preparation validation without release attachment
-- **Integration Tests on GCP** (`zfnd-ci-integration-tests-gcp.yml`): Stateful tests, E2E tests, cached disks, lwd flows
+- **Integration Tests on GCP** (`zfnd-ci-integration-tests-gcp.yml`): E2E tests, cached chain disks, and lightwalletd flows
 - **Sync main to next** (`sync-next.yml`): Keeps the `sync/main-to-next` branch at `main` and opens its pull request into the [`next` branch](../../book/src/dev/next-branch.md)
 
 ### Supporting/Reusable Workflows
@@ -275,11 +275,11 @@ We use `nextest` profiles defined in [`.config/nextest.toml`](../../.config/next
 # Run unit + integration tests using the 'ci' profile
 docker run --rm -e NEXTEST_PROFILE=ci zebra-tests
 
-# Run a specific stateful test on GCP
-docker run --rm -e NEXTEST_PROFILE=ci-stateful -e "NEXTEST_FILTER=test(=stateful::sync::sync_update_mainnet)" zebra-tests
+# Run a test that starts from the Mainnet tip disk
+docker run --rm -e NEXTEST_PROFILE=e2e -e "NEXTEST_FILTER=test(=e2e::mainnet::tip::sync_update)" zebra-tests
 
-# Run a specific E2E test on GCP
-docker run --rm -e NEXTEST_PROFILE=ci-e2e -e "NEXTEST_FILTER=test(=e2e::sync::sync_full_mainnet)" zebra-tests
+# Run a test that builds the Mainnet tip disk
+docker run --rm -e NEXTEST_PROFILE=e2e -e "NEXTEST_FILTER=test(=e2e::mainnet::build::tip::sync_full)" zebra-tests
 ```
 
 #### Test Categories
@@ -288,8 +288,9 @@ The canonical test tier definitions and local nextest examples live in
 [`zebrad/tests/main.rs`](../../zebrad/tests/main.rs). The nextest profile filters
 live in [`.config/nextest.toml`](../../.config/nextest.toml).
 
-The `ci` profile runs the fast PR test set. The `ci-stateful` and `ci-e2e`
-profiles are used on GCP VMs with `NEXTEST_FILTER` selecting specific tests.
+The `ci` profile runs the fast PR test set. The `live` profile runs the tests
+that need public peers. The `e2e` profile runs on GCP VMs, with `NEXTEST_FILTER`
+selecting the tests for one chain disk.
 
 ### Pull Request Testing
 

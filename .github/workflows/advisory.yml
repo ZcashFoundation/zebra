@@ -97,8 +97,8 @@ jobs:
       - name: Run unit tests
         run: cargo nextest run --profile ci --locked --release --features default-release-binaries
 
-  live-mainnet-peer-handshake:
-    name: Live Mainnet peer handshake
+  live-network-tests:
+    name: Live network tests
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
@@ -108,15 +108,16 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           toolchain: 1.100.0
-          cache-key: advisory-live-mainnet-peer-handshake
+          cache-key: advisory-live-network-tests
           cache-on-failure: true
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
           tool: cargo-nextest
       - uses: ./.github/actions/setup-zebra-build
-      - name: Check DNS seeding and peer handshake
-        run: cargo nextest run --profile ci-e2e --cargo-profile ci-test --locked -p zebrad --test zebrad-tests --features default-release-binaries --run-ignored=only -E 'test(=e2e::network::live_mainnet_peer_handshake)'
+      # The lightwalletd tests need a lightwalletd binary, which this runner doesn't install.
+      - name: Run tests against public peers
+        run: cargo nextest run --profile live --cargo-profile ci-test --locked -p zebrad --test zebrad-tests --features default-release-binaries --run-ignored=only -E 'not test(/^live::lightwalletd::/)'
 
   nightly-docs:
     name: Nightly documentation
@@ -186,7 +187,7 @@ jobs:
       - link-check
       - beta-clippy
       - beta-unit-tests
-      - live-mainnet-peer-handshake
+      - live-network-tests
       - nightly-docs
       - nightly-features
       - unused-deps

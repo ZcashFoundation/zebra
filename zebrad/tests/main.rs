@@ -1,46 +1,36 @@
 //! Zebrad tests.
 //!
-//! ## Test categories
+//! ## Test tiers
 //!
-//! Tests are organized by module path into four tiers:
+//! The top-level module says what a test needs to run. Put a test in the first tier where it
+//! can pass:
 //!
-//! - **`unit::`** — Fast tests for CLI, config, basic functionality (<1 min).
-//!   No network or state required.
+//! - **`integration::`** runs several Zebra components together on one machine, in process or
+//!   as child processes, with no outside network. The `integration::zcashd_compat` tests also need
+//!   `zcashd`, so they are ignored by default and run under the `zcashd-compat-*` profiles.
+//! - **`live::`** needs public Zcash peers. Each test must finish within 10 minutes.
+//! - **`e2e::`** needs a real chain on disk. `e2e::<network>::build::<disk>` tests save a
+//!   chain disk, and `e2e::<network>::<disk>` tests start from one.
 //!
-//! - **`integration::`** — Tests that launch zebrad, check local endpoints,
-//!   verify database behavior, exercise regtest mode, or run bounded sync
-//!   checks. No cached blockchain state or runtime lightwalletd dependency
-//!   required.
+//! Tests that need only one crate live in that crate's `src/**/tests` modules.
 //!
-//! - **`stateful::`** — Tests that require a cached blockchain state directory
-//!   or runtime lightwalletd dependency. Run on GCP VMs with persistent disks.
-//!   (30 min – days)
-//!
-//! - **`e2e::`** — Full-system tests that depend on public-network peer
-//!   availability, such as the live Mainnet handshake, full syncs, trusted-chain
-//!   checks, checkpoint generation, and lightwalletd full syncs. Run in the
-//!   advisory workflow or on scheduled or manually selected GCP jobs.
+//! `live` and `e2e` tests are `#[ignore]`d with a reason, so `cargo test` skips them.
+//! Each tier has a Nextest profile whose default filter selects it.
 //!
 //! ## Running tests
 //!
 //! ```console
-//! # All fast tests (unit + integration) — default profile excludes stateful:
+//! # Unit and integration tests:
 //! cargo nextest run
 //!
-//! # Specific category:
-//! cargo nextest run -E 'test(/^unit::/)'
-//! cargo nextest run -E 'test(/^integration::/)'
-//! cargo nextest run --profile ci-stateful --run-ignored=all -E 'test(/^stateful::/)'
-//! cargo nextest run --profile ci-e2e --run-ignored=all -E 'test(/^e2e::/)'
+//! # Live network tests:
+//! cargo nextest run --profile live --run-ignored=only
 //!
-//! # Specific test:
-//! cargo nextest run -E 'test(=integration::sync::sync_one_checkpoint_mainnet)'
-//!
-//! # CI profiles:
-//! cargo nextest run --profile ci                                           # PR tests
-//! cargo nextest run --profile ci-stateful --run-ignored=all -E 'test(=stateful::sync::sync_update_mainnet)'
-//! cargo nextest run --profile ci-e2e --run-ignored=all -E 'test(=e2e::sync::sync_full_mainnet)'
+//! # End-to-end tests that start from one chain disk:
+//! cargo nextest run --profile e2e --run-ignored=only -E 'test(/^e2e::mainnet::tip::/)'
 //! ```
+//!
+//! See `docs/decisions/testing/0005-test-architecture-refactor.md` for the tier rules.
 
 #![allow(clippy::unwrap_in_result)]
 
@@ -48,5 +38,4 @@
 mod common;
 mod e2e;
 mod integration;
-mod stateful;
-mod unit;
+mod live;
