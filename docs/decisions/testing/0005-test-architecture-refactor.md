@@ -108,7 +108,7 @@ Each `e2e` test runs on its own copy of its starting disk. Separate copies let a
 - **One test binary**, as in the April 2026 decision.
 - **`#[ignore]` with a reason** marks every `live` and `e2e` test, and every test that needs zcashd or Go lightwalletd. The reason names what the test needs, such as `"needs public peers"`. Plain `cargo test` skips these tests and prints the reason.
 - **One nextest profile per tier.** Each profile sets its own default filter. Without one, nextest 0.9.140 uses the `default` profile's filter even when the profile sets `inherits`, while 0.9.152 uses the parent's filter. CI and the Docker image install different nextest versions, so only an explicit filter behaves the same everywhere.
-- **CI jobs select by module, never by test name.** For example, a job may add `-E 'test(/^e2e::mainnet::tip::/)'`. nextest runs only the tests that match both this filter and the profile's default filter.
+- **Workflows select by module, never by a hard-coded test name.** For example, a job may add `-E 'test(/^e2e::mainnet::tip::/)'`. nextest runs only the tests that match both this filter and the profile's default filter.
 - **One command per tier.** CI, forks, and the coverage check run the same command. It sets the profile, the Cargo features, and which ignored tests to run.
 - **A coverage check** runs every tier's command in list mode. It fails when a test is in no tier, or when an `e2e` module has no CI job.
 
@@ -116,7 +116,7 @@ Each `e2e` test runs on its own copy of its starting disk. Separate copies let a
 
 A runner gets the test image, a nextest profile, a module filter, a network, and, for `e2e`, a disk. `docker/entrypoint.sh` already accepts the profile and the filter.
 
-The End-to-End Tests workflow lists the tests in a module and starts one job per test, each with a new disk copy. A repository variable chooses where the jobs run: GCP virtual machines today, and Kubernetes Jobs once validated. A fork can point the variable at its own cluster, or leave it unset to skip `e2e`.
+The End-to-End Tests workflow lists the tests in a module with `cargo nextest list`, and starts one job per listed test, each with a new disk copy. Each job selects its test by the name the listing returned, so a new test in the module gets its own job without a workflow edit. A repository variable chooses where the jobs run: GCP virtual machines today, and Kubernetes Jobs once validated. A fork can point the variable at its own cluster, or leave it unset to skip `e2e`.
 
 ### Tests that ran in no workflow
 
