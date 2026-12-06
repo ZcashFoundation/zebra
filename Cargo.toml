@@ -376,6 +376,12 @@ future_incompatible = { level = "warn", priority = -1 }
 # Documentation
 missing_docs = "warn"
 
+[workspace.lints.cargo]
+# `zebrad` keeps `console-subscriber` (used only with `--cfg tokio_unstable`) and `zebra-utils`
+# (built only for its `zebra-checkpoints` binary) as optional dependencies that this lint can't
+# see being used, and it can't be allowed for one dependency.
+unused_dependencies = "allow"
+
 [workspace.lints.clippy]
 # Async code
 await_holding_lock = "warn"
