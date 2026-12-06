@@ -91,8 +91,17 @@ jobs:
             exit 0
           fi
           owner=${owners[$(( $(date +%s) / 604800 % ${#owners[@]} ))]}
-          previous=$(gh issue view "$issue" --json assignees --jq "[.assignees[].login | select(. != \"$owner\")] | join(\",\")")
+          # Add the new owner first, so a login that can't be assigned leaves the
+          # issue with its earlier owner.
+          if ! gh issue edit "$issue" --add-assignee "$owner"; then
+            echo "::warning::Could not assign $owner from CI_TRIAGE_ROTATION"
+            exit 0
+          fi
+          if ! assignees=$(gh issue view "$issue" --json assignees); then
+            echo "::warning::Could not read the assignees of issue $issue"
+            exit 0
+          fi
+          previous=$(jq -r --arg owner "$owner" '[.assignees[].login | select(. != $owner)] | join(",")' <<< "$assignees")
           if [[ -n "$previous" ]]; then
             gh issue edit "$issue" --remove-assignee "$previous" || echo "::warning::Could not unassign $previous"
           fi
-          gh issue edit "$issue" --add-assignee "$owner" || echo "::warning::Could not assign $owner from CI_TRIAGE_ROTATION"
