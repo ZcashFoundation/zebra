@@ -189,12 +189,16 @@ fn test_chain_info(net: &Network, max_time_offset_secs: i64) -> GetBlockTemplate
     }
 }
 
-fn build_test_rpc(
-    net: &Network,
+/// The mock services a long-poll test RPC reads from.
+struct TestServices {
     read_state: TestReadState,
     mempool: TestMempool,
+}
+
+fn build_test_rpc(
+    net: &Network,
+    services: TestServices,
     chain_info: &GetBlockTemplateChainInfo,
-    max_long_polls: usize,
 ) -> (TestRpc, tokio::task::JoinHandle<()>, MockChainTipSender) {
     let (mock_tip, mock_tip_sender) = MockChainTip::new();
     mock_tip_sender.send_best_tip_height(chain_info.tip_height);
@@ -216,9 +220,9 @@ fn build_test_rpc(
         false,
         "0.0.1",
         "RPC test",
-        mempool,
+        services.mempool,
         MockService::build().for_unit_tests(),
-        read_state,
+        services.read_state,
         MockService::build().for_unit_tests(),
         sync,
         mock_tip,
@@ -226,7 +230,6 @@ fn build_test_rpc(
         rx,
         None,
     );
-    rpc = rpc.with_max_long_polls(max_long_polls);
     rpc.template_clock = Some(Arc::new(AtomicU32::new(chain_info.cur_time.timestamp())));
 
     (rpc, queue, mock_tip_sender)
@@ -259,8 +262,15 @@ impl LongPollHarness {
             tip_rx: mempool_tip_rx,
             stall: stall_mempool.clone(),
         };
-        let (rpc, queue, mock_tip_sender) =
-            build_test_rpc(&net, read_state, mempool, &chain_info, max_long_polls);
+        let (rpc, queue, mock_tip_sender) = build_test_rpc(
+            &net,
+            TestServices {
+                read_state,
+                mempool,
+            },
+            &chain_info,
+        );
+        let rpc = rpc.with_max_long_polls(max_long_polls);
 
         Self {
             rpc,
