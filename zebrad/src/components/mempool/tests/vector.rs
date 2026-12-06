@@ -3216,8 +3216,9 @@ async fn mempool_early_output_check_uses_configured_datacarrier_limit() -> Resul
 }
 
 /// A transaction with a part in a pool listed in `reject_shielded_pools` is refused before
-/// verification, and it reaches the verifier when another pool is listed instead. The refusal is
-/// cached until the next block, and doesn't change the score of the peer that sent it.
+/// verification, and it reaches the verifier when another pool is listed instead. The refusal
+/// stays cached after the next block, unlike other rejections, and doesn't change the score of
+/// the peer that sent it.
 #[tokio::test(flavor = "multi_thread")]
 async fn mempool_refuses_listed_shielded_pools() {
     use mempool::config::ShieldedPool::{Ironwood, Orchard, Sapling};
@@ -3283,12 +3284,25 @@ async fn mempool_refuses_listed_shielded_pools() {
                 error = refusal => {
                     let error = error.to_string();
                     assert_eq!(listed, pool, "a {pool:?} transaction is verified: {error}");
-                    let named = format!("{pool:?} pool, which mempool.reject_shielded_pools");
+                    let named = format!("the {pool} pool, which mempool.reject_shielded_pools");
                     assert!(error.contains(&named), "{error}");
-                    assert!(error.contains("until the next chain tip block"), "{error}");
+                    assert!(error.contains("until this node restarts"), "{error}");
                     assert!(misbehavior_rx.try_recv().is_err(), "a refusal scores no peer");
                 }
             }
+
+            // Both kinds of rejection are cached. A new block clears the rejections of the
+            // verifier, and keeps the refusals.
+            futures::future::poll_fn(|cx| {
+                let _ = mempool.poll_ready(cx);
+                match mempool.storage().contains_rejected(&tx.id) {
+                    true => Poll::Ready(()),
+                    false => Poll::Pending,
+                }
+            })
+            .await;
+            mempool.storage().clear_tip_rejections();
+            assert_eq!(mempool.storage().contains_rejected(&tx.id), listed == pool);
         }
     }
 }

@@ -227,14 +227,27 @@ impl TransactionTemplate<NegativeOrZero> {
             )
         };
 
-        use super::get_block_template::ShieldedPool::{Ironwood, Orchard, Sapling};
+        use super::get_block_template::ShieldedPool::{self, Sapling};
         let rejected = |pool| miner_params.rejected_pools.contains(&pool);
-        let orchard_pool = if use_ironwood { Ironwood } else { Orchard };
+        let orchard_pool = ShieldedPool::of_orchard_receiver(net, height);
+
+        // Name the rejected pools when they are what leaves the miner address without a receiver.
+        let is_payable =
+            |pools: &[ShieldedPool]| miner_params.can_be_paid_outside(pools, orchard_pool);
+        if is_payable(&[]) && !is_payable(&miner_params.rejected_pools) {
+            let pools = miner_params.rejected_pools.iter().map(ToString::to_string);
+            Err(TransactionError::CoinbaseConstruction(format!(
+                "the miner address has no receiver outside the rejected shielded pools ({}) at \
+                 height {}",
+                pools.collect::<Vec<_>>().join(", "),
+                height.0,
+            )))?;
+        }
 
         match miner_params.addr() {
             Address::Unified(addr) => addr
                 .orchard()
-                .filter(|_| !rejected(orchard_pool))
+                .filter(|_| !orchard_pool.is_some_and(rejected))
                 .and_then(|addr| add_shielded_reward(&mut builder, addr))
                 .or_else(|| {
                     addr.sapling()

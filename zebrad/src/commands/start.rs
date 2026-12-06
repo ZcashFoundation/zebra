@@ -183,19 +183,26 @@ fn check_tcp_slow_start_after_idle() {}
 /// receiver that the coinbase transaction of a block template can pay.
 fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkError> {
     // Zebra starts without miner parameters when the miner address is missing or invalid.
-    let Ok(miner_params) = MinerParams::new(&config.network.network, config.mining.clone()) else {
+    let network = &config.network.network;
+    let Ok(miner_params) = MinerParams::new(network, config.mining.clone()) else {
         return Ok(());
     };
 
-    if miner_params.has_receiver_outside(&config.mempool.reject_shielded_pools) {
+    // An address that no block template can pay without the list is not this check's to refuse.
+    let has_receiver = |pools: &[ShieldedPool]| miner_params.has_receiver_outside(pools, network);
+    if has_receiver(&config.mempool.reject_shielded_pools) || !has_receiver(&[]) {
         return Ok(());
     }
 
+    let pools = config.mempool.reject_shielded_pools.iter();
     Err(std::io::Error::other(format!(
-        "mempool.reject_shielded_pools lists {:?}, which leaves mining.miner_address without a \
+        "mempool.reject_shielded_pools lists {}, which leaves mining.miner_address without a \
          receiver that a block template can pay. Use a miner address with a transparent \
          receiver, or remove a pool from the list",
-        config.mempool.reject_shielded_pools,
+        pools
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
     ))
     .into())
 }
@@ -1281,7 +1288,9 @@ mod tests {
     /// `--reject-shielded-pool` adds to it, leaves `mining.miner_address` without a receiver to pay.
     #[test]
     fn rejected_shielded_pools_need_a_miner_address_receiver_outside_them() {
-        use zebra_chain::parameters::NetworkKind::Mainnet;
+        use zebra_chain::parameters::{
+            testnet::ConfiguredActivationHeights, Network, NetworkKind::Mainnet,
+        };
         use zebra_rpc::config::mining::{default_miner_address, MinerAddressType};
 
         use crate::components::mempool::config::ShieldedPool::{self, Ironwood, Orchard, Sapling};
@@ -1310,11 +1319,49 @@ mod tests {
             let result = StartCmd::default().override_config(config);
             assert_eq!(result.is_ok(), starts, "{address:?}, {pools:?}: {result:?}");
         }
+
+        // An Orchard receiver is paid into the Orchard pool on a network that never activates
+        // NU6.3, and into the Ironwood pool on a network that does.
+        const REGTEST_ORCHARD: &str = "uregtest1pszqlgxaf5w8mu2yd9uygg8cswp0ec4f7eejqnqc35tztw4tk0sxnt3pym2f3s2872cy2ruuc5n8y9cen5q6ngzlmzu8ztrjesv8zm9j";
+        let heights = |nu6_3| ConfiguredActivationHeights {
+            nu6_2: Some(1),
+            nu6_3,
+            ..Default::default()
+        };
+        for (nu6_3, pool, starts) in [
+            (None, Ironwood, true),
+            (None, Orchard, false),
+            (Some(10), Orchard, true),
+            (Some(10), Ironwood, false),
+        ] {
+            let mut config = ZebradConfig::default();
+            config.network.network = Network::new_regtest(heights(nu6_3).into());
+            config.mining.miner_address = Some(REGTEST_ORCHARD.parse().unwrap());
+            config.mempool.reject_shielded_pools = vec![pool];
+
+            let result = StartCmd::default().override_config(config);
+            assert_eq!(result.is_ok(), starts, "{nu6_3:?}, {pool:?}: {result:?}");
+        }
+
+        // An address that no block template can pay without the list is not refused for the list:
+        // a default Regtest never activates NU5, so it never pays an Orchard receiver.
+        let mut config = ZebradConfig::default();
+        config.network.network = Network::new_regtest(Default::default());
+        config.mining.miner_address = Some(REGTEST_ORCHARD.parse().unwrap());
+        config.mempool.reject_shielded_pools = vec![Sapling];
+        assert!(StartCmd::default().override_config(config).is_ok());
+
         let parse = |flags: &str| <StartCmd as clap::Parser>::try_parse_from(flags.split(' '));
         let mut config = ZebradConfig::default();
         config.mining.miner_address = Some(SHIELDED.parse().unwrap());
         let flags = "start --reject-shielded-pool orchard,sapling --reject-shielded-pool ironwood";
-        assert!(parse(flags).unwrap().override_config(config).is_err());
+        // The error names the pools as the config and the flag do.
+        let error = parse(flags).unwrap().override_config(config).unwrap_err();
+        let error = format!("{error:?}");
+        assert!(
+            error.contains("lists orchard, sapling, ironwood, which"),
+            "{error}"
+        );
         assert!(parse("start --reject-shielded-pool sprout").is_err());
     }
 

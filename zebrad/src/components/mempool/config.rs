@@ -55,7 +55,8 @@ pub struct Config {
     ///
     /// This is node policy, not a consensus rule: blocks with these transactions stay valid.
     /// The coinbase transactions Zebra builds skip the `mining.miner_address` receivers that they
-    /// would pay into a listed pool, and Zebra refuses to start when that leaves none.
+    /// would pay into a listed pool, and Zebra refuses to start when that leaves none. An Orchard
+    /// receiver is paid into the Ironwood pool from NU6.3, and into the Orchard pool before it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reject_shielded_pools: Vec<ShieldedPool>,
 }

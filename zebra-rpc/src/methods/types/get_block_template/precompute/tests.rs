@@ -431,6 +431,43 @@ fn shielded_miner_addresses_wait_longer_for_a_template() {
             "{name} should wait for the updater instead of proving per request"
         );
     }
+
+    // A rejected pool takes its receiver out of the coinbase. An Orchard receiver is paid into
+    // the Orchard or the Ironwood pool, depending on the height, so it counts until both are
+    // rejected.
+    use crate::methods::types::get_block_template::ShieldedPool::{Ironwood, Orchard, Sapling};
+    for (addr_type, pools, timeout) in [
+        (MinerAddressType::Sapling, vec![Sapling], NEW_TIP_TIMEOUT),
+        (
+            MinerAddressType::Sapling,
+            vec![Orchard, Ironwood],
+            SHIELDED_NEW_TIP_TIMEOUT,
+        ),
+        (
+            MinerAddressType::Unified,
+            vec![Sapling, Ironwood],
+            SHIELDED_NEW_TIP_TIMEOUT,
+        ),
+        (
+            MinerAddressType::Unified,
+            vec![Sapling, Orchard],
+            SHIELDED_NEW_TIP_TIMEOUT,
+        ),
+        (
+            MinerAddressType::Unified,
+            vec![Orchard, Ironwood],
+            SHIELDED_NEW_TIP_TIMEOUT,
+        ),
+        (
+            MinerAddressType::Unified,
+            vec![Sapling, Orchard, Ironwood],
+            NEW_TIP_TIMEOUT,
+        ),
+    ] {
+        let mut params = miner_params(addr_type);
+        params.rejected_pools = pools.clone();
+        assert_eq!(new_tip_timeout(&params), timeout, "{pools:?}");
+    }
 }
 
 /// A refreshed template with the same transactions is validated as a proposal that has the

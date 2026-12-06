@@ -105,6 +105,7 @@ Transactions can be rejected for multiple reasons, categorized into:
 1. **Exact Tip Rejections** (`ExactTipRejectionError`):
    - Failures in consensus validation
    - Only applies to exactly matching transactions at the current tip
+   - A transaction refused for its shielded pool (`reject_shielded_pools`) stays rejected after the tip changes
 
 2. **Same Effects Tip Rejections** (`SameEffectsTipRejectionError`):
    - Spending conflicts with other mempool transactions
