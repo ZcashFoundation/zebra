@@ -62,8 +62,12 @@ jobs:
             if [[ -z "$issue" ]]; then
               exit 0
             fi
-            latest_failure=$(gh issue view "$issue" --json body,comments \
-              --jq '[.body, .comments[].body] | map(capture("scheduled-run-id: (?<id>[0-9]+)").id | tonumber) | max // 0')
+            # Only this workflow's markers count, so other comments can't keep the issue open.
+            latest_failure=$(gh issue view "$issue" --json author,body,comments --jq '
+              [{author, body}] + .comments
+              | map(select(.author.login | ltrimstr("app/") == "github-actions") | .body
+                | capture("scheduled-run-id: (?<id>[0-9]+)").id | tonumber)
+              | max // 0')
             if (( RUN_ID < latest_failure )); then
               echo "Run $RUN_ID is older than the failure in run $latest_failure, so the issue stays open."
               exit 0
