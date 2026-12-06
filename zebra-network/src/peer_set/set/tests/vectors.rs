@@ -414,7 +414,7 @@ async fn block_advert_bypasses_buffer_with_all_peers_busy() {
 
     let mut advertiser = peer_set.block_advertiser();
     let (mut network, _poll_task) = peer_set.into_buffer(PEERSET_BUFFER_SIZE);
-    let mut ordinary = Box::pin(network.ready().await.unwrap().call(Request::Peers));
+    let mut ordinary = std::pin::pin!(network.ready().await.unwrap().call(Request::Peers));
     assert!(ordinary.as_mut().now_or_never().is_none());
     tokio::task::yield_now().await;
     let hash = block::Hash([13; 32]);
@@ -1037,7 +1037,7 @@ async fn block_advert_success_waits_for_peer_write() {
         advert.as_mut().now_or_never().is_none(),
         "an unpolled connection cannot have acknowledged a peer write"
     );
-    let mut connection = Box::pin(connection);
+    let mut connection = std::pin::pin!(connection);
     assert!(connection.as_mut().now_or_never().is_none());
     assert_eq!(
         messages.try_recv().unwrap(),
@@ -1195,7 +1195,7 @@ async fn queued_block_advert_revocation(upgrade: bool, busy: bool) {
     let (bans_tx, bans_rx) = watch::channel(crate::BanList::default());
     let (client, _harness, connection, mut messages) =
         real_advert_peer_with_authorization(version, minimum_peer_version.clone(), bans_rx.clone());
-    let mut connection = Box::pin(connection);
+    let mut connection = std::pin::pin!(connection);
     let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1).into();
     let discover = stream::iter([Ok::<_, BoxError>(Change::Insert(addr, client.into()))])
         .chain(stream::pending());

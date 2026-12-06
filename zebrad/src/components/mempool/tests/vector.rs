@@ -3005,7 +3005,7 @@ async fn per_peer_cap_is_keyed_on_ip_not_socket_addr() {
         MockService::build().for_unit_tests();
     let tx_verifier: MockTxVerifier = MockService::build().for_unit_tests();
 
-    let mut downloads = Box::pin(Downloads::new(
+    let mut downloads = std::pin::pin!(Downloads::new(
         Timeout::new(peer_set, TRANSACTION_DOWNLOAD_TIMEOUT),
         Timeout::new(tx_verifier, TRANSACTION_VERIFY_TIMEOUT),
         state,
