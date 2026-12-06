@@ -37,10 +37,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           toolchain: stable
           cache-on-failure: true
+          # Warnings must not fail this job, which isn't a lint check.
+          build-warnings: warn
 
       - name: Install cargo-criterion
         run: cargo install cargo-criterion --locked
@@ -113,10 +115,12 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           toolchain: stable
           cache-on-failure: true
+          # Warnings must not fail this job, which isn't a lint check.
+          build-warnings: warn
 
       - name: Install critcmp
         run: cargo install critcmp --locked

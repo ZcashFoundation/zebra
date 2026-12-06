@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: Made `futures` an optional dependency, enabled by the `async-error` and `proptest-impl` features, since only code behind those features uses it.
+time: 2026-12-06T15:00:00.000000000Z
