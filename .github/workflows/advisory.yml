@@ -180,8 +180,8 @@ jobs:
       - name: Check unused dependencies
         run: cargo udeps --workspace --all-targets --all-features --locked
 
-  failure-issue:
-    name: Open or update an issue for advisory failures
+  report:
+    name: Report the scheduled result
     needs:
       - link-check
       - beta-clippy
@@ -190,15 +190,12 @@ jobs:
       - nightly-docs
       - nightly-features
       - unused-deps
-    if: failure()
-    runs-on: ubuntu-26.04
+    if: ${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
     permissions:
-      contents: read
+      actions: read
       issues: write
-    steps:
-      - uses: jayqi/failed-build-issue-action@1a893bbf43ef1c2a8705e2b115cd4f0fe3c5649b #v1.2.0
-        with:
-          title-template: "{{refname}} advisory checks failed: {{eventName}} in {{workflow}}"
-          label-name: ci-fail/advisory
-          always-create-new-issue: false
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+    uses: ./.github/workflows/report-scheduled-run.yml
+    with:
+      result: ${{ contains(needs.*.result, 'failure') && 'failure' || (contains(needs.*.result, 'cancelled') && 'cancelled' || 'success') }}
+      label: ci-fail/advisory
+      title: Advisory checks failed on main
