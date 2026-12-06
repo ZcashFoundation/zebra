@@ -54,6 +54,10 @@ jobs:
         with:
           toolchain: 1.100.0
           cache-on-failure: true
+          # Match v1: deny compiler warnings but not Cargo's own lints, so a release
+          # commit from before the manifest fixes still verifies.
+          build-warnings: warn
+          rustflags: -D warnings
       - name: Install libclang for librocksdb-sys bindgen
         run: .github/scripts/apt-install.sh libclang-dev
       - name: Check desired release state
