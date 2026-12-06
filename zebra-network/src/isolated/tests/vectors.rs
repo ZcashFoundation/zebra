@@ -22,10 +22,6 @@ use super::super::*;
 async fn connect_isolated_sends_anonymised_version_message_tcp() {
     let _init_guard = zebra_test::init();
 
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     for network in test_networks::public() {
         connect_isolated_sends_anonymised_version_message_tcp_net(network).await;
     }
