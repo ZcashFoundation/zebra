@@ -71,9 +71,20 @@ transit.
 
 ### Indexer gRPC streams
 
-The indexer gRPC server allows up to `20` concurrent HTTP/2 streams per
-connection and sends HTTP/2 keepalive pings every 30 seconds to detect dead
-connections.
+The indexer gRPC server applies these limits to each client connection:
+
+- **HTTP/2 streams:** up to `200` concurrent streams, so a client can pipeline
+  many `GetBlock` requests on one connection.
+- **Subscriptions:** up to `20` active `ChainTipChange`, `NonFinalizedStateChange`,
+  and `MempoolChange` subscriptions. Further subscription calls fail with
+  `RESOURCE_EXHAUSTED` until an existing subscription ends. Open more
+  connections if you need more subscriptions.
+- **Request size:** encoded request messages larger than 16 KiB are rejected
+  with `OUT_OF_RANGE` before the request is processed.
+
+The server also sends HTTP/2 keepalive pings every 30 seconds to detect dead
+connections. A subscription's slot is released when the client cancels it, reads
+it to the end, or the connection closes.
 
 ### Open file descriptors
 
