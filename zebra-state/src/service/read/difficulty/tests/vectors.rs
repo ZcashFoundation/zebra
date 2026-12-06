@@ -403,7 +403,10 @@ fn next_difficulty_matches_template_and_skips_testnet_wall_clock_override() {
 
     let empty_state = FinalizedState::new(&Config::ephemeral(), &network)
         .expect("opening an ephemeral database should succeed");
-    assert_eq!(next_difficulty(None, &empty_state.db, &network), None);
+    assert_eq!(
+        next_difficulty(None, &empty_state.db, &network).unwrap(),
+        None
+    );
 
     let (finalized_state, mut non_finalized_state, _genesis) = new_state_with_mainnet_genesis();
     let db = &finalized_state.db;
@@ -464,7 +467,7 @@ fn next_difficulty_matches_template_and_skips_testnet_wall_clock_override() {
             .unwrap()
             .expected_difficulty;
         assert_eq!(
-            next_difficulty(non_finalized_state.best_chain().cloned(), db, &network),
+            next_difficulty(non_finalized_state.best_chain().cloned(), db, &network).unwrap(),
             Some(expected),
             "height {height}: next_difficulty must match get_block_template_chain_info on Mainnet"
         );

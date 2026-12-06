@@ -1863,7 +1863,7 @@ impl Service<ReadRequest> for ReadStateService {
                     state.latest_best_chain(),
                     &state.db,
                     &state.network,
-                ),
+                )?,
             )),
 
             // Used by the StateService.

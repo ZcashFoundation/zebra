@@ -1778,6 +1778,9 @@ pub enum ReadRequest {
     ///
     /// Returns [`ReadResponse::BestChainNextDifficulty`] with `Some(CompactDifficulty)`, or
     /// `None` if the state is empty or the tip is at [`block::Height::MAX`].
+    ///
+    /// Returns an error if the headers in the difficulty adjustment window are still incomplete
+    /// after retrying, for example while a secondary database is catching up.
     BestChainNextDifficulty,
 
     /// Looks up a block hash by height in the current best chain.
