@@ -71,6 +71,9 @@ jobs:
           # Regressed by https://github.com/rust-lang/rust/pull/162182.
           toolchain: nightly-2026-09-04
           cache-on-failure: true
+          # Rustdoc warnings must not block publishing the docs site; see the internal docs step.
+          build-warnings: warn
+          rustflags: -D warnings
       - uses: ./.github/actions/setup-zebra-build
 
       - name: Build Zebra book
