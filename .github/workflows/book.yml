@@ -63,7 +63,7 @@ jobs:
           mdbook-version: ~0.5
           use-linkcheck: true
           use-mermaid: true
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           # This job needs nightly for the unstable rustdoc flags below.
           # Pinned: nightly >= 2026-09-08 ICEs in rustdoc's auto-trait synthesis
