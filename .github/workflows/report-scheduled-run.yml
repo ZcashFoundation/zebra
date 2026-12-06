@@ -101,7 +101,7 @@ jobs:
             echo "::warning::Could not read the assignees of issue $issue"
             exit 0
           fi
-          previous=$(jq -r --arg owner "$owner" '[.assignees[].login | select(. != $owner)] | join(",")' <<< "$assignees")
+          previous=$(jq -r --arg owner "$owner" '[.assignees[].login | select(ascii_downcase != ($owner | ascii_downcase))] | join(",")' <<< "$assignees")
           if [[ -n "$previous" ]]; then
             gh issue edit "$issue" --remove-assignee "$previous" || echo "::warning::Could not unassign $previous"
           fi
