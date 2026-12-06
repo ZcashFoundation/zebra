@@ -13,7 +13,10 @@ use std::{
 use futures::future::try_join_all;
 use prost::Message;
 use tokio::{sync::Barrier, task::JoinHandle};
-use tonic::{transport::Endpoint, Code};
+use tonic::{
+    transport::{Channel, Endpoint},
+    Code, Status,
+};
 use tower::{BoxError, Service};
 use zebra_chain::{
     block::{self, Block, SerializedBlock},
@@ -31,7 +34,7 @@ use crate::indexer::{
     self,
     indexer_client::IndexerClient,
     server::{MAX_ACTIVE_SUBSCRIPTIONS, MAX_CONCURRENT_STREAMS, MAX_DECODING_MESSAGE_SIZE},
-    BlockRequest, Empty, NonFinalizedStateChangeRequest,
+    BlockHashAndHeight, BlockRequest, Empty, MempoolChangeMessage, NonFinalizedStateChangeRequest,
 };
 
 type MockReadState = MockService<ReadRequest, ReadResponse, PanicAssertion, BoxError>;
@@ -235,12 +238,16 @@ async fn more_than_twenty_concurrent_streams_succeed_on_single_connection() {
     assert!(responses.iter().all(|block| block.hash == expected_hash));
 }
 
-#[tokio::test]
-async fn subscriptions_are_bounded_per_connection_and_release_on_drop() {
-    let mut server = start_test_server().await;
+/// Subscriptions that hold every subscription slot on one connection.
+struct FullConnection {
+    chain_tips: Vec<tonic::Streaming<BlockHashAndHeight>>,
+    _mempool: tonic::Streaming<MempoolChangeMessage>,
+}
 
+/// Fills every subscription slot on `client`'s connection, mixing methods to show they share it.
+async fn fill_subscription_slots(client: &IndexerClient<Channel>) -> FullConnection {
     let open_chain_tips = (0..MAX_ACTIVE_SUBSCRIPTIONS - 1).map(|_| {
-        let mut client = server.client.clone();
+        let mut client = client.clone();
         async move {
             client
                 .chain_tip_change(tonic::Request::new(Empty {}))
@@ -248,47 +255,68 @@ async fn subscriptions_are_bounded_per_connection_and_release_on_drop() {
                 .map(tonic::Response::into_inner)
         }
     });
-    let mut chain_tip_streams = try_join_all(open_chain_tips)
+    let chain_tips = try_join_all(open_chain_tips)
         .await
         .expect("subscriptions within MAX_ACTIVE_SUBSCRIPTIONS succeed");
-    let _mempool_stream = server
-        .client
+    let mempool = client
+        .clone()
         .mempool_change(tonic::Request::new(Empty {}))
         .await
         .expect("final subscription slot succeeds")
         .into_inner();
 
-    let tip_err = server
-        .client
-        .chain_tip_change(tonic::Request::new(Empty {}))
-        .await
-        .expect_err("21st chain_tip_change must be rejected");
-    assert_eq!(tip_err.code(), Code::ResourceExhausted);
+    FullConnection {
+        chain_tips,
+        _mempool: mempool,
+    }
+}
 
-    let mempool_err = server
-        .client
-        .mempool_change(tonic::Request::new(Empty {}))
-        .await
-        .expect_err("21st mempool_change must be rejected");
-    assert_eq!(mempool_err.code(), Code::ResourceExhausted);
+/// Asserts that `result` failed with `code`.
+fn assert_status<T: std::fmt::Debug>(result: Result<T, Status>, code: Code, context: &str) {
+    assert_eq!(result.expect_err(context).code(), code, "{context}");
+}
 
-    let nf_err = server
-        .client
-        .non_finalized_state_change(tonic::Request::new(NonFinalizedStateChangeRequest {
-            chain_tip_hashes: Vec::new(),
-        }))
-        .await
-        .expect_err("21st non_finalized_state_change must be rejected");
-    assert_eq!(nf_err.code(), Code::ResourceExhausted);
+#[tokio::test]
+async fn subscriptions_beyond_the_connection_limit_are_rejected() {
+    let mut server = start_test_server().await;
+    let _full = fill_subscription_slots(&server.client).await;
 
-    let malformed_err = server
-        .client
-        .non_finalized_state_change(tonic::Request::new(NonFinalizedStateChangeRequest {
-            chain_tip_hashes: vec![vec![0u8; 1]],
-        }))
-        .await
-        .expect_err("malformed request still returns InvalidArgument at capacity");
-    assert_eq!(malformed_err.code(), Code::InvalidArgument);
+    assert_status(
+        server.client.chain_tip_change(Empty {}).await,
+        Code::ResourceExhausted,
+        "21st chain_tip_change must be rejected",
+    );
+    assert_status(
+        server.client.mempool_change(Empty {}).await,
+        Code::ResourceExhausted,
+        "21st mempool_change must be rejected",
+    );
+    assert_status(
+        server
+            .client
+            .non_finalized_state_change(NonFinalizedStateChangeRequest {
+                chain_tip_hashes: Vec::new(),
+            })
+            .await,
+        Code::ResourceExhausted,
+        "21st non_finalized_state_change must be rejected",
+    );
+    assert_status(
+        server
+            .client
+            .non_finalized_state_change(NonFinalizedStateChangeRequest {
+                chain_tip_hashes: vec![vec![0u8; 1]],
+            })
+            .await,
+        Code::InvalidArgument,
+        "malformed request still returns InvalidArgument at capacity",
+    );
+}
+
+#[tokio::test]
+async fn another_connection_keeps_its_own_subscription_slots() {
+    let mut server = start_test_server().await;
+    let _full = fill_subscription_slots(&server.client).await;
 
     let mut other_client = IndexerClient::connect(server.endpoint.clone())
         .await
@@ -318,19 +346,22 @@ async fn subscriptions_are_bounded_per_connection_and_release_on_drop() {
     let _other_state_stream = state_stream
         .expect("the second connection can subscribe to non-finalized state")
         .into_inner();
+}
 
-    drop(chain_tip_streams.pop());
+#[tokio::test]
+async fn dropping_a_subscription_releases_its_slot() {
+    let mut server = start_test_server().await;
+    let mut full = fill_subscription_slots(&server.client).await;
+    assert_status(
+        server.client.chain_tip_change(Empty {}).await,
+        Code::ResourceExhausted,
+        "a full connection rejects new subscriptions",
+    );
+
+    drop(full.chain_tips.pop());
 
     tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if server
-                .client
-                .chain_tip_change(tonic::Request::new(Empty {}))
-                .await
-                .is_ok()
-            {
-                break;
-            }
+        while server.client.chain_tip_change(Empty {}).await.is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
