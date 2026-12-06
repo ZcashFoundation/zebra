@@ -157,6 +157,46 @@ async fn oversized_requests_are_rejected_before_decoding() {
     assert_eq!(status.code(), Code::OutOfRange);
 }
 
+/// Returns a `BlockRequest` whose encoded length is exactly `encoded_len` bytes.
+fn block_request_with_encoded_len(encoded_len: usize) -> BlockRequest {
+    let request = (0..=encoded_len)
+        .rev()
+        .map(|payload_len| BlockRequest {
+            hash_or_height: vec![0u8; payload_len],
+        })
+        .find(|request| request.encoded_len() <= encoded_len)
+        .expect("an empty BlockRequest encodes to fewer bytes than the limit");
+    assert_eq!(request.encoded_len(), encoded_len);
+    request
+}
+
+#[tokio::test]
+async fn requests_at_the_decode_limit_reach_the_handler() {
+    let mut server = start_test_server().await;
+    let request = block_request_with_encoded_len(MAX_DECODING_MESSAGE_SIZE);
+
+    // The malformed `hash_or_height` length proves the handler decoded the request.
+    let status = server
+        .client
+        .get_block(request)
+        .await
+        .expect_err("a BlockRequest that is neither a hash nor a height is rejected");
+    assert_eq!(status.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn requests_one_byte_over_the_decode_limit_are_rejected() {
+    let mut server = start_test_server().await;
+    let request = block_request_with_encoded_len(MAX_DECODING_MESSAGE_SIZE + 1);
+
+    let status = server
+        .client
+        .get_block(request)
+        .await
+        .expect_err("a BlockRequest over the decode limit is rejected");
+    assert_eq!(status.code(), Code::OutOfRange);
+}
+
 #[tokio::test]
 async fn largest_valid_non_finalized_state_change_request_is_accepted() {
     let mut server = start_test_server().await;
