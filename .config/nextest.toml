@@ -5,7 +5,6 @@
 #   ci            CI unit tests: same scope, CI-tuned scheduling and output
 #   ci-stateful   GCP: runs stateful tests selected by --filter-expr
 #   ci-e2e        GCP: runs E2E tests selected by --filter-expr
-#   check-no-git-dependencies  Special CI release check
 
 [profile.default]
 fail-fast = true
@@ -14,7 +13,7 @@ status-level = "pass"
 # sequential phases, and cleanup need time to report failures before termination.
 slow-timeout = { period = "5m", terminate-after = 4 }
 # The zcashd-compat suite needs a zcashd sidecar and runs under its own profiles.
-default-filter = 'not test(/^stateful::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/) and not test(=unit::end_of_support::check_no_git_dependencies)'
+default-filter = 'not test(/^stateful::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/)'
 
 # --- CI Unit Test Profile ---
 
@@ -25,7 +24,7 @@ failure-output = "immediate"
 # time on the 4-CPU runners.
 test-threads = 8
 slow-timeout = { period = "5m", terminate-after = 4 }
-default-filter = 'not test(/^stateful::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/) and not test(=unit::end_of_support::check_no_git_dependencies)'
+default-filter = 'not test(/^stateful::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/)'
 
 # Record retry attempts for the unit test job summary.
 [profile.ci.junit]
@@ -157,11 +156,6 @@ slow-timeout = { period = "1500m", terminate-after = 1 }
 [[profile.ci-e2e.overrides]]
 filter = 'test(=e2e::checkpoints::generate_checkpoints_mainnet) or test(=e2e::checkpoints::generate_checkpoints_testnet)'
 slow-timeout = { period = "90m", terminate-after = 1 }
-
-# --- Special Profile ---
-
-[profile.check-no-git-dependencies]
-default-filter = 'test(=unit::end_of_support::check_no_git_dependencies)'
 
 # --- zcashd-compat Profiles ---
 

@@ -214,23 +214,20 @@ jobs:
     if: needs.changes.outputs.unit_tests == 'true' && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'release')
     permissions:
       contents: read
-      statuses: write
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
-        with:
-          toolchain: 1.100.0
-          cache-on-failure: true
-      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
-        with:
-          tool: cargo-nextest
-      - uses: ./.github/actions/setup-zebra-build
+      # `cargo deny check sources` rejects git sources only until deny.toml allows one, so a
+      # release also checks the lockfile directly.
       - name: Check no git dependencies
-        run: cargo nextest run --profile check-no-git-dependencies --locked --run-ignored=only
+        run: |
+          if grep -n '^source = "git+' Cargo.lock; then
+            echo "::error file=Cargo.lock,title=Git dependency in a release::Each source listed above must come from crates.io before release."
+            exit 1
+          fi
 
   unit-tests:
     runs-on: ubuntu-26.04
