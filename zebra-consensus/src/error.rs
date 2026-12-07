@@ -63,6 +63,9 @@ pub enum TransactionError {
     #[error("coinbase transaction MUST have an empty Orchard component (no Orchard actions) from NU6.3 onward")]
     CoinbaseHasOrchardActions,
 
+    #[error("coinbase transaction MUST NOT have any Sapling outputs from NU8 onward")]
+    CoinbaseHasSaplingOutputs,
+
     #[error("Orchard transaction MUST NOT have the EnableCrossAddress flag set")]
     OrchardHasEnableCrossAddress,
 
@@ -185,6 +188,9 @@ pub enum TransactionError {
 
     #[error("the Orchard value balance must be non-negative from NU6.3 onward")]
     NegativeOrchardValueBalance,
+
+    #[error("the Sapling value balance must be non-negative from NU8 onward")]
+    NegativeSaplingValueBalance,
 
     #[error("could not calculate the transaction fee")]
     IncorrectFee,
@@ -426,6 +432,7 @@ impl TransactionError {
             | CoinbaseHasEnableSpendsOrchard
             | CoinbaseHasEnableSpendsIronwood
             | CoinbaseHasOrchardActions
+            | CoinbaseHasSaplingOutputs
             | OrchardHasEnableCrossAddress
             | CoinbaseOutputsNotDecryptable
             | CoinbaseInMempool
@@ -451,6 +458,7 @@ impl TransactionError {
             | BothVPubsNonZero
             | DisabledAddToSproutPool
             | NegativeOrchardValueBalance
+            | NegativeSaplingValueBalance
             | NotEnoughOrchardFlags
             | NotEnoughIronwoodFlags
             | WrongConsensusBranchId

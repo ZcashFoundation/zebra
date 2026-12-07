@@ -64,6 +64,8 @@ fuzz_target!(|data: &[u8]| {
     let _ = check::orchard_cross_address_disabled(&tx);
     let _ = check::orchard_value_balance_non_negative(&tx, network_upgrade);
     let _ = check::coinbase_orchard_component_empty(&tx, network_upgrade);
+    let _ = check::sapling_value_balance_non_negative(&tx, NetworkUpgrade::Nu8);
+    let _ = check::coinbase_sapling_outputs_empty(&tx, NetworkUpgrade::Nu8);
     let _ = check::coinbase_tx_no_prevout_joinsplit_spend(&tx);
     let _ = check::spend_conflicts(&tx);
 });
