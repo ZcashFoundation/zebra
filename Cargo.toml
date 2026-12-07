@@ -59,7 +59,7 @@ zcash_history = "0.6.0"
 zcash_keys = "0.17.0"
 zcash_primitives = "0.31.1"
 zcash_proofs = "0.31.0"
-zcash_transparent = "0.11.1"
+zcash_transparent = "0.12.0"
 zcash_protocol = "0.11.0"
 abscissa_core = "0.7"
 base64 = "0.22.1"
@@ -420,3 +420,21 @@ unwrap_in_result = "warn"
 
 # TODOs: fix this lint eventually
 result_large_err = "allow"
+
+# Build against the librustzcash `main` commit that merged the ZIP 248 transaction format
+# (zcash/librustzcash#2271), with the `sapling-crypto` and `orchard` revisions that it uses.
+# When the supporting crates are released, remove these and raise the version requirements
+# above.
+[patch.crates-io]
+equihash = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+zcash_history = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "10d7d56e04ef791552dd29575458f1801ccbc5d9" }
+sapling-crypto = { git = "https://github.com/zcash/sapling-crypto", rev = "c870a25ab3323d4c113105f48be959dd7d142995" }
+orchard = { git = "https://github.com/zcash/orchard", rev = "413c112358751f77439410d5ecd69d665d48e777" }

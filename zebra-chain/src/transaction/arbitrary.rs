@@ -997,7 +997,8 @@ pub fn transaction_to_fake_v5(
                 None,
                 sapling_bundle,
                 None,
-            );
+            )
+            .expect("not a v7 transaction");
 
             Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
         }

@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Updated `zcash_transparent` to 0.12.0, whose `bundle::TxOut` takes its value type as a parameter. A `transparent::Output` converts to a `TxOut<zcash_protocol::value::Zatoshis>`, and `zcash_transparent`'s `address::Script` and `address::TransparentAddress` appear in the `transparent` conversions.
+time: 2026-12-06T06:55:00.000000000Z

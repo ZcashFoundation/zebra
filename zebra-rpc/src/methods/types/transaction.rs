@@ -322,7 +322,11 @@ impl TransactionTemplate<NegativeOrZero> {
         Ok(Self {
             data: data.into(),
             hash: tx.txid().as_ref().into(),
-            auth_digest: tx.auth_commitment().as_ref().try_into()?,
+            auth_digest: tx
+                .auth_commitment(&())
+                .map_err(|error| TransactionError::CoinbaseConstruction(error.to_string()))?
+                .as_ref()
+                .try_into()?,
             depends: Vec::new(),
             fee: (-miner_fees).constrain()?,
             sigops: tx.sigops(),

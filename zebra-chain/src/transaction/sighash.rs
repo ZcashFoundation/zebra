@@ -83,13 +83,8 @@ pub struct SigHasher {
 impl SigHasher {
     /// Create a new SigHasher for the given transaction.
     ///
-    /// # Panics
-    ///
-    /// - If `trans` can't be converted to its `librustzcash` equivalent. This could happen, for
-    ///   example, if `trans` contains the `nConsensusBranchId` field, and `nu` doesn't match it.
-    ///   More details in [`PrecomputedTxData::new`].
-    /// - If `nu` doesn't contain a consensus branch id convertible to its `librustzcash`
-    ///   equivalent.
+    /// Returns an error if `nu` doesn't match the transaction's consensus branch ID or has none,
+    /// or if a V5 or later transaction isn't given one previous output for each transparent input.
     pub fn new(
         trans: &Transaction,
         nu: NetworkUpgrade,

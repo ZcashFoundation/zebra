@@ -32,7 +32,7 @@ impl zcash_transparent::bundle::Authorization for TransparentAuth {
 
 // In this block we convert our Output to a librustzcash to TxOut.
 // (We could do the serialize/deserialize route but it's simple enough to convert manually)
-impl zcash_transparent::sighash::TransparentAuthorizingContext for TransparentAuth {
+impl zcash_transparent::sighash::TransparentAuthorizingContext<Zatoshis> for TransparentAuth {
     fn input_amounts(&self) -> Vec<Zatoshis> {
         self.all_prev_outputs
             .iter()
@@ -151,7 +151,7 @@ impl zp_tx::Authorization for PrecomputedAuth {
 // End of (mostly) copied code
 
 /// Convert a Zebra transparent::Output into a librustzcash one.
-impl TryFrom<&transparent::Output> for zcash_transparent::bundle::TxOut {
+impl TryFrom<&transparent::Output> for zcash_transparent::bundle::TxOut<Zatoshis> {
     type Error = io::Error;
 
     #[allow(clippy::unwrap_in_result)]
@@ -160,12 +160,12 @@ impl TryFrom<&transparent::Output> for zcash_transparent::bundle::TxOut {
             .zcash_serialize_to_vec()
             .expect("zcash_primitives and Zebra transparent output formats must be compatible");
 
-        zcash_transparent::bundle::TxOut::read(&mut serialized_output_bytes.as_slice())
+        zp_tx::components::transparent::read_txout(&mut serialized_output_bytes.as_slice())
     }
 }
 
 /// Convert a Zebra transparent::Output into a librustzcash one.
-impl TryFrom<transparent::Output> for zcash_transparent::bundle::TxOut {
+impl TryFrom<transparent::Output> for zcash_transparent::bundle::TxOut<Zatoshis> {
     type Error = io::Error;
 
     // The borrow is actually needed to use TryFrom<&transparent::Output>
@@ -224,7 +224,8 @@ impl PrecomputedTxData {
     ///
     /// For V4 transactions, uses the network upgrade's consensus branch ID for the sighash,
     /// which must match the branch ID used when the transaction was signed.
-    /// Returns an error if `nu` doesn't have a valid consensus branch ID.
+    /// Returns an error if `nu` doesn't have a valid consensus branch ID, or if a V5 or later
+    /// transaction isn't given one previous output for each transparent input.
     pub(crate) fn new(
         tx: &Transaction,
         nu: NetworkUpgrade,
@@ -290,7 +291,8 @@ impl PrecomputedTxData {
             );
 
         Ok(PrecomputedTxData {
-            sighash_data: PrecomputedSighashData::new(tx_data),
+            sighash_data: PrecomputedSighashData::new(tx_data, &())
+                .map_err(|error| Error::Conversion(error.to_string()))?,
             all_previous_outputs,
         })
     }
@@ -357,6 +359,9 @@ enum SighashError {
     /// Reaching this branch means the caller passed an output whose amount
     /// was not validated by the consensus rules before sighash computation.
     InvalidPreviousOutputAmount,
+    /// `zcash_primitives` has no signature hash for the request. Callers reject the hash types
+    /// that it refuses, and only sign inputs of V4 and later transactions.
+    Library(zp_tx::sighash::SighashError),
 }
 
 impl std::fmt::Display for SighashError {
@@ -390,6 +395,7 @@ impl std::fmt::Display for SighashError {
                  the amount should have been validated before sighash \
                  computation",
             ),
+            Self::Library(error) => write!(f, "no signature hash: {error}"),
         }
     }
 }
@@ -522,10 +528,9 @@ fn sighash_inner(
         None => zp_tx::sighash::SignableInput::Shielded,
     };
 
-    Ok(SigHash(
-        *precomputed_tx_data
-            .sighash_data
-            .signature_hash(&signable_input)
-            .as_ref(),
-    ))
+    precomputed_tx_data
+        .sighash_data
+        .signature_hash(&signable_input)
+        .map(|sighash| SigHash(*sighash.as_ref()))
+        .map_err(SighashError::Library)
 }

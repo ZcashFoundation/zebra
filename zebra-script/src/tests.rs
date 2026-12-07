@@ -432,9 +432,8 @@ fn sighash_divergence_v5_p2pkh_malformed_0x84_wrong_canonical_type_rejected() {
 
 /// Build a V5 transaction with two transparent inputs and one transparent output,
 /// sign the input at `signed_input_index` with SIGHASH_SINGLE (or
-/// SIGHASH_SINGLE|ANYONECANPAY when `anyone_can_pay` is set) using whatever
-/// digest Zebra computes for that input, and run that input through the script
-/// verifier.
+/// SIGHASH_SINGLE|ANYONECANPAY when `anyone_can_pay` is set), and run that input
+/// through the script verifier.
 ///
 /// This reproduces the ZIP-244 §S.2a "no corresponding output" scenario from
 /// GHSA-cwfq-rfcr-8hmp: the transaction has fewer transparent outputs than
@@ -518,8 +517,15 @@ fn build_and_verify_v5_p2pkh_single_with_missing_output(
         all_previous_outputs.clone(),
     )
     .expect("sighasher creation should succeed");
+    // There is no digest for an input without a corresponding output: Zebra panics if the script
+    // verifier asks for one.
+    let signed_hash_type = if signed_input_index < placeholder_tx.outputs().len() {
+        canonical_hash_type
+    } else {
+        HashType::ALL
+    };
     let sighash = sighasher.sighash(
-        canonical_hash_type,
+        signed_hash_type,
         Some((signed_input_index, lock_script_bytes.clone())),
     );
 

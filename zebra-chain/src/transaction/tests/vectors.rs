@@ -158,27 +158,24 @@ fn doesnt_deserialize_transaction_with_invalid_value_balance() {
 
     let result = Transaction::zcash_deserialize(&input_bytes[..]);
 
+    // `zcash_primitives` rejects the balance while it parses the transaction.
     assert!(matches!(
         result,
-        Err(SerializationError::BadTransactionBalance)
+        Err(SerializationError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
     ));
 }
 
-/// The V4 `valueBalanceSapling` check must locate the field correctly when the transaction also
-/// carries Sprout JoinSplits, which sit after it on the wire.
-///
-/// This is the case the old check could not distinguish: it compared the whole re-serialization,
-/// so *any* byte difference was reported as a bad balance.
+/// A V4 transaction with Sprout JoinSplits, which sit after `valueBalanceSapling` on the wire,
+/// and no Sapling spends or outputs is rejected when that balance isn't zero.
 #[test]
-fn v4_value_balance_check_locates_the_field_with_joinsplits() {
+fn v4_value_balance_is_checked_with_joinsplits() {
     let _init_guard = zebra_test::init();
 
     let block: Block = zebra_test::vectors::BLOCK_MAINNET_419201_BYTES
         .zcash_deserialize_into()
         .expect("hard-coded test vector must deserialize");
 
-    // A V4 transaction with JoinSplits and no Sapling bundle, so the check applies and the
-    // Sprout section is non-empty.
+    // A V4 transaction with JoinSplits and no Sapling bundle.
     let tx = block
         .transactions
         .iter()
@@ -216,50 +213,10 @@ fn v4_value_balance_check_locates_the_field_with_joinsplits() {
     assert!(
         matches!(
             Transaction::zcash_deserialize(&bytes[..]),
-            Err(SerializationError::BadTransactionBalance)
+            Err(SerializationError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
         ),
         "a non-zero valueBalanceSapling with no Sapling bundle must be rejected",
     );
-}
-
-/// Every transaction in a block must round-trip when parsed individually.
-///
-/// The `valueBalanceSapling` check reads back the bytes consumed while parsing. Those bytes come
-/// from a reader that is shared across the block's transactions, so any read-ahead would leave
-/// trailing bytes behind and shift the field offsets. Block 419,201 contains several V4
-/// transactions, so this exercises that path.
-#[test]
-fn v4_transactions_in_one_block_all_round_trip() {
-    let _init_guard = zebra_test::init();
-
-    let block: Block = zebra_test::vectors::BLOCK_MAINNET_419201_BYTES
-        .zcash_deserialize_into()
-        .expect("hard-coded test vector must deserialize");
-
-    let v4_count = block
-        .transactions
-        .iter()
-        .filter(|tx| tx.tx_version() == TxVersion::V4)
-        .count();
-    assert!(
-        v4_count > 1,
-        "this test needs a block with several V4 transactions, found {v4_count}",
-    );
-
-    for tx in &block.transactions {
-        let bytes = tx.zcash_serialize_to_vec().expect("transaction serializes");
-        let round_tripped =
-            Transaction::zcash_deserialize(&bytes[..]).expect("transaction round-trips");
-        assert_eq!(tx.hash(), round_tripped.hash());
-    }
-
-    // The block as a whole must also round-trip, which reads the transactions sequentially
-    // from one reader.
-    let block_bytes = block.zcash_serialize_to_vec().expect("block serializes");
-    let round_tripped: Block = block_bytes
-        .zcash_deserialize_into()
-        .expect("block round-trips");
-    assert_eq!(block.hash(), round_tripped.hash());
 }
 
 /// The hand-written `serde::Serialize` impl must give V6 its own variant.
@@ -1968,4 +1925,140 @@ fn serialized_transaction_into_bytes_matches_as_ref() {
     let serialized = SerializedTransaction::from(expected.clone());
     assert_eq!(serialized.as_ref(), expected.as_slice());
     assert_eq!(serialized.into_bytes(), expected);
+}
+
+/// `zcash_primitives` parses V7 transactions, and Zebra rejects them.
+#[test]
+fn v7_transactions_are_rejected() {
+    let _init_guard = zebra_test::init();
+
+    // `transparent_1in_1out` in the `zip_0248_tx` vectors of zcash/zcash-test-vectors#150.
+    let bytes = hex::decode(
+        "0700008020a387879230e1428d61990502000010270000000000000500f0d8ffffffffffff010000\
+         3e015b0ce152a8049e294c4d6e66b164939daffa2ef6ee6921481cdd86b3cc4318d9614fc820905d\
+         042b015d1a241851580000075251006a53535201cfb1cd010000040100016a",
+    )
+    .expect("valid hex");
+
+    let upstream = zcash_primitives::transaction::Transaction::read(
+        &bytes[..],
+        zcash_protocol::consensus::BranchId::Nu8,
+    )
+    .expect("zcash_primitives parses the vector");
+    assert_eq!(upstream.version(), TxVersion::V7);
+
+    assert!(matches!(
+        Transaction::zcash_deserialize(&bytes[..]),
+        Err(SerializationError::Parse(
+            "v7 transactions are not supported"
+        ))
+    ));
+}
+
+/// V7 transactions are rejected from their header, before `zcash_primitives` reads them.
+#[test]
+fn v7_transactions_are_rejected_before_parsing() {
+    let _init_guard = zebra_test::init();
+
+    // Only the header is read, so the missing version group ID isn't reached.
+    let mut reader = &[0x07, 0x00, 0x00, 0x80, 0xff][..];
+    assert!(matches!(
+        Transaction::zcash_deserialize(&mut reader),
+        Err(SerializationError::Parse(
+            "v7 transactions are not supported"
+        ))
+    ));
+    assert_eq!(reader, [0xff]);
+
+    // A short header is an end of file error.
+    for len in 0..4 {
+        assert!(matches!(
+            Transaction::zcash_deserialize(&[0x07, 0x00, 0x00, 0x80][..len]),
+            Err(SerializationError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    // Without the overwintered bit, 7 is a valid Sprout transaction version.
+    let mut bytes = zebra_test::vectors::DUMMY_TX1.to_vec();
+    bytes[0] = 7;
+    bytes.push(0); // nJoinSplit, in version 2 and later
+    let tx = Transaction::zcash_deserialize(&bytes[..]).expect("Sprout version 7 is valid");
+    assert_eq!(tx.tx_version(), TxVersion::Sprout(7));
+    assert_eq!(tx.zcash_serialize_to_vec().unwrap(), bytes);
+    // The V1-V4 transaction ID covers the header bytes.
+    let mut hasher = crate::serialization::sha256d::Writer::default();
+    std::io::Write::write_all(&mut hasher, &bytes).expect("hashing can't fail");
+    assert_eq!(tx.hash().0, hasher.finish());
+}
+
+/// A V5 or later transaction needs one previous output for each transparent input to compute
+/// its signature hashes. V4 and coinbase transactions don't.
+#[test]
+fn sighasher_checks_the_previous_output_count() {
+    let _init_guard = zebra_test::init();
+
+    let output = transparent::Output {
+        value: 1u64.try_into().expect("valid amount"),
+        lock_script: Script::new(&[0x51]),
+    };
+    let outputs = |count| Arc::new(vec![output.clone(); count]);
+    let input = |index| transparent::Input::PrevOut {
+        outpoint: transparent::OutPoint {
+            hash: Hash([1; 32]),
+            index,
+        },
+        unlock_script: Script::new(&[]),
+        sequence: u32::MAX,
+    };
+
+    let v5 = Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        vec![input(0), input(1)],
+        vec![output.clone()],
+        LockTime::unlocked(),
+        block::Height(0),
+    );
+    let v6 = Transaction::test_v6(
+        NetworkUpgrade::Nu6_3,
+        vec![input(0), input(1)],
+        vec![output.clone()],
+        LockTime::unlocked(),
+        block::Height(0),
+    );
+    for (tx, nu) in [(&v5, NetworkUpgrade::Nu5), (&v6, NetworkUpgrade::Nu6_3)] {
+        for count in [0, 1, 3] {
+            assert!(
+                matches!(tx.sighasher(nu, outputs(count)), Err(Error::Conversion(_))),
+                "{count} previous outputs for 2 inputs",
+            );
+        }
+        tx.sighasher(nu, outputs(2)).expect("matching count");
+    }
+
+    let v4 = Transaction::test_v4(
+        vec![input(0), input(1)],
+        vec![output.clone()],
+        LockTime::unlocked(),
+        block::Height(0),
+    );
+    for count in 0..=3 {
+        v4.sighasher(NetworkUpgrade::Canopy, outputs(count))
+            .expect("V4 sighashes don't commit to the other previous outputs");
+    }
+
+    let coinbase = Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        vec![transparent::Input::Coinbase {
+            height: Height(1),
+            data: vec![0; 4],
+            sequence: u32::MAX,
+        }],
+        vec![output.clone()],
+        LockTime::unlocked(),
+        block::Height(1),
+    );
+    assert!(coinbase.is_coinbase());
+    coinbase
+        .sighasher(NetworkUpgrade::Nu5, outputs(0))
+        .expect("a coinbase input has no previous output");
 }

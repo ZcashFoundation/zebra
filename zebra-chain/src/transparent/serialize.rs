@@ -3,8 +3,8 @@
 use std::io;
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use zcash_primitives::transaction::coinbase::{MAX_COINBASE_SCRIPT_LEN, MIN_COINBASE_SCRIPT_LEN};
 use zcash_script::{opcode::Evaluable, pattern};
-use zcash_transparent::coinbase::{MAX_COINBASE_SCRIPT_LEN, MIN_COINBASE_SCRIPT_LEN};
 
 use crate::{
     block::Height,
@@ -55,15 +55,15 @@ pub const GENESIS_COINBASE_SCRIPT_SIG: [u8; 77] = [
 /// Rather than parsing the height bytes ourselves, we read a candidate height directly off the
 /// wire (using the prefix shape to locate the bytes), then re-encode it via
 /// [`zcash_script::pattern::push_num`] — the same primitive used by
-/// [`zcash_transparent::bundle::TxIn::coinbase`] to build coinbase inputs — and require byte-exact
-/// equality. Any non-canonical input (wrong shape, non-minimal length, oversize, negative,
-/// signed-bit games) fails this check.
+/// [`zcash_primitives::transaction::coinbase::coinbase_input`] to build coinbase inputs — and
+/// require byte-exact equality. Any non-canonical input (wrong shape, non-minimal length,
+/// oversize, negative, signed-bit games) fails this check.
 pub(crate) fn parse_coinbase_height(
     script_sig: &[u8],
 ) -> Result<(Height, Vec<u8>), SerializationError> {
     let parse_err = SerializationError::Parse;
 
-    // Length bound from the doc comment above; `zcash_transparent::TxIn::read` doesn't enforce it.
+    // Length bound from the doc comment above; `zcash_primitives` doesn't enforce it.
     if script_sig.len() < MIN_COINBASE_SCRIPT_LEN {
         return Err(parse_err("Coinbase script is too short"));
     } else if script_sig.len() > MAX_COINBASE_SCRIPT_LEN {

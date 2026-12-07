@@ -86,6 +86,7 @@ impl Transaction {
             TxVersion::V4 => 4,
             TxVersion::V5 => 5,
             TxVersion::V6 => 6,
+            TxVersion::V7 => 7,
             _ => panic!("unsupported transaction version"),
         }
     }
@@ -107,7 +108,8 @@ impl Transaction {
 
     /// Compute the sighash for this transaction.
     ///
-    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID.
+    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
+    /// or if a V5 or later transaction isn't given one previous output for each transparent input.
     pub fn sighash(
         &self,
         network_upgrade: NetworkUpgrade,
@@ -121,7 +123,8 @@ impl Transaction {
 
     /// Returns a [`SigHasher`] for this transaction.
     ///
-    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID.
+    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
+    /// or if a V5 or later transaction isn't given one previous output for each transparent input.
     pub fn sighasher(
         &self,
         network_upgrade: NetworkUpgrade,
@@ -239,7 +242,7 @@ impl Transaction {
 
     /// Returns `true` if this is a coinbase transaction.
     pub fn is_coinbase(&self) -> bool {
-        self.transparent_bundle().is_some_and(|b| b.is_coinbase())
+        zp_tx::coinbase::is_coinbase(&*self.0)
     }
 
     /// Returns the block height that this transaction states as a coinbase transaction, if any.
@@ -298,7 +301,10 @@ impl Transaction {
         match self.tx_version() {
             TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => None,
             _ => {
-                let hash = self.0.auth_commitment();
+                let hash = self.0.auth_commitment(&()).expect(
+                    "only the digests of unrecognized bundles can be missing, and the \
+                     transaction versions Zebra parses have none",
+                );
                 let bytes: &[u8] = hash.as_ref();
                 let digest_bytes: [u8; 32] = bytes.try_into().ok()?;
                 Some(AuthDigest(digest_bytes))
@@ -920,32 +926,23 @@ fn deserialize_and_check<R: std::io::Read>(
 ) -> Result<Transaction, crate::serialization::SerializationError> {
     use std::io::Read as _;
 
+    /// The header of a V7 transaction: version 7 with the `fOverwintered` bit set.
+    const V7_HEADER: [u8; 4] = 0x8000_0007_u32.to_le_bytes();
+
     // Limit to MAX_BLOCK_BYTES: a transaction larger than a block is always invalid.
     let mut limited = reader.take(crate::block::MAX_BLOCK_BYTES);
 
-    // Only V4 transactions need their bytes recorded, for the `valueBalanceSapling` check
-    // below. Reading the 4-byte header up front and putting it back lets every other
-    // version parse without copying the transaction a second time, which matters during
-    // the initial block download.
+    // `zcash_primitives` parses V7 transactions (ZIP 248), but Zebra can't verify them yet.
+    // Reject them from the header, so that the library never reads their bundles.
     let mut header = [0u8; 4];
     limited.read_exact(&mut header)?;
-    let is_v4 = {
-        let header = u32::from_le_bytes(header);
-        let overwintered = header & 0x8000_0000 != 0;
-        overwintered && (header & 0x7FFF_FFFF) == 4
-    };
-    let with_header = std::io::Read::chain(&header[..], limited);
+    if header == V7_HEADER {
+        return Err(crate::serialization::SerializationError::Parse(
+            "v7 transactions are not supported",
+        ));
+    }
 
-    let (inner, raw_bytes) = if is_v4 {
-        let mut recording = RecordingReader::new(with_header);
-        let inner = zp_tx::Transaction::read(&mut recording, branch_id)?;
-        (inner, recording.into_recorded())
-    } else {
-        (
-            zp_tx::Transaction::read(with_header, branch_id)?,
-            Vec::new(),
-        )
-    };
+    let inner = zp_tx::Transaction::read((&header[..]).chain(limited), branch_id)?;
 
     // # Consensus
     //
@@ -1004,9 +1001,7 @@ fn deserialize_and_check<R: std::io::Read>(
     // Zebra's parse-time rejection (GHSA-rgwx-8r98-p34c). Upstream decodes spend descriptions
     // one at a time rather than pre-allocating from the claimed count, so a rejected
     // transaction cannot force an outsized allocation before reaching this check.
-    if inner
-        .transparent_bundle()
-        .is_some_and(|bundle| bundle.is_coinbase())
+    if zp_tx::coinbase::is_coinbase(&*inner)
         && inner
             .sapling_bundle()
             .is_some_and(|bundle| !bundle.shielded_spends().is_empty())
@@ -1016,114 +1011,7 @@ fn deserialize_and_check<R: std::io::Read>(
         ));
     }
 
-    // # Consensus
-    //
-    // > [Sapling onward] If effectiveVersion < 5 and nSpendsSapling + nOutputsSapling > 0,
-    // > then valueBalanceSapling MUST be 0.
-    //
-    // <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
-    //
-    // `zcash_primitives` reads `valueBalanceSapling` but discards it when there are no
-    // Sapling spends or outputs, so the value is not recoverable from the parsed
-    // transaction and has to be read back out of the bytes that were consumed.
-    if inner.version() == TxVersion::V4 && inner.sapling_bundle().is_none() {
-        if let Some(value_balance) = v4_empty_sapling_value_balance(&raw_bytes, &inner) {
-            if value_balance != 0 {
-                return Err(crate::serialization::SerializationError::BadTransactionBalance);
-            }
-        }
-    }
-
     Ok(Transaction(inner))
-}
-
-/// Reads the `valueBalanceSapling` field of a V4 transaction that has no Sapling spends or
-/// outputs, from the bytes that were consumed while parsing it.
-///
-/// Returns `None` if the bytes do not have the expected shape, in which case the caller should
-/// not treat the transaction as having a bad balance — a malformed encoding would already have
-/// failed to parse.
-///
-/// # Layout
-///
-/// The caller has established that the Sapling bundle is empty, which on the wire means
-/// `nSpendsSapling` and `nOutputsSapling` are both the single byte `0x00`, and that no
-/// `bindingSigSapling` follows. So the tail of a V4 transaction is:
-///
-/// ```text
-/// .. | valueBalanceSapling (8) | 0x00 | 0x00 | nJoinSplit | vJoinSplit.. | [pubkey | sig]
-/// ```
-///
-/// Locating the field from the end of the transaction avoids re-parsing the variable-length
-/// transparent inputs and outputs that precede it.
-fn v4_empty_sapling_value_balance(raw_bytes: &[u8], inner: &zp_tx::Transaction) -> Option<i64> {
-    /// The serialized size of one V4 JoinSplit description, which always carries a Groth16
-    /// proof: two 8-byte values, nine 32-byte fields, the proof, and two note ciphertexts.
-    const V4_JOINSPLIT_SIZE: usize = (2 * 8) + (9 * 32) + 192 + (2 * 601);
-
-    /// `joinSplitPubKey` and `joinSplitSig`, present only when there is at least one JoinSplit.
-    const JOINSPLIT_AUTH_SIZE: usize = 32 + 64;
-
-    let joinsplit_count = inner
-        .sprout_bundle()
-        .map_or(0, |bundle| bundle.joinsplits.len());
-
-    // The CompactSize encoding of the JoinSplit count.
-    let count_size: usize = match joinsplit_count {
-        0..=252 => 1,
-        253..=0xFFFF => 3,
-        0x1_0000..=0xFFFF_FFFF => 5,
-        _ => 9,
-    };
-
-    let mut sprout_size =
-        count_size.checked_add(joinsplit_count.checked_mul(V4_JOINSPLIT_SIZE)?)?;
-    if joinsplit_count > 0 {
-        sprout_size = sprout_size.checked_add(JOINSPLIT_AUTH_SIZE)?;
-    }
-
-    // Step back over the Sprout section and the two zero Sapling counts.
-    let counts_start = raw_bytes.len().checked_sub(sprout_size)?.checked_sub(2)?;
-    let value_balance_start = counts_start.checked_sub(8)?;
-
-    // Confirm the offsets landed where expected before trusting the field.
-    if raw_bytes.get(counts_start..counts_start + 2)? != [0x00, 0x00] {
-        return None;
-    }
-
-    let field: [u8; 8] = raw_bytes
-        .get(value_balance_start..counts_start)?
-        .try_into()
-        .ok()?;
-
-    Some(i64::from_le_bytes(field))
-}
-
-/// An `io::Read` wrapper that records every byte consumed, for post-parse validation.
-struct RecordingReader<R> {
-    inner: R,
-    recorded: Vec<u8>,
-}
-
-impl<R: std::io::Read> RecordingReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            recorded: Vec::new(),
-        }
-    }
-
-    fn into_recorded(self) -> Vec<u8> {
-        self.recorded
-    }
-}
-
-impl<R: std::io::Read> std::io::Read for RecordingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.recorded.extend_from_slice(&buf[..n]);
-        Ok(n)
-    }
 }
 
 impl Clone for Transaction {
@@ -1355,7 +1243,8 @@ impl Transaction {
             None,
             None,
             None,
-        );
+        )
+        .expect("not a v7 transaction");
         Transaction(tx_data.freeze().expect("built from valid components"))
     }
 
@@ -1386,7 +1275,8 @@ impl Transaction {
             None,
             None,
             orchard_bundle,
-        );
+        )
+        .expect("not a v7 transaction");
 
         Transaction(tx_data.freeze().expect("built from valid components"))
     }
@@ -1430,7 +1320,7 @@ impl Transaction {
     fn transparent_bundle_from(
         inputs: Vec<transparent::Input>,
         outputs: Vec<transparent::Output>,
-    ) -> Option<zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized>> {
+    ) -> Option<compat::TransparentBundle> {
         let vin: Vec<_> = inputs.iter().map(compat::input_to_txin).collect();
         let vout: Vec<_> = outputs.iter().map(compat::output_to_txout).collect();
 
@@ -1491,9 +1381,7 @@ impl Transaction {
 
     fn rebuild_with_transparent(
         self,
-        transparent_bundle: Option<
-            zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized>,
-        >,
+        transparent_bundle: Option<compat::TransparentBundle>,
     ) -> Self {
         let data = &*self.0;
         let tx_data = compat::transaction_data_from_parts(
