@@ -1,4 +1,0 @@
-project: zebrad
-kind: Changed
-body: 'This release is supported for 7 days, so it stops around 14 December 2026, after block 3,676,768, about 2 days earlier than 7.2.0. It logs an end of support warning for the last day, from about 13 December (after block 3,673,312). Upgrade to the next release before it stops.'
-time: 2026-12-07T16:00:00.000000000Z

@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Added
-body: Added the `parameters::test_networks` module behind the `proptest-impl` feature, with `public()`, `all_kinds()`, and `with_activations()` helpers for tests that cover several networks.
-time: 2026-12-02T14:00:18.420428355Z

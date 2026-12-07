@@ -113,8 +113,8 @@ proptest = { workspace = true, optional = true }
 zebra-chain = { path = "../zebra-chain", version = "17.0.0" }
 zebra-consensus = { path = "../zebra-consensus", version = "21.0.0" }
 zebra-network = { path = "../zebra-network", version = "18.0.0" }
-zebra-node-services = { path = "../zebra-node-services", version = "15.0.1" }
-zebra-script = { path = "../zebra-script", version = "16.0.1" }
+zebra-node-services = { path = "../zebra-node-services", version = "16.0.0" }
+zebra-script = { path = "../zebra-script", version = "17.0.0" }
 zebra-state = { path = "../zebra-state", version = "19.0.0" }
 
 [build-dependencies]
