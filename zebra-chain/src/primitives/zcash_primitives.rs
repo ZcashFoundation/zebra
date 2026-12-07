@@ -243,6 +243,12 @@ impl PrecomputedTxData {
             return Err(Error::InvalidConsensusBranchId);
         }
 
+        if tx.tx_version() == zp_tx::TxVersion::V7 {
+            return Err(Error::Conversion(
+                "v7 signature hashes are not supported yet".into(),
+            ));
+        }
+
         Self::from_transaction_with_branch_id(tx, branch_id, all_previous_outputs)
     }
 
