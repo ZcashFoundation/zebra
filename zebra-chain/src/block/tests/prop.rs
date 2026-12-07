@@ -271,7 +271,8 @@ fn arbitrary_height_partial_chain_strategy() -> Result<()> {
 const DEFAULT_PARALLEL_DECODE_PROPTEST_CASES: u32 = 64;
 
 /// Returns blocks that the parallel decoder decodes in parallel: the test vectors with at least
-/// 64 transactions, and blocks of 64 copies of each ZIP 244 test vector transaction.
+/// 64 transactions, and blocks of 64 copies of each ZIP 244 test vector transaction and of
+/// each V7 transaction.
 fn parallel_decode_blocks() -> Vec<Vec<u8>> {
     let mut blocks: Vec<Vec<u8>> = zebra_test::vectors::BLOCKS
         .iter()
@@ -289,6 +290,22 @@ fn parallel_decode_blocks() -> Vec<Vec<u8>> {
         let block = Block {
             header: Arc::new(super::generate::block_header().0),
             transactions: vec![transaction; 64],
+        };
+        blocks.push(
+            block
+                .zcash_serialize_to_vec()
+                .expect("vec writes can't fail"),
+        );
+    }
+
+    for transaction in super::vectors::v7_transactions() {
+        let transaction = Arc::new(
+            crate::transaction::Transaction::zcash_deserialize(transaction.as_slice())
+                .expect("the V7 transaction is valid"),
+        );
+        let block = Block {
+            header: Arc::new(super::generate::block_header().0),
+            transactions: vec![transaction; super::vectors::PAST_SERIAL_PREFIX],
         };
         blocks.push(
             block

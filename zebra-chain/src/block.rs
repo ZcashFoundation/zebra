@@ -112,14 +112,17 @@ impl Block {
     ///
     /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
     ///
+    /// Also returns an error if the block has no coinbase height.
+    ///
     /// [ZIP-244]: https://zips.z.cash/zip-0244
-    #[allow(clippy::unwrap_in_result)]
     pub fn check_transaction_network_upgrade_consistency(
         &self,
         network: &Network,
     ) -> Result<(), error::BlockError> {
-        let block_nu =
-            NetworkUpgrade::current(network, self.coinbase_height().expect("a valid height"));
+        let height = self
+            .coinbase_height()
+            .ok_or(error::BlockError::WrongTransactionConsensusBranchId)?;
+        let block_nu = NetworkUpgrade::current(network, height);
 
         if self
             .transactions
