@@ -837,6 +837,7 @@ pub(crate) fn check_block_context_rules(
         TxVersion::V4 => verify_v4_transaction_network_upgrade(tx, block.network_upgrade),
         TxVersion::V5 => verify_v5_transaction_network_upgrade(tx, block.network_upgrade),
         TxVersion::V6 => verify_v6_transaction_network_upgrade(tx, block.network_upgrade),
+        TxVersion::V7 => verify_v7_transaction_network_upgrade(tx, block.network_upgrade),
         _ => Err(TransactionError::WrongVersion),
     }
 }
@@ -868,13 +869,16 @@ fn check_common_consensus_rules(
     network_upgrade: NetworkUpgrade,
     network: &Network,
 ) -> Result<(), TransactionError> {
-    // The V7 consensus rules are not implemented, so no V7 transaction is valid yet. Both
-    // verifiers reject it here, before they look up its inputs or build its sighash data.
+    // LOCAL ONLY: upstream rejects every V7 transaction here until its v7 verification lands.
+    // This stand-in accepts a V7 transaction from NU8 if it has no shielded data.
     if tx.tx_version() == TxVersion::V7 {
-        return Err(TransactionError::UnsupportedByNetworkUpgrade(
-            tx.version(),
-            network_upgrade,
-        ));
+        verify_v7_transaction_network_upgrade(tx, network_upgrade)?;
+        if tx.has_shielded_data() {
+            return Err(TransactionError::UnsupportedByNetworkUpgrade(
+                tx.version(),
+                network_upgrade,
+            ));
+        }
     }
 
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
@@ -1081,6 +1085,7 @@ fn dispatch_version_verification(
             tx_id,
             wtx_id,
         ),
+        TxVersion::V7 => verify_v7_transaction(tx, nu, script_verifier, cached_ffi_transaction),
         #[allow(unreachable_patterns)]
         _ => {
             tracing::debug!(?tx, "got transaction with unsupported version");
@@ -1333,6 +1338,61 @@ fn verify_v6_transaction_network_upgrade(
         | NetworkUpgrade::Nu6
         | NetworkUpgrade::Nu6_1
         | NetworkUpgrade::Nu6_2 => Err(TransactionError::UnsupportedByNetworkUpgrade(
+            transaction.version(),
+            network_upgrade,
+        )),
+    }
+}
+
+/// LOCAL ONLY, NOT FOR UPSTREAM: verifies the transparent part of a V7 transaction.
+///
+/// Upstream's v7 stack (zebra #12716) verifies v7 shielded bundles in a later pull request.
+/// Until it lands, this stand-in lets the post-quantum work run its v7 tests. It rejects any
+/// v7 transaction with shielded data, as `check_common_consensus_rules` already does.
+fn verify_v7_transaction(
+    tx: &Transaction,
+    nu: NetworkUpgrade,
+    script_verifier: script::Verifier,
+    cached_ffi_transaction: Arc<CachedFfiTransaction>,
+) -> Result<AsyncChecks, TransactionError> {
+    verify_v7_transaction_network_upgrade(tx, nu)?;
+
+    if tx.has_shielded_data() {
+        return Err(TransactionError::UnsupportedByNetworkUpgrade(
+            tx.version(),
+            nu,
+        ));
+    }
+
+    verify_transparent_inputs_and_outputs(tx, script_verifier, cached_ffi_transaction)
+}
+
+/// Verifies that a V7 `transaction` is supported by `network_upgrade`.
+///
+/// V7 transactions are only valid from NU8 onward.
+fn verify_v7_transaction_network_upgrade(
+    transaction: &Transaction,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
+    match network_upgrade {
+        NetworkUpgrade::Nu8 => Ok(()),
+
+        #[cfg(zcash_unstable = "zfuture")]
+        NetworkUpgrade::ZFuture => Ok(()),
+
+        NetworkUpgrade::Genesis
+        | NetworkUpgrade::BeforeOverwinter
+        | NetworkUpgrade::Overwinter
+        | NetworkUpgrade::Sapling
+        | NetworkUpgrade::Blossom
+        | NetworkUpgrade::Heartwood
+        | NetworkUpgrade::Canopy
+        | NetworkUpgrade::Nu5
+        | NetworkUpgrade::Nu6
+        | NetworkUpgrade::Nu6_1
+        | NetworkUpgrade::Nu6_2
+        | NetworkUpgrade::Nu6_3
+        | NetworkUpgrade::Nu7 => Err(TransactionError::UnsupportedByNetworkUpgrade(
             transaction.version(),
             network_upgrade,
         )),
