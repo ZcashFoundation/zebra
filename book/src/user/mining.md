@@ -46,8 +46,8 @@ Tweak the following options in order to prepare for mining.
 A miner address is required. Zebra accepts:
 
 - a transparent `p2pkh` or `p2sh` address,
-- a Sapling shielded address, or
-- a Unified Address.
+- a Unified Address, or
+- a Sapling shielded address, until NU8 (see [Sapling payouts](#sapling-payouts)).
 
 ```toml
 [mining]
@@ -56,7 +56,17 @@ miner_address = 't3dvVE3SQEi7kqNzwrfNePxZ1d4hUyztBA1'
 
 The above address is the ZF Mainnet funding stream address. It is used here purely as an example.
 
-If `miner_address` is a Unified Address with more than one receiver, Zebra sends the block reward (and the [miner memo](#miner-memo), if set) to a single receiver, preferring Orchard, then Sapling, then transparent — whichever is the first of those present in the address.
+If `miner_address` is a Unified Address with more than one receiver, Zebra sends the block reward (and the [miner memo](#miner-memo), if set) to a single receiver, preferring Orchard, then Sapling, then transparent — whichever is the first of those present in the address. From NU8, Zebra skips the Sapling receiver.
+
+For a shielded payout, use a Unified Address with an Orchard receiver: from NU6.3, Zebra pays an Orchard receiver into the Ironwood pool. Otherwise, use a transparent address, or a Unified Address with a transparent receiver.
+
+#### Sapling payouts
+
+[#sapling-payouts]: #sapling-payouts
+
+The draft [ZIP 219](https://zips.z.cash/zip-0219), [Disabling Sapling Pool Deposits](https://github.com/zcash/zips/blob/main/zips/draft-valargroup-sapling-disable-deposits.md), closes the Sapling pool to new value from NU8: from then on, coinbase transactions can't have Sapling outputs, and no transaction can move value into the Sapling pool.
+
+Once the configured network has an NU8 activation height, Zebra refuses to start when `miner_address` has only a Sapling receiver, because it couldn't pay that address from NU8. Before NU8, a Sapling address and the Sapling receiver of a Unified Address are still paid. On Regtest, `generatetoaddress` returns an error that names ZIP 219 for such an address from the NU8 height.
 
 ### Extra coinbase data
 
@@ -91,7 +101,7 @@ miner_memo = "Mined by MyPoolName"
 ```
 
 - Like `extra_coinbase_data`, the value is always encoded as raw UTF-8 bytes (no hex-decoding), and is limited to 512 bytes.
-- It only takes effect if the block reward is actually paid to a shielded receiver. That means `miner_address` must be a Sapling address, or a Unified Address whose preferred receiver (per the [miner address](#miner-address) rules above) is Orchard or Sapling. If `miner_address` resolves to a transparent receiver, `miner_memo` is configured but silently has no effect, since there is no shielded output to attach it to.
+- It only takes effect if the block reward is actually paid to a shielded receiver. That means `miner_address` must be a Unified Address whose preferred receiver (per the [miner address](#miner-address) rules above) is Orchard or, before NU8, Sapling, or a Sapling address before NU8. If `miner_address` resolves to a transparent receiver, `miner_memo` is configured but silently has no effect, since there is no shielded output to attach it to.
 
 ### Rejected shielded pools
 

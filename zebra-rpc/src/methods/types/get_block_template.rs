@@ -527,6 +527,14 @@ impl ShieldedPool {
             _ => None,
         }
     }
+
+    /// Returns the pool that a coinbase transaction at `height` pays a Sapling receiver into, or
+    /// `None` from NU8, when it can't pay one.
+    ///
+    /// ZIP 219 forbids Sapling outputs in coinbase transactions from NU8.
+    pub(crate) fn of_sapling_receiver(net: &Network, height: block::Height) -> Option<Self> {
+        (NetworkUpgrade::current(net, height) < NetworkUpgrade::Nu8).then_some(Self::Sapling)
+    }
 }
 
 /// Builds the coinbase input data for a block Zebra constructs: the [`ZEBRA_COINBASE_MARKER`],
@@ -594,8 +602,9 @@ impl MinerParams {
     ///
     /// An Orchard receiver is judged by the pool it is paid into from then on: the Ironwood pool,
     /// or the Orchard pool on a network that never activates NU6.3. It can't be paid on a network
-    /// that never activates NU5. On a network that has not reached its NU5 or NU6.3 height yet, a
-    /// coinbase transaction can still be left without a receiver.
+    /// that never activates NU5. A Sapling receiver can't be paid on a network that activates NU8.
+    /// On a network that has not reached its NU5 or NU6.3 height yet, a coinbase transaction can
+    /// still be left without a receiver.
     pub fn has_receiver_outside(&self, pools: &[ShieldedPool], net: &Network) -> bool {
         let is_scheduled = |upgrade: NetworkUpgrade| upgrade.activation_height(net).is_some();
         let orchard_pool = if is_scheduled(NetworkUpgrade::Nu6_3) {
@@ -605,25 +614,47 @@ impl MinerParams {
         } else {
             None
         };
+        let sapling_pool = (!is_scheduled(NetworkUpgrade::Nu8)).then_some(ShieldedPool::Sapling);
 
-        self.can_be_paid_outside(pools, orchard_pool)
+        self.can_be_paid_outside(pools, orchard_pool, sapling_pool)
     }
 
-    /// Returns `true` if a coinbase transaction that pays an Orchard receiver into `orchard_pool`,
-    /// or can't pay one when it is `None`, can pay the miner address outside `pools`.
+    /// Returns `true` if the miner address has a Sapling receiver, and a coinbase transaction on
+    /// `net` can't pay the address from NU8 because it has no other receiver it can pay.
+    ///
+    /// ZIP 219 forbids Sapling outputs in coinbase transactions from NU8, and asks block template
+    /// software to reject a Sapling-only miner address with a clear error. This is `false` on a
+    /// network that doesn't schedule NU8.
+    pub fn is_sapling_only(&self, net: &Network) -> bool {
+        let has_sapling_receiver = match &self.addr {
+            Address::Unified(addr) => addr.sapling().is_some(),
+            Address::Sapling(_) => true,
+            _ => false,
+        };
+
+        has_sapling_receiver
+            && NetworkUpgrade::Nu8.activation_height(net).is_some()
+            && !self.has_receiver_outside(&[], net)
+    }
+
+    /// Returns `true` if a coinbase transaction that pays an Orchard receiver into `orchard_pool`
+    /// and a Sapling receiver into `sapling_pool`, or can't pay one when its pool is `None`, can
+    /// pay the miner address outside `pools`.
     pub(crate) fn can_be_paid_outside(
         &self,
         pools: &[ShieldedPool],
         orchard_pool: Option<ShieldedPool>,
+        sapling_pool: Option<ShieldedPool>,
     ) -> bool {
+        let is_open = |pool: Option<ShieldedPool>| pool.is_some_and(|pool| !pools.contains(&pool));
+
         match &self.addr {
             Address::Unified(addr) => {
                 addr.transparent().is_some()
-                    || (addr.sapling().is_some() && !pools.contains(&ShieldedPool::Sapling))
-                    || (addr.orchard().is_some()
-                        && orchard_pool.is_some_and(|pool| !pools.contains(&pool)))
+                    || (addr.sapling().is_some() && is_open(sapling_pool))
+                    || (addr.orchard().is_some() && is_open(orchard_pool))
             }
-            Address::Sapling(_) => !pools.contains(&ShieldedPool::Sapling),
+            Address::Sapling(_) => is_open(sapling_pool),
             // A transparent address, or an address that no coinbase transaction can pay.
             _ => true,
         }
@@ -636,6 +667,10 @@ impl MinerParams {
     /// address falls back to its transparent receiver when it has no shielded receiver outside
     /// the rejected pools. An Orchard receiver counts unless both of the pools that it can be paid
     /// into are rejected, because the pool depends on the height.
+    ///
+    /// A Sapling receiver counts for the same reason, but from NU8 it isn't paid
+    /// ([ZIP 219](https://zips.z.cash/zip-0219)), so this can be `true` for a coinbase transaction
+    /// that pays a transparent receiver.
     pub fn has_shielded_component(&self) -> bool {
         use ShieldedPool::{Ironwood, Orchard, Sapling};
         let rejected = |pool| self.rejected_pools.contains(&pool);
