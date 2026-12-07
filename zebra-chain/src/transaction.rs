@@ -110,6 +110,7 @@ impl Transaction {
     ///
     /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
     /// or if a V5 or later transaction isn't given one previous output for each transparent input.
+    /// Also returns an error for the shielded sighash of a V7 transaction, which has no shared one.
     pub fn sighash(
         &self,
         network_upgrade: NetworkUpgrade,
@@ -117,6 +118,12 @@ impl Transaction {
         all_previous_outputs: std::sync::Arc<Vec<transparent::Output>>,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> Result<sighash::SigHash, Error> {
+        if self.tx_version() == TxVersion::V7 && input_index_script_code.is_none() {
+            return Err(Error::Conversion(
+                "a V7 transaction has no shared shielded sighash".into(),
+            ));
+        }
+
         let hasher = sighash::SigHasher::new(self, network_upgrade, all_previous_outputs)?;
         Ok(hasher.sighash(hash_type, input_index_script_code))
     }

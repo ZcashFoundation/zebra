@@ -160,7 +160,8 @@ pub(crate) enum CacheKey {
         /// The ID of the transaction the bundle was parsed from.
         tx_id: UnminedTxId,
 
-        /// The signature digest used to verify the bundle's signatures.
+        /// The signature digest used to verify the bundle's signatures, or the digest of its
+        /// binding signature if each signature has its own.
         sighash: [u8; 32],
 
         /// The bundle slot verified for this transaction.

@@ -104,9 +104,18 @@ impl SigHasher {
     /// respective script code being validated, or None if it's a shielded
     /// input.
     ///
+    /// The sighash of a transparent input of a V7 transaction does not depend on `hash_type`
+    /// or on the script code ([ZIP 248]), so the caller must check that the signature has the
+    /// `SIGHASH_ALL` hash type.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    ///
     /// # Panics
     ///
     /// - if the input index is out of bounds for self.inputs()
+    /// - if `input_index_script_code` is `None` and the transaction is V7: each shielded
+    ///   signature of a V7 transaction has its own sighash, see
+    ///   `SigHasher::v7_sapling_sighashes` and its Orchard and Ironwood equivalents
     pub fn sighash(
         &self,
         hash_type: HashType,
@@ -156,5 +165,35 @@ impl SigHasher {
         &self,
     ) -> Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>> {
         self.precomputed_tx_data.sapling_bundle()
+    }
+
+    /// Returns the sighash of each Sapling spend of a V7 transaction, in the order of the
+    /// spends, and the sighash of its Sapling binding signature ([ZIP 248]).
+    ///
+    /// Returns `None` if the transaction is not V7 or has no Sapling bundle.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    pub fn v7_sapling_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
+        self.precomputed_tx_data.v7_sapling_sighashes()
+    }
+
+    /// Returns the sighash of each Orchard action of a V7 transaction, in the order of the
+    /// actions, and the sighash of its Orchard binding signature ([ZIP 248]).
+    ///
+    /// Returns `None` if the transaction is not V7 or has no Orchard bundle.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    pub fn v7_orchard_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
+        self.precomputed_tx_data.v7_orchard_sighashes()
+    }
+
+    /// Returns the sighash of each Ironwood action of a V7 transaction, in the order of the
+    /// actions, and the sighash of its Ironwood binding signature ([ZIP 248]).
+    ///
+    /// Returns `None` if the transaction is not V7 or has no Ironwood bundle.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    pub fn v7_ironwood_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
+        self.precomputed_tx_data.v7_ironwood_sighashes()
     }
 }

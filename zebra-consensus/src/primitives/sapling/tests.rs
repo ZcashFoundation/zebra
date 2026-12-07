@@ -19,20 +19,31 @@ use std::{
     time::Duration,
 };
 
+use rand::{rngs::StdRng, SeedableRng};
+use sapling_crypto::{
+    builder::{Builder, BundleType, InProgress, Proven, Unsigned},
+    keys::SpendAuthorizingKey,
+    note_encryption::Zip212Enforcement,
+    value::NoteValue,
+    zip32::ExtendedSpendingKey,
+    Anchor, Bundle, MerklePath, Node, Note, Rseed, NOTE_COMMITMENT_TREE_DEPTH,
+};
 use tower::{Service, ServiceExt};
+use zcash_proofs::prover::LocalTxProver;
+use zcash_protocol::value::ZatBalance;
 use zebra_chain::{
     block::{Block, Height},
     parameters::{Network, NetworkUpgrade},
     serialization::ZcashDeserializeInto,
-    transaction::{HashType, Transaction, TxVersion},
+    transaction::{self, HashType, SigHash, Transaction, TxVersion, UnminedTxId},
     transparent,
 };
 
 use crate::{error::TransactionError, BoxError};
 
 use super::{
-    batch_fallback_verifier, verify_single, BatchFallbackService, CacheKey, Cached, CachedItem,
-    Item, FALLBACK_PERMITS,
+    batch_fallback_verifier, prover, verify_single, BatchFallbackService, CacheKey, Cached,
+    CachedItem, Item, ShieldedPool, FALLBACK_PERMITS,
 };
 
 /// The `verifier` label the test caches report their metrics under.
@@ -165,6 +176,201 @@ fn cache_key_commits_to_the_sighash() {
         cache_key(&tx, NetworkUpgrade::Nu5),
         "the same bundle verified under two branch ids must not share a cache key"
     );
+}
+
+/// The ID of the transaction that per-spend test items claim to be from.
+const WTX_ID: transaction::WtxId = transaction::WtxId {
+    id: transaction::Hash([0; 32]),
+    auth_digest: transaction::AuthDigest([0; 32]),
+};
+
+/// A shared-sighash item keeps the key it always had, and an item with per-spend sighashes is
+/// keyed on its binding sighash.
+#[test]
+fn cache_key_holds_the_shared_or_the_binding_sighash() {
+    let key = |tx_id, sighash: SigHash| {
+        Some(CacheKey::Shielded {
+            tx_id,
+            sighash: sighash.0,
+            pool: ShieldedPool::Sapling,
+        })
+    };
+
+    for (nu, tx) in mined_sapling_transactions() {
+        let shared = item(&tx, nu).expect("the transaction has a bundle");
+        let tx_id = tx.unmined_id();
+
+        assert_eq!(
+            shared.cache_key(),
+            key(tx_id, shared.sighash),
+            "the key of a v{} item must not change",
+            tx.version(),
+        );
+
+        let binding_sighash = SigHash([3; 32]);
+        let per_spend = Item::new_with_sighashes(
+            shared.bundle,
+            &[SigHash([1; 32]), SigHash([2; 32])],
+            binding_sighash,
+            WTX_ID,
+        );
+
+        assert_eq!(
+            per_spend.cache_key(),
+            key(UnminedTxId::Witnessed(WTX_ID), binding_sighash)
+        );
+    }
+}
+
+/// Returns a Sapling bundle with two spends, two outputs and real proofs, but no signatures yet,
+/// and the key that authorizes both spends.
+///
+/// The spent notes have no value, so the Spend circuit ignores their Merkle paths and the bundle
+/// needs no note commitment tree. The two outputs are the dummies the builder pads with.
+fn proven_two_spend_bundle() -> (
+    Bundle<InProgress<Proven, Unsigned>, ZatBalance>,
+    SpendAuthorizingKey,
+) {
+    let mut rng = StdRng::seed_from_u64(0);
+    let extsk = ExtendedSpendingKey::master(&[]).expect("the empty seed gives a valid key");
+    let dfvk = extsk.to_diversifiable_full_viewing_key();
+    let (_, address) = dfvk.default_address();
+
+    let mut builder = Builder::new(
+        Zip212Enforcement::On,
+        BundleType::DEFAULT,
+        Anchor::empty_tree(),
+    );
+    for seed in 0..2u8 {
+        let note = Note::from_parts(address, NoteValue::ZERO, Rseed::AfterZip212([seed; 32]));
+        let path = MerklePath::from_parts(
+            vec![Node::from_scalar(jubjub::Base::zero()); NOTE_COMMITMENT_TREE_DEPTH.into()],
+            u64::from(seed).into(),
+        )
+        .expect("the path has one node per tree level");
+
+        builder
+            .add_spend(dfvk.fvk().clone(), note, path)
+            .expect("a spend of a note with no value matches any anchor");
+    }
+
+    let (bundle, _) = builder
+        .build::<LocalTxProver, LocalTxProver, _, ZatBalance>(
+            std::slice::from_ref(&extsk),
+            &mut rng,
+        )
+        .expect("the spends and their key are consistent")
+        .expect("a bundle with spends is not empty");
+    assert_eq!(
+        (
+            bundle.shielded_spends().len(),
+            bundle.shielded_outputs().len()
+        ),
+        (2, 2),
+        "the bundle has the two spends, and is padded to two outputs"
+    );
+
+    (
+        bundle.create_proofs(prover(), prover(), &mut rng, ()),
+        extsk.expsk().ask().clone(),
+    )
+}
+
+/// An item with per-spend sighashes verifies every signature against its own sighash, and only
+/// with exactly one sighash per spend.
+///
+/// The bundle's two spend authorization signatures and its binding signature are made over three
+/// different sighashes, the way a v7 transaction is signed. Its two Spend proofs and two Output
+/// proofs are real, so the accepted case passes the whole Sapling verification.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_signature_is_verified_against_its_own_sighash() {
+    let _init_guard = zebra_test::init();
+
+    let spends = [SigHash([1; 32]), SigHash([2; 32])];
+    let binding = SigHash([3; 32]);
+    let other = SigHash([4; 32]);
+
+    let (proven, ask) = proven_two_spend_bundle();
+    let bundle = proven
+        .apply_signatures_with_sighashes(
+            StdRng::seed_from_u64(1),
+            &spends.map(|sighash| sighash.0),
+            binding.0,
+            &[ask],
+        )
+        .expect("there is one sighash per spend, and the key authorizes both spends");
+
+    let tx_id = UnminedTxId::Legacy(transaction::Hash([0; 32]));
+    let shared = |sighash| Item::new(bundle.clone(), sighash, tx_id);
+    let per_spend = |spend_sighashes: &[SigHash], binding_sighash| {
+        Item::new_with_sighashes(bundle.clone(), spend_sighashes, binding_sighash, WTX_ID)
+    };
+
+    let cases = [
+        (
+            "every signature's own sighash",
+            per_spend(&spends, binding),
+            true,
+        ),
+        (
+            "the binding sighash shared by every signature",
+            shared(binding),
+            false,
+        ),
+        (
+            "the first spend's sighash shared by every signature",
+            shared(spends[0]),
+            false,
+        ),
+        (
+            "the spend sighashes in the wrong order",
+            per_spend(&[spends[1], spends[0]], binding),
+            false,
+        ),
+        (
+            "a wrong sighash for the second spend",
+            per_spend(&[spends[0], other], binding),
+            false,
+        ),
+        ("a wrong binding sighash", per_spend(&spends, other), false),
+        ("no spend sighashes", per_spend(&[], binding), false),
+        (
+            "one spend sighash too few",
+            per_spend(&spends[..1], binding),
+            false,
+        ),
+        (
+            "one spend sighash too many",
+            per_spend(&[spends[0], spends[1], spends[1]], binding),
+            false,
+        ),
+    ];
+
+    let verifier = batch_fallback_verifier();
+
+    for (name, item, is_valid) in cases {
+        // The batch verifier and the single-item fallback each hand the item to the library.
+        let results = [
+            ("single", verify_single(item.clone()).await),
+            ("batch", verifier.clone().oneshot(item).await),
+        ];
+
+        for (path, result) in results {
+            if is_valid {
+                result.unwrap_or_else(|error| panic!("{name} must verify ({path}): {error}"));
+                continue;
+            }
+
+            let error = result
+                .expect_err(&format!("{name} must not verify ({path})"))
+                .downcast::<TransactionError>()
+                .expect("the verifier reports a typed transaction error");
+            assert!(
+                matches!(*error, TransactionError::SaplingVerificationFailed),
+                "{name} ({path}): expected SaplingVerificationFailed, got: {error:?}"
+            );
+        }
+    }
 }
 
 /// An inner verification service that counts calls and returns a fixed result.

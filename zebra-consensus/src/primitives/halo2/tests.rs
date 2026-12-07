@@ -25,9 +25,13 @@ use std::{
 };
 
 use orchard::{
+    builder::{Builder, BundleType, InProgress, Unauthorized, Unproven},
     bundle::{Authorized, Bundle, BundleVersion, Flags},
+    circuit::OrchardCircuitVersion,
     primitives::redpallas::{Binding, Signature},
+    Anchor, Proof,
 };
+use rand::{rngs::StdRng, SeedableRng};
 use tokio::sync::Semaphore;
 use tower::{Service, ServiceExt};
 use zcash_protocol::value::ZatBalance;
@@ -37,7 +41,7 @@ use zebra_chain::{
     serialization::{BytesInDisplayOrder, ZcashDeserializeInto},
     transaction::{
         arbitrary::with_garbage_orchard_authorization, AuthDigest, Hash, HashType, SigHash,
-        Transaction, WtxId,
+        Transaction, UnminedTxId, WtxId,
     },
     transparent,
 };
@@ -45,9 +49,9 @@ use zebra_chain::{
 use crate::{error::TransactionError, BoxError};
 
 use super::{
-    orchard_v5_verifier_for, orchard_v6_verifier, CacheKey, Cached, CachedItem, Item, Verifier,
-    VERIFIER_NU6_2, VERIFIER_NU6_3_ONWARD, VERIFIER_PRE_NU6_2, VERIFYING_KEY_NU6_2,
-    VERIFYING_KEY_PRE_NU6_2,
+    batch_verifier, orchard_v5_verifier_for, orchard_v6_verifier, CacheKey, Cached, CachedItem,
+    Item, ShieldedPool, Verifier, VERIFIER_NU6_2, VERIFIER_NU6_3_ONWARD, VERIFIER_PRE_NU6_2,
+    VERIFYING_KEY_NU6_2, VERIFYING_KEY_NU6_3_ONWARD, VERIFYING_KEY_PRE_NU6_2,
 };
 
 /// The `verifier` label the test caches report their metrics under.
@@ -142,6 +146,152 @@ fn orchard_binding_signature_is_verified() {
         },
     );
     assert!(!Item::new(invalid, sighash).verify_single(&VERIFYING_KEY_PRE_NU6_2));
+}
+
+/// Returns a v3 bundle for `version`'s pool with two actions and a real proof, but no signatures
+/// yet.
+///
+/// Both actions are padding: they spend dummy notes, which the bundle signs for with its own
+/// keys, and so they are valid whether or not the pool allows cross-address transfers.
+fn proven_two_action_bundle(
+    version: BundleVersion,
+) -> Bundle<InProgress<Proof, Unauthorized>, ZatBalance> {
+    let mut rng = StdRng::seed_from_u64(0);
+
+    let builder = Builder::new(
+        BundleType::Transactional {
+            bundle_required: true,
+            pad_to_minimum: Some(2),
+        },
+        version,
+        version.default_flags(),
+        Anchor::empty_tree(),
+    )
+    .expect("the default flags are valid for their bundle version");
+
+    let unproven: Bundle<InProgress<Unproven, Unauthorized>, ZatBalance> = builder
+        .build(&mut rng)
+        .expect("a bundle of padding actions can be built")
+        .expect("the bundle is required, so it is not empty")
+        .0;
+    assert_eq!(
+        unproven.actions().len(),
+        2,
+        "the bundle type pads to two actions"
+    );
+
+    unproven
+        .create_proof(
+            zcash_primitives::transaction::builder::cached_orchard_proving_key(
+                OrchardCircuitVersion::PostNu6_3,
+            ),
+            &mut rng,
+        )
+        .expect("the NU6.3 circuit proves v3 bundles")
+}
+
+/// An item with per-action sighashes verifies every signature against its own sighash, and only
+/// with exactly one sighash per action.
+///
+/// Each bundle's two spend authorization signatures and its binding signature are made over
+/// three different sighashes, the way a v7 transaction is signed. Its proof is real, so the
+/// accepted case passes the whole Halo2 verification.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_signature_is_verified_against_its_own_sighash() {
+    let _init_guard = zebra_test::init();
+
+    let actions = [SigHash([1; 32]), SigHash([2; 32])];
+    let binding = SigHash([3; 32]);
+    let other = SigHash([4; 32]);
+
+    let verifier = batch_verifier(&VERIFYING_KEY_NU6_3_ONWARD);
+
+    for version in [BundleVersion::orchard_v3(), BundleVersion::ironwood_v3()] {
+        let bundle = proven_two_action_bundle(version)
+            .apply_signatures_with_sighashes(
+                StdRng::seed_from_u64(1),
+                &actions.map(|sighash| sighash.0),
+                binding.0,
+                &[],
+            )
+            .expect("there is one sighash per action, and both actions spend dummy notes");
+        assert_eq!(bundle.bundle_version(), version);
+
+        let shared = |sighash| Item::new(bundle.clone(), sighash);
+        let per_action = |action_sighashes: &[SigHash], binding_sighash| {
+            Item::new_with_sighashes(bundle.clone(), action_sighashes, binding_sighash, None)
+        };
+
+        let cases = [
+            (
+                "every signature's own sighash",
+                per_action(&actions, binding),
+                true,
+            ),
+            (
+                "the binding sighash shared by every signature",
+                shared(binding),
+                false,
+            ),
+            (
+                "the first action's sighash shared by every signature",
+                shared(actions[0]),
+                false,
+            ),
+            (
+                "the action sighashes in the wrong order",
+                per_action(&[actions[1], actions[0]], binding),
+                false,
+            ),
+            (
+                "a wrong sighash for the second action",
+                per_action(&[actions[0], other], binding),
+                false,
+            ),
+            (
+                "a wrong binding sighash",
+                per_action(&actions, other),
+                false,
+            ),
+            ("no action sighashes", per_action(&[], binding), false),
+            (
+                "one action sighash too few",
+                per_action(&actions[..1], binding),
+                false,
+            ),
+            (
+                "one action sighash too many",
+                per_action(&[actions[0], actions[1], actions[1]], binding),
+                false,
+            ),
+        ];
+
+        for (name, item, is_valid) in cases {
+            assert_eq!(
+                item.clone().verify_single(&VERIFYING_KEY_NU6_3_ONWARD),
+                is_valid,
+                "{name}, alone, in a {version:?} bundle"
+            );
+
+            // A rejected item goes through the batch and then the fallback.
+            let result = verifier.clone().oneshot(item).await;
+            if is_valid {
+                result.unwrap_or_else(|error| {
+                    panic!("{name} must verify in a {version:?} bundle: {error}")
+                });
+                continue;
+            }
+
+            let error = result
+                .expect_err(&format!("{name} must not verify in a {version:?} bundle"))
+                .downcast::<TransactionError>()
+                .expect("the fallback reports a typed transaction error");
+            assert!(
+                matches!(*error, TransactionError::Halo2VerificationFailed),
+                "{name}: expected Halo2VerificationFailed, got: {error:?}"
+            );
+        }
+    }
 }
 
 /// The Orchard verifier routing selects the correct key by block era (network upgrade).
@@ -391,6 +541,70 @@ fn cache_key_distinguishes_the_orchard_and_ironwood_pools() {
         cache_key(&ironwood, sighash, wtx_id),
         "the Orchard and Ironwood bundles of one transaction must not share a cache key"
     );
+}
+
+/// A shared-sighash item keeps the key it always had, and an item with per-action sighashes is
+/// keyed on its binding sighash and its pool.
+#[test]
+fn cache_key_holds_the_shared_or_the_binding_sighash() {
+    let (tx, bundle, sighash) = pre_nu6_2_transaction_bundle_and_sighash();
+    let ironwood = rebuilt_as(
+        &bundle,
+        Flags::CROSS_ADDRESS_DISABLED,
+        BundleVersion::ironwood_v3(),
+    );
+
+    let wtx_id = wtx_id_of(&tx);
+    let key = |sighash: SigHash, pool| {
+        Some(CacheKey::Shielded {
+            tx_id: UnminedTxId::Witnessed(wtx_id),
+            sighash: sighash.0,
+            pool,
+        })
+    };
+
+    let binding = SigHash([3; 32]);
+    let actions = vec![SigHash([1; 32]); bundle.actions().len()];
+    let per_action = |bundle: &Bundle<Authorized, ZatBalance>, wtx_id| {
+        Item::new_with_sighashes(bundle.clone(), &actions, binding, wtx_id)
+    };
+
+    let cases = [
+        (
+            "a v5 item",
+            Item::new_with_wtx_id(bundle.clone(), sighash, wtx_id),
+            key(sighash, ShieldedPool::Orchard),
+        ),
+        (
+            "a v6 Ironwood item",
+            Item::new_with_wtx_id(ironwood.clone(), sighash, wtx_id),
+            key(sighash, ShieldedPool::Ironwood),
+        ),
+        (
+            "an item without a wtxid",
+            Item::new(bundle.clone(), sighash),
+            None,
+        ),
+        (
+            "a per-action Orchard item",
+            per_action(&bundle, Some(wtx_id)),
+            key(binding, ShieldedPool::Orchard),
+        ),
+        (
+            "a per-action Ironwood item",
+            per_action(&ironwood, Some(wtx_id)),
+            key(binding, ShieldedPool::Ironwood),
+        ),
+        (
+            "a per-action item without a wtxid",
+            per_action(&bundle, None),
+            None,
+        ),
+    ];
+
+    for (name, item, expected) in cases {
+        assert_eq!(item.cache_key(), expected, "{name}");
+    }
 }
 
 // Caching behaviour.

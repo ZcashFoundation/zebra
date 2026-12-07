@@ -1023,6 +1023,312 @@ fn zip244_sighash() -> Result<()> {
     Ok(())
 }
 
+/// The previous outputs of a transaction, as `zcash_primitives` takes them when they are not
+/// part of the transaction data.
+struct PreviousOutputs<'a>(&'a [transparent::Output]);
+
+impl zcash_transparent::sighash::TransparentAuthorizingContext<zcash_protocol::value::Zatoshis>
+    for PreviousOutputs<'_>
+{
+    fn input_amounts(&self) -> Vec<zcash_protocol::value::Zatoshis> {
+        self.0
+            .iter()
+            .map(|output| output.value.try_into().expect("test amounts are valid"))
+            .collect()
+    }
+
+    fn input_scriptpubkeys(&self) -> Vec<zcash_transparent::address::Script> {
+        self.0
+            .iter()
+            .map(|output| (&output.lock_script).into())
+            .collect()
+    }
+}
+
+/// Each signature of a V7 transaction has its own sighash ([ZIP 248]). For a transaction with
+/// each combination of bundles, the sighasher keeps the transaction's ID and its Ironwood bundle,
+/// and returns the sighashes that `zcash_primitives` computes from the parsed transaction. It
+/// has no sighash that the shielded signatures share.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+#[test]
+fn v7_sighashes_match_zcash_primitives() {
+    use zcash_primitives::transaction::sighash::{
+        PrecomputedSighashData, SignableInput, V7SignatureContext,
+    };
+    use zcash_transparent::sighash::{SighashType, SignableInput as TransparentInput};
+
+    use crate::primitives::zcash_primitives::{sighash_inner, SighashError};
+
+    let _init_guard = zebra_test::init();
+
+    // The number of sighashes of each kind that the transactions have between them.
+    let mut checked = [0; 4];
+
+    for bytes in crate::block::tests::vectors::v7_transactions() {
+        let tx: Transaction = bytes
+            .zcash_deserialize_into()
+            .expect("the V7 test transactions are valid");
+        let ironwood_actions =
+            |bundle: Option<&::orchard::Bundle<_, _>>| bundle.map(|bundle| bundle.actions().len());
+
+        // Each input spends another amount and script, so a sighash that takes them from the
+        // wrong input differs.
+        let previous_outputs: Vec<_> = (1..=tx.inputs().len())
+            .map(|input| transparent::Output {
+                value: Amount::try_from(u64::try_from(input).expect("a small count"))
+                    .expect("a small amount"),
+                lock_script: Script::new(&vec![0x51; input]),
+            })
+            .collect();
+
+        let precomputed =
+            PrecomputedTxData::new(&tx, NetworkUpgrade::Nu8, Arc::new(previous_outputs.clone()))
+                .expect("the transaction has the NU8 branch ID and an output for each input");
+        assert_eq!(precomputed.txid(), Some(tx.hash()));
+        assert_eq!(
+            ironwood_actions(precomputed.ironwood_bundle().as_ref()),
+            ironwood_actions(tx.ironwood_bundle()),
+        );
+        assert!(matches!(
+            sighash_inner(&precomputed, SighashType::ALL, None),
+            Err(SighashError::NoSharedSighashInV7)
+        ));
+
+        let sighasher = tx
+            .sighasher(NetworkUpgrade::Nu8, Arc::new(previous_outputs.clone()))
+            .expect("the transaction has the NU8 branch ID and an output for each input");
+        let library = PrecomputedSighashData::new_zip244_with_context(
+            tx.inner().clone().into_data(),
+            &(),
+            &PreviousOutputs(&previous_outputs),
+        )
+        .expect("the transaction is V7 and has an output for each input");
+        let expected = |context: V7SignatureContext<'_>| {
+            SigHash(*library.signature_hash(&SignableInput::V7(context)).as_ref())
+        };
+
+        for (index, output) in previous_outputs.iter().enumerate() {
+            let lock_script = (&output.lock_script).into();
+            let input = TransparentInput::from_parts(
+                tx.transparent_bundle()
+                    .expect("a transaction with inputs has a transparent bundle"),
+                SighashType::ALL,
+                index,
+                &lock_script,
+                &lock_script,
+                output.value.try_into().expect("a small amount"),
+            )
+            .expect("the transaction has this input");
+
+            assert_eq!(
+                sighasher.sighash(
+                    HashType::ALL,
+                    Some((index, output.lock_script.as_raw_bytes().to_vec())),
+                ),
+                expected(V7SignatureContext::Transparent(input)),
+            );
+            checked[0] += 1;
+        }
+
+        let sapling = sighasher.v7_sapling_sighashes();
+        assert_eq!(
+            sapling,
+            tx.sapling_bundle().map(|bundle| (
+                (0..bundle.shielded_spends().len())
+                    .map(|index| expected(V7SignatureContext::SaplingSpend { index }))
+                    .collect(),
+                expected(V7SignatureContext::SaplingBinding),
+            )),
+        );
+        let orchard = sighasher.v7_orchard_sighashes();
+        assert_eq!(
+            orchard,
+            tx.orchard_bundle().map(|bundle| (
+                (0..bundle.actions().len())
+                    .map(|index| expected(V7SignatureContext::OrchardAction { index }))
+                    .collect(),
+                expected(V7SignatureContext::OrchardBinding),
+            )),
+        );
+        let ironwood = sighasher.v7_ironwood_sighashes();
+        assert_eq!(
+            ironwood,
+            tx.ironwood_bundle().map(|bundle| (
+                (0..bundle.actions().len())
+                    .map(|index| expected(V7SignatureContext::IronwoodAction { index }))
+                    .collect(),
+                expected(V7SignatureContext::IronwoodBinding),
+            )),
+        );
+        for (checked, sighashes) in checked[1..].iter_mut().zip([sapling, orchard, ironwood]) {
+            *checked += sighashes.map_or(0, |(sighashes, _binding)| sighashes.len());
+        }
+    }
+
+    assert!(
+        checked.iter().all(|&checked| checked > 1),
+        "the test transactions have several signatures of each kind: {checked:?}",
+    );
+
+    // Only a V7 transaction has these sighashes.
+    let v6 = fake_v6_transaction(
+        NetworkUpgrade::Nu6_3,
+        None,
+        crate::transaction::arbitrary::fake_bundle_for_branch(
+            BranchId::Nu6_3,
+            ::orchard::ValuePool::Ironwood,
+            2,
+            21,
+        ),
+    );
+    let sighasher = v6
+        .sighasher(NetworkUpgrade::Nu6_3, Arc::new(Vec::new()))
+        .expect("the transaction has the NU6.3 branch ID and no inputs");
+    assert_eq!(sighasher.v7_sapling_sighashes(), None);
+    assert_eq!(sighasher.v7_orchard_sighashes(), None);
+    assert_eq!(sighasher.v7_ironwood_sighashes(), None);
+}
+
+/// A V7 sighash encodes the position of a signature in two bytes, so transaction data with
+/// 65,536 transparent inputs, Sapling spends, Orchard actions or Ironwood actions is accepted
+/// for hashing, and data with one more is an error.
+#[test]
+fn v7_sighash_positions_fit_in_two_bytes() {
+    use zcash_primitives::transaction::{Authorized, TransactionData};
+
+    use crate::{
+        primitives::zcash_primitives::check_v7_signature_positions,
+        transaction::arbitrary::fake_bundle_for_branch,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    const MAX_POSITIONS: usize = 1 << 16;
+
+    // `zcash_primitives` does not freeze data with this many of them into a transaction: each
+    // of these bundles is larger than a block.
+    let transparent = |inputs: usize| {
+        let inputs = vec![
+            transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([1; 32]),
+                    index: 0,
+                },
+                unlock_script: Script::new(&[0; 2]),
+                sequence: u32::MAX,
+            };
+            inputs
+        ];
+        Transaction::test_v6(
+            NetworkUpgrade::Nu8,
+            inputs,
+            Vec::new(),
+            LockTime::unlocked(),
+            Height(0),
+        )
+        .transparent_bundle()
+        .cloned()
+    };
+    let sapling = |spends: usize| {
+        let bundle = zip0244::TEST_VECTORS
+            .iter()
+            .map(|vector| {
+                vector
+                    .tx
+                    .zcash_deserialize_into::<Transaction>()
+                    .expect("the ZIP 244 test transactions are valid")
+            })
+            .find_map(|tx| tx.sapling_bundle().cloned())
+            .filter(|bundle| !bundle.shielded_spends().is_empty())
+            .expect("a ZIP 244 test transaction has a Sapling spend");
+        sapling_crypto::Bundle::from_parts(
+            vec![bundle.shielded_spends()[0].clone(); spends],
+            bundle.shielded_outputs().to_vec(),
+            *bundle.value_balance(),
+            *bundle.authorization(),
+        )
+    };
+    // One action, repeated: making this many different fake actions takes seconds.
+    let actions = |pool, actions: usize| {
+        let bundle = fake_bundle_for_branch(BranchId::Nu8, pool, 1, 1)?;
+        ::orchard::Bundle::try_from_parts(
+            nonempty::NonEmpty::from_vec(vec![bundle.actions().first().clone(); actions])?,
+            *bundle.flags(),
+            *bundle.value_balance(),
+            *bundle.anchor(),
+            ::orchard::bundle::Authorized::from_parts(
+                ::orchard::Proof::new(vec![0; ::orchard::Proof::expected_proof_size(actions)]),
+                bundle.authorization().binding_signature().clone(),
+            ),
+            bundle.bundle_version(),
+        )
+        .ok()
+    };
+
+    for count in [MAX_POSITIONS, MAX_POSITIONS + 1] {
+        for kind in 0..4 {
+            let data = TransactionData::<Authorized>::from_parts_v7(
+                BranchId::Nu8,
+                0,
+                0.into(),
+                (kind == 0).then(|| transparent(count)).flatten(),
+                (kind == 1).then(|| sapling(count)).flatten(),
+                (kind == 2)
+                    .then(|| actions(::orchard::ValuePool::Orchard, count))
+                    .flatten(),
+                (kind == 3)
+                    .then(|| actions(::orchard::ValuePool::Ironwood, count))
+                    .flatten(),
+            );
+
+            let result = check_v7_signature_positions(&data);
+            if count == MAX_POSITIONS {
+                assert_eq!(result, Ok(()), "bundle kind {kind}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Conversion(_))),
+                    "bundle kind {kind}: {result:?}",
+                );
+            }
+        }
+    }
+}
+
+/// A pre-Overwinter transaction whose header version is 7 is not a V7 transaction: it keeps the
+/// rebuild of the older versions, and the limit on V7 signature positions does not apply to it.
+#[test]
+fn sprout_version_7_is_not_a_v7_transaction() {
+    let _init_guard = zebra_test::init();
+
+    // The parser does not read this many inputs, they take more than a block. They are the
+    // only way to tell the two paths apart from outside.
+    let inputs = vec![
+        transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint {
+                hash: Hash([1; 32]),
+                index: 0,
+            },
+            unlock_script: Script::new(&[0; 2]),
+            sequence: u32::MAX,
+        };
+        (1 << 16) + 1
+    ];
+    let tx = Transaction::build_transparent(
+        zcash_primitives::transaction::TxVersion::Sprout(7),
+        BranchId::Canopy,
+        0,
+        0.into(),
+        inputs,
+        Vec::new(),
+    );
+    assert_eq!(tx.version(), 7);
+    assert!(!tx.is_overwintered());
+
+    PrecomputedTxData::new(&tx, NetworkUpgrade::Canopy, Arc::new(Vec::new()))
+        .expect("the limit on V7 signature positions is for V7 transactions only");
+}
+
 /// Real Orchard proofs from mined transactions must have the canonical size, and padding
 /// a proof with trailing bytes must make it non-canonical (GHSA-jfw5-j458-pfv6). This
 /// also cross-checks `expected_proof_size` against real proofs produced by the chain.

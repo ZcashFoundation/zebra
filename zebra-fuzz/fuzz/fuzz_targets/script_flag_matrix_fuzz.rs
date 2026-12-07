@@ -10,7 +10,7 @@
 //!   * Misc   — `P2SH` (BIP-16), `DiscourageUpgradableNOPs`.
 //!
 //! `zebra_script::CachedFfiTransaction::is_valid` hardcodes the flag
-//! set to `P2SH | CHECKLOCKTIMEVERIFY` — that is the production policy
+//! set to `P2SH | CHECKLOCKTIMEVERIFY` (plus `SigHashAllOnly` for V7) — that is the production policy
 //! — and evaluates scripts with the Rust `zcash_script` interpreter.
 //! That interpreter, and zcashd's C++ interpreter in `libzcash_script`,
 //! support the full BIP-62/BIP-66 flag bitfield
@@ -260,6 +260,9 @@ fuzz_target!(|data: &[u8]| {
          verification flags"
     );
 
+    // The C++ interpreter doesn't have the `SigHashAllOnly` rule.
+    let cxx_flags = flags - Flags::SigHashAllOnly;
+
     // ───────────────────────────────────────────────────────────────────
     // Layer 1 — CxxInterpreter::verify_callback (FFI primary).
     // ───────────────────────────────────────────────────────────────────
@@ -269,7 +272,7 @@ fuzz_target!(|data: &[u8]| {
             lock_time: 0,
             is_final: false,
         };
-        cxx.verify_callback(&raw, flags)
+        cxx.verify_callback(&raw, cxx_flags)
     }));
 
     // ───────────────────────────────────────────────────────────────────
@@ -313,8 +316,8 @@ fuzz_target!(|data: &[u8]| {
 
     // Compute base (without the strict flag) and strict (with it).
     // Always re-force P2SH on both — see C++ assert note above.
-    let base_flags = (flags - strict) | Flags::P2SH;
-    let strict_flags = (flags | strict) | Flags::P2SH;
+    let base_flags = (cxx_flags - strict) | Flags::P2SH;
+    let strict_flags = (cxx_flags | strict) | Flags::P2SH;
     if base_flags == strict_flags {
         // Strict flag is already absent or already present in both —
         // nothing to compare.

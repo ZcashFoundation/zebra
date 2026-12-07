@@ -426,6 +426,9 @@ result_large_err = "allow"
 # revisions that branch uses. When the supporting crates are released,
 # remove these and raise the version requirements above.
 [patch.crates-io]
+# The `SigHashAllOnly` interpreter flag (ZcashFoundation/zcash_script#323). Remove this when
+# zcash_script 0.7 is released and librustzcash uses it.
+zcash_script = { git = "https://github.com/ZcashFoundation/zcash_script", rev = "4aad3e9748448f7b8064c217d680a29f6ca57109" }
 equihash = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
 f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
 zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }

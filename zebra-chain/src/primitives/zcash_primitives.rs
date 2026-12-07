@@ -208,6 +208,47 @@ impl From<Script> for zcash_transparent::address::Script {
     }
 }
 
+/// The number of transparent inputs, Sapling spends, Orchard actions or Ironwood actions whose
+/// position a V7 signature hash can encode: [ZIP 248] gives the position two bytes.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+const MAX_V7_SIGNATURE_POSITIONS: usize = 1 << 16;
+
+/// Returns an error if a V7 signature hash can't encode the position of each transparent input,
+/// Sapling spend, Orchard action and Ironwood action of `data`. `zcash_primitives` panics when
+/// it is asked for the signature hash of such a position.
+///
+/// No [`Transaction`] has one today. `zcash_primitives` limits each bundle of a V7 transaction
+/// to the size of a block when it reads or freezes the transaction, and the effecting data
+/// alone takes 40 bytes for a transparent input, 96 for a Sapling spend and 820 for an action,
+/// so there are at most 50,000 of any of them. This check does not rely on those sizes.
+pub(crate) fn check_v7_signature_positions(
+    data: &zp_tx::TransactionData<zp_tx::Authorized>,
+) -> Result<(), Error> {
+    let counts = [
+        data.transparent_bundle()
+            .map_or(0, |bundle| bundle.vin.len()),
+        data.sapling_bundle()
+            .map_or(0, |bundle| bundle.shielded_spends().len()),
+        data.orchard_bundle()
+            .map_or(0, |bundle| bundle.actions().len()),
+        data.ironwood_bundle()
+            .map_or(0, |bundle| bundle.actions().len()),
+    ];
+    if counts
+        .into_iter()
+        .any(|count| count > MAX_V7_SIGNATURE_POSITIONS)
+    {
+        return Err(Error::Conversion(format!(
+            "a V7 signature hash can't encode a position past {MAX_V7_SIGNATURE_POSITIONS}, but \
+             the transaction has {counts:?} transparent inputs, Sapling spends, Orchard actions \
+             and Ironwood actions"
+        )));
+    }
+
+    Ok(())
+}
+
 /// Precomputed data used for sighash or txid computation.
 #[derive(Debug)]
 pub(crate) struct PrecomputedTxData {
@@ -243,12 +284,6 @@ impl PrecomputedTxData {
             return Err(Error::InvalidConsensusBranchId);
         }
 
-        if tx.tx_version() == zp_tx::TxVersion::V7 {
-            return Err(Error::Conversion(
-                "v7 signature hashes are not supported yet".into(),
-            ));
-        }
-
         Self::from_transaction_with_branch_id(tx, branch_id, all_previous_outputs)
     }
 
@@ -256,6 +291,9 @@ impl PrecomputedTxData {
     ///
     /// Clones the transaction to get an owned `TransactionData` for `map_authorization`,
     /// reconstructing with the correct `branch_id` for V1-V4 sighash computation.
+    ///
+    /// Returns an error for a V7 transaction with more transparent inputs, Sapling spends,
+    /// Orchard actions or Ironwood actions than [`MAX_V7_SIGNATURE_POSITIONS`].
     fn from_transaction_with_branch_id(
         tx: &crate::transaction::Transaction,
         branch_id: zcash_protocol::consensus::BranchId,
@@ -271,17 +309,29 @@ impl PrecomputedTxData {
         // `PrecomputedTxData::ironwood_bundle` empty, and the verifier queues an Ironwood proof
         // check only when that returns `Some`.
         let data = inner.clone().into_data();
-        let data_with_branch_id = crate::transaction::compat::transaction_data_from_parts(
-            data.version(),
-            branch_id,
-            data.lock_time(),
-            data.expiry_height(),
-            data.transparent_bundle().cloned(),
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
-            data.orchard_bundle().cloned(),
-            data.ironwood_bundle().cloned(),
-        );
+        // `tx.version()` is also 7 for a pre-Overwinter transaction whose header says 7, which
+        // is not a V7 transaction.
+        let is_v7 = data.version() == zp_tx::TxVersion::V7;
+        let data_with_branch_id = if is_v7 {
+            // A V7 transaction keeps its own data. The rebuild would drop its value pool deltas,
+            // its Ironwood bundle and its coinbase bundle, which changes its ID and so every
+            // signature hash. Its branch ID needs no correction: `new` checked that it matches.
+            check_v7_signature_positions(&data)?;
+
+            data
+        } else {
+            crate::transaction::compat::transaction_data_from_parts(
+                data.version(),
+                branch_id,
+                data.lock_time(),
+                data.expiry_height(),
+                data.transparent_bundle().cloned(),
+                data.sprout_bundle().cloned(),
+                data.sapling_bundle().cloned(),
+                data.orchard_bundle().cloned(),
+                data.ironwood_bundle().cloned(),
+            )
+        };
 
         let tx_data: zp_tx::TransactionData<PrecomputedAuth> = data_with_branch_id
             .map_authorization(
@@ -326,6 +376,87 @@ impl PrecomputedTxData {
     ) -> Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>> {
         self.sighash_data.tx().sapling_bundle().cloned()
     }
+
+    /// Returns the ID of the transaction in the precomputed data, if it is V5 or later.
+    #[cfg(test)]
+    pub(crate) fn txid(&self) -> Option<crate::transaction::Hash> {
+        let tx = self.sighash_data.tx();
+        let zp_tx::TxDigests::Zip244(digests) = self.sighash_data.tx_digests() else {
+            return None;
+        };
+
+        zp_tx::txid::to_txid(tx.version(), tx.consensus_branch_id(), digests)
+            .map(|txid| crate::transaction::Hash(*txid.as_ref()))
+    }
+
+    /// Returns the signature hash of each Sapling spend of a V7 transaction, in order, and the
+    /// one of its Sapling binding signature.
+    ///
+    /// Returns `None` if the transaction is not V7 or has no Sapling bundle.
+    pub(crate) fn v7_sapling_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
+        use zp_tx::sighash::V7SignatureContext::{SaplingBinding, SaplingSpend};
+
+        let spends = self.sighash_data.tx().sapling_bundle()?.shielded_spends();
+        self.v7_sighashes(spends.len(), |index| SaplingSpend { index }, SaplingBinding)
+    }
+
+    /// Returns the signature hash of each Orchard action of a V7 transaction, in order, and
+    /// the one of its Orchard binding signature.
+    ///
+    /// Returns `None` if the transaction is not V7 or has no Orchard bundle.
+    pub(crate) fn v7_orchard_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
+        use zp_tx::sighash::V7SignatureContext::{OrchardAction, OrchardBinding};
+
+        let actions = self.sighash_data.tx().orchard_bundle()?.actions();
+        self.v7_sighashes(
+            actions.len(),
+            |index| OrchardAction { index },
+            OrchardBinding,
+        )
+    }
+
+    /// Returns the signature hash of each Ironwood action of a V7 transaction, in order, and
+    /// the one of its Ironwood binding signature.
+    ///
+    /// Returns `None` if the transaction is not V7 or has no Ironwood bundle.
+    pub(crate) fn v7_ironwood_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
+        use zp_tx::sighash::V7SignatureContext::{IronwoodAction, IronwoodBinding};
+
+        let actions = self.sighash_data.tx().ironwood_bundle()?.actions();
+        self.v7_sighashes(
+            actions.len(),
+            |index| IronwoodAction { index },
+            IronwoodBinding,
+        )
+    }
+
+    /// Returns the signature hashes of the first `count` positions of a bundle of a V7
+    /// transaction, and the one of its binding signature.
+    ///
+    /// `count` must be the number of spends or actions of the bundle that the contexts name,
+    /// in this transaction: `zcash_primitives` panics on a position that the bundle does not
+    /// have. Returns `None` if the transaction is not V7: `zcash_primitives` panics on a V7
+    /// context of another version.
+    fn v7_sighashes(
+        &self,
+        count: usize,
+        position: impl Fn(usize) -> zp_tx::sighash::V7SignatureContext<'static>,
+        binding: zp_tx::sighash::V7SignatureContext<'static>,
+    ) -> Option<(Vec<SigHash>, SigHash)> {
+        if self.sighash_data.tx().version() != zp_tx::TxVersion::V7 {
+            return None;
+        }
+
+        let sighash = |context| {
+            let input = zp_tx::sighash::SignableInput::V7(context);
+            SigHash(*self.sighash_data.signature_hash(&input).as_ref())
+        };
+
+        Some((
+            (0..count).map(position).map(sighash).collect(),
+            sighash(binding),
+        ))
+    }
 }
 
 /// Internal error type returned by [`sighash_inner`] when a sighash request
@@ -338,7 +469,7 @@ impl PrecomputedTxData {
 /// `.expect()` calls across multiple locations whose justifications all
 /// depend on the same caller invariants.
 #[derive(Debug)]
-enum SighashError {
+pub(crate) enum SighashError {
     /// Caller passed an `input_index` greater than or equal to the number of
     /// transparent inputs the caller declared in `all_previous_outputs`.
     InputIndexOutOfBounds {
@@ -365,6 +496,9 @@ enum SighashError {
     /// Reaching this branch means the caller passed an output whose amount
     /// was not validated by the consensus rules before sighash computation.
     InvalidPreviousOutputAmount,
+    /// Caller asked for the signature hash that the shielded signatures of a transaction share,
+    /// but a V7 transaction has none: each of its signatures has its own hash.
+    NoSharedSighashInV7,
 }
 
 impl std::fmt::Display for SighashError {
@@ -398,6 +532,10 @@ impl std::fmt::Display for SighashError {
                  the amount should have been validated before sighash \
                  computation",
             ),
+            Self::NoSharedSighashInV7 => f.write_str(
+                "shared shielded sighash requested for a V7 transaction, where \
+                 each signature has its own sighash",
+            ),
         }
     }
 }
@@ -423,6 +561,10 @@ impl std::error::Error for SighashError {}
 /// - if the previous output at `input_index` has a value that cannot be
 ///   converted to `Zatoshis`. Output values are validated before sighash
 ///   computation, so this branch is unreachable in practice.
+/// - if `input_index_script_code` is `None` and the transaction is V7. Each
+///   shielded signature of a V7 transaction has its own hash, returned by
+///   `PrecomputedTxData::v7_sapling_sighashes` and its Orchard and Ironwood
+///   equivalents.
 pub(crate) fn sighash(
     precomputed_tx_data: &PrecomputedTxData,
     hash_type: HashType,
@@ -472,7 +614,7 @@ pub(crate) fn sighash_v4_raw(
 /// All callers in `zebra-chain` unwrap the returned `Result` at the public
 /// boundary, but funnelling the error variants through one type makes it
 /// obvious which preconditions each call site relies on.
-fn sighash_inner(
+pub(crate) fn sighash_inner(
     precomputed_tx_data: &PrecomputedTxData,
     sighash_type: zcash_transparent::sighash::SighashType,
     input_index_script_code: Option<(usize, Vec<u8>)>,
@@ -525,9 +667,21 @@ fn sighash_inner(
                 bundle_vin_len: bundle.vin.len(),
                 all_prev_outputs_len,
             })?;
-            zp_tx::sighash::SignableInput::Transparent(from_parts)
+            // A V7 transaction gets the ZIP 248 hash of the input, which ignores the hash
+            // type and the script code.
+            zp_tx::sighash::SignableInput::transparent(
+                precomputed_tx_data.sighash_data.tx().version(),
+                from_parts,
+            )
         }
-        None => zp_tx::sighash::SignableInput::Shielded,
+        None => {
+            // `zcash_primitives` panics if it is asked for this hash of a V7 transaction.
+            if precomputed_tx_data.sighash_data.tx().version() == zp_tx::TxVersion::V7 {
+                return Err(SighashError::NoSharedSighashInV7);
+            }
+
+            zp_tx::sighash::SignableInput::Shielded
+        }
     };
 
     Ok(SigHash(
