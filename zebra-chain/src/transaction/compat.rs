@@ -1,6 +1,5 @@
 //! Conversions between Zebra and `zcash_primitives` transaction types.
 
-#[cfg(any(test, feature = "proptest-impl"))]
 use zcash_protocol::value::Zatoshis;
 
 use zcash_primitives::transaction::{self as zp_tx};
@@ -99,7 +98,7 @@ pub fn input_to_txin(
 // ── Transparent Output ───────────────────────────────────────────────
 
 /// Convert a librustzcash `TxOut` into a Zebra `transparent::Output`.
-pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut) -> transparent::Output {
+pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut<Zatoshis>) -> transparent::Output {
     let value_u64: u64 = txout.value().into();
     transparent::Output {
         value: Amount::try_from(value_u64 as i64)
@@ -110,7 +109,7 @@ pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut) -> transparent:
 
 /// Convert a Zebra `transparent::Output` into a librustzcash `TxOut`.
 #[cfg(any(test, feature = "proptest-impl"))]
-pub fn output_to_txout(output: &transparent::Output) -> zcash_transparent::bundle::TxOut {
+pub fn output_to_txout(output: &transparent::Output) -> zcash_transparent::bundle::TxOut<Zatoshis> {
     let zatoshis = Zatoshis::from_nonnegative_i64(output.value.into())
         .expect("Zebra Amount<NonNegative> is always a valid Zatoshis");
     zcash_transparent::bundle::TxOut::new(
@@ -263,7 +262,8 @@ pub fn sprout_joinsplit_key_proof_and_ciphertexts(
 // ── Rebuilding transaction data ──────────────────────────────────────
 
 /// The transparent bundle of an authorized transaction.
-type TransparentBundle = zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized>;
+pub(crate) type TransparentBundle =
+    zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized, Zatoshis>;
 
 /// The Sapling bundle of an authorized transaction.
 type SaplingBundle =

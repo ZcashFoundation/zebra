@@ -143,7 +143,7 @@ impl Transaction {
             None,
             None,
         );
-        let sighash_data = PrecomputedSighashData::new(unauthed_tx);
+        let sighash_data = PrecomputedSighashData::new(unauthed_tx, &())?;
         let signed_bundle = sighash_data
             .tx()
             .transparent_bundle()

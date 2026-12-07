@@ -442,7 +442,7 @@ fn parallel_decode_bounds_speculation_and_keeps_first_error() {
         let (result, _) = parallel_block(&malformed).unwrap();
         assert!(matches!(
             result,
-            Err(SerializationError::BadTransactionBalance)
+            Err(SerializationError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
         ));
         assert_parallel_decode_matches_serial(&malformed);
 

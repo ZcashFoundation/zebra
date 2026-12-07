@@ -252,8 +252,14 @@ fn nu8_branch_id_and_configured_activation() {
     assert_eq!(u32::from(branch_id), 0x42e1_3092);
     assert_eq!(NetworkUpgrade::try_from(0x42e1_3092).unwrap(), Nu8);
     assert_eq!(Nu7.next_upgrade(), Some(Nu8));
-    // TODO(NU8): expect `BranchId::Nu8` once `zcash_protocol` defines it.
-    assert!(zcash_protocol::consensus::BranchId::try_from(branch_id).is_err());
+    assert_eq!(
+        zcash_protocol::consensus::BranchId::try_from(branch_id).unwrap(),
+        zcash_protocol::consensus::BranchId::Nu8
+    );
+    assert_eq!(
+        NetworkUpgrade::from(zcash_protocol::consensus::NetworkUpgrade::Nu8),
+        Nu8
+    );
 
     for network in test_networks::public() {
         assert_eq!(Nu8.activation_height(&network), None, "{network}");
