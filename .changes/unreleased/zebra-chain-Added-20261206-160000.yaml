@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: 'Added the signature hashes of V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)): `SigHasher::sighash` returns the hash of a transparent input, and the new `SigHasher::v7_sapling_sighashes`, `v7_orchard_sighashes` and `v7_ironwood_sighashes` return the hash of each Sapling spend or action and of the binding signature. `SigHasher::sighash` panics if it is asked for a shielded sighash of a V7 transaction, which has no shared one. With the `proptest-impl` feature, `Transaction::signed_transparent_v7` builds and signs a V7 transaction.'
+time: 2026-12-06T16:00:00.000000000Z

@@ -13,7 +13,7 @@ use std::{io, sync::Arc};
 use thiserror::Error;
 
 use zcash_script::{
-    interpreter::{CallbackTransactionSignatureChecker, Flags},
+    interpreter::{self, CallbackTransactionSignatureChecker, Flags},
     opcode::PossiblyBad,
     script::{self, Evaluable as _},
     Opcode,
@@ -46,6 +46,8 @@ pub enum Error {
     },
     /// transaction is invalid according to zebra_chain (not a zcash_script error)
     TxInvalid(#[from] zebra_chain::Error),
+    /// a signature of a V7 transaction input does not have the `SIGHASH_ALL` hash type
+    SighashTypeNotAll,
 }
 
 impl fmt::Display for Error {
@@ -60,6 +62,10 @@ impl fmt::Display for Error {
                 format!("{component:?} script failed: {error}")
             }
             Error::TxInvalid(e) => format!("tx is invalid: {e}"),
+            Error::SighashTypeNotAll => {
+                "a signature of a V7 transaction input does not have the SIGHASH_ALL hash type"
+                    .to_owned()
+            }
         })
     }
 }
@@ -157,8 +163,8 @@ impl CachedFfiTransaction {
     /// It commits to the transaction's [`UnminedTxId`], whose legacy hash or authorizing data
     /// digest covers every signature script, to the consensus branch ID that sighashes are
     /// computed under, and to the number of spent outputs and each one's value and length-prefixed
-    /// `scriptPubKey`, in input order. The script verification flags are fixed, so they need no
-    /// commitment. Callers can remember a successful [`Self::is_valid`] under this digest and the
+    /// `scriptPubKey`, in input order. The script verification flags depend only on the transaction
+    /// version, which the ID commits to. Callers can remember a successful [`Self::is_valid`] under this digest and the
     /// input index.
     ///
     /// [`Self::new`] computes the digest alongside the sighash precomputation, so this only copies
@@ -215,6 +221,9 @@ impl CachedFfiTransaction {
 
     /// Verify if the script in the input at `input_index` of a transaction correctly spends the
     /// matching [`transparent::Output`] it refers to.
+    ///
+    /// The input of a V7 transaction is also invalid, with [`Error::SighashTypeNotAll`], if
+    /// its scripts give a signature check a signature that is not `SIGHASH_ALL`.
     #[allow(clippy::unwrap_in_result)]
     pub fn is_valid(&self, input_index: usize) -> Result<(), Error> {
         let previous_output = self
@@ -245,6 +254,10 @@ impl CachedFfiTransaction {
         let script =
             script::Raw::from_raw_parts(signature_script.to_vec(), script_pub_key.to_vec());
 
+        // `Transaction::version` is also 7 for a pre-Overwinter transaction whose header says
+        // 7, which is not a V7 transaction.
+        let is_v7 = self.transaction.tx_version() == zcash_primitives::transaction::TxVersion::V7;
+
         // Returning `None` fails only this signature check, like zcashd's `CheckSig`: the
         // interpreter pushes false, which later opcodes such as `OP_NOT` may consume.
         let calculate_sighash =
@@ -268,6 +281,12 @@ impl CachedFfiTransaction {
                     && hash_type.signed_outputs() == zcash_script::signature::SignedOutputs::Single
                     && input_index >= self.vout_len()
                 {
+                    return None;
+                }
+
+                // V7 only has a sighash for `SIGHASH_ALL`. `Flags::SigHashAllOnly` already fails
+                // the script for other types, but asking for their sighash would panic.
+                if is_v7 && hash_type.raw_bits() != 0x01 {
                     return None;
                 }
 
@@ -304,7 +323,24 @@ impl CachedFfiTransaction {
             lock_time: i64::from(lock_time),
             is_final,
         };
+
+        // # Consensus
+        //
+        // > the hash_type byte of every nonempty signature supplied to OP_CHECKSIG,
+        // > OP_CHECKSIGVERIFY, OP_CHECKMULTISIG, or OP_CHECKMULTISIGVERIFY when validating that
+        // > input MUST be SIGHASH_ALL (0x01).
+        //
+        // <https://zips.z.cash/zip-0248#bundle-local-rules>
+        let flags = if is_v7 {
+            flags | Flags::SigHashAllOnly
+        } else {
+            flags
+        };
+
         match script.eval(flags, &checker) {
+            Err((_, script::Error::Interpreter(_, interpreter::Error::SigHashNotAll))) => {
+                Err(Error::SighashTypeNotAll)
+            }
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::ScriptInvalid),
             Err((component, error)) => Err(Error::Interpreter { component, error }),

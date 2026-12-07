@@ -5,6 +5,7 @@ use std::{
     future::Future,
     mem,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -55,7 +56,14 @@ pub struct Item {
     /// The bundle containing the Sapling shielded data to verify.
     bundle: Bundle<Authorized, ZatBalance>,
     /// The sighash of the transaction that contains the Sapling shielded data.
+    ///
+    /// If `spend_sighashes` is set, this is the sighash of the binding signature only.
     sighash: SigHash,
+    /// The sighash of each spend authorization signature, in spend order, or `None` if every
+    /// signature uses `sighash`.
+    ///
+    /// Shared, because `tower-fallback` clones every item.
+    spend_sighashes: Option<Arc<[[u8; 32]]>>,
     /// The key this item's successful verification is remembered under.
     cache_key: CacheKey,
 }
@@ -75,7 +83,54 @@ impl Item {
         Self {
             bundle,
             sighash,
+            spend_sighashes: None,
             cache_key: CacheKey::new(tx_id, sighash.0, ShieldedPool::Sapling),
+        }
+    }
+
+    /// Creates a new [`Item`] from a Sapling bundle whose signatures each have their own
+    /// sighash, as in a v7 transaction ([ZIP 248]).
+    ///
+    /// `spend_sighashes` holds one sighash per spend, in spend order. An item with any other
+    /// number of them fails verification.
+    ///
+    /// `wtx_id` must identify the transaction containing `bundle`. Only its authorizing data
+    /// digest commits to the anchor, proofs and signatures of a v7 bundle. The
+    /// sighashes must be the ones that transaction has in its verification context, because the
+    /// cache only keys on `binding_sighash` — see this type's [`CachedItem`] implementation.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    //
+    // Only the tests build these items until the transaction verifier handles v7 transactions.
+    #[cfg(test)]
+    pub(crate) fn new_with_sighashes(
+        bundle: Bundle<Authorized, ZatBalance>,
+        spend_sighashes: &[SigHash],
+        binding_sighash: SigHash,
+        wtx_id: zebra_chain::transaction::WtxId,
+    ) -> Self {
+        let tx_id = UnminedTxId::Witnessed(wtx_id);
+
+        Self {
+            bundle,
+            sighash: binding_sighash,
+            spend_sighashes: Some(spend_sighashes.iter().map(|sighash| sighash.0).collect()),
+            cache_key: CacheKey::new(tx_id, binding_sighash.0, ShieldedPool::Sapling),
+        }
+    }
+
+    /// Checks this item's bundle and adds its proofs and signatures to `batch`.
+    ///
+    /// Returns `false` if the bundle is invalid, or if it has per-spend sighashes and their
+    /// number is not its number of spends.
+    fn queue(self, batch: &mut BatchValidator) -> bool {
+        match self.spend_sighashes {
+            None => batch.check_bundle(self.bundle, self.sighash.into()),
+            Some(spend_sighashes) => batch.check_bundle_with_sighashes(
+                self.bundle,
+                &spend_sighashes,
+                self.sighash.into(),
+            ),
         }
     }
 }
@@ -96,6 +151,11 @@ impl CachedItem for Item {
     /// computed with no input index, so ZIP 143 and ZIP 243 leave the spent output out — but it
     /// does commit to the consensus branch id of the block, which the transaction ID of a v4
     /// transaction does not carry.
+    ///
+    /// An item with per-spend sighashes is keyed on its binding sighash alone. Every ZIP 248
+    /// sighash of one bundle hashes the same transaction digest and the same digests of the spent
+    /// transparent outputs. The spend sighashes only add the position of their spend, so the
+    /// binding sighash changes whenever any of them does.
     ///
     /// The verifying keys are absent on purpose: Sapling has one spend and one output verifying
     /// key for all of history, so unlike Orchard it has no circuit eras to keep apart, and every
@@ -165,9 +225,8 @@ impl Service<BatchControl<Item>> for Verifier {
             BatchControl::Item(item) => {
                 let mut rx = self.tx.subscribe();
 
-                let bundle_check = self
-                    .batch
-                    .check_bundle(item.bundle, item.sighash.into())
+                let bundle_check = item
+                    .queue(&mut self.batch)
                     .then_some(())
                     .ok_or(TransactionError::SaplingVerificationFailed);
 
@@ -239,8 +298,8 @@ pub fn verify_single(
         // without a permit, even after the bundle fails `check_bundle()`.
         let mut batch = BatchValidator::default();
 
-        let check = batch
-            .check_bundle(item.bundle, item.sighash.into())
+        let check = item
+            .queue(&mut batch)
             .then_some(())
             .ok_or(TransactionError::SaplingVerificationFailed);
         check.map_err(BoxError::from)?;
