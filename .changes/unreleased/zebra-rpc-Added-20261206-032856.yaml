@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Added
+body: Added `ShieldedPool`, `RpcImpl::new_with_options` and `MinerParams::has_receiver_outside`, for the shielded pools that the coinbase transactions this node builds must not pay into.
+time: 2026-12-06T03:28:56.975354783Z

@@ -33,7 +33,7 @@ use zebra_chain::{
     },
     chain_sync_status::ChainSyncStatus,
     chain_tip::ChainTip,
-    parameters::{subsidy::subsidy_is_valid, Network},
+    parameters::{subsidy::subsidy_is_valid, Network, NetworkUpgrade},
     serialization::DateTime32,
     transaction::VerifiedUnminedTx,
     work::difficulty::{CompactDifficulty, ExpandedDifficulty},
@@ -270,7 +270,7 @@ impl BlockTemplateResponse {
     /// Returns a new [`BlockTemplateResponse`] struct, based on the supplied arguments and defaults.
     ///
     /// The result of this method only depends on the supplied arguments and constants.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::unwrap_in_result)]
     pub(crate) fn new_internal(
         net: &Network,
         coinbase_cache: &CoinbaseCache,
@@ -280,7 +280,7 @@ impl BlockTemplateResponse {
         #[cfg(not(test))] mempool_txs: Vec<VerifiedUnminedTx>,
         #[cfg(test)] mempool_txs: Vec<(InBlockTxDependenciesDepth, VerifiedUnminedTx)>,
         submit_old: Option<bool>,
-    ) -> Self {
+    ) -> RpcResult<Self> {
         // Determine the next block height.
         let height = chain_info
             .tip_height
@@ -362,6 +362,7 @@ impl BlockTemplateResponse {
         // same height and fees reuse it.
         let coinbase_txn = coinbase_cache
             .get(height, txs_fee, parent_nsm_value_balance)
+            .map(RpcResult::Ok)
             .unwrap_or_else(|| {
                 let coinbase_txn = TransactionTemplate::new_coinbase_with_parent_pools(
                     net,
@@ -370,7 +371,7 @@ impl BlockTemplateResponse {
                     txs_fee,
                     parent_nsm_value_balance,
                 )
-                .expect("valid coinbase tx");
+                .map_misc_error()?;
 
                 coinbase_cache.store(
                     height,
@@ -379,8 +380,8 @@ impl BlockTemplateResponse {
                     coinbase_txn.clone(),
                 );
 
-                coinbase_txn
-            });
+                Ok(coinbase_txn)
+            })?;
 
         let default_roots = DefaultRoots::from_coinbase(
             net,
@@ -408,7 +409,7 @@ impl BlockTemplateResponse {
             "creating template ... "
         );
 
-        BlockTemplateResponse {
+        Ok(BlockTemplateResponse {
             capabilities,
 
             version: ZCASH_BLOCK_VERSION,
@@ -446,7 +447,7 @@ impl BlockTemplateResponse {
             max_time: chain_info.max_time,
 
             submit_old,
-        }
+        })
     }
 }
 
@@ -492,6 +493,40 @@ pub struct MinerParams {
     ///
     /// Applies only if [`Self::addr`] contains a shielded component.
     memo: Option<MemoBytes>,
+
+    /// The shielded pools that the coinbase transaction must not pay into.
+    pub(crate) rejected_pools: Vec<ShieldedPool>,
+}
+
+/// A shielded pool that a node can refuse transactions and coinbase outputs in.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShieldedPool {
+    /// The Sapling pool.
+    Sapling,
+    /// The Orchard pool, which an Orchard receiver is paid into before NU6.3.
+    Orchard,
+    /// The Ironwood pool, which an Orchard receiver is paid into from NU6.3.
+    Ironwood,
+}
+
+/// Prints the name that the config and the command line use for the pool.
+impl fmt::Display for ShieldedPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        serde::Serialize::serialize(self, f)
+    }
+}
+
+impl ShieldedPool {
+    /// Returns the pool that a coinbase transaction at `height` pays an Orchard receiver into, or
+    /// `None` before NU5, when it can't pay one.
+    pub(crate) fn of_orchard_receiver(net: &Network, height: block::Height) -> Option<Self> {
+        match NetworkUpgrade::current(net, height) {
+            upgrade if upgrade >= NetworkUpgrade::Nu6_3 => Some(Self::Ironwood),
+            upgrade if upgrade >= NetworkUpgrade::Nu5 => Some(Self::Orchard),
+            _ => None,
+        }
+    }
 }
 
 /// Builds the coinbase input data for a block Zebra constructs: the [`ZEBRA_COINBASE_MARKER`],
@@ -531,7 +566,12 @@ impl MinerParams {
             .map(|memo| MemoBytes::from_bytes(memo.as_bytes()))
             .transpose()?;
 
-        Ok(Self { addr, data, memo })
+        Ok(Self {
+            addr,
+            data,
+            memo,
+            rejected_pools: Vec::new(),
+        })
     }
 
     /// Returns the miner address.
@@ -549,15 +589,63 @@ impl MinerParams {
         self.memo.as_ref()
     }
 
-    /// Returns `true` if the coinbase transaction that pays these parameters has a shielded
+    /// Returns `true` if a coinbase transaction on `net` can pay the miner address outside `pools`
+    /// once every network upgrade that `net` schedules is active.
+    ///
+    /// An Orchard receiver is judged by the pool it is paid into from then on: the Ironwood pool,
+    /// or the Orchard pool on a network that never activates NU6.3. It can't be paid on a network
+    /// that never activates NU5. On a network that has not reached its NU5 or NU6.3 height yet, a
+    /// coinbase transaction can still be left without a receiver.
+    pub fn has_receiver_outside(&self, pools: &[ShieldedPool], net: &Network) -> bool {
+        let is_scheduled = |upgrade: NetworkUpgrade| upgrade.activation_height(net).is_some();
+        let orchard_pool = if is_scheduled(NetworkUpgrade::Nu6_3) {
+            Some(ShieldedPool::Ironwood)
+        } else if is_scheduled(NetworkUpgrade::Nu5) {
+            Some(ShieldedPool::Orchard)
+        } else {
+            None
+        };
+
+        self.can_be_paid_outside(pools, orchard_pool)
+    }
+
+    /// Returns `true` if a coinbase transaction that pays an Orchard receiver into `orchard_pool`,
+    /// or can't pay one when it is `None`, can pay the miner address outside `pools`.
+    pub(crate) fn can_be_paid_outside(
+        &self,
+        pools: &[ShieldedPool],
+        orchard_pool: Option<ShieldedPool>,
+    ) -> bool {
+        match &self.addr {
+            Address::Unified(addr) => {
+                addr.transparent().is_some()
+                    || (addr.sapling().is_some() && !pools.contains(&ShieldedPool::Sapling))
+                    || (addr.orchard().is_some()
+                        && orchard_pool.is_some_and(|pool| !pools.contains(&pool)))
+            }
+            Address::Sapling(_) => !pools.contains(&ShieldedPool::Sapling),
+            // A transparent address, or an address that no coinbase transaction can pay.
+            _ => true,
+        }
+    }
+
+    /// Returns `true` if the coinbase transaction that pays these parameters can have a shielded
     /// output, which needs a proof that takes seconds to build.
     ///
-    /// This mirrors the receiver that `TransactionTemplate::new_coinbase()` pays: a unified
-    /// address falls back to its transparent receiver when it has no shielded receiver.
+    /// This follows the receiver that `TransactionTemplate::new_coinbase()` pays: a unified
+    /// address falls back to its transparent receiver when it has no shielded receiver outside
+    /// the rejected pools. An Orchard receiver counts unless both of the pools that it can be paid
+    /// into are rejected, because the pool depends on the height.
     pub fn has_shielded_component(&self) -> bool {
+        use ShieldedPool::{Ironwood, Orchard, Sapling};
+        let rejected = |pool| self.rejected_pools.contains(&pool);
+
         match &self.addr {
-            Address::Unified(addr) => addr.orchard().is_some() || addr.sapling().is_some(),
-            Address::Sapling(_) => true,
+            Address::Unified(addr) => {
+                (addr.orchard().is_some() && !(rejected(Orchard) && rejected(Ironwood)))
+                    || (addr.sapling().is_some() && !rejected(Sapling))
+            }
+            Address::Sapling(_) => !rejected(Sapling),
             _ => false,
         }
     }
@@ -583,6 +671,7 @@ impl From<Address> for MinerParams {
             addr,
             data: None,
             memo: None,
+            rejected_pools: Vec::new(),
         }
     }
 }
@@ -705,6 +794,10 @@ where
     /// Miner parameters, including the miner address, data, and memo.
     miner_params: Option<MinerParams>,
 
+    /// The shielded pools that no coinbase transaction this handler builds pays into. Kept apart
+    /// from the miner parameters, which can be missing and can be replaced.
+    rejected_pools: Vec<ShieldedPool>,
+
     /// The chain verifier, used for submitting blocks.
     block_verifier_router: BlockVerifierRouter,
 
@@ -744,9 +837,14 @@ where
         block_verifier_router: BlockVerifierRouter,
         sync_status: SyncStatus,
         mined_block_sender: Option<mpsc::Sender<(block::Hash, block::Height)>>,
+        rejected_pools: Vec<ShieldedPool>,
     ) -> Self {
         Self {
-            miner_params: MinerParams::new(net, conf).ok(),
+            miner_params: MinerParams::new(net, conf).ok().map(|mut miner_params| {
+                miner_params.rejected_pools = rejected_pools.clone();
+                miner_params
+            }),
+            rejected_pools,
             block_verifier_router,
             sync_status,
             mined_block_sender: mined_block_sender
@@ -766,7 +864,8 @@ where
     ///
     /// Used by the regtest `generatetoaddress` RPC to mine to a caller-specified
     /// address on a cloned handler, without changing the configured default.
-    pub fn set_miner_params(&mut self, miner_params: MinerParams) {
+    pub fn set_miner_params(&mut self, mut miner_params: MinerParams) {
+        miner_params.rejected_pools = self.rejected_pools.clone();
         self.miner_params = Some(miner_params);
         // Cached coinbases pay the previous miner address, and this handler shares
         // its cache with the handler it was cloned from. Detach to a fresh cache so

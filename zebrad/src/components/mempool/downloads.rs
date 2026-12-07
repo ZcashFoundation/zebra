@@ -66,7 +66,7 @@ use crate::components::{
 };
 
 use super::{
-    config::DEFAULT_MAX_DATACARRIER_BYTES,
+    config::{ShieldedPool, DEFAULT_MAX_DATACARRIER_BYTES},
     storage::{check_standard_outputs, NonStandardTransactionError},
     MempoolError,
 };
@@ -214,6 +214,9 @@ where
 
     /// The maximum OP_RETURN script size for the standard output checks.
     max_datacarrier_bytes: u32,
+
+    /// The shielded pools whose transactions are refused before verification.
+    reject_shielded_pools: Vec<ShieldedPool>,
 
     // Internal downloads state
     /// Pending tasks, retained to reap finished tasks and propagate panics.
@@ -372,6 +375,7 @@ where
             verifier,
             state,
             max_datacarrier_bytes: DEFAULT_MAX_DATACARRIER_BYTES,
+            reject_shielded_pools: Vec::new(),
             pending: FuturesUnordered::new(),
             results,
             results_sender,
@@ -385,6 +389,12 @@ where
     /// Sets the maximum OP_RETURN script size used by the standard output checks.
     pub fn with_max_datacarrier_bytes(mut self, max_datacarrier_bytes: u32) -> Self {
         self.max_datacarrier_bytes = max_datacarrier_bytes;
+        self
+    }
+
+    /// Sets the shielded pools whose transactions are refused before verification.
+    pub fn with_reject_shielded_pools(mut self, reject_shielded_pools: Vec<ShieldedPool>) -> Self {
+        self.reject_shielded_pools = reject_shielded_pools;
         self
     }
 
@@ -456,6 +466,7 @@ where
         let verifier = self.verifier.clone();
         let mut state = self.state.clone();
         let max_datacarrier_bytes = self.max_datacarrier_bytes;
+        let reject_shielded_pools = self.reject_shielded_pools.clone();
         let pushed_advertiser_addr = source.map(PeerSocketAddr::from);
 
         let gossiped_tx_req = gossiped_tx.clone();
@@ -517,6 +528,17 @@ where
             };
 
             trace!(?txid, "got tx");
+
+            // Node policy, checked only here: every transaction enters the mempool in this task.
+            if let Some(&pool) = reject_shielded_pools.iter().find(|pool| match pool {
+                ShieldedPool::Sapling => tx.transaction.has_sapling_shielded_data(),
+                ShieldedPool::Orchard => tx.transaction.has_orchard_shielded_data(),
+                ShieldedPool::Ironwood => tx.transaction.has_ironwood_shielded_data(),
+            }) {
+                return Err(TransactionDownloadVerifyError::NonStandard(
+                    NonStandardTransactionError::RejectedShieldedPool(pool),
+                ));
+            }
 
             // Reject non-standard outputs before verifying scripts and proofs, like zcashd.
             check_standard_outputs(&tx.transaction, max_datacarrier_bytes)

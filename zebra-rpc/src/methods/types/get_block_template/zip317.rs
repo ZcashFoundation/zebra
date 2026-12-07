@@ -20,7 +20,7 @@ use zebra_chain::{
         MIN_TRANSPARENT_TX_SIZE,
     },
 };
-use zebra_consensus::{ShieldedActionCounts, MAX_BLOCK_SIGOPS};
+use zebra_consensus::{error::TransactionError, ShieldedActionCounts, MAX_BLOCK_SIGOPS};
 use zebra_node_services::mempool::TransactionDependencies;
 
 use super::CoinbaseCache;
@@ -52,7 +52,7 @@ type SelectedMempoolTx = VerifiedUnminedTx;
 /// Returns selected transactions from `mempool_txs`.
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#block-production
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::unwrap_in_result)]
 pub fn select_mempool_transactions(
     net: &Network,
     height: Height,
@@ -61,7 +61,7 @@ pub fn select_mempool_transactions(
     mempool_tx_deps: TransactionDependencies,
     coinbase_cache: Option<&CoinbaseCache>,
     parent_nsm_value_balance: Option<Amount<NonNegative>>,
-) -> Vec<SelectedMempoolTx> {
+) -> Result<Vec<SelectedMempoolTx>, TransactionError> {
     if let Some(cache) = coinbase_cache {
         cache.select(height, parent_nsm_value_balance);
     }
@@ -75,6 +75,7 @@ pub fn select_mempool_transactions(
     // call just to read its size.
     let fake_coinbase_tx = coinbase_cache
         .and_then(|cache| cache.get(height, Amount::zero(), parent_nsm_value_balance))
+        .map(Ok::<_, TransactionError>)
         .unwrap_or_else(|| {
             let cb = TransactionTemplate::new_coinbase_with_parent_pools(
                 net,
@@ -82,13 +83,12 @@ pub fn select_mempool_transactions(
                 miner_params,
                 Amount::zero(),
                 parent_nsm_value_balance,
-            )
-            .expect("valid coinbase transaction template");
+            )?;
             if let Some(cache) = coinbase_cache {
                 cache.store(height, Amount::zero(), parent_nsm_value_balance, cb.clone());
             }
-            cb
-        });
+            Ok(cb)
+        })?;
 
     let tx_dependencies = mempool_tx_deps.dependencies();
     let (independent_mempool_txs, mut dependent_mempool_txs): (HashMap<_, _>, HashMap<_, _>) =
@@ -120,10 +120,10 @@ pub fn select_mempool_transactions(
     // a coinbase that exhausts the byte or sigop budget without wrapping.
     let Some(block_bytes) = remaining_block_bytes.checked_sub(fake_coinbase_tx.data.as_ref().len())
     else {
-        return selected_txs;
+        return Ok(selected_txs);
     };
     let Some(block_sigops) = remaining_block_sigops.checked_sub(fake_coinbase_tx.sigops) else {
-        return selected_txs;
+        return Ok(selected_txs);
     };
     let coinbase: Transaction = fake_coinbase_tx
         .data
@@ -131,7 +131,7 @@ pub fn select_mempool_transactions(
         .zcash_deserialize_into()
         .expect("locally constructed coinbase must deserialize");
     if !remaining_shielded.try_add(&coinbase) {
-        return selected_txs;
+        return Ok(selected_txs);
     }
     remaining_block_bytes = block_bytes;
     remaining_block_sigops = block_sigops;
@@ -173,7 +173,7 @@ pub fn select_mempool_transactions(
         );
     }
 
-    selected_txs
+    Ok(selected_txs)
 }
 
 /// Returns the maximum possible serialized size of a block's transaction count, in bytes.
