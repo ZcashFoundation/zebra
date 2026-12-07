@@ -33,8 +33,8 @@ pub const EOS_PANIC_AFTER: u32 = 7;
 /// The number of days after `ESTIMATED_RELEASE_HEIGHT` when Zebra starts displaying end of
 /// support warnings.
 ///
-/// Zebra warns for the last 4 days of the support window.
-pub const EOS_WARN_AFTER: u32 = EOS_PANIC_AFTER - 4;
+/// Zebra warns for the last day of the support window.
+pub const EOS_WARN_AFTER: u32 = EOS_PANIC_AFTER - 1;
 
 /// A string which is part of the panic that will be displayed if Zebra halts.
 pub const EOS_PANIC_MESSAGE_HEADER: &str = "Zebra refuses to run";
