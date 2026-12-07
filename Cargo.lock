@@ -7521,6 +7521,7 @@ dependencies = [
  "derive-getters",
  "derive-new",
  "futures",
+ "h2",
  "hex",
  "http-body",
  "http-body-util",
