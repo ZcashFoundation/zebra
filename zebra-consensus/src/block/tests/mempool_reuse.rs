@@ -20,6 +20,8 @@ use crate::block::mempool_reuse::{check_candidate, ReuseRules};
 
 use super::*;
 
+mod v7;
+
 type Mempool = BoxCloneService<mempool::Request, mempool::Response, BoxError>;
 type State = BoxCloneService<zs::Request, zs::Response, BoxError>;
 type TxVerifier = BoxCloneService<tx::BlockRequest, tx::BlockResponse, BoxError>;

@@ -2,7 +2,8 @@
 //!
 //! Signature validity is not checked here before V7: the regtest integration test in `zebrad`
 //! sends those transactions through consensus verification, which is the only oracle that
-//! counts. No verifier accepts a V7 transaction yet, so the V7 test checks the signature itself.
+//! counts. The tests of `zebra-consensus` send a V7 transaction through its verifiers, and the
+//! V7 test here also checks the signature itself.
 
 use crate::{
     amount::Amount,
@@ -150,7 +151,8 @@ fn signed_transparent_rejects_dust_change() {
 /// A V7 transaction states the fee it pays, passes the V7 rules of `zcash_primitives`, and
 /// signs its input over the ZIP 248 sighash with `SIGHASH_ALL`.
 ///
-/// The signature is checked here because no verifier accepts a V7 transaction yet.
+/// The signature is also checked here, so that a wrong sighash fails in this crate and not only
+/// in the verifier tests of `zebra-consensus`.
 #[test]
 fn signed_transparent_v7_signs_the_zip_248_sighash() {
     use std::sync::Arc;

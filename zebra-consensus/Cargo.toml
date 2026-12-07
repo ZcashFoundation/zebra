@@ -88,7 +88,9 @@ color-eyre = { workspace = true }
 jubjub = { workspace = true }
 
 hex = { workspace = true }
+incrementalmerkletree = { workspace = true }
 nonempty = { workspace = true }
+secp256k1 = { workspace = true }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
 spandoc = { workspace = true }

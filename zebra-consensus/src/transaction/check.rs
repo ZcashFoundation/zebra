@@ -11,6 +11,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 
+use zcash_primitives::transaction::zip248::BundleType;
 use zcash_script::{
     opcode::PossiblyBad,
     script::{self, Evaluable as _},
@@ -315,6 +316,98 @@ pub fn coinbase_sapling_outputs_empty(
         && tx.sapling_outputs().next().is_some()
     {
         return Err(TransactionError::CoinbaseHasSaplingOutputs);
+    }
+
+    Ok(())
+}
+
+/// Rejects a V7 transaction that has a coinbase bundle.
+///
+/// Zebra does not check the [ZIP 248] rules for a V7 coinbase transaction yet, so it accepts
+/// none, in any position of a block. A coinbase transaction of an earlier version stays valid
+/// from NU8.
+///
+/// Only a V7 transaction can have a coinbase bundle, so this check needs no version test.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+pub(crate) fn v7_coinbase_is_not_supported(tx: &Transaction) -> Result<(), TransactionError> {
+    if tx.coinbase_bundle().is_some() {
+        return Err(TransactionError::V7CoinbaseNotSupported);
+    }
+
+    Ok(())
+}
+
+/// Rejects a V7 transaction that removes value from circulation ([ZIP 233]).
+///
+/// # Consensus
+///
+/// > a full validator MUST verify that the pair is registered for v7 and activated for the
+/// > consensus epoch of the block containing the transaction.
+///
+/// <https://zips.z.cash/zip-0248#bundle-availability>
+///
+/// No network upgrade activates the ZIP 233 bundle yet, but `zcash_primitives` accepts it, so a
+/// peer that only uses its rules can honestly relay one. The error is not scored.
+///
+/// [ZIP 233]: https://zips.z.cash/zip-0233
+pub(crate) fn v7_has_no_zip233_amount(tx: &Transaction) -> Result<(), TransactionError> {
+    if tx
+        .value_pool_deltas()
+        .value_delta(BundleType::ZIP233_NSM)
+        .is_some()
+    {
+        return Err(TransactionError::V7Zip233NotActive);
+    }
+
+    Ok(())
+}
+
+/// Checks that the transparent value pool delta that a V7 transaction states is the value that
+/// it really moves: the total value of `spent_outputs`, the outputs that its transparent inputs
+/// spend, minus the total value of its transparent outputs. A missing delta is zero.
+///
+/// Earlier transaction versions state no delta, so they always pass.
+///
+/// # Consensus
+///
+/// > A full validator MUST verify that the value pool delta for `bundleType = 0` equals the
+/// > total value of the transparent inputs minus the total value of the transparent outputs.
+/// > (The input values are not encoded in the transaction itself; they are obtained from the
+/// > UTXOs being spent.)
+///
+/// <https://zips.z.cash/zip-0248#transparent-bundle>
+///
+/// `zcash_primitives` checks that the stated deltas of a V7 transaction, its fee included, sum
+/// to zero, but it can't see the spent outputs. So the stated fee is the fee that the
+/// transaction pays only if this check passes. Zebra calculates fees from the spent outputs.
+pub fn v7_transparent_delta_matches_spent_values(
+    tx: &Transaction,
+    spent_outputs: &[transparent::Output],
+) -> Result<(), TransactionError> {
+    let is_v7 = tx.tx_version() == zebra_chain::transaction::TxVersion::V7;
+
+    if !is_v7 {
+        return Ok(());
+    }
+
+    // A total of valid amounts can be larger than any valid amount. The fee calculation rejects
+    // such a total; this check only compares the totals, so it adds them in a wider type.
+    let total_value = |outputs: &[transparent::Output]| {
+        outputs.iter().try_fold(0_i128, |total, output| {
+            total.checked_add(output.value().zatoshis().into())
+        })
+    };
+    let spent_minus_created = total_value(spent_outputs)
+        .zip(total_value(&tx.outputs()))
+        .and_then(|(spent, created)| spent.checked_sub(created));
+    let stated_delta = tx
+        .value_pool_deltas()
+        .value_delta(BundleType::TRANSPARENT)
+        .map_or(0, i64::from);
+
+    if spent_minus_created != Some(stated_delta.into()) {
+        return Err(TransactionError::SpentValueDeltaMismatch);
     }
 
     Ok(())

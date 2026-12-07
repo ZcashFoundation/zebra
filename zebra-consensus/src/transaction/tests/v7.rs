@@ -1,0 +1,1084 @@
+//! Tests for the rules of V7 transactions ([ZIP 248]) that need no signature or proof.
+//!
+//! The transactions in these tests carry no valid signature or proof, except where a test says
+//! so. The tests of the signatures and proofs are in [`signatures`].
+//!
+//! `zcash_primitives` only builds V7 transactions that follow its rules, so the rejected ones
+//! are made from their parts, serialized by that library, and parsed by Zebra.
+//!
+//! [ZIP 248]: https://zips.z.cash/zip-0248
+
+use std::{collections::HashMap, sync::Arc};
+
+use chrono::{DateTime, Utc};
+use orchard::bundle::{BundleVersion, Flags};
+use tower::{service_fn, util::BoxCloneService, ServiceExt};
+
+use zcash_primitives::transaction::{
+    zip248::{BundleId, BundleType, BundleVariant, CoinbaseBundle, ValuePoolDeltas},
+    Authorized, TransactionData, TxVersion, V7ConsensusError,
+};
+use zcash_protocol::{
+    consensus::BranchId,
+    value::{ZatBalance, Zatoshis},
+};
+use zcash_script::script;
+use zcash_transparent::{
+    address::Script,
+    bundle::{self, TxIn, TxOut},
+};
+
+use zebra_chain::{
+    amount::Amount,
+    block::{Block, Height},
+    parameters::{test_networks, testnet::ConfiguredActivationHeights, Network, NetworkUpgrade},
+    serialization::{ZcashDeserialize, ZcashDeserializeInto},
+    transaction::{
+        self, arbitrary::fake_orchard_bundle, LockTime, Transaction, TransparentSigningKey,
+    },
+    transparent,
+};
+use zebra_state as zs;
+
+use crate::{
+    error::{BlockError, TransactionError},
+    BoxError,
+};
+
+use super::{
+    super::{
+        check, check_block_context_rules, v7_bundle_with_sighashes,
+        verify_v7_transaction_network_upgrade, BlockContext, BlockRequest, BlockTxVerifier,
+        MempoolRequest, MempoolTxVerifier,
+    },
+    mock_coinbase_transparent_output, mock_transparent_transfer, v5_transactions,
+};
+
+pub(crate) mod signatures;
+
+/// A height before NU5, where transactions are not checked for a consensus branch ID.
+const CANOPY_HEIGHT: Height = Height(2);
+
+/// The last height before NU8, where NU7 is active.
+const NU7_HEIGHT: Height = Height(9);
+
+/// The NU8 activation height.
+pub(crate) const NU8_HEIGHT: Height = Height(10);
+
+type TransparentBundle = bundle::Bundle<bundle::Authorized, Zatoshis>;
+type SaplingBundle = sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>;
+type OrchardBundle = orchard::Bundle<orchard::bundle::Authorized, ZatBalance>;
+type Utxos = HashMap<transparent::OutPoint, transparent::OrderedUtxo>;
+
+/// A Regtest network with Canopy active from height 1, NU7 from height 5 and NU8 from
+/// [`NU8_HEIGHT`].
+pub(crate) fn network() -> Network {
+    test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(5),
+        nu8: Some(NU8_HEIGHT.0),
+        ..Default::default()
+    })
+}
+
+/// The parts of a hand-made V7 transaction.
+pub(crate) struct V7Parts {
+    branch_id: BranchId,
+    expiry_height: u32,
+    /// The value pool deltas, as a bundle type, a bundle variant and a value.
+    deltas: Vec<(BundleType, u64, i64)>,
+    transparent: Option<TransparentBundle>,
+    sapling: Option<SaplingBundle>,
+    orchard: Option<OrchardBundle>,
+    ironwood: Option<OrchardBundle>,
+    coinbase: Option<CoinbaseBundle>,
+}
+
+impl Default for V7Parts {
+    fn default() -> Self {
+        Self {
+            branch_id: BranchId::Nu8,
+            expiry_height: 0,
+            deltas: Vec::new(),
+            transparent: None,
+            sapling: None,
+            orchard: None,
+            ironwood: None,
+            coinbase: None,
+        }
+    }
+}
+
+impl V7Parts {
+    /// Returns the transaction as Zebra parses it, and what `zcash_primitives` says about its
+    /// rules.
+    ///
+    /// `zcash_primitives` only writes deltas that sum to zero. So this writes a transaction whose
+    /// fee delta balances the others, and then writes the stated deltas over its deltas.
+    pub(crate) fn build(mut self) -> (Arc<Transaction>, Result<(), V7ConsensusError>) {
+        let stated_deltas = encode_deltas(&self.deltas);
+        let sum: i64 = self.deltas.iter().map(|(_, _, value)| value).sum();
+        if sum != 0 {
+            let fee =
+                |(bundle_type, _, _): &(BundleType, u64, i64)| *bundle_type == BundleType::FEE;
+            match self.deltas.iter_mut().find(|delta| fee(delta)) {
+                Some((_, _, value)) => *value -= sum,
+                None => self.deltas.push(delta(BundleType::FEE, -sum)),
+            }
+            // A zero delta has no entry.
+            self.deltas.retain(|(_, _, value)| *value != 0);
+        }
+        let balanced_deltas = encode_deltas(&self.deltas);
+
+        let deltas = self
+            .deltas
+            .into_iter()
+            .map(|(bundle_type, variant, value)| {
+                let variant = BundleVariant::new(variant).expect("the test variants are small");
+                let value =
+                    ZatBalance::from_i64(value).expect("the test values are valid balances");
+                (BundleId::new(bundle_type, variant), value)
+            });
+        let deltas = ValuePoolDeltas::from_entries(deltas)
+            .expect("the test deltas have one entry for each bundle type");
+
+        let data = TransactionData::<Authorized>::from_parts_with_value_pool_deltas(
+            TxVersion::V7,
+            self.branch_id,
+            0,
+            self.expiry_height.into(),
+            deltas,
+            self.transparent,
+            None,
+            self.sapling,
+            self.orchard,
+            self.ironwood,
+            self.coinbase,
+            Default::default(),
+        )
+        .expect("the test parts have no retained bundles");
+
+        let mut bytes = Vec::new();
+        data.freeze()
+            .expect("the test transaction has a valid format")
+            .write(&mut bytes)
+            .expect("writing to a vector does not fail");
+        let start = bytes
+            .windows(balanced_deltas.len())
+            .position(|window| window == balanced_deltas)
+            .expect("the transaction has the balanced deltas");
+        bytes.splice(start..start + balanced_deltas.len(), stated_deltas);
+        let transaction: Arc<Transaction> = bytes
+            .zcash_deserialize_into()
+            .expect("Zebra reads a transaction in the V7 format");
+        let library_verdict = transaction.check_v7_consensus_rules();
+
+        (transaction, library_verdict)
+    }
+}
+
+/// Returns the value pool deltas field of a V7 transaction: the number of entries, and each
+/// bundle type, variant and value, in ascending order of type.
+fn encode_deltas(deltas: &[(BundleType, u64, i64)]) -> Vec<u8> {
+    let small = |number: u64| u8::try_from(number).expect("the test numbers take one byte");
+    let mut deltas = deltas.to_vec();
+    deltas.sort_by_key(|(bundle_type, _, _)| bundle_type.to_u64());
+
+    let mut bytes = vec![small(deltas.len() as u64)];
+    for (bundle_type, variant, value) in deltas {
+        bytes.extend([small(bundle_type.to_u64()), small(variant)]);
+        bytes.extend(value.to_le_bytes());
+    }
+
+    bytes
+}
+
+/// Returns a delta of the default variant.
+fn delta(bundle_type: BundleType, value: i64) -> (BundleType, u64, i64) {
+    (bundle_type, BundleVariant::DEFAULT.to_u64(), value)
+}
+
+/// Returns the outpoint of a previous output, numbered `id`.
+fn outpoint(id: u8) -> bundle::OutPoint {
+    bundle::OutPoint::new([id; 32], 0)
+}
+
+/// Returns a transparent bundle that spends `inputs` and creates outputs with the values
+/// `outputs`.
+fn transparent_bundle(inputs: &[bundle::OutPoint], outputs: &[u64]) -> Option<TransparentBundle> {
+    // Zebra only parses a null prevout whose script starts with a block height.
+    let height_one = Script(script::Code(vec![0x51, 0x00]));
+
+    Some(bundle::Bundle {
+        vin: inputs
+            .iter()
+            .map(|outpoint| TxIn::from_parts(outpoint.clone(), height_one.clone(), u32::MAX))
+            .collect(),
+        vout: outputs
+            .iter()
+            .map(|value| TxOut::new(Zatoshis::const_from_u64(*value), Script::default()))
+            .collect(),
+        authorization: bundle::Authorized,
+    })
+}
+
+/// Returns an Orchard or Ironwood bundle with two actions, a zeroed proof and zeroed signatures.
+fn shielded_bundle(flags: Flags, balance: i64, version: BundleVersion) -> Option<OrchardBundle> {
+    Some(fake_orchard_bundle(
+        flags,
+        ZatBalance::from_i64(balance).expect("the test values are valid balances"),
+        2,
+        0,
+        version,
+    ))
+}
+
+/// Returns a Sapling bundle with one output of a Mainnet transaction, whose proof and signature
+/// are not valid in a V7 transaction.
+fn sapling_bundle(balance: i64) -> Option<SaplingBundle> {
+    let fixture = v5_transactions(Network::Mainnet.block_iter())
+        .find(|tx| tx.sapling_outputs().next().is_some())
+        .expect("Mainnet fixtures contain a V5 Sapling output");
+    let bundle = fixture.sapling_bundle()?;
+
+    sapling_crypto::Bundle::from_parts(
+        Vec::new(),
+        bundle.shielded_outputs()[..1].to_vec(),
+        ZatBalance::from_i64(balance).expect("the test values are valid balances"),
+        *bundle.authorization(),
+    )
+}
+
+/// Returns the parts of a transaction that follows the V7 rules: it spends one output of
+/// 10,000 zatoshis, creates one of 9,000, and states the difference as its fee.
+fn valid_spend() -> V7Parts {
+    V7Parts {
+        deltas: vec![
+            delta(BundleType::TRANSPARENT, 1_000),
+            delta(BundleType::FEE, -1_000),
+        ],
+        transparent: transparent_bundle(&[outpoint(1)], &[9_000]),
+        ..Default::default()
+    }
+}
+
+/// Returns a coinbase bundle for [`NU8_HEIGHT`] with a subsidy of 1,000 zatoshis.
+fn coinbase_bundle() -> Option<CoinbaseBundle> {
+    let bundle = CoinbaseBundle::from_parts(
+        NU8_HEIGHT.0.into(),
+        Zatoshis::const_from_u64(1_000),
+        vec![],
+        vec![],
+        None,
+    );
+    assert!(bundle.is_some(), "the coinbase bundle is valid");
+
+    bundle
+}
+
+/// Returns the parts of a V7 coinbase transaction that pays the subsidy of [`coinbase_bundle`]
+/// to one output, and that also spends `inputs`.
+pub(crate) fn coinbase(inputs: &[bundle::OutPoint]) -> V7Parts {
+    V7Parts {
+        expiry_height: NU8_HEIGHT.0,
+        deltas: vec![
+            delta(BundleType::TRANSPARENT, -1_000),
+            delta(BundleType::COINBASE, 1_000),
+        ],
+        transparent: transparent_bundle(inputs, &[1_000]),
+        coinbase: coinbase_bundle(),
+        ..Default::default()
+    }
+}
+
+/// Returns UTXOs for the outputs that `transaction` spends, each holding `value` zatoshis and
+/// locked by `lock_script`.
+fn utxos(transaction: &Transaction, value: u64, lock_script: &transparent::Script) -> Utxos {
+    transaction
+        .spent_outpoints()
+        .map(|outpoint| {
+            let output = transparent::Output::new(
+                value.try_into().expect("the test values are valid amounts"),
+                lock_script.clone(),
+            );
+
+            (
+                outpoint,
+                transparent::OrderedUtxo::new(output, Height(1), 1),
+            )
+        })
+        .collect()
+}
+
+/// A state service that holds `utxos` and has no nullifiers or anchors to check. Any other
+/// request is an error.
+fn state(utxos: Arc<Utxos>) -> BoxCloneService<zs::Request, zs::Response, BoxError> {
+    BoxCloneService::new(service_fn(move |request: zs::Request| {
+        let utxos = utxos.clone();
+
+        async move {
+            match request {
+                zs::Request::UnspentBestChainUtxo(outpoint) => {
+                    Ok(zs::Response::UnspentBestChainUtxo(
+                        utxos.get(&outpoint).map(|utxo| utxo.utxo.clone()),
+                    ))
+                }
+                zs::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                    Ok(zs::Response::ValidBestChainTipNullifiersAndAnchors)
+                }
+                other => Err(format!("unexpected state request: {other:?}").into()),
+            }
+        }
+    }))
+}
+
+/// Returns the verdicts of the block and the mempool transaction verifier, in that order, for
+/// `transaction` at `height` when the chain holds `utxos`.
+async fn verdicts(
+    transaction: &Arc<Transaction>,
+    height: Height,
+    utxos: Utxos,
+) -> [Result<(), TransactionError>; 2] {
+    let network = network();
+    let utxos = Arc::new(utxos);
+
+    let block = BlockTxVerifier::new(&network, state(utxos.clone()))
+        .oneshot(BlockRequest {
+            transaction_hash: transaction.hash(),
+            transaction: transaction.clone(),
+            known_utxos: utxos.clone(),
+            height,
+            time: DateTime::<Utc>::MAX_UTC,
+        })
+        .await
+        .map(|_response| ());
+    let mempool = MempoolTxVerifier::new_for_tests(&network, state(utxos))
+        .oneshot(MempoolRequest {
+            transaction: transaction.clone().into(),
+            height,
+        })
+        .await
+        .map(|_response| ());
+
+    [block, mempool]
+}
+
+/// The V7 version rule accepts a V7 transaction from NU8 and at no earlier network upgrade,
+/// and the block context rules, which the block verifier runs alone on a transaction that it
+/// takes from the mempool, apply it.
+#[test]
+fn v7_is_a_valid_version_from_nu8() {
+    let network = network();
+    let (transaction, library_verdict) = valid_spend().build();
+    assert_eq!(library_verdict, Ok(()));
+
+    for nu in NetworkUpgrade::iter() {
+        let expected = if nu >= NetworkUpgrade::Nu8 {
+            Ok(())
+        } else {
+            Err(TransactionError::UnsupportedByNetworkUpgrade(7, nu))
+        };
+        assert_eq!(
+            verify_v7_transaction_network_upgrade(&transaction, nu),
+            expected,
+            "{nu:?}"
+        );
+    }
+
+    // No consensus branch ID is checked before NU5, so there the version rule is the one that
+    // rejects the transaction.
+    for (height, expected) in [
+        (
+            CANOPY_HEIGHT,
+            Err(TransactionError::UnsupportedByNetworkUpgrade(
+                7,
+                NetworkUpgrade::Canopy,
+            )),
+        ),
+        (NU8_HEIGHT, Ok(())),
+    ] {
+        let block = BlockContext {
+            height,
+            time: DateTime::<Utc>::MAX_UTC,
+            network_upgrade: NetworkUpgrade::current(&network, height),
+        };
+        assert_eq!(
+            check_block_context_rules(&transaction, &block, &network),
+            expected,
+            "{height:?}"
+        );
+    }
+}
+
+/// Both verifiers reject a V7 transaction before NU5, where no branch ID is checked.
+#[tokio::test]
+async fn v7_transaction_is_rejected_before_branch_ids_are_checked() {
+    let network = network();
+    let key = TransparentSigningKey::random();
+    let lock_script = key.address(network.kind()).script();
+    let spent_outpoint = transparent::OutPoint {
+        hash: transaction::Hash([1; 32]),
+        index: 0,
+    };
+    let spent_output = transparent::Output::new(
+        Amount::try_from(1_000_000).expect("the value is a valid amount"),
+        lock_script.clone(),
+    );
+    let transaction = Arc::new(
+        Transaction::signed_transparent_v7(
+            &network,
+            NU8_HEIGHT,
+            &key,
+            &[(spent_outpoint, spent_output)],
+            &[],
+        )
+        .expect("the spent output pays the fee"),
+    );
+    let expected = Err(TransactionError::UnsupportedByNetworkUpgrade(
+        7,
+        NetworkUpgrade::Canopy,
+    ));
+
+    assert_eq!(
+        verdicts(
+            &transaction,
+            CANOPY_HEIGHT,
+            utxos(&transaction, 1_000_000, &lock_script)
+        )
+        .await,
+        [expected.clone(), expected]
+    );
+}
+
+/// A bundle without sighashes is an error, so its signatures can't be skipped.
+#[test]
+fn v7_bundle_needs_sighashes() {
+    assert_eq!(
+        v7_bundle_with_sighashes(Some(()), None),
+        Err(TransactionError::WrongVersion)
+    );
+}
+
+/// At NU8, both verifiers still reject a V4 transaction and accept V5 and V6 transactions.
+#[tokio::test]
+async fn earlier_versions_keep_their_verdicts_at_nu8() {
+    let nu8 = NetworkUpgrade::Nu8;
+    let expiry_height = (NU8_HEIGHT + 1).expect("the height is valid");
+
+    for (version, expected) in [
+        (
+            4,
+            Err(TransactionError::UnsupportedByNetworkUpgrade(4, nu8)),
+        ),
+        (5, Ok(())),
+        (6, Ok(())),
+    ] {
+        // The spent output pays the ZIP 317 fee, so the mempool accepts the transaction.
+        let (input, output, known_utxos) = mock_transparent_transfer(
+            Height(1),
+            true,
+            0,
+            Amount::try_from(10_001).expect("the value is a valid amount"),
+        );
+        let (inputs, outputs, lock_time) = (vec![input], vec![output], LockTime::unlocked());
+        let transaction = Arc::new(match version {
+            4 => Transaction::test_v4(inputs, outputs, lock_time, expiry_height),
+            5 => Transaction::test_v5(nu8, inputs, outputs, lock_time, expiry_height),
+            _ => Transaction::test_v6(nu8, inputs, outputs, lock_time, expiry_height),
+        });
+        assert_eq!(transaction.version(), version);
+
+        assert_eq!(
+            verdicts(&transaction, NU8_HEIGHT, known_utxos).await,
+            [expected.clone(), expected],
+            "V{version}"
+        );
+    }
+}
+
+/// A V7 transaction that breaks a rule which needs no chain state is rejected by both
+/// verifiers, before they look up any output that it spends.
+///
+/// `zcash_primitives` checks most of these rules, and its error is reported with its text.
+/// Zebra checks some of them itself first, and the branch ID before all of them: those cases
+/// name Zebra's error.
+#[tokio::test]
+async fn v7_transaction_that_breaks_a_rule_is_rejected() {
+    use TransactionError as Zebra;
+    use V7ConsensusError as Library;
+
+    let no_flags = |version| Flags::from_byte(0, version).expect("no flag is a valid flag set");
+    let balance = |value| ZatBalance::from_i64(value).expect("the test values are valid balances");
+    let ironwood = |flags, balance| shielded_bundle(flags, balance, BundleVersion::ironwood_v3());
+    let orchard = |flags, balance| shielded_bundle(flags, balance, BundleVersion::orchard_v3());
+    let spend_with_deltas = |deltas| V7Parts {
+        deltas,
+        ..valid_spend()
+    };
+
+    // The name of the case, the transaction, the height it is verified at, what
+    // `zcash_primitives` says about it, and the error of the check that Zebra runs before it
+    // asks `zcash_primitives`, if there is one.
+    let cases: Vec<(&str, V7Parts, Height, Result<(), Library>, Option<Zebra>)> = vec![
+        // Rules that only `zcash_primitives` checks.
+        (
+            "an expiry height above the maximum",
+            V7Parts {
+                expiry_height: 500_000_000,
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Err(Library::InvalidExpiryHeight {
+                expiry_height: 500_000_000,
+            }),
+            None,
+        ),
+        (
+            "a delta for an unregistered bundle type",
+            spend_with_deltas(vec![
+                delta(BundleType::TRANSPARENT, 1_000),
+                delta(BundleType::FEE, -2_000),
+                delta(BundleType::new(7).expect("a small bundle type"), 1_000),
+            ]),
+            NU8_HEIGHT,
+            Err(Library::UnregisteredBundleType {
+                bundle_type: BundleType::new(7).expect("a small type"),
+            }),
+            None,
+        ),
+        (
+            "a delta for an unregistered bundle variant",
+            spend_with_deltas(vec![
+                delta(BundleType::TRANSPARENT, 1_000),
+                (BundleType::FEE, 1, -1_000),
+            ]),
+            NU8_HEIGHT,
+            Err(Library::UnregisteredBundleVariant {
+                bundle_type: BundleType::FEE,
+                bundle_variant: BundleVariant::new(1).expect("a small variant"),
+            }),
+            None,
+        ),
+        (
+            "a Sapling delta without a Sapling bundle",
+            spend_with_deltas(vec![
+                delta(BundleType::TRANSPARENT, 1_000),
+                delta(BundleType::SAPLING, 1_000),
+                delta(BundleType::FEE, -2_000),
+            ]),
+            NU8_HEIGHT,
+            Err(Library::MissingEffectBundle {
+                bundle_type: BundleType::SAPLING,
+            }),
+            None,
+        ),
+        (
+            "a transparent delta without a transparent bundle",
+            V7Parts {
+                transparent: None,
+                ironwood: ironwood(Flags::ENABLED, 0),
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Err(Library::MissingEffectBundle {
+                bundle_type: BundleType::TRANSPARENT,
+            }),
+            None,
+        ),
+        (
+            "a positive fee delta",
+            spend_with_deltas(vec![
+                delta(BundleType::TRANSPARENT, -1_000),
+                delta(BundleType::FEE, 1_000),
+            ]),
+            NU8_HEIGHT,
+            Err(Library::NonCoinbaseFeeDeltaPositive {
+                value: balance(1_000),
+            }),
+            None,
+        ),
+        (
+            "deltas that do not sum to zero",
+            spend_with_deltas(vec![
+                delta(BundleType::TRANSPARENT, 1_000),
+                delta(BundleType::FEE, -400),
+            ]),
+            NU8_HEIGHT,
+            Err(Library::ValueImbalance { sum: 600 }),
+            None,
+        ),
+        (
+            "a null prevout beside a spend",
+            V7Parts {
+                transparent: transparent_bundle(&[bundle::OutPoint::NULL, outpoint(1)], &[9_000]),
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Err(Library::NullPrevout),
+            None,
+        ),
+        (
+            // A coinbase transaction of an earlier version has this shape. A V7 transaction
+            // is only a coinbase transaction if it has a coinbase bundle.
+            "a null prevout as the only input",
+            V7Parts {
+                transparent: transparent_bundle(&[bundle::OutPoint::NULL], &[9_000]),
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Err(Library::NullPrevout),
+            None,
+        ),
+        (
+            "a transparent delta below minus the output total",
+            V7Parts {
+                deltas: vec![
+                    delta(BundleType::TRANSPARENT, -9_001),
+                    delta(BundleType::IRONWOOD, 9_500),
+                    delta(BundleType::FEE, -499),
+                ],
+                ironwood: ironwood(Flags::ENABLED, 9_500),
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Err(Library::TransparentDeltaMismatch),
+            None,
+        ),
+        (
+            "a transparent delta above minus the output total, without inputs",
+            V7Parts {
+                deltas: vec![
+                    delta(BundleType::TRANSPARENT, -8_000),
+                    delta(BundleType::IRONWOOD, 9_500),
+                    delta(BundleType::FEE, -1_500),
+                ],
+                transparent: transparent_bundle(&[], &[9_000]),
+                ironwood: ironwood(Flags::ENABLED, 9_500),
+                ..Default::default()
+            },
+            NU8_HEIGHT,
+            Err(Library::TransparentDeltaMismatch),
+            None,
+        ),
+        // `zcash_primitives` accepts this, and Zebra does not.
+        (
+            "a ZIP 233 amount",
+            spend_with_deltas(vec![
+                delta(BundleType::TRANSPARENT, 1_000),
+                delta(BundleType::FEE, -400),
+                delta(BundleType::ZIP233_NSM, -600),
+            ]),
+            NU8_HEIGHT,
+            Ok(()),
+            Some(Zebra::V7Zip233NotActive),
+        ),
+        // Rules that Zebra checks before it asks `zcash_primitives`.
+        (
+            "no input",
+            V7Parts {
+                deltas: vec![
+                    delta(BundleType::TRANSPARENT, -9_000),
+                    delta(BundleType::IRONWOOD, 9_000),
+                ],
+                transparent: transparent_bundle(&[], &[9_000]),
+                ironwood: ironwood(Flags::SPENDS_DISABLED, 9_000),
+                ..Default::default()
+            },
+            NU8_HEIGHT,
+            Err(Library::MissingInputSideCondition),
+            Some(Zebra::NoInputs),
+        ),
+        (
+            "no output",
+            V7Parts {
+                transparent: transparent_bundle(&[outpoint(1)], &[]),
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Err(Library::MissingOutputSideCondition),
+            Some(Zebra::NoOutputs),
+        ),
+        (
+            "an Ironwood bundle with no flag",
+            V7Parts {
+                ironwood: ironwood(no_flags(BundleVersion::ironwood_v3()), 0),
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Err(Library::NoSpendsOrOutputs {
+                bundle_type: BundleType::IRONWOOD,
+            }),
+            Some(Zebra::NotEnoughIronwoodFlags),
+        ),
+        (
+            "an Orchard bundle with no flag",
+            V7Parts {
+                orchard: orchard(no_flags(BundleVersion::orchard_v3()), 0),
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Err(Library::NoSpendsOrOutputs {
+                bundle_type: BundleType::ORCHARD,
+            }),
+            Some(Zebra::NotEnoughOrchardFlags),
+        ),
+        (
+            "a negative Orchard balance",
+            V7Parts {
+                deltas: vec![
+                    delta(BundleType::TRANSPARENT, 1_000),
+                    delta(BundleType::ORCHARD, -500),
+                    delta(BundleType::FEE, -500),
+                ],
+                orchard: orchard(Flags::CROSS_ADDRESS_DISABLED, -500),
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Err(Library::OrchardPoolBalanceNegative {
+                value: balance(-500),
+            }),
+            Some(Zebra::NegativeOrchardValueBalance),
+        ),
+        // `zcash_primitives` does not check ZIP 219.
+        (
+            "a negative Sapling balance",
+            V7Parts {
+                deltas: vec![
+                    delta(BundleType::TRANSPARENT, 1_000),
+                    delta(BundleType::SAPLING, -500),
+                    delta(BundleType::FEE, -500),
+                ],
+                sapling: sapling_bundle(-500),
+                ..valid_spend()
+            },
+            NU8_HEIGHT,
+            Ok(()),
+            Some(Zebra::NegativeSaplingValueBalance),
+        ),
+        // Before NU8. The branch ID is checked first, so a peer that is ahead of this node
+        // gets the branch ID error for a transaction that is valid from NU8.
+        (
+            "the NU8 branch ID before NU8",
+            valid_spend(),
+            NU7_HEIGHT,
+            Ok(()),
+            Some(Zebra::WrongConsensusBranchId),
+        ),
+    ];
+
+    for (name, parts, height, expected_library_verdict, zebra_error) in cases {
+        let (transaction, library_verdict) = parts.build();
+        assert!(!transaction.is_coinbase(), "{name}");
+        assert_eq!(library_verdict, expected_library_verdict, "{name}");
+
+        let expected = zebra_error.unwrap_or_else(|| {
+            let library_error = library_verdict.expect_err("these cases break a library rule");
+            Zebra::V7ConsensusRule(library_error.to_string())
+        });
+        let score = if expected == Zebra::V7Zip233NotActive {
+            0
+        } else {
+            100
+        };
+        assert_eq!(expected.mempool_misbehavior_score(), score, "{name}");
+
+        // The state holds no output, and both verifiers fail in another way if they ask it
+        // for one.
+        assert_eq!(
+            verdicts(&transaction, height, Utxos::new()).await,
+            [Err(expected.clone()), Err(expected)],
+            "{name}"
+        );
+    }
+}
+
+/// Both verifiers reject a V7 transaction whose stated transparent delta is not the value of
+/// the outputs it spends minus the value of its outputs, whether it spends more or less, and
+/// accept it when the two are equal.
+///
+/// The transaction is built and signed by `zcash_primitives`, and pays that library's fee.
+#[tokio::test]
+async fn v7_transparent_delta_must_match_the_spent_values() {
+    const SPENT_VALUE: u64 = 1_000_000;
+
+    let network = network();
+    let key = TransparentSigningKey::random();
+    let lock_script = key.address(network.kind()).script();
+    let spent_outpoint = transparent::OutPoint {
+        hash: transaction::Hash([1; 32]),
+        index: 0,
+    };
+    let spent_output = transparent::Output::new(
+        SPENT_VALUE.try_into().expect("the value is a valid amount"),
+        lock_script.clone(),
+    );
+    let transaction = Arc::new(
+        Transaction::signed_transparent_v7(
+            &network,
+            NU8_HEIGHT,
+            &key,
+            &[(spent_outpoint, spent_output)],
+            &[],
+        )
+        .expect("the spent output pays the fee"),
+    );
+    assert_eq!(transaction.version(), 7);
+    assert_ne!(
+        transaction
+            .value_pool_deltas()
+            .value_delta(BundleType::TRANSPARENT),
+        None,
+        "the transaction states the fee that it takes from the transparent pool"
+    );
+
+    for (spent_value, expected) in [
+        (SPENT_VALUE, Ok(())),
+        (
+            SPENT_VALUE + 1,
+            Err(TransactionError::SpentValueDeltaMismatch),
+        ),
+        (
+            SPENT_VALUE - 1,
+            Err(TransactionError::SpentValueDeltaMismatch),
+        ),
+        (
+            2 * SPENT_VALUE,
+            Err(TransactionError::SpentValueDeltaMismatch),
+        ),
+    ] {
+        assert_eq!(
+            verdicts(
+                &transaction,
+                NU8_HEIGHT,
+                utxos(&transaction, spent_value, &lock_script)
+            )
+            .await,
+            [expected.clone(), expected],
+            "the chain's output holds {spent_value} zatoshis"
+        );
+    }
+}
+
+/// The transparent delta check compares the stated delta, zero if there is none, with the
+/// spent values minus the outputs, and passes every transaction of an earlier version.
+#[test]
+fn v7_transparent_delta_check() {
+    let spent_values = |values: &[u64]| -> Vec<transparent::Output> {
+        values
+            .iter()
+            .map(|value| {
+                transparent::Output::new(
+                    (*value)
+                        .try_into()
+                        .expect("the test values are valid amounts"),
+                    transparent::Script::new(&[]),
+                )
+            })
+            .collect()
+    };
+    // Spends two outputs, creates 9,000 zatoshis, and states a delta of 1,000.
+    let two_inputs = V7Parts {
+        transparent: transparent_bundle(&[outpoint(1), outpoint(2)], &[4_000, 5_000]),
+        ..valid_spend()
+    };
+    // Spends one output and creates 9,000 zatoshis, with no stated delta and no fee.
+    let no_delta = V7Parts {
+        deltas: vec![],
+        ..valid_spend()
+    };
+    // Creates 9,000 zatoshis from an Ironwood bundle, so its transparent delta is negative.
+    let unshielding = V7Parts {
+        deltas: vec![
+            delta(BundleType::TRANSPARENT, -9_000),
+            delta(BundleType::IRONWOOD, 9_500),
+            delta(BundleType::FEE, -500),
+        ],
+        transparent: transparent_bundle(&[], &[9_000]),
+        ironwood: shielded_bundle(Flags::ENABLED, 9_500, BundleVersion::ironwood_v3()),
+        ..Default::default()
+    };
+
+    // A transaction, and whether the check passes for each list of spent values.
+    let cases: [(&str, V7Parts, &[(&[u64], bool)]); 4] = [
+        (
+            "one input",
+            valid_spend(),
+            &[
+                (&[10_000], true),
+                (&[10_001], false),
+                (&[9_999], false),
+                (&[9_000], false),
+                (&[], false),
+            ],
+        ),
+        (
+            "two inputs",
+            two_inputs,
+            &[(&[2_500, 7_500], true), (&[2_500], false)],
+        ),
+        ("no delta", no_delta, &[(&[9_000], true), (&[9_001], false)]),
+        (
+            "a negative delta",
+            unshielding,
+            &[(&[], true), (&[1], false)],
+        ),
+    ];
+    for (name, parts, spent_and_verdicts) in cases {
+        let (transaction, library_verdict) = parts.build();
+        assert_eq!(library_verdict, Ok(()), "{name}");
+
+        for &(spent, passes) in spent_and_verdicts {
+            let expected = if passes {
+                Ok(())
+            } else {
+                Err(TransactionError::SpentValueDeltaMismatch)
+            };
+            assert_eq!(
+                check::v7_transparent_delta_matches_spent_values(
+                    &transaction,
+                    &spent_values(spent)
+                ),
+                expected,
+                "{name}, spent values {spent:?}"
+            );
+        }
+    }
+
+    // A V6 transaction states no delta, so no spent value is wrong for it.
+    let (input, output, _) = mock_transparent_transfer(
+        Height(1),
+        true,
+        0,
+        Amount::try_from(10_000).expect("the value is a valid amount"),
+    );
+    let v6 = Transaction::test_v6(
+        NetworkUpgrade::Nu8,
+        vec![input],
+        vec![output],
+        LockTime::unlocked(),
+        NU8_HEIGHT,
+    );
+    for spent in [&[][..], &[1], &[10_000]] {
+        assert_eq!(
+            check::v7_transparent_delta_matches_spent_values(&v6, &spent_values(spent)),
+            Ok(())
+        );
+    }
+}
+
+/// A V7 transaction with an Ironwood bundle that follows the rules, but has a zeroed proof and
+/// zeroed signatures, is only rejected where they are verified.
+///
+/// It runs on the shared runtime because it reaches the Halo2 verifier, whose batch worker lives
+/// on the runtime that first uses it.
+#[test]
+fn v7_transaction_with_zeroed_ironwood_proof_and_signatures_is_rejected() {
+    let (transaction, library_verdict) = V7Parts {
+        // The fee of two actions, so the mempool's fee checks pass.
+        deltas: vec![
+            delta(BundleType::IRONWOOD, 10_000),
+            delta(BundleType::FEE, -10_000),
+        ],
+        ironwood: shielded_bundle(Flags::ENABLED, 10_000, BundleVersion::ironwood_v3()),
+        ..Default::default()
+    }
+    .build();
+    assert_eq!(library_verdict, Ok(()));
+
+    assert_eq!(
+        zebra_test::MULTI_THREADED_RUNTIME.block_on(verdicts(
+            &transaction,
+            NU8_HEIGHT,
+            Utxos::new()
+        )),
+        [
+            Err(TransactionError::Halo2VerificationFailed),
+            Err(TransactionError::Halo2VerificationFailed)
+        ],
+    );
+}
+
+/// A V7 transaction with a coinbase bundle is rejected, because Zebra has no rules for one
+/// yet: in a block by its own error, before and from NU8, and in the mempool like any coinbase
+/// transaction. A V6 coinbase transaction stays valid from NU8.
+#[tokio::test]
+async fn v7_coinbase_is_not_supported() {
+    let block = Block::zcash_deserialize(&zebra_test::vectors::BLOCK_MAINNET_434873_BYTES[..])
+        .expect("the block vector deserializes");
+    assert_eq!(
+        crate::block::check::coinbase_is_first(&block).map(|_coinbase| ()),
+        Ok(()),
+        "a block without a V7 coinbase transaction passes"
+    );
+
+    for (name, parts, library_verdict) in [
+        ("a coinbase that follows the rules", coinbase(&[]), Ok(())),
+        (
+            "a coinbase that spends an output",
+            coinbase(&[outpoint(1)]),
+            Err(V7ConsensusError::CoinbaseTransparentInputs { tx_in_count: 1 }),
+        ),
+        (
+            "a coinbase with the input of an earlier version's coinbase",
+            coinbase(&[bundle::OutPoint::NULL]),
+            Err(V7ConsensusError::CoinbaseTransparentInputs { tx_in_count: 1 }),
+        ),
+    ] {
+        let (transaction, verdict) = parts.build();
+        assert_eq!(verdict, library_verdict, "{name}");
+        assert!(transaction.is_coinbase(), "{name}");
+        assert_eq!(
+            check::v7_coinbase_is_not_supported(&transaction),
+            Err(TransactionError::V7CoinbaseNotSupported),
+            "{name}"
+        );
+
+        for height in [NU7_HEIGHT, NU8_HEIGHT] {
+            assert_eq!(
+                verdicts(&transaction, height, Utxos::new()).await,
+                [
+                    Err(TransactionError::V7CoinbaseNotSupported),
+                    Err(TransactionError::CoinbaseInMempool)
+                ],
+                "{name} at {height:?}"
+            );
+        }
+
+        // The block check rejects it as the first transaction and as a later one.
+        let mut first = block.clone();
+        first.transactions[0] = transaction.clone();
+        let mut later = block.clone();
+        later.transactions.push(transaction);
+        for block in [first, later] {
+            assert_eq!(
+                crate::block::check::coinbase_is_first(&block).map(|_coinbase| ()),
+                Err(BlockError::Transaction(
+                    TransactionError::V7CoinbaseNotSupported
+                )),
+                "{name}"
+            );
+        }
+    }
+
+    // A V7 transaction without a coinbase bundle passes the check.
+    let (transaction, _) = valid_spend().build();
+    assert_eq!(check::v7_coinbase_is_not_supported(&transaction), Ok(()));
+
+    // The mock input's script is too short at this height, where the height takes one byte.
+    let (_, output) = mock_coinbase_transparent_output(NU8_HEIGHT);
+    let input = transparent::Input::Coinbase {
+        height: NU8_HEIGHT,
+        data: vec![0],
+        sequence: u32::MAX,
+    };
+    let v6_coinbase = Arc::new(Transaction::test_v6(
+        NetworkUpgrade::Nu8,
+        vec![input],
+        vec![output],
+        LockTime::unlocked(),
+        NU8_HEIGHT,
+    ));
+    assert_eq!(
+        verdicts(&v6_coinbase, NU8_HEIGHT, Utxos::new()).await,
+        [Ok(()), Err(TransactionError::CoinbaseInMempool)],
+    );
+}

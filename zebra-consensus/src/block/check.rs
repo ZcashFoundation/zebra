@@ -39,6 +39,11 @@ pub fn coinbase_is_first(block: &Block) -> Result<Arc<transaction::Transaction>,
         .transactions
         .first()
         .ok_or(BlockError::NoTransactions)?;
+    // Zebra has no rules for a V7 coinbase transaction yet, so it rejects a block that has one
+    // in any position.
+    for transaction in &block.transactions {
+        crate::transaction::check::v7_coinbase_is_not_supported(transaction)?;
+    }
     // > The first transaction in a block MUST be a coinbase transaction,
     // > and subsequent transactions MUST NOT be coinbase transactions.
     //
