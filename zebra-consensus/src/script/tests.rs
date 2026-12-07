@@ -206,9 +206,7 @@ async fn cached_script_success_needs_the_same_transaction_spent_outputs_and_inpu
     // Spent outputs that don't match the inputs are rejected instead of panicking.
     let mut extra = spent.clone();
     extra.push(spent[0].clone());
-    cache
-        .oneshot(request(&tx, &extra, nu, 0))
-        .await
+    CachedFfiTransaction::new(Arc::new(tx), Arc::new(extra), nu)
         .expect_err("spent outputs must match the inputs");
 }
 

@@ -174,7 +174,10 @@ required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 # List of URLs for allowed Git repositories.
-allow-git = []
+# Remove these exceptions with the librustzcash patches once the supporting crates are released.
+allow-git = [
+    "https://github.com/zcash/librustzcash",
+]
 
 [sources.allow-org]
 github = [

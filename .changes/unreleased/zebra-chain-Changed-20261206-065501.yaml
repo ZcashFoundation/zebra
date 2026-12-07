@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: A V4 transaction with a non-zero `valueBalanceSapling` and no Sapling spends or outputs fails to deserialize with `SerializationError::Io`, the error `zcash_primitives` returns for it, instead of `SerializationError::BadTransactionBalance`.
+time: 2026-12-06T06:55:01.000000000Z

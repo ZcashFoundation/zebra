@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: Zebra builds against librustzcash with the ZIP 248 transaction format, `orchard` 0.17.0-pre.0 and `sapling-crypto` 0.10.0-pre.0, and needs Rust 1.91 or later.
+time: 2026-12-09T13:43:06.000000000Z

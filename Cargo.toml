@@ -43,23 +43,23 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/ZcashFoundation/zebra"
 homepage = "https://zfnd.org/zebra/"
 keywords = ["zebra", "zcash"]
-rust-version = "1.89"
+rust-version = "1.91"
 edition = "2021"
 
 # `cargo release` settings
 
 [workspace.dependencies]
 incrementalmerkletree = { version = "0.9", features = ["legacy-api"] }
-orchard = "0.16.0"
+orchard = "=0.17.0-pre.0"
 # Used to build Orchard/Ironwood bundles in test helpers; must match orchard's version.
 nonempty = "0.11"
-sapling-crypto = "0.9"
+sapling-crypto = "=0.10.0-pre.0"
 zcash_address = "0.14.0"
 zcash_history = "0.6.0"
 zcash_keys = "0.17.0"
 zcash_primitives = "0.31.1"
 zcash_proofs = "0.31.0"
-zcash_transparent = "0.11.1"
+zcash_transparent = "0.12.0"
 zcash_protocol = "0.11.0"
 abscissa_core = "0.7"
 base64 = "0.22.1"
@@ -420,3 +420,18 @@ unwrap_in_result = "warn"
 
 # TODOs: fix this lint eventually
 result_large_err = "allow"
+
+# Build against the librustzcash `main` commit with the final v7 transaction format: ZIP 248
+# (zcash/librustzcash#2271) and its post-quantum transparent lists (zcash/librustzcash#3465).
+# When the supporting crates are released, remove these and raise the version requirements above.
+[patch.crates-io]
+equihash = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_history = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }

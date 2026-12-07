@@ -457,7 +457,8 @@ fn with_sapling_bundle(
         parts.sprout_bundle().cloned(),
         sapling_bundle,
         parts.orchard_bundle().cloned(),
-    );
+    )
+    .expect("the version supports the components");
 
     let mut bytes = Vec::new();
     data.freeze()
@@ -993,7 +994,8 @@ async fn mempool_zip218_sapling_limit_precedes_state_and_proofs() {
             None,
         );
         let mut bytes = Vec::new();
-        data.freeze()
+        data.expect("not a v7 transaction")
+            .freeze()
             .expect("test transaction has well-formed components")
             .write(&mut bytes)
             .expect("test transaction serializes");

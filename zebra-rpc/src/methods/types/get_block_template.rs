@@ -337,7 +337,7 @@ impl BlockTemplateResponse {
                 .transaction
                 .transparent_bundle()
                 .into_iter()
-                .flat_map(|bundle| &bundle.vin)
+                .flat_map(|bundle| bundle.vin())
                 .filter_map(|input| transaction_indices.get(input.prevout().hash()).copied())
                 .collect();
             template.depends.sort_unstable();
