@@ -6546,10 +6546,13 @@ async fn rejected_shielded_pools_change_block_templates_not_block_validity() {
     use ShieldedPool::{Orchard, Sapling};
 
     let _init_guard = zebra_test::init();
-    let network = test_networks::with_activations(testnet::ConfiguredActivationHeights {
-        nu5: Some(1),
-        ..Default::default()
-    });
+    let network = Network::new_regtest(
+        testnet::ConfiguredActivationHeights {
+            nu5: Some(1),
+            ..Default::default()
+        }
+        .into(),
+    );
     let unified = mining::default_miner_address(network.kind(), &mining::MinerAddressType::Unified);
     let genesis = zebra_chain::block::genesis::regtest_genesis_block();
     let genesis_hash = genesis.hash();
