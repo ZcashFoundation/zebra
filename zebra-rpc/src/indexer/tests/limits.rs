@@ -5,14 +5,20 @@ use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
     time::Duration,
 };
 
 use futures::future::try_join_all;
 use prost::Message;
-use tokio::{sync::Barrier, task::JoinHandle};
+use tokio::{
+    sync::{Barrier, Semaphore},
+    task::JoinHandle,
+};
 use tonic::{
     transport::{Channel, Endpoint},
     Code, Status,
@@ -77,6 +83,55 @@ impl Service<ReadRequest> for BarrierReadState {
             }
         })
     }
+}
+
+/// A `ReadState` service that counts the `GetBlock` calls reaching it and holds each one until
+/// the test adds a permit to `gate`.
+#[derive(Clone)]
+struct GatedReadState {
+    entered: Arc<AtomicUsize>,
+    gate: Arc<Semaphore>,
+    block: Arc<Block>,
+}
+
+impl Service<ReadRequest> for GatedReadState {
+    type Response = ReadResponse;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: ReadRequest) -> Self::Future {
+        let entered = self.entered.clone();
+        let gate = self.gate.clone();
+        let block = self.block.clone();
+        Box::pin(async move {
+            match request {
+                ReadRequest::RawBlock(_) => {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    gate.acquire()
+                        .await
+                        .expect("the test never closes the gate")
+                        .forget();
+                    Ok(ReadResponse::RawBlock(Some(SerializedBlock::from(&*block))))
+                }
+                other => panic!("unexpected ReadRequest in GatedReadState: {other:?}"),
+            }
+        })
+    }
+}
+
+/// Waits up to 5 seconds for `condition` to hold.
+async fn wait_for(condition: impl Fn() -> bool) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 async fn start_test_server_with_read_state<S>(
@@ -276,6 +331,72 @@ async fn more_than_twenty_concurrent_streams_succeed_on_single_connection() {
 
     assert_eq!(responses.len(), STREAM_COUNT);
     assert!(responses.iter().all(|block| block.hash == expected_hash));
+}
+
+#[tokio::test]
+async fn one_connection_serves_exactly_max_concurrent_streams_at_once() {
+    let max_streams = usize::try_from(MAX_CONCURRENT_STREAMS).expect("fits in usize");
+    let block: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .expect("mainnet genesis test vector is a valid block");
+    let read_state = GatedReadState {
+        entered: Arc::new(AtomicUsize::new(0)),
+        gate: Arc::new(Semaphore::new(0)),
+        block,
+    };
+    let entered = read_state.entered.clone();
+    let gate = read_state.gate.clone();
+    let (_server_task, endpoint, _tip_sender) = start_test_server_with_read_state(read_state).await;
+    let mut client = IndexerClient::connect(endpoint)
+        .await
+        .expect("client connects to bound indexer gRPC test server");
+    let request = || BlockRequest {
+        hash_or_height: 0u32.to_be_bytes().to_vec(),
+    };
+
+    // Complete one call first, so the client has the server's HTTP/2 SETTINGS before the burst.
+    gate.add_permits(1);
+    client
+        .get_block(request())
+        .await
+        .expect("the warm-up call succeeds");
+    entered.store(0, Ordering::SeqCst);
+
+    // h2 clients queue streams beyond the peer's limit until one closes, instead of sending them
+    // and getting REFUSED_STREAM back.
+    let calls: Vec<_> = (0..=max_streams)
+        .map(|_| {
+            let mut client = client.clone();
+            let request = request();
+            tokio::spawn(async move { client.get_block(request).await })
+        })
+        .collect();
+
+    assert!(
+        wait_for(|| entered.load(Ordering::SeqCst) >= max_streams).await,
+        "all {max_streams} streams should reach the handler concurrently"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        entered.load(Ordering::SeqCst),
+        max_streams,
+        "the call beyond the stream limit must wait instead of running concurrently"
+    );
+
+    gate.add_permits(1);
+    assert!(
+        wait_for(|| entered.load(Ordering::SeqCst) == max_streams + 1).await,
+        "the queued call should start once a stream closes"
+    );
+
+    gate.add_permits(max_streams);
+    let responses = tokio::time::timeout(Duration::from_secs(5), try_join_all(calls))
+        .await
+        .expect("all calls finish once released")
+        .expect("no call task panics");
+    for response in responses {
+        response.expect("every call succeeds on the same connection without a disconnect");
+    }
 }
 
 /// Subscriptions that hold every subscription slot on one connection.
