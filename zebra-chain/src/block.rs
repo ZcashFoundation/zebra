@@ -78,14 +78,7 @@ impl Block {
     pub fn coinbase_height(&self) -> Option<Height> {
         self.transactions
             .first()
-            .and_then(|tx| {
-                let inputs = tx.inputs();
-                inputs.into_iter().next()
-            })
-            .and_then(|input| match input {
-                transparent::Input::Coinbase { height, .. } => Some(height),
-                _ => None,
-            })
+            .and_then(|tx| tx.coinbase_height())
     }
 
     /// Compute the hash of this block.
