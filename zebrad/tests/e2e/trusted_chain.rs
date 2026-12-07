@@ -8,10 +8,7 @@ use zebra_rpc::server::OPENED_RPC_ENDPOINT_MSG;
 use zebra_test::{args, prelude::*};
 
 use crate::common::{
-    config::{
-        os_assigned_rpc_port_config, read_listen_addr_from_logs, require_live_peers, testdir,
-        use_live_peers,
-    },
+    config::{os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir, use_live_peers},
     launch::{kill_and_assert_stopped, ZebradTestDirExt, LAUNCH_DELAY},
 };
 
@@ -19,8 +16,6 @@ use crate::common::{
 #[ignore]
 async fn trusted_chain_sync_mainnet_finalized_tip_changes() -> Result<()> {
     let _init_guard = zebra_test::init();
-
-    require_live_peers()?;
 
     let mut config = os_assigned_rpc_port_config(false, &Network::Mainnet)?;
     use_live_peers(&mut config);

@@ -1,4 +1,4 @@
-use std::{fs, path::Path, time::Duration};
+use std::time::Duration;
 
 use color_eyre::eyre::Result;
 
@@ -43,22 +43,6 @@ fn end_of_support_is_checked_at_start() -> Result<()> {
     output.assert_was_killed()?;
 
     Ok(())
-}
-
-/// Check that Zebra does not depend on any crates from git sources.
-#[test]
-#[ignore]
-fn check_no_git_dependencies() {
-    let workspace_cargo_lock_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("zebrad manifest directory should have a workspace root parent")
-        .join("Cargo.lock");
-    let cargo_lock_contents = fs::read_to_string(workspace_cargo_lock_path)
-        .expect("workspace root should have Cargo.lock file");
-
-    if cargo_lock_contents.contains(r#"source = "git+"#) {
-        panic!("Cargo.lock includes git sources")
-    }
 }
 
 /// Test that the `end_of_support` function is working as expected.

@@ -60,14 +60,13 @@ jobs:
   # from anyone who depends on a single published crate. `--workspace` also
   # covers the fuzz harnesses, which are outside `default-members`.
   #
-  # Clippy runs the full compiler front end (parsing, type and borrow checking,
-  # lints), so a `cargo build` after it only adds code generation and linking.
-  # The `all-features` and `no-default-features` legs link the binary targets
-  # that `unit-tests`, release builds, and Docker builds do not cover:
-  # `zebra-fuzz-targets`, feature-gated `zebra-utils` binaries, and `zebrad`
-  # under non-default feature sets.
+  # `cargo hack` checks one crate after another, so each feature set is split
+  # into two jobs with `--partition`, which gives each job a contiguous half of
+  # the package list. The first half starts with `zebrad`, which depends on
+  # almost every other crate, so only that half writes the shared cache and the
+  # second half restores it.
   clippy:
-    name: Clippy, ${{ matrix.features }}
+    name: Clippy, ${{ matrix.features }}, part ${{ matrix.partition }}
     needs: changes
     if: needs.changes.outputs.test_crates == 'true'
     permissions:
@@ -78,9 +77,9 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        features: [default-features, no-default-features, all-features]
+        partition: [1/2, 2/2]
         include:
-          - features: default-features
-            flags: ''
           - features: no-default-features
             flags: --no-default-features
           - features: all-features
@@ -91,16 +90,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           toolchain: 1.100.0
           components: clippy
-          # One cache per feature set. Each leg compiles the whole workspace once.
           cache-shared-key: crate-clippy-${{ matrix.features }}
           cache-on-failure: true
           # Only main writes the caches, see "Rust build caching" in
           # .github/workflows/README.md.
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == '1/2' }}
 
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
@@ -112,14 +110,56 @@ jobs:
       # cannot enable anything the library itself forgot to declare.
       - name: Clippy each crate, library and binary targets
         if: matrix.features == 'default-features'
-        run: cargo hack clippy --workspace --keep-going -- -D warnings
+        env:
+          PARTITION: ${{ matrix.partition }}
+        run: cargo hack clippy --workspace --keep-going --partition "$PARTITION" -- -D warnings
 
       # Some Zebra crates do not have any features, and most don't have any default features.
       # Some targets activate features, but we still need to be able to build without them.
       - name: Clippy each crate, all targets, ${{ matrix.features }}
         env:
           FLAGS: ${{ matrix.flags }}
-        run: cargo hack clippy --workspace --keep-going --all-targets ${FLAGS:+"$FLAGS"} -- -D warnings
+          PARTITION: ${{ matrix.partition }}
+        run: cargo hack clippy --workspace --keep-going --partition "$PARTITION" --all-targets ${FLAGS:+"$FLAGS"} -- -D warnings
+
+  # Clippy runs the full compiler front end (parsing, type and borrow checking,
+  # lints), so a build after it only adds code generation and linking. These
+  # jobs link the binary targets that `unit-tests`, release builds, and Docker
+  # builds do not cover: `zebra-fuzz-targets`, feature-gated `zebra-utils`
+  # binaries, and `zebrad` under non-default feature sets. Code generation
+  # artifacts differ from Clippy's, so these jobs have cache keys of their own.
+  link:
+    name: Link binaries, ${{ matrix.features }}
+    needs: changes
+    if: needs.changes.outputs.test_crates == 'true'
+    permissions:
+      contents: read
+      statuses: write
+    timeout-minutes: 60
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: true
+      matrix:
+        features: [all-features, no-default-features]
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
+        with:
+          toolchain: 1.100.0
+          cache-shared-key: crate-link-${{ matrix.features }}
+          cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        if: matrix.features == 'all-features'
+        with:
+          tool: cargo-hack
+
+      - uses: ./.github/actions/setup-zebra-build
 
       - name: Link binary crates, all-features
         if: matrix.features == 'all-features'
@@ -153,9 +193,11 @@ jobs:
           echo "version=$MSRV" >> "$GITHUB_OUTPUT"
           echo "Extracted MSRV: $MSRV"
 
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
+          # Cargo before 1.97 ignores the action's `build-warnings`, so deny warnings with RUSTFLAGS.
+          rustflags: -D warnings
           cache-shared-key: crate-msrv
           cache-on-failure: true
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -175,6 +217,7 @@ jobs:
     needs:
       - changes
       - clippy
+      - link
       - msrv
     timeout-minutes: 30
     steps:
@@ -182,4 +225,4 @@ jobs:
         uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: clippy, msrv
+          allowed-skips: clippy, link, msrv

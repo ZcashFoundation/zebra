@@ -9,10 +9,10 @@ If the diff or PR description is incomplete, ask questions before making strong 
 Before reviewing code quality, verify:
 
 - [ ] PR links to a pre-discussed issue that a Zebra team member acknowledged
-- [ ] PR description says what changes and why
-- [ ] Behavior changes have test evidence in the PR description or the diff
-- [ ] If AI tools were used, disclosure is present in the PR description
-- [ ] Merge Danger matches the diff: database format changes, publishing, deployments, and deleted infrastructure are one-way doors, and consensus, peer protocol, crate API, configuration, RPC, and metrics changes are two-way only until the next release
+- [ ] PR description explains why the change is needed and what changes in plain, readable English across all sections (even when an issue is linked — avoid internal file, symbol, test-name, or cloud-resource jargon and dense slash-packed lists), matches the current head diff, removes template HTML comments, and keeps prose under 400 words outside code blocks and Markdown tables (prefer helpful visuals, diagrams, and tables unless excessive)
+- [ ] Behavior and performance changes include observed `Evidence` from the head commit in plain outcomes (not CI commands or speculative claims like "should pass"); if central evidence is missing, the PR should remain a Draft unless marked ready solely to trigger a Draft-skipped hosted check (such as Docker PR tests) before requesting review; do not ask for `Evidence` that only repeats the diff, the `Summary`, or CI results (a routine dependency update or docs change needs none)
+- [ ] AI disclosure is present (or states no AI tools were used), with no `Generated with` footers or AI `Co-Authored-By` trailers
+- [ ] `Merge Danger` matches the diff and target branch (or target trunk when stacked) in plain English: `**Door:**` is bare lowercase `two-way` or `one-way` evaluated at merge time (database format upgrades on stage or next disks, publishes, and deleted or renamed infrastructure are `one-way`; live `main` scripts/docs or non-obvious rollouts are noted; breaking `!`, new `pub` crate APIs, public RPC/config/protocol changes, or release-triggered production deploys include `**After release:**` naming the release boundary)
 
 If these are missing, note it in the review.
 

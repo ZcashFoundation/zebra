@@ -608,10 +608,6 @@ async fn outbound_tx_partial_response_notfound() -> Result<(), crate::BoxError> 
 #[tokio::test]
 async fn dropping_network_owner_stops_real_inbound_consumers() {
     let _init_guard = zebra_test::init();
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let (
         connected_peer,
         inbound,

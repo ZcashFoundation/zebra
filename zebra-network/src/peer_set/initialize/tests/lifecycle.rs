@@ -271,10 +271,6 @@ async fn check_background_owner(crawler_only: bool) {
 #[tokio::test]
 async fn dropping_network_handles_stops_owned_tasks() {
     let _init_guard = zebra_test::init();
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     // Closure-owned sender witnesses release of the real handshaker/connection inbound service,
     // including the crawler's outbound connector. This is channel closure, not an Arc count.
     let (inbound_owner, mut inbound_released) = tokio::sync::mpsc::channel::<()>(1);

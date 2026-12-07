@@ -7,10 +7,7 @@ use zebra_rpc::server::OPENED_RPC_ENDPOINT_MSG;
 use zebra_test::{args, prelude::*};
 
 use crate::common::{
-    config::{
-        os_assigned_rpc_port_config, read_listen_addr_from_logs, require_live_peers, testdir,
-        use_live_peers,
-    },
+    config::{os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir, use_live_peers},
     launch::{wait_for_outbound_peer, ZebradTestDirExt},
 };
 
@@ -23,8 +20,6 @@ const LIVE_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 #[ignore]
 async fn live_mainnet_peer_handshake() -> Result<()> {
     let _init_guard = zebra_test::init();
-
-    require_live_peers()?;
 
     let mut config = os_assigned_rpc_port_config(false, &Mainnet)?;
     use_live_peers(&mut config);
