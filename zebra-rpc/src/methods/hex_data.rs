@@ -1,12 +1,83 @@
-//! Deserializes hex-encoded inputs such as the one required
-//! for the `submitblock` RPC method.
+//! Hex conversion for serialized RPC blocks and transactions.
 
 use std::fmt;
+
+use serde::{Deserializer, Serializer};
+
+#[cfg(test)]
+mod tests;
+
+const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+const ENCODE: [[u8; 2]; 256] = {
+    let mut table = [[0; 2]; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        table[byte] = [DIGITS[byte >> 4], DIGITS[byte & 0xf]];
+        byte += 1;
+    }
+    table
+};
+
+/// Encode bytes as lowercase hex in a single preallocated buffer.
+pub(super) fn encode(bytes: &[u8]) -> String {
+    let mut encoded = vec![0; bytes.len() * 2];
+    let (pairs, _) = encoded.as_chunks_mut::<2>();
+    for (byte, pair) in bytes.iter().zip(pairs) {
+        pair.copy_from_slice(&ENCODE[usize::from(*byte)]);
+    }
+    String::from_utf8(encoded).expect("the encoding table contains only ASCII hex digits")
+}
+
+/// `#[serde(with = ...)]` helpers for byte fields in RPC responses: lookup-table encoding,
+/// and the `hex` crate's decoding so accepted input is unchanged.
+pub(crate) mod bytes {
+    use serde::{Deserializer, Serializer};
+
+    /// Serialize bytes as a lowercase hex string.
+    pub(crate) fn serialize<S: Serializer, T: AsRef<[u8]>>(
+        data: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&super::encode(data.as_ref()))
+    }
+
+    /// Deserialize a hex string, as `hex::deserialize` does.
+    pub(crate) fn deserialize<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: hex::FromHex,
+        <T as hex::FromHex>::Error: std::fmt::Display,
+    {
+        hex::deserialize(deserializer)
+    }
+}
+
+pub(super) use bytes::{deserialize, serialize};
+
+/// `serde_with` adapter for byte fields in RPC responses: lookup-table encoding, and
+/// `serde_with::hex::Hex` decoding so accepted input is unchanged.
+pub(crate) struct Hex;
+
+impl<T: AsRef<[u8]>> serde_with::SerializeAs<T> for Hex {
+    fn serialize_as<S: Serializer>(source: &T, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode(source.as_ref()))
+    }
+}
+
+impl<'de, T> serde_with::DeserializeAs<'de, T> for Hex
+where
+    serde_with::hex::Hex: serde_with::DeserializeAs<'de, T>,
+{
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
+        <serde_with::hex::Hex as serde_with::DeserializeAs<'de, T>>::deserialize_as(deserializer)
+    }
+}
 
 /// Deserialize hex-encoded strings to bytes.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct HexData(
-    #[serde(serialize_with = "hex::serialize")]
+    #[serde(serialize_with = "serialize")]
     #[schemars(with = "String")]
     pub Vec<u8>,
 );
@@ -96,78 +167,4 @@ fn decode_hex(hex: &[u8]) -> Option<Vec<u8>> {
         .collect();
 
     (any_digit != INVALID_HEX_DIGIT).then_some(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Decodes a JSON string as [`HexData`].
-    fn from_json(hex: &str) -> Result<Vec<u8>, String> {
-        serde_json::from_value(serde_json::Value::String(hex.to_string()))
-            .map(|HexData(bytes)| bytes)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Decodes a JSON string with the `hex` crate, like [`HexData`] did before it had its own
-    /// decoder.
-    fn from_json_with_hex_crate(hex: &str) -> Result<Vec<u8>, String> {
-        #[derive(serde::Deserialize)]
-        struct Reference(#[serde(with = "hex")] Vec<u8>);
-
-        serde_json::from_value(serde_json::Value::String(hex.to_string()))
-            .map(|Reference(bytes)| bytes)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Every byte decodes from lowercase and uppercase hex, and encodes back to lowercase hex.
-    #[test]
-    fn hex_data_round_trips_every_byte() {
-        let _init_guard = zebra_test::init();
-
-        let bytes: Vec<u8> = (u8::MIN..=u8::MAX).collect();
-        let lowercase = hex::encode(&bytes);
-
-        assert_eq!(from_json(&lowercase), Ok(bytes.clone()));
-        assert_eq!(from_json(&lowercase.to_uppercase()), Ok(bytes.clone()));
-        assert_eq!(from_json(""), Ok(Vec::new()));
-
-        assert_eq!(
-            serde_json::to_value(HexData(bytes)).expect("hex data serializes to a string"),
-            serde_json::Value::String(lowercase),
-        );
-    }
-
-    /// Strings that aren't hex are rejected with the errors of the `hex` crate, wherever the
-    /// first invalid character is.
-    #[test]
-    fn hex_data_rejects_invalid_strings_like_the_hex_crate() {
-        let _init_guard = zebra_test::init();
-
-        let valid = "00ff10ab";
-        for invalid in [
-            "0", "abc", "0g", "g0", " 0", "0x00", "zz", "é0", "00ff1/", "00:f",
-        ] {
-            assert!(from_json_with_hex_crate(invalid).is_err());
-            assert_eq!(from_json(invalid), from_json_with_hex_crate(invalid));
-
-            // An invalid character after valid digits is still found.
-            let invalid_suffix = format!("{valid}{invalid}");
-            assert!(from_json_with_hex_crate(&invalid_suffix).is_err());
-            assert_eq!(
-                from_json(&invalid_suffix),
-                from_json_with_hex_crate(&invalid_suffix),
-            );
-        }
-
-        // Every byte that isn't a hex digit is rejected in both positions of a pair.
-        for byte in u8::MIN..=u8::MAX {
-            if byte.is_ascii_hexdigit() {
-                continue;
-            }
-
-            assert_eq!(decode_hex(&[byte, b'0']), None);
-            assert_eq!(decode_hex(&[b'0', byte]), None);
-        }
-    }
 }

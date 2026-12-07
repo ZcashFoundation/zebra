@@ -214,6 +214,7 @@ impl From<&BTreeMap<Height, NetworkUpgrade>> for ConfiguredActivationHeights {
                 NetworkUpgrade::Nu6_2 => &mut configured_activation_heights.nu6_2,
                 NetworkUpgrade::Nu6_3 => &mut configured_activation_heights.nu6_3,
                 NetworkUpgrade::Nu7 => &mut configured_activation_heights.nu7,
+                NetworkUpgrade::Nu8 => &mut configured_activation_heights.nu8,
                 #[cfg(zcash_unstable = "zfuture")]
                 NetworkUpgrade::ZFuture => &mut configured_activation_heights.zfuture,
                 NetworkUpgrade::Genesis => continue,
@@ -445,6 +446,9 @@ pub struct ConfiguredActivationHeights {
     /// Activation height for `NU7` network upgrade.
     #[serde(rename = "NU7")]
     pub nu7: Option<u32>,
+    /// Activation height for `NU8` network upgrade.
+    #[serde(rename = "NU8")]
+    pub nu8: Option<u32>,
     /// Activation height for `ZFuture` network upgrade.
     #[serde(rename = "ZFuture")]
     #[cfg(zcash_unstable = "zfuture")]
@@ -468,6 +472,7 @@ impl ConfiguredActivationHeights {
             nu6_2,
             nu6_3,
             nu7,
+            nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         } = self;
@@ -491,6 +496,7 @@ impl ConfiguredActivationHeights {
             nu6_2,
             nu6_3,
             nu7,
+            nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         }
@@ -710,6 +716,7 @@ impl ParametersBuilder {
             nu6_2,
             nu6_3,
             nu7,
+            nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         }: ConfiguredActivationHeights,
@@ -736,6 +743,7 @@ impl ParametersBuilder {
                 nu6_2,
                 nu6_3,
                 nu7,
+                nu8,
                 #[cfg(zcash_unstable = "zfuture")]
                 zfuture,
             ]
@@ -1045,11 +1053,15 @@ impl ParametersBuilder {
         Ok(())
     }
 
-    /// Returns NU7's configured height without constructing or cloning a network.
+    /// Returns NU7's activation height without constructing or cloning a network.
+    ///
+    /// Like [`NetworkUpgrade::activation_height`], this is the height of the first configured
+    /// upgrade from NU7 onward: a later upgrade activates NU7 implicitly when NU7 is omitted or
+    /// shares its height, because the activation list keeps one upgrade per height.
     fn nu7_activation_height(&self) -> Option<Height> {
         self.activation_heights
             .iter()
-            .find_map(|(&height, &upgrade)| (upgrade == NetworkUpgrade::Nu7).then_some(height))
+            .find_map(|(&height, &upgrade)| (upgrade >= NetworkUpgrade::Nu7).then_some(height))
     }
 
     /// Keeps inherited ranges normalized before compatibility checks and serialization.
@@ -1471,11 +1483,12 @@ impl Parameters {
     }
 
     fn with_calculated_reissuance_height(self) -> Result<Self, ParametersBuilderError> {
+        // A later upgrade activates NU7 implicitly, see `ParametersBuilder::nu7_activation_height`.
         if self.nsm_reissuance_height.is_some()
             || !self
                 .activation_heights
                 .values()
-                .any(|upgrade| *upgrade == NetworkUpgrade::Nu7)
+                .any(|upgrade| *upgrade >= NetworkUpgrade::Nu7)
         {
             return Ok(self);
         }

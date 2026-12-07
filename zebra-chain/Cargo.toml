@@ -27,6 +27,7 @@ json-conversion = [
 
 # Async error handling convenience traits
 async-error = [
+    "dep:futures",
     "tokio",
 ]
 
@@ -36,6 +37,7 @@ internal-miner = ["equihash/solver", "equihash/unsafe-solver"]
 # Test-only features
 
 proptest-impl = [
+    "dep:futures",
     "proptest",
     "proptest-derive",
     "rand",
@@ -106,7 +108,7 @@ serde_with = { workspace = true }
 serde-big-array = { workspace = true }
 
 # Processing
-futures = { workspace = true }
+futures = { workspace = true, optional = true }
 itertools = { workspace = true }
 rayon = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
@@ -142,6 +144,7 @@ color-eyre = { workspace = true }
 spandoc = { workspace = true }
 
 # Make the optional testing dependencies required
+futures = { workspace = true }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
 nonempty = { workspace = true }

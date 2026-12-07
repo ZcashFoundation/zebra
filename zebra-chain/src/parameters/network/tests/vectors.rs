@@ -89,7 +89,7 @@ fn activates_network_upgrades_correctly() {
     let network = testnet::Parameters::build()
         .with_slow_start_interval(Height(0))
         .with_activation_heights(ConfiguredActivationHeights {
-            nu7: Some(expected_activation_height),
+            nu8: Some(expected_activation_height),
             ..Default::default()
         })
         .expect("failed to set activation heights")
@@ -331,6 +331,56 @@ fn activation_heights_need_a_branch_id() {
     for upgrade in NetworkUpgrade::iter() {
         assert_eq!(check_branch_id(upgrade, &branch_ids), Ok(()), "{upgrade}");
     }
+}
+
+/// A later upgrade at or before NU7's height activates NU7 implicitly, so the builder's NU7
+/// parameters must match an explicit NU7 activation at the same height.
+#[test]
+fn implicit_nu7_activation_matches_explicit_nu7() -> Result<(), ParametersBuilderError> {
+    let _init_guard = zebra_test::init();
+
+    let nu7 = NetworkUpgrade::Nu7
+        .activation_height(&Network::new_default_testnet())
+        .expect("the default Testnet schedules NU7")
+        .0;
+    let with_nu7_and_nu8 = |nu7, nu8| ConfiguredActivationHeights {
+        nu7,
+        nu8: Some(nu8),
+        ..(&Network::new_default_testnet().activation_list()).into()
+    };
+    let funding_stream_ranges = |activation_heights| -> Result<_, ParametersBuilderError> {
+        let Network::Testnet(params) = testnet::Parameters::build()
+            .with_activation_heights(activation_heights)?
+            .to_network()?
+        else {
+            unreachable!("the builder returns a Testnet")
+        };
+        Ok(params
+            .funding_streams()
+            .iter()
+            .map(|streams| streams.height_range().clone())
+            .collect::<Vec<_>>())
+    };
+
+    let explicit = funding_stream_ranges(with_nu7_and_nu8(Some(nu7), nu7 + 1))?;
+    for implicit in [
+        // NU8 at NU7's height replaces NU7's entry in the activation list.
+        with_nu7_and_nu8(Some(nu7), nu7),
+        with_nu7_and_nu8(None, nu7),
+    ] {
+        assert_eq!(
+            NetworkUpgrade::Nu7.activation_height(&test_networks::with_activations(implicit)),
+            Some(Height(nu7)),
+        );
+        assert_eq!(funding_stream_ranges(implicit)?, explicit, "{implicit:?}");
+
+        testnet::Parameters::build()
+            .with_activation_heights(implicit)?
+            .with_nsm_reissuance_height(Height(nu7))
+            .to_network()?;
+    }
+
+    Ok(())
 }
 
 #[test]
