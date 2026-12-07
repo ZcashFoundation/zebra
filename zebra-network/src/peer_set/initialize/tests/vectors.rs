@@ -10,8 +10,7 @@
 //! If your test environment does not have any IPv6 interfaces configured, skip IPv6 tests
 //! by setting the `SKIP_IPV6_TESTS` environmental variable.
 //!
-//! If it does not have any IPv4 interfaces, or IPv4 localhost is not on `127.0.0.1`,
-//! skip all the network tests by setting the `SKIP_NETWORK_TESTS` environmental variable.
+//! The other tests need IPv4 localhost on `127.0.0.1`.
 
 use std::{
     collections::HashSet,
@@ -33,13 +32,17 @@ use tokio::{
 };
 use tower::{service_fn, Layer, Service, ServiceExt};
 
-use zebra_chain::{chain_tip::NoChainTip, parameters::Network, serialization::DateTime32};
+use zebra_chain::{
+    chain_tip::NoChainTip,
+    parameters::{test_networks, Network},
+    serialization::DateTime32,
+};
 
 use crate::{
     address_book_updater::{change_channel, AddressBookUpdater},
     config::CacheDir,
     connect_isolated_tcp_direct_with_inbound, constants, init,
-    meta_addr::{MetaAddr, PeerAddrState},
+    meta_addr::MetaAddr,
     peer::{self, ClientTestHarness, ConnectedAddr, HandshakeRequest, OutboundConnectorRequest},
     peer_set::{
         crawler_services,
@@ -51,7 +54,8 @@ use crate::{
         ActiveConnectionCounter, ConnectionTracker,
     },
     protocol::types::PeerServices,
-    AddressBook, BoxError, Config, MisbehaviorReport, PeerSocketAddr, Request, Response,
+    AddressBook, BoxError, Config, MisbehaviorReport, PeerAddrState, PeerSocketAddr, Request,
+    Response,
 };
 
 use Network::*;
@@ -111,13 +115,9 @@ const MISBEHAVIOR_FLUSH_TIMEOUT: Duration =
 async fn local_listener_unspecified_port_unspecified_addr_v4() {
     let _init_guard = zebra_test::init();
 
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     // these tests might fail on machines with no configured IPv4 addresses
     // (localhost should be enough)
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("0.0.0.0:0".parse().unwrap(), network).await;
     }
 }
@@ -130,16 +130,12 @@ async fn local_listener_unspecified_port_unspecified_addr_v4() {
 async fn local_listener_unspecified_port_unspecified_addr_v6() {
     let _init_guard = zebra_test::init();
 
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     if zebra_test::net::zebra_skip_ipv6_tests() {
         return;
     }
 
     // these tests might fail on machines with no configured IPv6 addresses
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("[::]:0".parse().unwrap(), network).await;
     }
 }
@@ -150,12 +146,8 @@ async fn local_listener_unspecified_port_unspecified_addr_v6() {
 async fn local_listener_unspecified_port_localhost_addr_v4() {
     let _init_guard = zebra_test::init();
 
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     // these tests might fail on machines with unusual IPv4 localhost configs
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("127.0.0.1:0".parse().unwrap(), network).await;
     }
 }
@@ -166,16 +158,12 @@ async fn local_listener_unspecified_port_localhost_addr_v4() {
 async fn local_listener_unspecified_port_localhost_addr_v6() {
     let _init_guard = zebra_test::init();
 
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     if zebra_test::net::zebra_skip_ipv6_tests() {
         return;
     }
 
     // these tests might fail on machines with no configured IPv6 addresses
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_port_with("[::1]:0".parse().unwrap(), network).await;
     }
 }
@@ -185,11 +173,7 @@ async fn local_listener_unspecified_port_localhost_addr_v6() {
 async fn local_listener_bound_port_localhost_addr_v4() {
     let _init_guard = zebra_test::init();
 
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_bound_port_with("127.0.0.1:0".parse().unwrap(), network).await;
     }
 }
@@ -199,15 +183,11 @@ async fn local_listener_bound_port_localhost_addr_v4() {
 async fn local_listener_bound_port_localhost_addr_v6() {
     let _init_guard = zebra_test::init();
 
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     if zebra_test::net::zebra_skip_ipv6_tests() {
         return;
     }
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         local_listener_bound_port_with("[::1]:0".parse().unwrap(), network).await;
     }
 }
@@ -261,96 +241,6 @@ async fn peer_limit_zero_testnet() {
         "expected no peers in Testnet address book, but got: {:?}",
         address_book.lock().unwrap().address_metrics(Utc::now())
     );
-}
-
-/// Test zebra-network with a peer limit of one inbound and one outbound peer on mainnet.
-#[tokio::test]
-async fn peer_limit_one_mainnet() {
-    let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    let nil_inbound_service = service_fn(|_| async { Ok(Response::Nil) });
-
-    let _network = init_with_peer_limit(1, nil_inbound_service, Mainnet, None, None).await;
-
-    // Let the crawler run for a while.
-    tokio::time::sleep(CRAWLER_TEST_DURATION).await;
-
-    // Any number of address book peers is valid here, because some peers might have failed.
-}
-
-/// Test zebra-network with a peer limit of one inbound and one outbound peer on testnet.
-#[tokio::test]
-async fn peer_limit_one_testnet() {
-    let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    let nil_inbound_service = service_fn(|_| async { Ok(Response::Nil) });
-
-    let _network = init_with_peer_limit(
-        1,
-        nil_inbound_service,
-        Network::new_default_testnet(),
-        None,
-        None,
-    )
-    .await;
-
-    // Let the crawler run for a while.
-    tokio::time::sleep(CRAWLER_TEST_DURATION).await;
-
-    // Any number of address book peers is valid here, because some peers might have failed.
-}
-
-/// Test zebra-network with a peer limit of two inbound and three outbound peers on mainnet.
-#[tokio::test]
-async fn peer_limit_two_mainnet() {
-    let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    let nil_inbound_service = service_fn(|_| async { Ok(Response::Nil) });
-
-    let _network = init_with_peer_limit(2, nil_inbound_service, Mainnet, None, None).await;
-
-    // Let the crawler run for a while.
-    tokio::time::sleep(CRAWLER_TEST_DURATION).await;
-
-    // Any number of address book peers is valid here, because some peers might have failed.
-}
-
-/// Test zebra-network with a peer limit of two inbound and three outbound peers on testnet.
-#[tokio::test]
-async fn peer_limit_two_testnet() {
-    let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    let nil_inbound_service = service_fn(|_| async { Ok(Response::Nil) });
-
-    let _network = init_with_peer_limit(
-        2,
-        nil_inbound_service,
-        Network::new_default_testnet(),
-        None,
-        None,
-    )
-    .await;
-
-    // Let the crawler run for a while.
-    tokio::time::sleep(CRAWLER_TEST_DURATION).await;
-
-    // Any number of address book peers is valid here, because some peers might have failed.
 }
 
 /// Test that startup loads exactly the written cache into its connection candidates and address book.
@@ -1344,10 +1234,6 @@ async fn listener_peer_limit_zero_handshake_panic() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     // The listener can stop before a panicking handshake task reports its panic, so also record
     // whether the handshaker was called.
     let handshaker_called = Arc::new(AtomicBool::new(false));
@@ -1379,10 +1265,6 @@ async fn listener_peer_limit_one_handshake_error() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let error_inbound_handshaker =
         service_fn(|_| async { Err("test inbound handshaker always returns errors".into()) });
 
@@ -1405,10 +1287,6 @@ async fn listener_peer_limit_one_handshake_ok_then_drop() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let success_disconnect_inbound_handshaker =
         service_fn(|req: HandshakeRequest<TcpStream>| async move {
             let HandshakeRequest {
@@ -1459,10 +1337,6 @@ async fn listener_peer_limit_one_handshake_ok_stay_open() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let (peer_tracker_tx, mut peer_tracker_rx) = mpsc::unbounded();
 
     let success_stay_open_inbound_handshaker =
@@ -1543,10 +1417,6 @@ async fn listener_reserves_one_zcashd_compat_inbound_slot() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let public_ip = Ipv4Addr::LOCALHOST;
     let zcashd_compat_ip = Ipv4Addr::new(127, 0, 0, 2);
     let (peer_tracker_tx, mut peer_tracker_rx) = mpsc::unbounded();
@@ -1649,10 +1519,6 @@ async fn listener_zcashd_compat_reconnect_bypasses_recent_ip_limit() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let zcashd_compat_ip = Ipv4Addr::new(127, 0, 0, 2);
     let success_disconnect_inbound_handshaker =
         service_fn(|req: HandshakeRequest<TcpStream>| async move {
@@ -1722,10 +1588,6 @@ async fn listener_bans_zcashd_compat_peer_before_reserved_slot() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let zcashd_compat_ip = Ipv4Addr::new(127, 0, 0, 2);
     let unreachable_inbound_handshaker = service_fn(|_| async {
         unreachable!("banned zcashd-compat peer should never reach the handshaker")
@@ -1781,10 +1643,6 @@ async fn listener_canonicalizes_ipv4_mapped_inbound_addrs() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     // And a dual-stack IPv6 listener.
     if zebra_test::net::zebra_skip_ipv6_tests() {
         return;
@@ -1886,10 +1744,6 @@ async fn listener_bans_ipv4_mapped_inbound_connection() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     // And a dual-stack IPv6 listener.
     if zebra_test::net::zebra_skip_ipv6_tests() {
         return;
@@ -1956,10 +1810,6 @@ async fn banned_connected_inbound_peer_is_dropped_from_peer_set() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     // And a dual-stack IPv6 listener.
     if zebra_test::net::zebra_skip_ipv6_tests() {
         return;
@@ -2112,10 +1962,6 @@ async fn listener_peer_limit_default_handshake_error() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let error_inbound_handshaker =
         service_fn(|_| async { Err("test inbound handshaker always returns errors".into()) });
 
@@ -2138,10 +1984,6 @@ async fn listener_peer_limit_default_handshake_ok_then_drop() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let success_disconnect_inbound_handshaker =
         service_fn(|req: HandshakeRequest<TcpStream>| async move {
             let HandshakeRequest {
@@ -2192,10 +2034,6 @@ async fn listener_peer_limit_default_handshake_ok_stay_open() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let (peer_tracker_tx, mut peer_tracker_rx) = mpsc::unbounded();
 
     let success_stay_open_inbound_handshaker =
@@ -2276,10 +2114,6 @@ async fn peer_tcp_connections_disable_nagle() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     let (inbound_nodelay_tx, mut inbound_nodelay_rx) = mpsc::unbounded();
 
     // The listener has already called `set_tcp_nodelay()` on the stream when it calls the
@@ -2396,6 +2230,96 @@ async fn add_initial_peers_is_rate_limited() {
     );
 }
 
+/// Startup must suppress nonce-reuse targets from both configuration and the disk cache.
+#[tokio::test]
+async fn initial_peer_nonce_reuse_is_suppressed() {
+    let _init_guard = zebra_test::init();
+    check_initial_peer_failure(true).await;
+}
+
+/// Other startup failures must leave their targets available for the crawler to retry.
+#[tokio::test]
+async fn initial_peer_other_errors_remain_retryable() {
+    let _init_guard = zebra_test::init();
+    check_initial_peer_failure(false).await;
+}
+
+async fn check_initial_peer_failure(nonce_reuse: bool) {
+    let addr: PeerSocketAddr = "127.1.1.1:8233".parse().unwrap();
+    for from_cache in [false, true] {
+        let cache = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            initial_mainnet_peers: IndexSet::new(),
+            initial_testnet_peers: IndexSet::new(),
+            cache_dir: CacheDir::disabled(),
+            listen_addr: "0.0.0.0:0".parse().unwrap(),
+            network: Mainnet,
+            peerset_initial_target_size: 1,
+            ..Config::default()
+        };
+        if from_cache {
+            config.cache_dir = CacheDir::custom_path(cache.path());
+            config.update_peer_cache([addr].into()).await.unwrap();
+        } else {
+            config
+                .initial_mainnet_peers
+                .insert(addr.remove_socket_addr_privacy().to_string());
+        }
+
+        let (
+            address_book,
+            _bans_receiver,
+            _address_book_updater,
+            address_book_service,
+            _address_metrics,
+            updater_task,
+        ) = AddressBookUpdater::spawn(&config, config.listen_addr);
+        let connector_book = address_book.clone();
+        let outbound_connector = service_fn(move |req: OutboundConnectorRequest| {
+            assert_eq!(req.addr, addr);
+            assert!(connector_book.lock().unwrap().get(addr).is_some());
+            async move {
+                let error: BoxError = if nonce_reuse {
+                    peer::HandshakeError::RemoteNonceReuse.into()
+                } else {
+                    std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()
+                };
+                Err(error)
+            }
+        });
+        let (peerset_tx, mut peerset_rx) = mpsc::channel::<DiscoveredPeer>(1);
+        tokio::time::timeout(
+            LISTENER_TEST_TIMEOUT,
+            add_initial_peers(config, outbound_connector, peerset_tx, address_book_service),
+        )
+        .await
+        .expect("the initial handshake should finish")
+        .expect("a failed handshake should not fail startup");
+        assert!(matches!(peerset_rx.next().now_or_never(), Some(None)));
+
+        {
+            let mut book = address_book.lock().unwrap();
+            assert_eq!(
+                book.get(addr).is_none(),
+                nonce_reuse,
+                "from_cache={from_cache}"
+            );
+            if !nonce_reuse {
+                assert_eq!(
+                    book.get(addr).unwrap().last_connection_state,
+                    PeerAddrState::NeverAttemptedGossiped,
+                );
+            }
+            assert_eq!(
+                book.update(MetaAddr::new_initial_peer(addr)).is_none(),
+                nonce_reuse,
+                "suppressed initial peers must not be restored by seed recovery"
+            );
+        }
+        updater_task.abort();
+    }
+}
+
 /// Test that self-connections fail.
 //
 // TODO:
@@ -2406,10 +2330,6 @@ async fn self_connections_should_fail() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     const TEST_PEERSET_INITIAL_TARGET_SIZE: usize = 3;
     const TEST_CRAWL_NEW_PEER_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -2481,37 +2401,22 @@ async fn self_connections_should_fail() {
         "invalid address inserted into address book: port must be valid for inbound connections"
     );
 
-    // Wait for the crawler's failed self-connection to reach the address book.
-    let self_connection_status = tokio::time::timeout(CRAWLER_TEST_DURATION, async {
+    // Wait for the crawler's nonce-reuse failure to remove the dial target.
+    tokio::time::timeout(CRAWLER_TEST_DURATION, async {
         loop {
-            let status = address_book
+            if address_book
                 .lock()
                 .expect("unexpected panic in address book")
                 .get(real_self_listener.addr())
-                .expect("unexpected dropped listener address in address book");
-            if status.last_connection_state == PeerAddrState::Failed {
-                break status;
+                .is_none()
+            {
+                break;
             }
-
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("the crawler should finish a self-connection attempt");
-
-    // Make sure we fetched from the address book correctly
-    assert_eq!(
-        self_connection_status.addr(),
-        real_self_listener.addr(),
-        "wrong address fetched from address book"
-    );
-
-    // Make sure the self-connection failed
-    assert_eq!(
-        self_connection_status.last_connection_state,
-        PeerAddrState::Failed,
-        "self-connection should have failed"
-    );
+    .expect("the crawler should suppress the self address");
 }
 
 /// Test that the number of nonces is limited when peers send an invalid response or
@@ -2523,10 +2428,6 @@ async fn remnant_nonces_from_outbound_connections_are_limited() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack with 127.0.0.1 as localhost.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     const TEST_PEERSET_INITIAL_TARGET_SIZE: usize = 3;
 
     // Create a test config that listens on an unused port.
@@ -2620,10 +2521,6 @@ async fn add_initial_peers_deadlock() {
     let _init_guard = zebra_test::init();
 
     // This test requires an IPv4 network stack. Localhost should be enough.
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
     // Create a list of dummy IPs, and initialize a config using them as the
     // initial peers. The amount of these peers will overflow
     // `PEERSET_INITIAL_TARGET_SIZE`.

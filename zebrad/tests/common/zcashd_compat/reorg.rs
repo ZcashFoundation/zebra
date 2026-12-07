@@ -30,9 +30,7 @@ const EQUAL_WORK_SETTLE: Duration = Duration::from_secs(10);
 
 /// Verifies that zcashd follows a basic Zebra depth-1 reorg.
 pub async fn basic_depth1() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -50,9 +48,7 @@ pub async fn basic_depth1() -> Result<()> {
 /// Same-height equal-work replacement tips must not displace zcashd's
 /// first-seen chain until Zebra's branch takes the work lead.
 pub async fn equal_work_race() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -90,9 +86,7 @@ pub async fn equal_work_race() -> Result<()> {
 
 /// Verifies that zcashd follows a deep (33-block) replacement branch.
 pub async fn deep_reorg_depth33() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -109,9 +103,7 @@ pub async fn deep_reorg_depth33() -> Result<()> {
 
 /// Verifies that zcashd follows an 80-block replacement branch.
 pub async fn deep_reorg_depth80() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -144,9 +136,7 @@ pub async fn deep_reorg_depth80() -> Result<()> {
 /// twice the depth-80 pause; on regtest there is no fallback peer, so a dropped
 /// connection surfaces here as a convergence timeout.
 pub async fn deep_reorg_depth150() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -163,9 +153,7 @@ pub async fn deep_reorg_depth150() -> Result<()> {
 
 /// Verifies that a deep replacement branch remains healthy after restart.
 pub async fn deep_reorg_restart_recovers() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -190,9 +178,7 @@ pub async fn deep_reorg_restart_recovers() -> Result<()> {
 /// not because of a known crash.
 #[allow(clippy::print_stderr)]
 pub async fn restart_after_reorg() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -230,9 +216,7 @@ pub async fn restart_after_reorg() -> Result<()> {
 /// VerifyDB / LoadBlockIndex keep working across cycles.
 #[allow(clippy::print_stderr)]
 pub async fn restart_cycles() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -272,9 +256,7 @@ pub async fn restart_cycles() -> Result<()> {
 /// restart must not fail on disconnected side-branch entries.
 #[allow(clippy::print_stderr)]
 pub async fn restart_deep_chain() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -301,9 +283,7 @@ pub async fn restart_deep_chain() -> Result<()> {
 /// Requires zcashd to hold its chain when Zebra's best tip temporarily rolls
 /// behind zcashd's local tip, then follow once Zebra takes the work lead again.
 pub async fn zebra_tip_behind_local() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -342,9 +322,7 @@ pub async fn zebra_tip_behind_local() -> Result<()> {
 
 /// No sticky divergence when Zebra shrinks right after a reorg has converged.
 pub async fn reorg_context_zebra_tip_behind_recovers() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -381,9 +359,7 @@ pub async fn reorg_context_zebra_tip_behind_recovers() -> Result<()> {
 
 /// Repeatedly forces small reorgs and occasional mid-sync depth-1 churn.
 pub async fn churn() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();

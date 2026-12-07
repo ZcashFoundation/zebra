@@ -6,20 +6,20 @@
 //! This file is only for test library code.
 
 use std::{
-    env,
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
+    process::Stdio,
 };
 
 use tempfile::TempDir;
 
 use zebra_chain::parameters::Network::{self, *};
 use zebra_test::{
-    command::{Arguments, TestDirExt},
+    command::{test_cmd, Arguments, CommandExt, TestDirExt},
     prelude::*,
 };
 
-use color_eyre::eyre::WrapErr;
+use color_eyre::eyre::{eyre, WrapErr};
 use zebra_rpc::server::OPENED_RPC_ENDPOINT_MSG;
 use zebra_state::state_database_format_version_in_code;
 
@@ -43,46 +43,14 @@ pub mod wallet_grpc;
 #[cfg(feature = "lightwalletd-grpc-tests")]
 pub mod wallet_grpc_test;
 
-/// The name of the env var that enables Zebra lightwalletd integration tests.
-/// These tests need a `lightwalletd` binary in the test machine's path.
-///
-/// We use a constant so that the compiler detects typos.
-///
-/// # Note
-///
-/// This environmental variable is used to enable the lightwalletd tests.
-/// But the network tests are *disabled* by their environmental variables.
-pub const TEST_LIGHTWALLETD: &str = "TEST_LIGHTWALLETD";
-
 /// Optional environment variable that points to a cached lightwalletd state directory.
 ///
 /// - If unset, tests look for a platform-specific default (for example, `~/.cache/lwd` on Linux).
 /// - Tests that require a populated lightwalletd cache (currently [`TestType::UpdateCachedState`])
-///   will be skipped if neither an override nor an existing default cache is found.
+///   return an error if the configured or default cache is missing.
 /// - Providing a populated cache can significantly speed up certain tests (for example,
 ///   the sending-transactions-via-lightwalletd test), by avoiding the initial lightwalletd sync.
 pub const LWD_CACHE_DIR: &str = "LWD_CACHE_DIR";
-
-/// Should we skip Zebra lightwalletd integration tests?
-#[allow(clippy::print_stderr)]
-pub fn zebra_skip_lightwalletd_tests() -> bool {
-    // TODO: check if the lightwalletd binary is in the PATH?
-    //       (this doesn't seem to be implemented in the standard library)
-    //
-    // See is_command_available() in zebra-test/src/tests/command.rs for one way to do this.
-
-    if env::var_os(TEST_LIGHTWALLETD).is_none() {
-        // This message is captured by the test runner, use
-        // `cargo test -- --nocapture` to see it.
-        eprintln!(
-            "Skipped lightwalletd integration test, \
-             set the 'TEST_LIGHTWALLETD' environmental variable to run the test",
-        );
-        return true;
-    }
-
-    false
-}
 
 /// Spawns a lightwalletd instance on `network`, connected to `zebrad_rpc_address`,
 /// with its gRPC server functionality enabled.
@@ -90,25 +58,17 @@ pub fn zebra_skip_lightwalletd_tests() -> bool {
 /// Expects cached state based on the `test_type`. Use the `LWD_CACHE_DIR`
 /// environmental variable to provide an initial state to the lightwalletd instance.
 ///
-/// Returns:
-/// - `Ok(Some(lightwalletd, lightwalletd_rpc_port))` on success,
-/// - `Ok(None)` if the test doesn't have the required network or cached state, and
-/// - `Err(_)` if spawning lightwalletd fails.
+/// Returns an error if the required cache or lightwalletd executable is unavailable.
 #[tracing::instrument]
 pub fn spawn_lightwalletd_for_rpc<S: AsRef<str> + std::fmt::Debug>(
     network: Network,
     test_name: S,
     test_type: TestType,
     zebrad_rpc_address: SocketAddr,
-) -> Result<Option<(TestChild<TempDir>, u16)>> {
+) -> Result<(TestChild<TempDir>, u16)> {
     assert_eq!(network, Mainnet, "this test only supports Mainnet for now");
 
     let test_name = test_name.as_ref();
-
-    // Skip the test unless the user specifically asked for it
-    if !can_spawn_lightwalletd_for_rpc(test_name, test_type) {
-        return Ok(None);
-    }
 
     let lightwalletd_state_path = test_type.lightwalletd_state_path(test_name);
     let lightwalletd_dir = testdir()?.with_lightwalletd_config(zebrad_rpc_address)?;
@@ -140,28 +100,7 @@ pub fn spawn_lightwalletd_for_rpc<S: AsRef<str> + std::fmt::Debug>(
     // Now that lightwalletd has launched, restore the full timeout for the rest of the test.
     let lightwalletd = lightwalletd.with_timeout(test_type.lightwalletd_timeout())?;
 
-    Ok(Some((lightwalletd, lightwalletd_rpc_port)))
-}
-
-/// Returns `true` if a lightwalletd test for `test_type` has everything it needs to run.
-#[tracing::instrument]
-pub fn can_spawn_lightwalletd_for_rpc<S: AsRef<str> + std::fmt::Debug>(
-    test_name: S,
-    test_type: TestType,
-) -> bool {
-    if zebra_test::net::zebra_skip_network_tests() {
-        return false;
-    }
-
-    // Skip the test unless the user specifically asked for it
-    //
-    // TODO: pass test_type to zebra_skip_lightwalletd_tests() and check for lightwalletd launch in there
-    if test_type.launches_lightwalletd() && zebra_skip_lightwalletd_tests() {
-        return false;
-    }
-
-    let lightwalletd_state_path = test_type.lightwalletd_state_path(test_name);
-    !test_type.needs_lightwalletd_cached_state() || lightwalletd_state_path.is_some()
+    Ok((lightwalletd, lightwalletd_rpc_port))
 }
 
 /// Extension trait for methods on `tempfile::TempDir` for using it as a test
@@ -228,47 +167,53 @@ where
         if let Some(lightwalletd_state_path) = lightwalletd_state_path.into() {
             tracing::info!(?lightwalletd_state_path, "using lightwalletd state path");
 
-            // Only log the directory size if it's expected to exist already.
-            // FullSyncFromGenesis creates this directory, so we skip logging for it.
-            if !matches!(test_type, TestType::FullSyncFromGenesis { .. }) {
+            // Only inspect the cached data if it is expected to exist already.
+            // FullSyncFromGenesis creates this directory, so we skip checking it.
+            if !matches!(test_type, TestType::FullSyncFromGenesis) {
                 let lwd_cache_dir_path = lightwalletd_state_path.join("db/main");
-                let lwd_cache_entries: Vec<_> = std::fs::read_dir(&lwd_cache_dir_path)
-                    .unwrap_or_else(|error| {
-                        if error.kind() == std::io::ErrorKind::NotFound {
-                            panic!(
-                                "missing cached lightwalletd state at {path:?}.\n\
-                                 Populate the directory (for example by running the lwd_sync_full \n\
-                                 stateful test) or set {env_var} to a populated cache.",
-                                path = lwd_cache_dir_path,
-                                env_var = LWD_CACHE_DIR,
-                            );
-                        }
+                let lwd_cache_entries = std::fs::read_dir(&lwd_cache_dir_path)
+                    .wrap_err_with(|| {
+                        format!(
+                            "could not open lightwalletd cache at {}. Set {LWD_CACHE_DIR} to a populated cache.",
+                            lwd_cache_dir_path.display()
+                        )
+                    })?;
 
-                        panic!(
-                            "unexpected failure opening lightwalletd cache dir {path:?}: {error:?}",
-                            path = lwd_cache_dir_path,
-                            error = error,
-                        );
-                    })
-                    .collect();
+                let mut lwd_cache_dir_size = 0;
+                for entry_result in lwd_cache_entries {
+                    let entry = entry_result.wrap_err_with(|| {
+                        format!(
+                            "could not read entry in lightwalletd cache at {}",
+                            lwd_cache_dir_path.display()
+                        )
+                    })?;
+                    let meta = entry.metadata().wrap_err_with(|| {
+                        format!(
+                            "could not read metadata for {} in lightwalletd cache",
+                            entry.path().display()
+                        )
+                    })?;
+                    lwd_cache_dir_size += meta.len();
+                    tracing::info!("{entry:?} entry in lightwalletd cache dir");
+                }
 
-                let lwd_cache_dir_size = lwd_cache_entries.iter().fold(0, |acc, entry_result| {
-                    acc + entry_result
-                        .as_ref()
-                        .map(|entry| entry.metadata().map(|meta| meta.len()).unwrap_or(0))
-                        .unwrap_or(0)
-                });
-
-                tracing::info!("{lwd_cache_dir_size} bytes in lightwalletd cache dir");
-
-                for entry_result in &lwd_cache_entries {
-                    match entry_result {
-                        Ok(entry) => tracing::info!("{entry:?} entry in lightwalletd cache dir"),
-                        Err(e) => {
-                            tracing::warn!(?e, "error reading entry in lightwalletd cache dir")
-                        }
+                for file_name in ["lengths", "blocks"] {
+                    let file_path = lwd_cache_dir_path.join(file_name);
+                    let meta = std::fs::metadata(&file_path).wrap_err_with(|| {
+                        format!(
+                            "missing required lightwalletd cache file {}. Set {LWD_CACHE_DIR} to a populated cache.",
+                            file_path.display()
+                        )
+                    })?;
+                    if !meta.is_file() || meta.len() == 0 {
+                        return Err(eyre!(
+                            "lightwalletd cache file {} is empty or not a regular file. Set {LWD_CACHE_DIR} to a populated cache.",
+                            file_path.display()
+                        ));
                     }
                 }
+
+                tracing::info!("{lwd_cache_dir_size} bytes in lightwalletd cache dir");
             }
 
             args.set_parameter(
@@ -309,10 +254,15 @@ where
         let address = port_reservation.local_addr()?;
         args.set_parameter("--grpc-bind-addr", address.to_string());
         drop(port_reservation);
-        Ok((
-            self.spawn_child_with_command("lightwalletd", args)?,
-            address.port(),
-        ))
+        let child = test_cmd("lightwalletd", self.as_ref())?
+            .args(args.into_arguments())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn2(self, "lightwalletd")
+            .wrap_err(
+                "could not launch lightwalletd. Install an executable lightwalletd binary on PATH",
+            )?;
+        Ok((child, address.port()))
     }
 
     fn with_lightwalletd_config(self, zebra_rpc_listener: SocketAddr) -> Result<Self> {
@@ -348,8 +298,6 @@ where
 /// - [`FullSyncFromGenesis`]
 /// - [`UpdateCachedState`]
 ///
-/// Set `FullSyncFromGenesis { allow_lightwalletd_cached_state: true }` to speed up manual full sync tests.
-///
 /// # Reliability
 ///
 /// The random ports in this test can cause [rare port conflicts.](#Note on port conflict)
@@ -367,28 +315,12 @@ pub fn lwd_integration_test(test_type: TestType) -> Result<()> {
     let network = Mainnet;
     let test_name = "lwd_integration_test";
 
-    if test_type.launches_lightwalletd() && !can_spawn_lightwalletd_for_rpc(test_name, test_type) {
-        tracing::info!("skipping test due to missing lightwalletd network or cached state");
-        return Ok(());
-    }
-
-    // Launch zebra with peers and using a predefined zebrad state path.
-    let mut zebrad = if let Some(zebrad) = spawn_zebrad_for_rpc(
+    let mut zebrad = spawn_zebrad_for_rpc(
         network.clone(),
         test_name,
         test_type,
         use_internet_connection,
-    )? {
-        tracing::info!(
-            ?test_type,
-            "running lightwalletd & zebrad integration test, launching zebrad...",
-        );
-
-        zebrad
-    } else {
-        // Skip the test, we don't have the required cached state
-        return Ok(());
-    };
+    )?;
 
     // Store the state version message so we can wait for the upgrade later if needed.
     let state_version_message = wait_for_state_version_message(&mut zebrad)?;
@@ -462,8 +394,7 @@ pub fn lwd_integration_test(test_type: TestType) -> Result<()> {
             test_name,
             test_type,
             zebra_rpc_address.expect("lightwalletd test must have RPC port"),
-        )?
-        .expect("already checked for lightwalletd cached state and network");
+        )?;
 
         tracing::info!(
             ?lightwalletd_rpc_port,

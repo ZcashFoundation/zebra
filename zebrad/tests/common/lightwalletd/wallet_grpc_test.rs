@@ -56,7 +56,7 @@ use crate::common::{
     config::{parse_listen_addr, read_listen_addr_from_logs},
     launch::spawn_zebrad_for_rpc,
     lightwalletd::{
-        can_spawn_lightwalletd_for_rpc, spawn_lightwalletd_for_rpc,
+        spawn_lightwalletd_for_rpc,
         sync::wait_for_zebrad_and_lightwalletd_sync,
         wallet_grpc::{
             connect_to_lightwalletd, Address, AddressList, BlockId, BlockRange, ChainSpec, Empty,
@@ -82,30 +82,14 @@ pub async fn run() -> Result<()> {
     // We run these gRPC tests with a network connection, for better test coverage.
     let use_internet_connection = true;
 
-    if test_type.launches_lightwalletd() && !can_spawn_lightwalletd_for_rpc(test_name, test_type) {
-        tracing::info!("skipping test due to missing lightwalletd network or cached state");
-        return Ok(());
-    }
-
     // Launch zebra with peers and using a predefined zebrad state path.
     // These tests only make queries, so they can run while new blocks arrive.
-    let mut zebrad = if let Some(zebrad) = spawn_zebrad_for_rpc(
+    let mut zebrad = spawn_zebrad_for_rpc(
         network.clone(),
         test_name,
         test_type,
         use_internet_connection,
-    )? {
-        tracing::info!(
-            ?network,
-            ?test_type,
-            "running gRPC query tests using lightwalletd & zebrad...",
-        );
-
-        zebrad
-    } else {
-        // Skip the test, we don't have the required cached state
-        return Ok(());
-    };
+    )?;
 
     // Store the state version message so we can wait for the upgrade later if needed.
     let state_version_message = wait_for_state_version_message(&mut zebrad)?;
@@ -143,8 +127,7 @@ pub async fn run() -> Result<()> {
 
     // Launch lightwalletd
     let (lightwalletd, lightwalletd_rpc_port) =
-        spawn_lightwalletd_for_rpc(network.clone(), test_name, test_type, zebra_rpc_address)?
-            .expect("already checked cached state and network requirements");
+        spawn_lightwalletd_for_rpc(network.clone(), test_name, test_type, zebra_rpc_address)?;
 
     tracing::info!(
         ?lightwalletd_rpc_port,

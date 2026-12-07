@@ -5,6 +5,8 @@ use std::{task::Poll, time::Duration};
 use futures::stream::StreamExt;
 use tokio_util::codec::Framed;
 
+use zebra_chain::parameters::test_networks;
+
 use crate::{
     constants::CURRENT_NETWORK_PROTOCOL_VERSION,
     protocol::external::{AddrInVersion, Codec, Message},
@@ -20,11 +22,7 @@ use super::super::*;
 async fn connect_isolated_sends_anonymised_version_message_tcp() {
     let _init_guard = zebra_test::init();
 
-    if zebra_test::net::zebra_skip_network_tests() {
-        return;
-    }
-
-    for network in Network::iter() {
+    for network in test_networks::public() {
         connect_isolated_sends_anonymised_version_message_tcp_net(network).await;
     }
 }
@@ -83,7 +81,7 @@ async fn connect_isolated_sends_anonymised_version_message_mem() {
     let _init_guard = zebra_test::init();
     // The transport is entirely in memory, so the no-service observation uses virtual time.
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         connect_isolated_sends_anonymised_version_message_mem_net(network).await;
     }
 }

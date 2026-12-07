@@ -162,14 +162,12 @@ Three rules keep the quota usable:
 
 1. **Only main writes.** The main building jobs set
    `cache-save-if: ${{ github.ref == 'refs/heads/main' }}`. PRs restore from main and write nothing. (There are some minor exceptions to this rule.)
-2. **Wide matrices share keys.** The `test-crates.yml` matrices use
-   `cache-shared-key`: one key for each half of the build matrix, and one for
-   the MSRV matrix. Each is seeded from a single build (`zebrad`, which has the
-   widest dependency closure; `zebra-rpc` for the MSRV build since it does not
-   build `zebrad` and `zebra-rpc` is second widest option).
-3. **Jobs that don't build don't cache.** `fmt`, `no-test-deps`, and the crate-matrix generator
-   in `test-crates.yml` set `cache: false`.
-   The matrix generator also skips native build dependencies: `cargo tree` does not compile code.
+2. **Jobs that run the same build share keys.** The `test-crates.yml` clippy
+   jobs use `cache-shared-key`: one key for each feature set. Each feature set
+   is split into two partitions, and only the first, which checks `zebrad` and
+   so compiles nearly every dependency, writes the key. The link jobs and the
+   MSRV job have keys of their own.
+3. **Jobs that don't build don't cache.** `fmt` and `no-test-deps` set `cache: false`.
 
 Release jobs never cache. The `zebrad` binary build in `zfnd-release-binaries.yml` and the crate
 publishing job in `release.yml` set `cache: false`, and the release Docker build sets
@@ -227,16 +225,17 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 ### Main Workflows
 
 - **Unit Tests** (`tests-unit.yml`): Linux unit tests via nextest
-  Pull requests in the upstream repository, including `next` and stacked PRs, use workspace
-  optimisation level 0; dependencies keep their configured profiles. The `main` merge queue and
-  pushes to `main` run level 3, so `next` changes reach level 3 when `next` merges into `main`.
-  Forks' own repositories retain the unmodified release command.
+  Pull requests, merge queue runs, and pushes to `main` all use Cargo's `ci-test` profile.
+  It builds workspace crates at optimisation level 1 and dependencies at level 3, with
+  cross-crate LTO disabled and build scripts and proc-macros kept at optimisation level 0.
+  Nextest runs at most two of the grouped proof-heavy tests at a time. The `zebrad` build
+  script tracks Git HEAD for version diagnostics, so a new revision can rebuild `zebrad` while
+  reusing dependency artifacts.
 - **Lint** (`lint.yml`): Clippy, fmt, deny, features, docs build checks
 - **Coverage** (`coverage.yml`): llvm-cov with nextest, uploads to Codecov
 - **Test Docker Config** (`test-docker.yml`): Validates zebrad configs against built test image
   The local builder is cleaned up on self-hosted runners; hosted VMs discard it with the job.
-- **Test Crate Build** (`test-crates.yml`): Builds each crate under various feature sets
-  The library MSRV matrix excludes `zebrad`; the lint workflow checks the binary's own MSRV.
+- **Test Crate Build** (`test-crates.yml`): Runs Clippy on each crate on its own under the default, no default, and all feature sets with `cargo hack`, so one crate's features cannot hide another's missing feature gate. Each feature set runs as two parallel jobs that split the crate list with `cargo hack --partition`. Separate jobs link binary crates not covered by other workflows (`zebra-fuzz-targets`, feature-gated `zebra-utils` binaries, and `zebrad` under non-default feature sets). A separate job checks every library crate with the workspace MSRV; it excludes `zebrad`, whose own MSRV the lint workflow checks.
 - **PR Gate** (`pr-gate.yml`): Validates PR declarations, changelog policy, public API and dependency compatibility with [zc](https://github.com/ZcashFoundation/zc), and complete generated Release PR readiness
 - **Merge Policy** (`merge-policy.yml`): Fast required check for the `do-not-merge` label
 - **Docs (Book + internal)** (`book.yml`): Builds mdBook and internal rustdoc, adds the newest [`next` branch](../../book/src/dev/next-branch.md#read-the-next-book) book at `/next`, and publishes them to Pages

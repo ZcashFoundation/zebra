@@ -8,7 +8,7 @@ use zebra_chain::{
     history_tree::NonEmptyHistoryTree,
     orchard,
     parallel::tree::NoteCommitmentTrees,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{test_networks, Network, NetworkUpgrade},
     primitives::zcash_history::BlockCommitmentTreeRoots,
     serialization::ZcashDeserializeInto,
     subtree::NoteCommitmentSubtree,
@@ -207,7 +207,7 @@ fn ord_matches_work() -> Result<()> {
 fn best_chain_wins() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         best_chain_wins_for_network(network)?;
     }
 
@@ -242,7 +242,7 @@ fn best_chain_wins_for_network(network: Network) -> Result<()> {
 fn finalize_pops_from_best_chain() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         finalize_pops_from_best_chain_for_network(network)?;
     }
 
@@ -285,7 +285,7 @@ fn finalize_pops_from_best_chain_for_network(network: Network) -> Result<()> {
 fn invalidate_block_removes_block_and_descendants_from_chain() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         invalidate_block_removes_block_and_descendants_from_chain_for_network(network)?;
     }
 
@@ -617,7 +617,7 @@ fn reconsider_block_and_reconsider_chain_correctly_reconsiders_blocks_and_descen
 {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         reconsider_block_inserts_block_and_descendants_into_chain_for_network(network.clone())?;
     }
 
@@ -696,7 +696,7 @@ fn reconsider_block_inserts_block_and_descendants_into_chain_for_network(
 fn commit_block_extending_best_chain_doesnt_drop_worst_chains() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         commit_block_extending_best_chain_doesnt_drop_worst_chains_for_network(network)?;
     }
 
@@ -738,7 +738,7 @@ fn commit_block_extending_best_chain_doesnt_drop_worst_chains_for_network(
 #[test]
 fn shorter_chain_can_be_best_chain() -> Result<()> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         shorter_chain_can_be_best_chain_for_network(network)?;
     }
     Ok(())
@@ -776,7 +776,7 @@ fn shorter_chain_can_be_best_chain_for_network(network: Network) -> Result<()> {
 #[test]
 fn longer_chain_with_more_work_wins() -> Result<()> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         longer_chain_with_more_work_wins_for_network(network)?;
     }
 
@@ -820,7 +820,7 @@ fn longer_chain_with_more_work_wins_for_network(network: Network) -> Result<()> 
 fn equal_length_goes_to_more_work() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         equal_length_goes_to_more_work_for_network(network)?;
     }
 
@@ -856,7 +856,7 @@ fn equal_length_goes_to_more_work_for_network(network: Network) -> Result<()> {
 
 #[test]
 fn history_tree_is_updated() -> Result<()> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         history_tree_is_updated_for_network_upgrade(network, NetworkUpgrade::Heartwood)?;
     }
     // TODO: we can't test other upgrades until we have a method for creating a FinalizedState
@@ -1143,7 +1143,7 @@ fn rebound_chain_is_the_chain_of_the_committed_block() {
 
 #[test]
 fn commitment_is_validated() {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         commitment_is_validated_for_network_upgrade(network, NetworkUpgrade::Heartwood);
     }
     // TODO: we can't test other upgrades until we have a method for creating a FinalizedState

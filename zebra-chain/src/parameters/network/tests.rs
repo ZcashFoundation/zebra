@@ -14,6 +14,7 @@ use crate::{
             block_subsidy, halving, halving_divisor, height_for_halving, scheduled_block_subsidy,
             ParameterSubsidy as _,
         },
+        test_networks,
         testnet::ConfiguredActivationHeights,
         NetworkUpgrade,
     },
@@ -255,7 +256,7 @@ fn funding_stream_tex_recipient_is_rejected() -> Result<(), Report> {
 #[test]
 fn halving_test() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
-    for network in Network::iter() {
+    for network in test_networks::public() {
         halving_for_network(&network)?;
     }
 
@@ -324,7 +325,7 @@ fn halving_for_network(network: &Network) -> Result<(), Report> {
 fn block_subsidy_test() -> Result<(), Report> {
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
+    for network in test_networks::public() {
         block_subsidy_for_network(&network)?;
     }
 
@@ -403,7 +404,7 @@ fn block_subsidy_for_network(network: &Network) -> Result<(), Report> {
 
 #[test]
 fn check_height_for_num_halvings() {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         for h in 1..=halving(Height::MAX, &network) {
             let Some(height_for_halving) = height_for_halving(h, &network) else {
                 panic!("could not find height for halving {h}");

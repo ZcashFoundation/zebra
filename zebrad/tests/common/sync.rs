@@ -180,8 +180,7 @@ impl MempoolBehavior {
 ///
 /// If `check_legacy_chain` is true, make sure the logs contain the legacy chain check.
 ///
-/// If your test environment does not have network access, skip
-/// this test by setting the `SKIP_NETWORK_TESTS` env var.
+/// Requires access to live network peers.
 ///
 /// # Test Status
 ///
@@ -241,10 +240,6 @@ pub fn sync_until_with_peers(
     initial_peers: IndexSet<String>,
 ) -> Result<TempDir> {
     let _init_guard = zebra_test::init();
-
-    if zebra_test::net::zebra_skip_network_tests() {
-        return testdir();
-    }
 
     let reuse_tempdir = reuse_tempdir.into();
 
@@ -429,8 +424,6 @@ pub fn cached_mandatory_checkpoint_test_config(network: &Network) -> Result<Zebr
 /// The test passes when `zebrad` logs the `stop_regex`.
 /// Typically this is `STOP_AT_HEIGHT_REGEX`,
 /// with an extra check for checkpoint or full validation.
-///
-/// This test ignores the `SKIP_NETWORK_TESTS` env var.
 ///
 /// # Test Status
 ///

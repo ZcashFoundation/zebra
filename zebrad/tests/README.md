@@ -31,7 +31,6 @@ zebrad/tests/
 | `ci` | unit + integration | PR CI (tests-unit.yml) |
 | `ci-stateful` | stateful (via --filter-expr) | GCP CI |
 | `ci-e2e` | E2E (via --filter-expr) | GCP CI |
-| `check-no-git-dependencies` | Single release check | Release PRs |
 
 ## Keeping the gate bounded
 

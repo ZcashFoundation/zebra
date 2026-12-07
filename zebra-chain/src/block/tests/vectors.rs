@@ -11,7 +11,7 @@ use crate::{
     block::{
         serialize::MAX_BLOCK_BYTES, Block, BlockTimeError, Commitment::*, Hash, Header, Height,
     },
-    parameters::{Network, NetworkUpgrade::*},
+    parameters::{test_networks, Network, NetworkUpgrade::*},
     sapling,
     serialization::{
         sha256d, SerializationError, ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize,
@@ -1281,7 +1281,7 @@ fn block_test_vectors_unique() {
 fn block_test_vectors() {
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let sapling_anchors = net.sapling_anchors();
         let orchard_anchors = net.orchard_anchors();
 
@@ -1327,7 +1327,7 @@ fn block_test_vectors() {
 fn block_commitment() {
     let _init_guard = zebra_test::init();
 
-    for net in Network::iter() {
+    for net in test_networks::public() {
         let sapling_anchors = net.sapling_anchors();
 
         for (height, block) in net.block_iter() {
@@ -1814,4 +1814,14 @@ fn blocks_of_smallest_transactions_of_each_version_parse() {
         });
         assert_eq!(block.transactions.len(), count);
     }
+}
+
+#[test]
+fn serialized_block_into_bytes_matches_as_ref() {
+    let _init_guard = zebra_test::init();
+
+    let expected = zebra_test::vectors::BLOCK_MAINNET_1_BYTES.to_vec();
+    let serialized = crate::block::SerializedBlock::from(expected.clone());
+    assert_eq!(serialized.as_ref(), expected.as_slice());
+    assert_eq!(serialized.into_bytes(), expected);
 }

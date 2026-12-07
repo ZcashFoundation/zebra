@@ -3,7 +3,7 @@ use color_eyre::eyre::{eyre, Result};
 use zebra_chain::parameters::Network::*;
 use zebra_test::prelude::*;
 
-use crate::common::test_type::TestType::*;
+use crate::common::test_type::TestType::{self, *};
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
@@ -20,10 +20,7 @@ async fn has_spending_transaction_ids() -> Result<()> {
     let test_name = "has_spending_transaction_ids_test";
     let network = Mainnet;
 
-    let Some(zebrad_state_path) = test_type.zebrad_state_path(test_name) else {
-        // Skip test if there's no cached state.
-        return Ok(());
-    };
+    let zebrad_state_path = TestType::zebrad_state_path(test_name, &network)?;
 
     tracing::info!("loading blocks for non-finalized state");
 
