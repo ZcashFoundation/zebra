@@ -54,6 +54,7 @@ pub(crate) const MAX_EVICTION_MEMORY_ENTRIES: usize = 40_000;
 /// or lock times. These rejections are only valid for the current tip.
 ///
 /// Each committed block clears these rejections, because new blocks can supply missing inputs.
+/// It keeps the transactions refused for their shielded pool, which no block changes.
 #[derive(Error, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Arbitrary))]
 #[allow(dead_code)]
@@ -154,6 +155,9 @@ pub enum NonStandardTransactionError {
     TooManySigops,
     #[error("transaction has non-standard inputs")]
     NonStandardInputs,
+    #[error("transaction uses the {0} pool, which mempool.reject_shielded_pools refuses")]
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    RejectedShieldedPool(config::ShieldedPool),
 }
 
 /// Checks that a transaction's outputs are standard, like the output checks in zcashd's
@@ -240,7 +244,7 @@ pub struct Storage {
 
     /// The set of transactions rejected due to bad authorizations, or for other
     /// reasons, and their rejection reasons. These rejections only apply to the
-    /// current tip.
+    /// current tip, except for the transactions refused for their shielded pool.
     ///
     /// Only transactions with the exact [`UnminedTxId`] are invalid.
     tip_rejected_exact: HashMap<UnminedTxId, ExactTipRejectionError>,
@@ -640,8 +644,19 @@ impl Storage {
     }
 
     /// Clears rejections that only apply to the current tip.
+    ///
+    /// Keeps the transactions refused for their shielded pool: the node refuses them until it
+    /// restarts, and forgetting them would download each of them again after every block.
+    /// [`Self::limit_rejection_list_memory()`] still bounds how many are kept.
     pub fn clear_tip_rejections(&mut self) {
-        self.tip_rejected_exact.clear();
+        self.tip_rejected_exact.retain(|_, error| {
+            matches!(
+                error,
+                ExactTipRejectionError::FailedStandard(
+                    NonStandardTransactionError::RejectedShieldedPool(_)
+                )
+            )
+        });
         self.tip_rejected_same_effects.clear();
         self.update_rejected_metrics();
     }

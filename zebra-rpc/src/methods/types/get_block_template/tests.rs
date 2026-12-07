@@ -23,7 +23,7 @@ use zebra_chain::{
 use crate::client::TransactionTemplate;
 use crate::config::mining::{default_miner_address, MinerAddressType};
 
-use super::MinerParams;
+use super::{MinerParams, ShieldedPool::*};
 
 /// PoW test networks can restart a stalled chain, but must still be synchronized.
 #[test]
@@ -159,7 +159,8 @@ fn template_reports_selected_transaction_dependencies() {
         dependencies,
         None,
         Some(Amount::zero()),
-    );
+    )
+    .unwrap();
     let chain_info = GetBlockTemplateChainInfo {
         expected_difficulty: CompactDifficulty::from(ExpandedDifficulty::from(U256::one())),
         chain_value_pools: Default::default(),
@@ -185,7 +186,8 @@ fn template_reports_selected_transaction_dependencies() {
         long_poll_id,
         selected,
         None,
-    );
+    )
+    .unwrap();
     let [parent_index, child_index] = [parent_hash, child_hash].map(|hash| {
         template
             .transactions
@@ -644,6 +646,101 @@ fn coinbase_at_nu6_3_routes_shielded_output_to_ironwood() {
     );
     zebra_consensus::transaction::check::coinbase_outputs_are_decryptable(&coinbase, &net, height)
         .expect("Ironwood coinbase output is recoverable with the zero outgoing viewing key");
+}
+
+/// The coinbase skips each miner address receiver that it would pay into a rejected pool at its
+/// height, ending at the transparent receiver. It fails when no receiver is left, naming the
+/// rejected pools when they are the reason, and `has_receiver_outside` gives the same answer for
+/// the last regime of a network.
+#[test]
+fn coinbase_skips_receivers_in_rejected_pools() {
+    // Unified addresses with only an Orchard receiver, and with an Orchard and a Sapling one.
+    const ORCHARD: &str = "u1hmfjpqdxaec3mvqypl7fkqcy53u438csydljpuepsfs7jx6sjwyznuzlna8qsslj3tg6sn9ua4q653280aqv4m2fjd4csptwxq3fjpwy";
+    const SHIELDED: &str = "u1447hfyu2pd04u5tpxzwt383pnvlvkscun86qjaduvpnk34w2j83usfuyd68s5l7h03x6q5hl0dncgl0js73h5wcw8phcurtp6mue5kegek20me0cql39xh666gn0pp2qv8lcdvvgsqwy5ameux6usxuq88ds0wht0kzu75275cg56cw2";
+
+    let net = Network::Mainnet;
+    let nu6_3 = NetworkUpgrade::Nu6_3.activation_height(&net).unwrap();
+    let before = nu6_3.previous().unwrap();
+    let canopy = NetworkUpgrade::Canopy.activation_height(&net).unwrap();
+    let unified = default_miner_address(net.kind(), &MinerAddressType::Unified);
+    let sapling_addr = default_miner_address(net.kind(), &MinerAddressType::Sapling);
+
+    // The last regime of a network that never activates NU6.3 pays an Orchard receiver into the
+    // Orchard pool, and the last regime of one that never activates NU5 can't pay it.
+    let regtest = |activation_heights: ConfiguredActivationHeights| {
+        Network::new_regtest(activation_heights.into())
+    };
+    let without_nu6_3 = regtest(ConfiguredActivationHeights {
+        nu6_2: Some(1),
+        ..Default::default()
+    });
+    let without_nu5 = regtest(Default::default());
+    let scheduled = |net| NetworkUpgrade::Nu5.activation_height(net).is_some();
+    assert!(scheduled(&without_nu6_3) && !scheduled(&without_nu5));
+    let nu6_3_height = |net| NetworkUpgrade::Nu6_3.activation_height(net);
+    assert_eq!(nu6_3_height(&without_nu6_3), None);
+
+    for (address, pools, height, paid) in [
+        (ORCHARD, vec![], canopy, "no receiver"),
+        (ORCHARD, vec![Sapling], canopy, "no receiver"),
+        (SHIELDED, vec![Sapling], canopy, "no receiver"),
+        (SHIELDED, vec![Orchard, Ironwood], canopy, "sapling"),
+        (unified, vec![Sapling], canopy, "transparent"),
+        (ORCHARD, vec![Orchard], before, "no receiver"),
+        (ORCHARD, vec![Orchard], nu6_3, "ironwood"),
+        (ORCHARD, vec![Ironwood], before, "orchard"),
+        (ORCHARD, vec![Ironwood], nu6_3, "no receiver"),
+        (SHIELDED, vec![Orchard, Sapling], before, "no receiver"),
+        (unified, vec![Ironwood], before, "orchard"),
+        (unified, vec![Orchard], before, "sapling"),
+        (unified, vec![Orchard], nu6_3, "ironwood"),
+        (unified, vec![Ironwood], nu6_3, "sapling"),
+        (unified, vec![Sapling, Ironwood], nu6_3, "transparent"),
+        (sapling_addr, vec![Orchard, Ironwood], nu6_3, "sapling"),
+        (sapling_addr, vec![Sapling], nu6_3, "no receiver"),
+    ] {
+        let mut params = MinerParams::from(Address::decode(&net, address).unwrap());
+        params.rejected_pools = pools.clone();
+        let coinbase = TransactionTemplate::new_coinbase(&net, height, &params, Amount::zero());
+
+        // The error names the pools, as the config does, when the address has a receiver that a
+        // coinbase transaction at this height can pay without them.
+        let orchard_pool = super::ShieldedPool::of_orchard_receiver(&net, height);
+        let names: Vec<_> = pools.iter().map(ToString::to_string).collect();
+        assert_eq!(serde_json::json!(names), serde_json::json!(pools));
+        let named = format!("rejected shielded pools ({})", names.join(", "));
+        if let Err(error) = &coinbase {
+            let is_named = error.to_string().contains(&named);
+            assert_eq!(
+                is_named,
+                params.can_be_paid_outside(&[], orchard_pool),
+                "{error}"
+            );
+        }
+
+        // Startup judges the address as the coinbase pays it from the last network upgrade on.
+        let last_net = match height {
+            height if height == nu6_3 => &net,
+            height if height == before => &without_nu6_3,
+            _ => &without_nu5,
+        };
+        assert_eq!(
+            params.has_receiver_outside(&pools, last_net),
+            coinbase.is_ok(),
+            "{address}, {pools:?}, {height:?}"
+        );
+
+        let tx: Result<Transaction, _> =
+            coinbase.map(|tx| tx.data.as_ref().zcash_deserialize_into().unwrap());
+        let paid_pool = match &tx {
+            Err(_) => "no receiver",
+            Ok(tx) if tx.has_sapling_shielded_data() => "sapling",
+            Ok(tx) if tx.has_orchard_shielded_data() => "orchard",
+            Ok(tx) if tx.has_ironwood_shielded_data() => "ironwood",
+            Ok(_) => "transparent",
+        };
+        assert_eq!(paid_pool, paid, "{address}, {height:?}");
+    }
 }
 
 /// Coinbase fee metadata reports the value collected, with ZIP 235 rounded once per block.

@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use zebra_rpc::ShieldedPool;
+
 /// Mempool configuration section.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
@@ -47,6 +49,16 @@ pub struct Config {
     /// If unset, defaults to [`DEFAULT_MAX_DATACARRIER_BYTES`]. This size includes the OP_RETURN
     /// opcode and pushdata overhead. Matches zcashd's `-datacarriersize` default behavior.
     pub max_datacarrier_bytes: Option<u32>,
+
+    /// The shielded pools whose transactions this node refuses to accept into its mempool, relay
+    /// or mine: any of `"sapling"`, `"orchard"` and `"ironwood"`. Empty by default.
+    ///
+    /// This is node policy, not a consensus rule: blocks with these transactions stay valid.
+    /// The coinbase transactions Zebra builds skip the `mining.miner_address` receivers that they
+    /// would pay into a listed pool, and Zebra refuses to start when that leaves none. An Orchard
+    /// receiver is paid into the Ironwood pool from NU6.3, and into the Orchard pool before it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reject_shielded_pools: Vec<ShieldedPool>,
 }
 
 impl Default for Config {
@@ -67,6 +79,7 @@ impl Default for Config {
             debug_enable_at_height: None,
 
             max_datacarrier_bytes: Some(DEFAULT_MAX_DATACARRIER_BYTES),
+            reject_shielded_pools: Vec::new(),
         }
     }
 }

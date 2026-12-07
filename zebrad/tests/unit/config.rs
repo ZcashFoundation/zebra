@@ -1151,6 +1151,35 @@ fn config_zebra_mining_miner_address_from_toml() {
     );
 }
 
+/// `mempool.reject_shielded_pools` lists pools by their lowercase names, in TOML or separated by
+/// commas in the only environment variable that is split at commas.
+#[test]
+fn config_mempool_reject_shielded_pools() {
+    use zebrad::components::mempool::config::ShieldedPool::*;
+
+    let env = EnvGuard::new();
+    let mut file = Builder::new()
+        .suffix(".toml")
+        .tempfile()
+        .expect("create temp file");
+    file.write_all(b"mempool.reject_shielded_pools = ['sapling', 'ironwood']")
+        .expect("write");
+    let load = || ZebradConfig::load(Some(file.path().to_path_buf()));
+    let config = load().expect("the pool names are valid");
+    assert_eq!(config.mempool.reject_shielded_pools, [Sapling, Ironwood]);
+
+    env.set_var("ZEBRA_MEMPOOL__REJECT_SHIELDED_POOLS", "sapling,orchard");
+    env.set_var("ZEBRA_TRACING__FILTER", "info,zebrad=debug");
+    let config = load().expect("the pool names are valid");
+    assert_eq!(config.mempool.reject_shielded_pools, [Sapling, Orchard]);
+    assert_eq!(config.tracing.filter.as_deref(), Some("info,zebrad=debug"));
+
+    for invalid in ["sapling,sprout", ""] {
+        env.set_var("ZEBRA_MEMPOOL__REJECT_SHIELDED_POOLS", invalid);
+        load().expect_err("an unknown or empty pool name is a config error");
+    }
+}
+
 // --- Sensitive env deny-list behaviour ---
 
 #[test]

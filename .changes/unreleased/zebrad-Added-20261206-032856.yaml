@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: Added the `mempool.reject_shielded_pools` setting (with `ZEBRA_MEMPOOL__REJECT_SHIELDED_POOLS` and the `zebrad start --reject-shielded-pool` flag), a list of the shielded pools (`sapling`, `orchard`, `ironwood`) whose transactions this node refuses to accept into its mempool, relay, or mine, and that the coinbase transactions it builds do not pay into.
+time: 2026-12-06T03:28:56.975354783Z

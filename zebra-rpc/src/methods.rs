@@ -119,7 +119,7 @@ use types::{
         precompute,
         proposal::proposal_block_from_template,
         BlockTemplateResponse, BlockTemplateTimeSource, GetBlockTemplateHandler,
-        GetBlockTemplateParameters, GetBlockTemplateResponse, MinerParams,
+        GetBlockTemplateParameters, GetBlockTemplateResponse, MinerParams, ShieldedPool,
     },
     get_blockchain_info::GetBlockchainInfoBalance,
     get_mempool_info::GetMempoolInfoResponse,
@@ -1042,6 +1042,48 @@ where
         VersionString: ToString + Clone + Send + 'static,
         UserAgentString: ToString + Clone + Send + 'static,
     {
+        Self::new_with_options(
+            network,
+            mining_config,
+            debug_force_finished_sync,
+            build_version,
+            user_agent,
+            mempool,
+            state,
+            read_state,
+            block_verifier_router,
+            sync_status,
+            latest_chain_tip,
+            address_book,
+            last_warn_error_log_rx,
+            mined_block_sender,
+            Vec::new(),
+        )
+    }
+
+    /// Creates an RPC handler that builds no coinbase output in `rejected_shielded_pools`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options<VersionString, UserAgentString>(
+        network: Network,
+        mining_config: config::mining::Config,
+        debug_force_finished_sync: bool,
+        build_version: VersionString,
+        user_agent: UserAgentString,
+        mempool: Mempool,
+        state: State,
+        read_state: ReadState,
+        block_verifier_router: BlockVerifierRouter,
+        sync_status: SyncStatus,
+        latest_chain_tip: Tip,
+        address_book: AddressBook,
+        last_warn_error_log_rx: LoggedLastEvent,
+        mined_block_sender: Option<mpsc::Sender<(block::Hash, block::Height)>>,
+        rejected_shielded_pools: Vec<ShieldedPool>,
+    ) -> (Self, JoinHandle<()>)
+    where
+        VersionString: ToString + Clone + Send + 'static,
+        UserAgentString: ToString + Clone + Send + 'static,
+    {
         let (runner, queue_sender) = Queue::start();
 
         let mut build_version = build_version.to_string();
@@ -1058,6 +1100,7 @@ where
             block_verifier_router,
             sync_status,
             mined_block_sender,
+            rejected_shielded_pools,
         );
 
         let rpc_impl = RpcImpl {
@@ -3031,7 +3074,6 @@ where
         //
         // Apart from random weighted transaction selection,
         // the template only depends on the previously fetched data.
-        // This processing never fails.
 
         tracing::debug!(
             mempool_tx_hashes = ?mempool_txs
@@ -3056,7 +3098,8 @@ where
             mempool_tx_deps,
             Some(&coinbase_cache),
             parent_nsm_value_balance,
-        );
+        )
+        .map_misc_error()?;
 
         tracing::debug!(
             selected_mempool_tx_hashes = ?mempool_txs
@@ -3076,7 +3119,7 @@ where
             server_long_poll_id,
             mempool_txs,
             submit_old,
-        );
+        )?;
         metrics::histogram!("rpc.getblocktemplate.build.duration_seconds")
             .record(build_started.elapsed().as_secs_f64());
 
