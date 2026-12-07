@@ -87,6 +87,7 @@ derive-new = "0.5"
 dirs = "6.0"
 ed25519-zebra = "5.0.0"
 equihash = { version = "0.3.1", features = ["unsafe-verifier"] }
+f4jumble = "0.1.2"
 futures = "0.3.32"
 futures-core = "0.3.31"
 futures-util = "0.3.31"

@@ -91,6 +91,7 @@ zcash_primitives = { workspace = true, features = ["transparent-inputs"] }
 sapling-crypto.workspace = true
 zcash_protocol.workspace = true
 zcash_address.workspace = true
+f4jumble.workspace = true
 zcash_transparent = { workspace = true }
 sinsemilla = { workspace = true, features = ["merkle-table"] }
 

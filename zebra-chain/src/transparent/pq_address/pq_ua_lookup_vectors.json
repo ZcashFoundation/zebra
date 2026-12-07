@@ -1,0 +1,679 @@
+{
+  "description": "PQ lookup-string vectors: ZIP 316 Revision 2 `tu` addresses holding one post-quantum receiver (typecode 0x04, provisional, data = scheme byte || 32-byte commitment). Written by an independent encoder from the specifications, not from this crate.",
+  "max_lookup_length": 256,
+  "probe": {
+    "main": "tu1jkjhp9mzx0r5t78qpljzgr3s20uyhzdhnthx9mq9xh872zk30fds4tne43ftp89ac3z5cw2yxllvq27pnv7q9kax",
+    "test": "tutest199edqd0q0786fezs2gwwlq5f454jg9cvufydyragzvfppq4qvmtz8063vezrc23g6xmv76mrj85u3pwgwcju8arl",
+    "regtest": "turegtest13eze2anze3pvcsz2ck90h5j9kglaymsea54vfq336zr7zzmfdwxk64k96hz7m5u5ya3ez4yryg07k86uqgrfkxgf"
+  },
+  "cases": [
+    {
+      "name": "pq_only",
+      "network": "main",
+      "address": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "The bare lookup string: its own canonical form."
+    },
+    {
+      "name": "pq_zero_commitment",
+      "network": "main",
+      "address": "tu1jkjhp9mzx0r5t78qpljzgr3s20uyhzdhnthx9mq9xh872zk30fds4tne43ftp89ac3z5cw2yxllvq27pnv7q9kax",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tu1jkjhp9mzx0r5t78qpljzgr3s20uyhzdhnthx9mq9xh872zk30fds4tne43ftp89ac3z5cw2yxllvq27pnv7q9kax",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "note": "The probe string lightwalletd sends to learn whether the node accepts PQ addresses."
+    },
+    {
+      "name": "pq_expiry_height",
+      "network": "main",
+      "address": "tu1hqlp6sxr2sqh6xv5v77f6hgn6gysr4ag9psen325xfr26fs7a0tcdq7gf677vnh5d6sctj5lmc25f5k5xrp6lms3dpwqm6lwdy",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "Address Expiry is MUST-understand: parsed, then ignored by a lookup. The canonical form drops it."
+    },
+    {
+      "name": "pq_expiry_height_and_time",
+      "network": "main",
+      "address": "tu1jcseny07k9g2vu7vvgj3n44r45jlv9qyg6tayrhrukz6y94k5mjf6fgurpp6nngfv02c7rzu63mlyg0ajqww0lrsvqzwuugqkpr8j9rzq5ns6nzupx",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "Both Address Expiry items. The canonical form drops them."
+    },
+    {
+      "name": "pq_unknown_should_understand_metadata",
+      "network": "main",
+      "address": "tu1fwpng08ud8wy05v4mzxq29erqmvspg98rmcqdmyatc203mufetmdr6uj2ypu9gdcysaya5h3vmd3s2y6yq7p50mzpy6tv2qh",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "An unknown SHOULD-understand metadata item is ignored. The canonical form drops it."
+    },
+    {
+      "name": "pq_only_uppercase",
+      "network": "main",
+      "address": "TU1YWEADKT6XP0S309RELWHM44NJEHV35XDY64EDHDMT9KWEZXZYL3ECD6XNR3TAPSGWQFV8U3J4DSERC6H8CTUVH58",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "BIP 350 accepts an all-uppercase string, and the canonical form is lowercase. Upstream zcash_address 0.14 rejects it (UnknownPrefix), so a parser built on it lowercases first."
+    },
+    {
+      "name": "pq_only",
+      "network": "test",
+      "address": "tutest1t608s4t9qzr0a06wdfgs0z98fn6d25xts7m43dw0dur6h8npwtxjgttq5kaz9rjhsmw5mm39v5x3mtvqpu703tfx",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tutest1t608s4t9qzr0a06wdfgs0z98fn6d25xts7m43dw0dur6h8npwtxjgttq5kaz9rjhsmw5mm39v5x3mtvqpu703tfx",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "The bare lookup string: its own canonical form."
+    },
+    {
+      "name": "pq_zero_commitment",
+      "network": "test",
+      "address": "tutest199edqd0q0786fezs2gwwlq5f454jg9cvufydyragzvfppq4qvmtz8063vezrc23g6xmv76mrj85u3pwgwcju8arl",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tutest199edqd0q0786fezs2gwwlq5f454jg9cvufydyragzvfppq4qvmtz8063vezrc23g6xmv76mrj85u3pwgwcju8arl",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "note": "The probe string lightwalletd sends to learn whether the node accepts PQ addresses."
+    },
+    {
+      "name": "pq_expiry_height",
+      "network": "test",
+      "address": "tutest1d548p7elgl28rvwz4huzhf2h0lq8mx3et8s4h2jxad9r8xpn2wfuq34mgjk8dh940sts4hutsa0n5kdm8eykss2vrp6sz76ha5",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tutest1t608s4t9qzr0a06wdfgs0z98fn6d25xts7m43dw0dur6h8npwtxjgttq5kaz9rjhsmw5mm39v5x3mtvqpu703tfx",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "Address Expiry is MUST-understand: parsed, then ignored by a lookup. The canonical form drops it."
+    },
+    {
+      "name": "pq_expiry_height_and_time",
+      "network": "test",
+      "address": "tutest1ahq2l3ck68veyfukmvmtm63u8cgtyylacakx0p9ezj9vs3terpedpxu3ltx0a4vfdseu9xfqkkzdahxeq7msacxk8p9d6ecwyxk4zhxp69qqkckxc0",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tutest1t608s4t9qzr0a06wdfgs0z98fn6d25xts7m43dw0dur6h8npwtxjgttq5kaz9rjhsmw5mm39v5x3mtvqpu703tfx",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "Both Address Expiry items. The canonical form drops them."
+    },
+    {
+      "name": "pq_unknown_should_understand_metadata",
+      "network": "test",
+      "address": "tutest1vsghql3mdx2neyr3tups6z78d597v9408qnqwnkul0c329rfsnap89zwsy7vv0w5h7ak340543zrq3klsdh69czx4uu6l3qs",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tutest1t608s4t9qzr0a06wdfgs0z98fn6d25xts7m43dw0dur6h8npwtxjgttq5kaz9rjhsmw5mm39v5x3mtvqpu703tfx",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "An unknown SHOULD-understand metadata item is ignored. The canonical form drops it."
+    },
+    {
+      "name": "pq_only_uppercase",
+      "network": "test",
+      "address": "TUTEST1T608S4T9QZR0A06WDFGS0Z98FN6D25XTS7M43DW0DUR6H8NPWTXJGTTQ5KAZ9RJHSMW5MM39V5X3MTVQPU703TFX",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tutest1t608s4t9qzr0a06wdfgs0z98fn6d25xts7m43dw0dur6h8npwtxjgttq5kaz9rjhsmw5mm39v5x3mtvqpu703tfx",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "BIP 350 accepts an all-uppercase string, and the canonical form is lowercase. Upstream zcash_address 0.14 rejects it (UnknownPrefix), so a parser built on it lowercases first."
+    },
+    {
+      "name": "pq_only",
+      "network": "regtest",
+      "address": "turegtest1mhglswmzvy6tezcwhg9ka3gtk4wpz4d2fhncx0fyw0jyg5qcn4ex66te43g332hutsrayxuglaxlg46ry5uyjr6z",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "turegtest1mhglswmzvy6tezcwhg9ka3gtk4wpz4d2fhncx0fyw0jyg5qcn4ex66te43g332hutsrayxuglaxlg46ry5uyjr6z",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "The bare lookup string: its own canonical form."
+    },
+    {
+      "name": "pq_zero_commitment",
+      "network": "regtest",
+      "address": "turegtest13eze2anze3pvcsz2ck90h5j9kglaymsea54vfq336zr7zzmfdwxk64k96hz7m5u5ya3ez4yryg07k86uqgrfkxgf",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "turegtest13eze2anze3pvcsz2ck90h5j9kglaymsea54vfq336zr7zzmfdwxk64k96hz7m5u5ya3ez4yryg07k86uqgrfkxgf",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "note": "The probe string lightwalletd sends to learn whether the node accepts PQ addresses."
+    },
+    {
+      "name": "pq_expiry_height",
+      "network": "regtest",
+      "address": "turegtest1hk7793e4xk9k7vseukkrqc9d46n289gswm2nt3kem5tpy6hvtx3xgqvq9kxprj9rj4asq99e4km3n2pevjsmqgv05gcs5g7ghr",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "turegtest1mhglswmzvy6tezcwhg9ka3gtk4wpz4d2fhncx0fyw0jyg5qcn4ex66te43g332hutsrayxuglaxlg46ry5uyjr6z",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "Address Expiry is MUST-understand: parsed, then ignored by a lookup. The canonical form drops it."
+    },
+    {
+      "name": "pq_expiry_height_and_time",
+      "network": "regtest",
+      "address": "turegtest1kftevqrxc2z4qu0ymwfpr6wlp9mss49w7n6j53k02uckngh45ankgmuwhud6uv0tc3eld0t4mm84ffjq4tlruhvlve2gnmsc6yrdrtu8atrq4h7nkd",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "turegtest1mhglswmzvy6tezcwhg9ka3gtk4wpz4d2fhncx0fyw0jyg5qcn4ex66te43g332hutsrayxuglaxlg46ry5uyjr6z",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "Both Address Expiry items. The canonical form drops them."
+    },
+    {
+      "name": "pq_unknown_should_understand_metadata",
+      "network": "regtest",
+      "address": "turegtest1mur64mvf4tm557gz6qu4r747g0fkn2uwth507fkqfrqmmx0ke5sxjtdsw6v46c6grhhdwetkgrajzrj4y6s8303w2sxk2jmt",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "turegtest1mhglswmzvy6tezcwhg9ka3gtk4wpz4d2fhncx0fyw0jyg5qcn4ex66te43g332hutsrayxuglaxlg46ry5uyjr6z",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "An unknown SHOULD-understand metadata item is ignored. The canonical form drops it."
+    },
+    {
+      "name": "pq_only_uppercase",
+      "network": "regtest",
+      "address": "TUREGTEST1MHGLSWMZVY6TEZCWHG9KA3GTK4WPZ4D2FHNCX0FYW0JYG5QCN4EX66TE43G332HUTSRAYXUGLAXLG46RY5UYJR6Z",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "turegtest1mhglswmzvy6tezcwhg9ka3gtk4wpz4d2fhncx0fyw0jyg5qcn4ex66te43g332hutsrayxuglaxlg46ry5uyjr6z",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "BIP 350 accepts an all-uppercase string, and the canonical form is lowercase. Upstream zcash_address 0.14 rejects it (UnknownPrefix), so a parser built on it lowercases first."
+    },
+    {
+      "name": "pq_unknown_scheme",
+      "network": "main",
+      "address": "tu194wq3lphrysgmeljh7v0wjpqjefnlemv2f09382numuecgmvzh7s9l3lp2upq08v65p5d22sk3nr7a6fgu8sg2ru",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tu194wq3lphrysgmeljh7v0wjpqjefnlemv2f09382numuecgmvzh7s9l3lp2upq08v65p5d22sk3nr7a6fgu8sg2ru",
+      "format": 0,
+      "scheme": 7,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "A consumer must not reject a receiver because it does not know its scheme."
+    },
+    {
+      "name": "pq_and_p2pkh",
+      "network": "main",
+      "address": "tu1csqy8jwwmk0w4zeqepnxxmr5skqckenencej74qqlt4qj4rqc6rvlcsu8wdlmwmktuwqk7u52gtms3zlslnazd5mlp89efrnyuvdfklmvjwgxxcjmvdcznl7dtf",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "An address with a PQ receiver must not contain a legacy P2PKH receiver."
+    },
+    {
+      "name": "pq_and_unknown_receiver",
+      "network": "main",
+      "address": "tu1lmyt6mvgyxln5c96hsg7qnt4lrvw49yfn2s3lzy9nhu8zw70njktv2jxqzyh9xdjpv4uv5n6nkaumjk5v6z500n7g8rl4p9ypsftjysm4h5tc049tls7kjm6udqu9ql9y989w036e7vu2y",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "Consumers ignore an unknown receiver beside a PQ receiver, as ZIP 316 requires, so the address is valid. A lookup takes one data item, so the unknown receiver still makes it ineligible."
+    },
+    {
+      "name": "orchard_and_pq",
+      "network": "main",
+      "address": "tu1dzxx3k83tgyatunps4l7ws0865phznk4yjs0hvsd4m5fkuclwsen2njhd0prsrxzd2w8hjns4em7yg2lyxneq2xn6t3jtaagj3jc9st2qlql2f2ksmpsdfg2ycarjd2k7wccx2pyg57fhspcr7skr7y5as5epver",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "A mixed `tu` payment address with a PQ receiver and an Orchard-protocol receiver is valid but names more than a key."
+    },
+    {
+      "name": "pq_and_p2pkh",
+      "network": "test",
+      "address": "tutest1gxlcpmrpc6dudehdzcvd24xalfp72cuvyt8ufsgfln2esdc48uyzdsxcks65rky6masvhjxls7yr6rargdyw94qggc9jdy0uh6kalh96hwg52hv0qkkrsnec00k",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "An address with a PQ receiver must not contain a legacy P2PKH receiver."
+    },
+    {
+      "name": "pq_and_unknown_receiver",
+      "network": "test",
+      "address": "tutest1kqxfutxg6lraym233la2ff2294fnj2mrnwyc3sxmwtkzn8ystckw4r3f409x00p22tqj9d3fng3qatqwy0lf7479qc2unrzkjssre597yx3lu97gqatclw08g8k7y506u2jelnquc8uu06",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "Consumers ignore an unknown receiver beside a PQ receiver, as ZIP 316 requires, so the address is valid. A lookup takes one data item, so the unknown receiver still makes it ineligible."
+    },
+    {
+      "name": "orchard_and_pq",
+      "network": "test",
+      "address": "tutest19ns7ae8rf2pl3gh3tm6w0wqrhrt5sctxrln48ss9eclcfsq9uukuwqqc4tnj2gyx04cgdvcwevs3lnxqcnjhznvm98ce0e8v5kwnd80f375xl0fd9s5922awf4raz3jqusd65auuvdt5pa86h6t3nd3kpuuwq587",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "A mixed `tu` payment address with a PQ receiver and an Orchard-protocol receiver is valid but names more than a key."
+    },
+    {
+      "name": "pq_and_p2pkh",
+      "network": "regtest",
+      "address": "turegtest1ua37ceasl2fgfsu8eg54mfkpu5453h4k4txfmlw2pp3hjf4p8k0907cnkqxw095dvg9yvqnxu5wk950sgy7xjz2uaqj6xjhcdtjy8ck3qua804p8973k5whgf2t",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "An address with a PQ receiver must not contain a legacy P2PKH receiver."
+    },
+    {
+      "name": "pq_and_unknown_receiver",
+      "network": "regtest",
+      "address": "turegtest19xdgau8kredxn7qr7dkfa2yz47hgyjs792n7cmyzuegcr749l4sm2tzf5n4af2qvnpc03nthudyde0qny885nlam02vvqdttedvpsvmcj8lh9ha35s89rs2h80u3tuzkk9cm4lfc9kj2fr",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "Consumers ignore an unknown receiver beside a PQ receiver, as ZIP 316 requires, so the address is valid. A lookup takes one data item, so the unknown receiver still makes it ineligible."
+    },
+    {
+      "name": "orchard_and_pq",
+      "network": "regtest",
+      "address": "turegtest1gggutvzns44dnzj3v9gnvwtrjcrhg042ay8eqtwma0k7my6vk90yruazft9gk9q8yk2spz9pcksj0q0nccenc94e8r7h6g9mchg0e8xgnxcvajuartwhfmgadm8whhmhefnq4qsecgwtmwqekakawzvmwy2r6srv",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "A mixed `tu` payment address with a PQ receiver and an Orchard-protocol receiver is valid but names more than a key."
+    },
+    {
+      "name": "pq_and_p2sh",
+      "network": "main",
+      "address": "tu1p4c9dhrunaqegud38hn70hsghh8efavfjgfu4c5s04rrhlvr6mmr8dl9n97fl4tdx9tst4a0xk65y463c5w24f59aefplqem0rxr5gxs9g3et57w4h6mk94q2mz",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "An address with a PQ receiver must not contain a legacy P2SH receiver."
+    },
+    {
+      "name": "pq_and_sapling",
+      "network": "main",
+      "address": "tu1g20afez2zdvnqagysv0y0t8ue9s37a39crr0ewscx2f5uhymfaxpjgxdfjt4u67whsuwffhgxsmc08nkk4t0ngrqc9reurwykvx8pd3sdjv74gueqc7ka7jahl99sv6tq6un680leef4f4su42d0gsgq3q39fjv4",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "An address with a PQ receiver must not contain a Sapling receiver."
+    },
+    {
+      "name": "p2pkh_orchard_and_pq",
+      "network": "main",
+      "address": "tu1qu06pkydwsuqkkc9x9n2kggl8hsps8vhn699fc5nf6q6qlcpehapg75tp43rnsa9zlw6pr5avuelfk7tva7p9uu303l4xdv56qhetm8ws6j05lkhmftdpe0xaks02jelnl93ewmnm4sdma5p48ejx79fyr0ppcuw7492s60k6yx9cca4nwe8zpxfzzcegwe6m9n",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "P2PKH alongside Orchard and a PQ receiver is invalid; catches adjacency-only validators."
+    },
+    {
+      "name": "orchard_pq_and_unknown_receiver",
+      "network": "main",
+      "address": "tu13hyw3huz0z7h2us4zjdje98egp04xeljpjq98k8dxs5ymlkr0uh93m8738a9tmpn8hheeqg0g9z2dmcj5vspkkekgdwwjc65nsg54mty7v2vpn6mxdss8adjkwczgzejmcx59chxxnxeg749aecf54dc6267fmx0xes2zs42ddyn92au6dddmygawyq9232mgqr6tmpmweq5wzvl6x2qet",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "Orchard plus a PQ receiver plus an unknown receiver is valid: Consumers ignore the unknown receiver, as ZIP 316 requires."
+    },
+    {
+      "name": "orchard_and_pq_with_metadata",
+      "network": "main",
+      "address": "tu198gcgq80sdd27xp2lsxtvp7nyenyskmfu6fufjllgwgdmfemlex3gpg7v6tflrglyw8xv7xr640z3zr65tzqa57s22snvhrmq6zp2d6gwmne7qgq4sq066fx3res90znpd5adzkkvy5gkekz5vnx8rcdhk7dqad3lkdtx9p7lur8zapc",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "Permitted metadata items do not count as forbidden companion receivers alongside a PQ receiver and Orchard."
+    },
+    {
+      "name": "orchard_and_unknown_receiver",
+      "network": "main",
+      "address": "zu1ha0j2yjxnpdnx2ugar2y9yx58kgmd4xmckjkz5pe9r0agp8xqfcnu0pe6frzc2whz8tranuq0626v32n2vhs53pdt7znyt6ysa929mtq9lj3s04placm3m0np6936pshvpllvt4az6kzux3j2hen9akwgqlm0n",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "A valid address without a PQ receiver with an unknown receiver remains valid for forward compatibility."
+    },
+    {
+      "name": "p2pkh_only",
+      "network": "main",
+      "address": "tu16dk4wl785c4hzgse0h38aqra3mm0nuvy9xx0scyncg3lz9qt93l9xek092rv24vuaz2",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "A 38-byte Revision 2 address, the shortest allowed, with no PQ receiver."
+    },
+    {
+      "name": "unknown_receiver_only",
+      "network": "main",
+      "address": "tu1hnyvmqa37u44xad2evkrx2saj477atmurftmws888vcq8cuadn32wlzj278s4dxg4m3ttjv4xmv343umswraxf",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "Typecode 0x05 is not a PQ receiver here, even though it is the next code up."
+    },
+    {
+      "name": "orchard_and_pq_revision_0",
+      "network": "main",
+      "address": "u1h7aznc9n50mqxgr9mfmf4wpqcmaduvn7vwqr7dn8lxcn6a8s2zwyv5qh8peleq78su54xwa84l43v4pmvkv47svg08xvuxf8fsxfhupp480u5wd06uuhttsxkhgqru9p437gpn9twkawtj4m4m27wznmjvl3vgh5",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A Revision 0 payment address with a PQ receiver. Typecode 0x04 is defined for Revision 2 alone, so Consumers reject it beside Orchard too."
+    },
+    {
+      "name": "pq_over_length_cap",
+      "network": "main",
+      "address": "tu18mrn47au2z79pxc8g4hpz6amcfux0ljrznahut02uyk2dqe85c4mhs5z74q5hea05cu256f4a3rkuf8mmvrsq60g2npl20n65chdry734g4ujur252ml59t792kej920nptg4d48g2svttjzy4nk2hcu3dm3fufqq4kla0v5h8kw0z4zewfxsrvpmj4cusczysc62gq0lmenwmuk7qnz05rh8c58akgd370750kl9ck7rplnmzzhs67qznly7dznxdfperhwt4vnfezd72ej6d53s8kv4dry0m4f7a845hwml0nel77mhmm7ykj8wjsd67g5uul0ns7ygh078776eu30ngda3gf0nxdkzlt378pqe5egehmwzqgghcerqc07jyass5z2q3c42emsdcghucek9gy",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "A valid address longer than 256 characters, refused before decoding."
+    },
+    {
+      "name": "pq_wrong_network",
+      "network": "main",
+      "address": "tutest1t608s4t9qzr0a06wdfgs0z98fn6d25xts7m43dw0dur6h8npwtxjgttq5kaz9rjhsmw5mm39v5x3mtvqpu703tfx",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A lookup string for another network."
+    },
+    {
+      "name": "pq_in_zu",
+      "network": "main",
+      "address": "zu18hep7vt3t8agmltdp3h5gavs5yxs6m7pmsph97zdh550j5t59au5a3ett57sfmj6u0r8srqg6wcjgsyxkc0zder7",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A `zu` address must not hold a transparent receiver, and 0x04 is one."
+    },
+    {
+      "name": "pq_only_revision_0",
+      "network": "main",
+      "address": "u15uquc8ds7gnqetlzvtddgwps7ppzmfw6xtrxqwjvfekncmcy573gqm6nl3anatwdse2ed2p85xc65vkk2vuamacn",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A Revision 0 address needs a shielded receiver, and 0x04 is transparent."
+    },
+    {
+      "name": "tpq",
+      "network": "main",
+      "address": "tpq1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clsffmksu",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The withdrawn standalone `tpq` string."
+    },
+    {
+      "name": "pq_wrong_network",
+      "network": "test",
+      "address": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A lookup string for another network."
+    },
+    {
+      "name": "pq_in_zu",
+      "network": "test",
+      "address": "zutest10kqg9wntxsylzuf3yf57sr9njcrcch7arfuucxr7l59lsjnzzg0lmwaskvaxgy8jcewsh452vm3l645tsgl44zz9",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A `zu` address must not hold a transparent receiver, and 0x04 is one."
+    },
+    {
+      "name": "pq_only_revision_0",
+      "network": "test",
+      "address": "utest13sapxrxcu0mcl8fl6hk6tw2j4we9wpq33f5padh23trscdtru92mcx59lyyg3476uwlsgc8xnsngt9jx8q76ylsy",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A Revision 0 address needs a shielded receiver, and 0x04 is transparent."
+    },
+    {
+      "name": "tpq",
+      "network": "test",
+      "address": "tpqtest1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clssdm66m",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The withdrawn standalone `tpq` string."
+    },
+    {
+      "name": "pq_wrong_network",
+      "network": "regtest",
+      "address": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A lookup string for another network."
+    },
+    {
+      "name": "pq_in_zu",
+      "network": "regtest",
+      "address": "zuregtest1qjz3e6eqy0euynqaajvgekjjk8rdjl969et3txy3e6c3evqagvts0enflm9y3ekh4473fa7pf0gxrcmlwc47rfq5",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A `zu` address must not hold a transparent receiver, and 0x04 is one."
+    },
+    {
+      "name": "pq_only_revision_0",
+      "network": "regtest",
+      "address": "uregtest1grg4gpq26428lypptcgc69rgheqmnuzptu2nv5uhukf9e8gkzdy4nk8cg95q0avts6ewcqwv2lg3pgcpey4qu8f6",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A Revision 0 address needs a shielded receiver, and 0x04 is transparent."
+    },
+    {
+      "name": "tpq",
+      "network": "regtest",
+      "address": "tpqregtest1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clspp39ym",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The withdrawn standalone `tpq` string."
+    },
+    {
+      "name": "orchard_and_pq_in_zu",
+      "network": "main",
+      "address": "zu1uypykacmk0gtzzrrdpl7xhna2arcezxdcaf3868pve2m3kg2sd877aftjde9t20juy49vkfef0fr45wnjylkdc5qwuw3jlhpujcmzxmf4qc39akkvkgjqkjpgyngj5actqxwveayjejw28s2r0ttaajhqq6tq2yh",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "0x04 is transparent, so it is barred from `zu` beside a shielded receiver too."
+    },
+    {
+      "name": "duplicate_pq",
+      "network": "main",
+      "address": "tu1e3zrdqt694qvmftla58xmcapjt4h33htzndm3urefy9vunc4yzy0c2mf5j0j299hmpxzyljlw3gn55uzfzh9s2w6pylyk9xhuegt4hucnqh7w8hkvqm07ahglt843wg8a9l3jt65jus96why",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "Two items with typecode 0x04."
+    },
+    {
+      "name": "duplicate_expiry_height",
+      "network": "main",
+      "address": "tu18973hzpmfwsdhvpglw8f3u095nxquclvgkry5afm9vvw46ta22cd0vt0uz0fan4nuyzvu9xkjx05x934nhq5dgey62w5h7nglmva5m5l0mr",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "Two items with typecode 0xE0."
+    },
+    {
+      "name": "items_out_of_order",
+      "network": "main",
+      "address": "tu1pkpt9ecqtkcwuvlw5cezwflqyx0jgwnty4frq8jehftp9hfcj0yznwxf26873a8ffl2jyll8cvrj8j90cwqrjd6eupysne2zjk",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "Items must be in ascending typecode order."
+    },
+    {
+      "name": "unknown_must_understand_metadata",
+      "network": "main",
+      "address": "tu1su2xyxy0d5jp46gxv43l7265xnd50w3rpaxuthc5wl4gganzz6hegt7ta5v49zwyxs2tkeyp80k05cwu2rlfmdgt2sjgz",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "An unknown MUST-understand item (0xE2) makes the address invalid."
+    },
+    {
+      "name": "metadata_only",
+      "network": "main",
+      "address": "tu1kqujm9zefl2up0k9ddew835x08lwhx00y56e5dalm2jhwftcf23kwlgt39rkf4md3ju9nfg4ywpqz",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "An address needs at least one data item."
+    },
+    {
+      "name": "expiry_height_3_bytes",
+      "network": "main",
+      "address": "tu1wrzsr92mghg6tpxt06lk2l3t7yj2q6lqdk0z02jyctwkgg59nzpw2xz6f55d6pd870rxxrals3xpp6fjhxvr7sw085rn2up0",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A malformed expiry item. Catches code that drops metadata before validating it."
+    },
+    {
+      "name": "expiry_time_4_bytes",
+      "network": "main",
+      "address": "tu1k7a73srjr98tkpgaee3adkww29kg4x73du7xl30y0vtmj5h00dkvmvdey5pz4069r39ykmmjl8lerq5eq34z20dr2x0sfd5jvx",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A malformed expiry item: Address Expiry Time is 8 bytes."
+    },
+    {
+      "name": "pq_receiver_0_bytes",
+      "network": "main",
+      "address": "tu1wfk3625jxyjweclurh9f7zxvlw6st97fkz5zlxj9zqfy84xcs6njcs2jv3gq64fe5xvc7y",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A PQ receiver's data is exactly 33 bytes: a scheme byte and a 32-byte commitment."
+    },
+    {
+      "name": "pq_receiver_20_bytes",
+      "network": "main",
+      "address": "tu13lkp9csl9c3hqw2pz750pczxpldlp3tjl4u42wkjm94sj9lqsl4pc65dwqvz6e8qghn",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A PQ receiver's data is exactly 33 bytes: a scheme byte and a 32-byte commitment."
+    },
+    {
+      "name": "pq_receiver_32_bytes_bare_commitment",
+      "network": "main",
+      "address": "tu1rmgfhfqetv90cw9z2tamqlsz5rlxtjgk5a4fjfj6v8gtz266zxcx24ns7ljlcxsklas92ltmkrq2d8e0tgch8z",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A bare 32-byte commitment, without the scheme byte, is not a PQ receiver."
+    },
+    {
+      "name": "pq_receiver_34_bytes_with_format_prefix",
+      "network": "main",
+      "address": "tu13u9gday4rneunvzcesee27ze82nuyv62lhp7vx5sjpkweveg947h8vecumrqnks7rlsu7q80hxmt6z69szsqltuu4n",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A 34-byte payload prepending the format byte (00) to the scheme and commitment is invalid: the typecode implies the format."
+    },
+    {
+      "name": "non_minimal_compact_size_typecode",
+      "network": "main",
+      "address": "tu1kdfcydz0gntkfax7g7sc90lp5cxpvkqtyccs3ah3nj42vu33v2xlxzykpjvg846ye4aut55d4vvyv27vwamcvgv2a5g",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The typecode 0x04 written as a 3-byte CompactSize."
+    },
+    {
+      "name": "non_minimal_compact_size_length",
+      "network": "main",
+      "address": "tu1k5lqtsy5dm477rfkcxarlmyme682yq4mywduvfh6hxk5nztan8zdkccqjslhnpe0z8mvmn6plekp6xzklr5eq3lyqle",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The length 33 written as a 3-byte CompactSize."
+    },
+    {
+      "name": "padding_names_other_hrp",
+      "network": "main",
+      "address": "tu1t608s4t9qzr0a06wdfgs0z98fn6d25xts7m43dw0dur6h8npwtxjgttq5kaz9rjhsmw5mm39v5x3mtvqput8dv3z",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The 16-byte padding must hold the HRP the string carries."
+    },
+    {
+      "name": "padding_nonzero_byte",
+      "network": "main",
+      "address": "tu1rx0aggexxpmdqaay6ynq4arpv23fsltylc67mp2yyv66wk8v3nr4cefqne9933a5rslq34xw6vlxxy2pfc6gmk2l",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The bytes after the HRP in the padding must be zero."
+    },
+    {
+      "name": "nonzero_padding_bits",
+      "network": "main",
+      "address": "tu1hqlp6sxr2sqh6xv5v77f6hgn6gysr4ag9psen325xfr26fs7a0tcdq7gf677vnh5d6sctj5lmc25f5k5xrp6lms3dpwpxvtmsk",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The 57-byte payload leaves 4 padding bits in the last 5-bit word, and they must be zero (BIP 173). Upstream zcash_address 0.14 does not check them, so a parser built on it must."
+    },
+    {
+      "name": "bech32_checksum",
+      "network": "main",
+      "address": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8c7qum39",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A Bech32 (BIP 173) checksum: Unified Addresses use Bech32m."
+    },
+    {
+      "name": "bad_checksum",
+      "network": "main",
+      "address": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh5g",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The last checksum character changed."
+    },
+    {
+      "name": "bad_checksum_with_expiry",
+      "network": "main",
+      "address": "tu1hqlp6sxr2sqh6xv5v77f6hgn6gysr4ag9psen325xfr26fs7a0tcdq7gf677vnh5d6sctj5lmc25f5k5xrp6lms3dpwqm6lwd9",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "The last checksum character changed, on a string with metadata."
+    },
+    {
+      "name": "mixed_case",
+      "network": "main",
+      "address": "tu1YWEADKT6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "BIP 350 rejects a string of mixed case."
+    },
+    {
+      "name": "leading_space",
+      "network": "main",
+      "address": " tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "Parsers do not trim whitespace."
+    },
+    {
+      "name": "trailing_newline",
+      "network": "main",
+      "address": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58\n",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "Parsers do not trim whitespace."
+    },
+    {
+      "name": "too_short",
+      "network": "main",
+      "address": "tu1q5qsqar4qqqqqqqqqqqqqqqqqqqqqqq26aqsr",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "19 bytes, below the 38-byte minimum. F4Jumble is undefined at this length, so the bytes are not jumbled; a parser rejects the length first."
+    }
+  ]
+}
