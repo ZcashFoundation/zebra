@@ -64,8 +64,8 @@ jobs:
             echo "::error::K8S_STATE_TEST_WORKFLOW must be a workflow filename (for example, test.yml)."
             exit 1
           fi
-          if [[ -z "${NEXTEST_FILTER}" ]] || ! [[ "${NEXTEST_FILTER}" =~ ^[A-Za-z0-9_:=().,\ -]+$ ]]; then
-            echo "::error::Invalid nextest_filter value."
+          if ! [[ "${NEXTEST_FILTER}" =~ ^test\(=[A-Za-z0-9_]+(::[A-Za-z0-9_]+)*\)$ ]]; then
+            echo "::error::nextest_filter must be an exact single-test expression of the form test(=module::test_name)."
             exit 1
           fi
           if [[ -n "${ZEBRA_IMAGE}" ]] && ! [[ "${ZEBRA_IMAGE}" =~ ^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$ ]]; then
