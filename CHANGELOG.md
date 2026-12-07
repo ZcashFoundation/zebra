@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0) - 2026-12-07
 
+This release adds one setting to Zebra 7.2.0 and ends support about 2 days earlier. `mempool.reject_shielded_pools` lists the shielded pools whose transactions this node refuses into its mempool, does not relay or mine, and that its coinbase transactions do not pay into. The setting is empty by default. It is node policy, not a consensus rule: the node still accepts blocks that contain transactions of a listed pool. 7.3.0 is supported until around 14 December 2026, after block 3,676,768; upgrade to the next release before then.
+
 ### Added
 
 - Added the `mempool.reject_shielded_pools` setting (with `ZEBRA_MEMPOOL__REJECT_SHIELDED_POOLS` and the `zebrad start --reject-shielded-pool` flag), a list of the shielded pools (`sapling`, `orchard`, `ironwood`) whose transactions this node refuses to accept into its mempool, relay, or mine, and that the coinbase transactions it builds do not pay into.
