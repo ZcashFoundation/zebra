@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [21.1.0] - 2026-12-07
+
+### Added
+
+- Added `ShieldedPool`, `RpcImpl::new_with_options` and `MinerParams::has_receiver_outside`, for the shielded pools that the coinbase transactions this node builds must not pay into.
+
 ## [21.0.0] - 2026-12-01
 
 ### Breaking Changes

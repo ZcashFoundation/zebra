@@ -7510,7 +7510,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-rpc"
-version = "21.0.0"
+version = "21.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7688,7 +7688,7 @@ dependencies = [
 
 [[package]]
 name = "zebrad"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "abscissa_core",
  "bytes",

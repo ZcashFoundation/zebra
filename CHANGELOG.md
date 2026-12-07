@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0) - 2026-12-07
+
+### Added
+
+- Added the `mempool.reject_shielded_pools` setting (with `ZEBRA_MEMPOOL__REJECT_SHIELDED_POOLS` and the `zebrad start --reject-shielded-pool` flag), a list of the shielded pools (`sapling`, `orchard`, `ironwood`) whose transactions this node refuses to accept into its mempool, relay, or mine, and that the coinbase transactions it builds do not pay into.
+
+### Changed
+
+- This release is supported for 7 days, so it stops around 14 December 2026, after block 3,676,768, about 2 days earlier than 7.2.0. It logs an end of support warning for the last 4 days, from about 10 December (after block 3,662,944). Upgrade to the next release before it stops.
+
 ## [Zebra 7.2.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.2.0) - 2026-12-01
 
 This release gives miners work on a new block sooner: Zebra builds a block template as soon as a new block's proof of work is checked, rebuilds templates when the mempool verifies a transaction, and commits a solved template without validating it again. It adds compact block relay between Zebra nodes, off by default (`network.compact_block_relay`), JSON logs (`tracing.log_format`), and fixed JSON-RPC credentials (`rpc.rpc_user`), and lowers the mempool's minimum fee to 400 zatoshis per logical action. It also includes security fixes, so all node operators should upgrade. It is supported until around 17 December 2026, block 3,684,728; upgrade to the next release before then.
