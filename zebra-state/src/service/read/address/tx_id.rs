@@ -16,11 +16,16 @@ use std::{
     ops::RangeInclusive,
 };
 
-use zebra_chain::{block::Height, transaction, transparent};
+use zebra_chain::{
+    block::{self, Height},
+    transaction, transparent,
+};
 
 use crate::{
     service::{
-        finalized_state::ZebraDb, non_finalized_state::Chain, read::FINALIZED_STATE_QUERY_RETRIES,
+        finalized_state::ZebraDb,
+        non_finalized_state::Chain,
+        read::{chain_extending_finalized_tip, FINALIZED_STATE_QUERY_RETRIES},
     },
     BoxError, TransactionLocation,
 };
@@ -48,8 +53,10 @@ where
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
-        let (finalized_tx_ids, finalized_tip_range) =
+        let (finalized_tx_ids, finalized_tip_range, finalized_tip) =
             finalized_transparent_tx_ids(db, &addresses, query_height_range.clone(), max_entries);
+        // Ignore the chain if finalization committed a different fork after the query took it.
+        let chain = chain_extending_finalized_tip(chain.as_ref(), finalized_tip);
 
         // Apply the non-finalized tx ID changes.
         let chain_tx_id_changes = chain_transparent_tx_id_changes(
@@ -77,7 +84,7 @@ where
 }
 
 /// Returns the [`transaction::Hash`]es for `addresses` in the finalized chain `query_height_range`,
-/// and the finalized tip heights the transaction IDs were queried at.
+/// the finalized tip heights the transaction IDs were queried at, and the last finalized tip.
 ///
 /// If the addresses do not exist in the finalized `db`, returns an empty list.
 //
@@ -90,6 +97,7 @@ fn finalized_transparent_tx_ids(
 ) -> (
     BTreeMap<TransactionLocation, transaction::Hash>,
     Option<RangeInclusive<Height>>,
+    Option<(Height, block::Hash)>,
 ) {
     // # Correctness
     //
@@ -101,9 +109,9 @@ fn finalized_transparent_tx_ids(
     let finalized_tx_ids =
         db.partial_finalized_transparent_tx_ids(addresses, query_height_range, limit);
 
-    let end_finalized_tip = db.finalized_tip_height();
+    let end_finalized_tip = db.tip();
 
-    let finalized_tip_range = if let (Some(start_finalized_tip), Some(end_finalized_tip)) =
+    let finalized_tip_range = if let (Some(start_finalized_tip), Some((end_finalized_tip, _))) =
         (start_finalized_tip, end_finalized_tip)
     {
         Some(start_finalized_tip..=end_finalized_tip)
@@ -112,7 +120,7 @@ fn finalized_transparent_tx_ids(
         None
     };
 
-    (finalized_tx_ids, finalized_tip_range)
+    (finalized_tx_ids, finalized_tip_range, end_finalized_tip)
 }
 
 /// Returns the extra transaction IDs for `addresses` in the non-finalized chain `query_height_range`,

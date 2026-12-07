@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Fixed
+body: The address balance, UTXO and transaction ID reads no longer apply a non-finalized fork that finalization dropped during the read.
+time: 2026-12-07T23:00:00.000000000Z
