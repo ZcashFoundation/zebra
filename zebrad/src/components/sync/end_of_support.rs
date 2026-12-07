@@ -15,10 +15,9 @@ use crate::application::release_version;
 
 /// The estimated height that this release will be published.
 ///
-/// For 7.2.0 it is chosen so that the halt is Mainnet block 3,684,728, where 7.0.0 halts, so it
-/// may only move by a whole number of days of blocks (3,456 a day), together with
-/// `EOS_PANIC_AFTER`.
-pub const ESTIMATED_RELEASE_HEIGHT: u32 = 3_629_432;
+/// For 7.3.0 it is chosen so that the halt is Mainnet block 3,676,768, so it may only move by a
+/// whole number of days of blocks (3,456 a day), together with `EOS_PANIC_AFTER`.
+pub const ESTIMATED_RELEASE_HEIGHT: u32 = 3_652_576;
 
 /// The maximum number of days after `ESTIMATED_RELEASE_HEIGHT` where a Zebra server will run
 /// without halting.
@@ -27,15 +26,15 @@ pub const ESTIMATED_RELEASE_HEIGHT: u32 = 3_629_432;
 ///
 /// - Zebra will exit with a panic if the current tip height is bigger than the
 ///   `ESTIMATED_RELEASE_HEIGHT` plus this number of days.
-/// - Currently set to 16 days, so 7.2.0 halts around 17 December 2026, after block 3,684,728.
-///   That is the height where 7.0.0 halts, so `ESTIMATED_RELEASE_HEIGHT` is not rounded.
-pub const EOS_PANIC_AFTER: u32 = 16;
+/// - Currently set to 7 days, so 7.3.0 halts around 14 December 2026, after block 3,676,768. That
+///   halt height is fixed, so `ESTIMATED_RELEASE_HEIGHT` is not rounded.
+pub const EOS_PANIC_AFTER: u32 = 7;
 
 /// The number of days after `ESTIMATED_RELEASE_HEIGHT` when Zebra starts displaying end of
 /// support warnings.
 ///
-/// Zebra warns for the last 4 days of the support window.
-pub const EOS_WARN_AFTER: u32 = EOS_PANIC_AFTER - 4;
+/// Zebra warns for the last day of the support window.
+pub const EOS_WARN_AFTER: u32 = EOS_PANIC_AFTER - 1;
 
 /// A string which is part of the panic that will be displayed if Zebra halts.
 pub const EOS_PANIC_MESSAGE_HEADER: &str = "Zebra refuses to run";
