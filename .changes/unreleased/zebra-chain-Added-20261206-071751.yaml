@@ -1,4 +1,4 @@
 project: zebra-chain
 kind: Added
-body: 'Added V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)): `Transaction` deserializes and serializes them, and `Transaction::version` returns 7. Their transparent bundle has the post-quantum input and output lists of [ZIP 273](https://zips.z.cash/zip-0273), which `Transaction::has_pq_transparent_data` reports and `Transaction::inputs` and `Transaction::outputs` leave out. They need the NU8 consensus branch ID, and are not valid in blocks or the mempool yet.'
+body: 'Added V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)): `Transaction` deserializes and serializes them, and `Transaction::version` returns 7. Their transparent bundle has the post-quantum input and output lists of [ZIP 273](https://zips.z.cash/zip-0273), which `Transaction::has_pq_transparent_data` reports and `Transaction::inputs` and `Transaction::outputs` leave out. They need the NU8 consensus branch ID.'
 time: 2026-12-06T07:17:51.000000000Z

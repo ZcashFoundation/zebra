@@ -45,7 +45,7 @@ use crate::{error::TransactionError, primitives, script, BoxError};
 pub mod check;
 mod epoch;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use epoch::VerificationRulesEpoch;
 
@@ -326,6 +326,10 @@ where
             let (spent_utxos, spent_outputs) =
                 Self::block_spent_utxos(tx.clone(), known_utxos, state.clone()).await?;
 
+            // A V7 transaction states its transparent value balance, which needs the spent
+            // outputs to check.
+            check::v7_transparent_delta_matches_spent_values(tx.as_ref(), &spent_outputs)?;
+
             let cached_ffi_transaction =
                 Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
 
@@ -517,6 +521,10 @@ where
             // The UTXOs are required for almost all the async checks.
             let (spent_utxos, spent_outputs, spent_mempool_outpoints) =
                 Self::mempool_spent_utxos(tx.clone(), height, state.clone(), mempool.clone()).await?;
+
+            // A V7 transaction states its transparent value balance, which needs the spent
+            // outputs to check.
+            check::v7_transparent_delta_matches_spent_values(tx.as_ref(), &spent_outputs)?;
 
             // Mempool transactions have no block context, so there are no outputs from
             // earlier transactions in the same block to consider.
@@ -837,6 +845,7 @@ pub(crate) fn check_block_context_rules(
         TxVersion::V4 => verify_v4_transaction_network_upgrade(tx, block.network_upgrade),
         TxVersion::V5 => verify_v5_transaction_network_upgrade(tx, block.network_upgrade),
         TxVersion::V6 => verify_v6_transaction_network_upgrade(tx, block.network_upgrade),
+        TxVersion::V7 => verify_v7_transaction_network_upgrade(tx, block.network_upgrade),
         _ => Err(TransactionError::WrongVersion),
     }
 }
@@ -868,14 +877,12 @@ fn check_common_consensus_rules(
     network_upgrade: NetworkUpgrade,
     network: &Network,
 ) -> Result<(), TransactionError> {
-    // The V7 consensus rules are not implemented, so no V7 transaction is valid yet. Both
-    // verifiers reject it here, before they look up its inputs or build its sighash data.
-    if tx.tx_version() == TxVersion::V7 {
-        return Err(TransactionError::UnsupportedByNetworkUpgrade(
-            tx.version(),
-            network_upgrade,
-        ));
-    }
+    // This comes first because the other checks don't see post-quantum inputs and outputs, so they
+    // could reject a valid transaction with an error that bans the peer that sent it.
+    check::no_pq_transparent_data(tx)?;
+    // Zebra has no rules for a V7 coinbase transaction yet, so it rejects every one. This check
+    // comes before the rules below, so that none of them needs an answer for one.
+    check::v7_coinbase_is_not_supported(tx)?;
 
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
 
@@ -933,6 +940,15 @@ fn check_structure_and_network_rules(
     // so the mempool's peer scoring exempts a v4 deposit instead.
     check::sapling_value_balance_non_negative(tx, network_upgrade)?;
     check::coinbase_sapling_outputs_empty(tx, network_upgrade)?;
+
+    // The ZIP 248 rules that need no chain state, checked by `zcash_primitives`. This call comes
+    // after the branch ID check, so a V7 transaction made for a later network upgrade gets the
+    // branch ID error, which doesn't count against the peer that sent it.
+    if tx.tx_version() == TxVersion::V7 {
+        tx.check_v7_consensus_rules()
+            .map_err(|error| TransactionError::V7ConsensusRule(error.to_string()))?;
+        check::v7_has_no_zip233_amount(tx)?;
+    }
 
     // Soft fork: temporarily require transactions to not contain Orchard actions.
     //
@@ -1043,7 +1059,7 @@ fn check_maturity_height(
 ///
 /// `tx_id` must be the unmined ID of `tx`: the shielded verifiers key their caches on it, so an
 /// ID that does not identify `tx` would let one transaction's bundle be answered from another's
-/// verification. A v5 or v6 transaction's witnessed ID is passed down to the Halo2 verifier,
+/// verification. A v5, v6 or v7 transaction's witnessed ID is passed down to the Halo2 verifier,
 /// which needs the transaction's authorizing-data digest; a legacy ID has none, so those bundles
 /// are verified without consulting the Halo2 cache.
 ///
@@ -1056,9 +1072,10 @@ fn dispatch_version_verification(
     cached_ffi_transaction: Arc<CachedFfiTransaction>,
     tx_id: UnminedTxId,
 ) -> Result<AsyncChecks, TransactionError> {
-    // V5 and V6 transactions always have a witnessed ID, so this is `Some` for the versions that
-    // reach the Orchard verifiers below. It stays an `Option` rather than an assertion because a
-    // missing ID only costs a cache miss, and consensus code must not panic on transaction data.
+    // V5, V6 and V7 transactions always have a witnessed ID, so this is `Some` for the versions
+    // that reach the Orchard verifiers below. It stays an `Option` rather than an assertion
+    // because a missing ID only costs a cache miss, and consensus code must not panic on
+    // transaction data.
     let wtx_id = match tx_id {
         UnminedTxId::Witnessed(wtx_id) => Some(wtx_id),
         UnminedTxId::Legacy(_) => None,
@@ -1088,6 +1105,13 @@ fn dispatch_version_verification(
             tx_id,
             wtx_id,
         ),
+        // A V7 transaction must not reach `verify_v6_transaction`, which would panic on its
+        // sighash.
+        TxVersion::V7 => {
+            // Only the witnessed ID commits to the anchors, proofs and signatures of V7 bundles.
+            let wtx_id = wtx_id.ok_or(TransactionError::WrongVersion)?;
+            verify_v7_transaction(tx, nu, script_verifier, cached_ffi_transaction, wtx_id)
+        }
         #[allow(unreachable_patterns)]
         _ => {
             tracing::debug!(?tx, "got transaction with unsupported version");
@@ -1346,6 +1370,101 @@ fn verify_v6_transaction_network_upgrade(
     }
 }
 
+/// Verifies the scripts, proofs and signatures of a V7 ([ZIP 248]) transaction.
+///
+/// It queues the same checks as [`verify_v6_transaction`], against different sighashes: each
+/// signature of a V7 transaction has its own, and its Orchard and Ironwood bundles verify under
+/// the NU6.3 key, like those of a V6 transaction. The shared sighash that the earlier versions
+/// use does not exist for V7, and asking for it panics, so nothing here does.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+fn verify_v7_transaction(
+    tx: &Transaction,
+    nu: NetworkUpgrade,
+    script_verifier: script::Verifier,
+    cached_ffi_transaction: Arc<CachedFfiTransaction>,
+    wtx_id: transaction::WtxId,
+) -> Result<AsyncChecks, TransactionError> {
+    verify_v7_transaction_network_upgrade(tx, nu)?;
+
+    // The bundles and their sighashes come from the same cached transaction, which the
+    // verifiers' cache keys rely on.
+    let sighasher = cached_ffi_transaction.sighasher();
+    let sapling =
+        v7_bundle_with_sighashes(sighasher.sapling_bundle(), sighasher.v7_sapling_sighashes())?;
+    let orchard =
+        v7_bundle_with_sighashes(sighasher.orchard_bundle(), sighasher.v7_orchard_sighashes())?;
+    let ironwood = v7_bundle_with_sighashes(
+        sighasher.ironwood_bundle(),
+        sighasher.v7_ironwood_sighashes(),
+    )?;
+
+    // The script verifier uses the V7 sighash of each transparent input, and only accepts
+    // `SIGHASH_ALL` signatures for it.
+    Ok(
+        verify_transparent_inputs_and_outputs(tx, script_verifier, cached_ffi_transaction)?
+            .and(verify_v7_sapling_bundle(sapling, wtx_id))
+            .and(verify_v7_orchard_bundle(orchard, wtx_id))
+            .and(verify_v7_orchard_bundle(ironwood, wtx_id)),
+    )
+}
+
+/// The sighash of each spend or action of a bundle of a V7 transaction, in order, and the
+/// sighash of the bundle's binding signature.
+type V7Sighashes = (Vec<SigHash>, SigHash);
+
+/// Returns a bundle of a V7 transaction with the sighashes of its signatures, or `None` if the
+/// transaction has no such bundle.
+///
+/// # Errors
+///
+/// Returns [`TransactionError::WrongVersion`] for a bundle without sighashes, so that a bundle
+/// is never accepted without its signatures being checked. A bundle of a V7 transaction always
+/// has them: the sighash methods only return `None` for another version or a missing bundle.
+fn v7_bundle_with_sighashes<Bundle>(
+    bundle: Option<Bundle>,
+    sighashes: Option<V7Sighashes>,
+) -> Result<Option<(Bundle, V7Sighashes)>, TransactionError> {
+    match (bundle, sighashes) {
+        (Some(bundle), Some(sighashes)) => Ok(Some((bundle, sighashes))),
+        (Some(_), None) => Err(TransactionError::WrongVersion),
+        (None, _) => Ok(None),
+    }
+}
+
+/// Verifies that a V7 `transaction` is supported by `network_upgrade`.
+///
+/// V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) are only valid from NU8 onward.
+fn verify_v7_transaction_network_upgrade(
+    transaction: &Transaction,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
+    match network_upgrade {
+        NetworkUpgrade::Nu8 => Ok(()),
+
+        #[cfg(zcash_unstable = "zfuture")]
+        NetworkUpgrade::ZFuture => Ok(()),
+
+        // V7 transactions are not valid before NU8.
+        NetworkUpgrade::Genesis
+        | NetworkUpgrade::BeforeOverwinter
+        | NetworkUpgrade::Overwinter
+        | NetworkUpgrade::Sapling
+        | NetworkUpgrade::Blossom
+        | NetworkUpgrade::Heartwood
+        | NetworkUpgrade::Canopy
+        | NetworkUpgrade::Nu5
+        | NetworkUpgrade::Nu6
+        | NetworkUpgrade::Nu6_1
+        | NetworkUpgrade::Nu6_2
+        | NetworkUpgrade::Nu6_3
+        | NetworkUpgrade::Nu7 => Err(TransactionError::UnsupportedByNetworkUpgrade(
+            transaction.version(),
+            network_upgrade,
+        )),
+    }
+}
+
 /// Verifies if a transaction's transparent inputs are valid using the provided
 /// `script_verifier` and `cached_ffi_transaction`.
 ///
@@ -1518,6 +1637,40 @@ fn verify_sapling_bundle(
     async_checks
 }
 
+/// Verifies the Sapling bundle of a V7 transaction, with the sighash of each of its signatures.
+///
+/// The Sapling batch verifier checks the same consensus rules as for
+/// [`verify_sapling_bundle`]. `wtx_id` must identify the transaction that contains the bundle,
+/// and the sighashes must be that transaction's own, because the verifier's cache only keys on
+/// the ID and the binding sighash.
+fn verify_v7_sapling_bundle(
+    bundle: Option<(
+        sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>,
+        V7Sighashes,
+    )>,
+    wtx_id: transaction::WtxId,
+) -> AsyncChecks {
+    let mut async_checks = AsyncChecks::new();
+
+    if let Some((bundle, (spend_sighashes, binding_sighash))) = bundle {
+        let verifier = primitives::sapling::VERIFIER.clone();
+        #[cfg(test)]
+        let verifier = tests::SAPLING_CACHE_VERIFIER
+            .try_with(Clone::clone)
+            .unwrap_or(verifier);
+        async_checks.push(
+            verifier.oneshot(primitives::sapling::Item::new_with_sighashes(
+                bundle,
+                &spend_sighashes,
+                binding_sighash,
+                wtx_id,
+            )),
+        );
+    }
+
+    async_checks
+}
+
 /// Verifies a **v5** transaction's Orchard bundle.
 ///
 /// A v5 Orchard bundle commits to the Orchard Action circuit of the block's era, so the
@@ -1558,6 +1711,41 @@ fn verify_orchard_v6_bundle(
         sighash,
         wtx_id,
     )
+}
+
+/// Verifies the Orchard or Ironwood bundle of a V7 transaction, with the sighash of each of its
+/// signatures.
+///
+/// Like a V6 bundle, it always verifies under the NU6.3 key, see [`verify_orchard_v6_bundle`].
+/// `wtx_id` must identify the transaction that contains the bundle, and the sighashes must be
+/// that transaction's own for this bundle, because the verifier's cache only keys on the ID, the
+/// binding sighash and the bundle's pool.
+fn verify_v7_orchard_bundle(
+    bundle: Option<(
+        ::orchard::bundle::Bundle<::orchard::bundle::Authorized, ZatBalance>,
+        V7Sighashes,
+    )>,
+    wtx_id: transaction::WtxId,
+) -> AsyncChecks {
+    let mut async_checks = AsyncChecks::new();
+
+    if let Some((bundle, (action_sighashes, binding_sighash))) = bundle {
+        let item = primitives::halo2::Item::new_with_sighashes(
+            bundle,
+            &action_sighashes,
+            binding_sighash,
+            Some(wtx_id),
+        );
+
+        let verifier = primitives::halo2::cached_orchard_v6_verifier().clone();
+        #[cfg(test)]
+        let verifier = tests::HALO2_CACHE_VERIFIER
+            .try_with(Clone::clone)
+            .unwrap_or(verifier);
+        async_checks.push(verifier.oneshot(item));
+    }
+
+    async_checks
 }
 
 /// Queues an Orchard-shaped bundle's single aggregated Halo2 proof against a verifier.

@@ -105,9 +105,11 @@ fn nu7_branch_id_has_no_mempool_score_while_syncing_below_nu7() {
     );
 }
 
-/// A branch ID for an upgrade without an activation height keeps its peer score.
+/// A branch ID for a later upgrade without an activation height has no peer score, because
+/// another node can set a height for it before this release does. A branch ID for an earlier
+/// upgrade keeps its score.
 #[test]
-fn unscheduled_branch_id_keeps_mempool_score() {
+fn unscheduled_later_branch_id_has_no_mempool_score() {
     let network = ParametersBuilder::default()
         .with_slow_start_interval(zebra_chain::block::Height::MIN)
         .with_activation_heights(ConfiguredActivationHeights {
@@ -119,16 +121,19 @@ fn unscheduled_branch_id_keeps_mempool_score() {
         .clear_funding_streams()
         .to_network()
         .expect("configured network is valid");
+    assert_eq!(NetworkUpgrade::Nu7.activation_height(&network), None);
 
-    assert_eq!(
+    let score = |upgrade| {
         adjusted_mempool_misbehavior_score(
             &TransactionError::WrongConsensusBranchId,
-            Some(NetworkUpgrade::Nu7),
+            Some(upgrade),
             Height(1_000),
             &network,
-        ),
-        100,
-    );
+        )
+    };
+    assert_eq!(score(NetworkUpgrade::Nu7), 0);
+    assert_eq!(score(NetworkUpgrade::Nu8), 0);
+    assert_eq!(score(NetworkUpgrade::Nu6_2), 100);
 }
 
 /// A v4 Sapling deposit has no peer score from NU8, like any other v4 transaction from NU7, so a
@@ -170,6 +175,31 @@ fn v4_sapling_deposit_from_nu8_has_no_mempool_score() {
         assert_eq!(
             score(&deposit, Some(NetworkUpgrade::Nu8), height),
             100,
+            "{height:?}"
+        );
+    }
+}
+
+/// An NU8 branch ID has no peer score where NU8 has no height, such as on Mainnet in this release,
+/// so a peer that relays a transaction from a network where another node activated NU8 first
+/// isn't banned. A v7 transaction always has the NU8 branch ID.
+#[test]
+fn nu8_branch_id_without_nu8_height_has_no_mempool_score() {
+    let network = Network::Mainnet;
+    assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), None);
+    let tip = NetworkUpgrade::Nu7
+        .activation_height(&network)
+        .expect("NU7 has a mainnet activation height");
+
+    for height in [tip, Height(10_000_000)] {
+        assert_eq!(
+            adjusted_mempool_misbehavior_score(
+                &TransactionError::WrongConsensusBranchId,
+                Some(NetworkUpgrade::Nu8),
+                height,
+                &network,
+            ),
+            0,
             "{height:?}"
         );
     }

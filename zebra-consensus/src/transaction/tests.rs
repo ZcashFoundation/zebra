@@ -54,6 +54,7 @@ mod sigops;
 mod state_before_crypto;
 #[cfg(test)]
 mod transparent_scripts;
+pub(crate) mod v7;
 
 /// Returns the timeout duration for tests, extended when running under coverage
 /// instrumentation to account for the performance overhead.
@@ -6693,82 +6694,6 @@ async fn tx_with_pre_activation_branch_id_is_rejected() {
             mempool_rsp,
             Err(TransactionError::WrongConsensusBranchId),
             "mempool verification of V{version} with {tx_nu:?} branch ID at {height_nu:?} height"
-        );
-    }
-}
-
-/// The block and mempool verifiers reject a V7 transaction with an Ironwood bundle as not
-/// supported yet, before and from NU8.
-#[tokio::test]
-async fn v7_transaction_is_not_supported_yet() {
-    use zcash_primitives::transaction::{Authorized, TransactionData};
-    use zcash_protocol::{
-        consensus::BranchId,
-        value::{ZatBalance, Zatoshis},
-    };
-    use zebra_chain::transaction::arbitrary::fake_bundle_for_branch;
-
-    let network = test_networks::with_activations(ConfiguredActivationHeights {
-        nu8: Some(10),
-        ..Default::default()
-    });
-    let state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
-
-    let ironwood = fake_bundle_for_branch(BranchId::Nu8, ::orchard::ValuePool::Ironwood, 2, 0)
-        .expect("the Ironwood pool is defined at NU8");
-    let mut bytes = Vec::new();
-    TransactionData::<Authorized>::from_parts_v7_balanced(
-        BranchId::Nu8,
-        0,
-        0.into(),
-        ZatBalance::zero(),
-        |_| None,
-        Zatoshis::ZERO,
-        None,
-        None,
-        None,
-        Some(ironwood),
-    )
-    .expect("the fake bundle has no negative value balance")
-    .freeze()
-    .expect("a V7 transaction with the NU8 branch ID and an Ironwood bundle is valid")
-    .write(&mut bytes)
-    .expect("writing to a Vec never fails");
-    let tx: Arc<Transaction> = bytes
-        .zcash_deserialize_into()
-        .expect("a V7 transaction deserializes");
-
-    for height in [Height(9), Height(10)] {
-        let not_supported = TransactionError::UnsupportedByNetworkUpgrade(
-            7,
-            NetworkUpgrade::current(&network, height),
-        );
-
-        let block_rsp = BlockTxVerifier::new(&network, state.clone())
-            .oneshot(BlockRequest {
-                transaction_hash: tx.hash(),
-                transaction: tx.clone(),
-                known_utxos: Arc::new(HashMap::new()),
-                height,
-                time: DateTime::<Utc>::MAX_UTC,
-            })
-            .await;
-        assert_eq!(
-            block_rsp.err(),
-            Some(not_supported.clone()),
-            "block verification at {height:?}"
-        );
-
-        let mempool_rsp = MempoolTxVerifier::new_for_tests(&network, state.clone())
-            .oneshot(MempoolRequest {
-                transaction: tx.clone().into(),
-                height,
-            })
-            .await;
-        assert_eq!(
-            mempool_rsp.err(),
-            Some(not_supported.clone()),
-            "mempool verification at {height:?}"
         );
     }
 }

@@ -100,9 +100,6 @@ impl Item {
     /// cache only keys on `binding_sighash` — see this type's [`CachedItem`] implementation.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
-    //
-    // Only the tests build these items until the transaction verifier handles v7 transactions.
-    #[cfg(test)]
     pub(crate) fn new_with_sighashes(
         bundle: Bundle<Authorized, ZatBalance>,
         spend_sighashes: &[SigHash],
