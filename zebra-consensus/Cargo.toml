@@ -24,6 +24,10 @@ default = []
 
 # Production features that activate extra dependencies, or extra features in dependencies
 
+# Bundles the Sapling proving parameters (about 50 MB), so `getblocktemplate` can pay
+# a Sapling miner address.
+sapling-coinbase = ["zcash_proofs/bundled-prover"]
+
 progress-bar = [
     "howudoin",
     "zebra-state/progress-bar",
@@ -39,6 +43,7 @@ fuzzing = []
 blake2b_simd = { workspace = true }
 bellman = { workspace = true }
 bls12_381 = { workspace = true }
+jubjub = { workspace = true }
 groth16 = { workspace = true }
 halo2 = { workspace = true }
 rand = { workspace = true }
@@ -62,7 +67,7 @@ sapling-crypto = { workspace = true, features = ["multicore"]}
 orchard.workspace = true
 
 zcash_primitives.workspace = true
-zcash_proofs = { workspace = true, features = ["multicore", "bundled-prover"] }
+zcash_proofs = { workspace = true, features = ["multicore"] }
 zcash_transparent = { workspace = true }
 zcash_script = { workspace = true }
 
@@ -85,7 +90,7 @@ proptest-derive = { workspace = true, optional = true }
 
 [dev-dependencies]
 color-eyre = { workspace = true }
-jubjub = { workspace = true }
+zcash_proofs = { workspace = true, features = ["bundled-prover"] }
 
 hex = { workspace = true }
 nonempty = { workspace = true }

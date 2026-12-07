@@ -88,6 +88,10 @@ internal-miner = [
     "zebra-rpc/internal-miner",
 ]
 
+# Bundles the Sapling proving parameters (about 50 MB), so `getblocktemplate` can pay
+# a Sapling miner address
+sapling-coinbase = ["zebra-rpc/sapling-coinbase"]
+
 # Tracing and monitoring
 sentry = ["dep:sentry", "metrics-util"]
 journald = ["tracing-journald"]
@@ -307,7 +311,7 @@ proptest = { workspace = true }
 proptest-derive = { workspace = true }
 
 zebra-chain = { path = "../zebra-chain", features = ["proptest-impl", "json-conversion"] }
-zebra-consensus = { path = "../zebra-consensus", features = ["proptest-impl"] }
+zebra-consensus = { path = "../zebra-consensus", features = ["proptest-impl", "sapling-coinbase"] }
 zebra-network = { path = "../zebra-network", features = ["proptest-impl"] }
 zebra-state = { path = "../zebra-state", features = ["proptest-impl"] }
 zebra-node-services = { path = "../zebra-node-services", features = ["rpc-client"] }

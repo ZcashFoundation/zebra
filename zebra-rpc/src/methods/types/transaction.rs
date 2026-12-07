@@ -208,7 +208,16 @@ impl TransactionTemplate<NegativeOrZero> {
             }
         };
 
+        let sapling_prover = zebra_consensus::sapling_prover();
+
         let add_sapling_reward = |builder: &mut Builder<_, _>, addr: &_| {
+            if !sapling_prover.is_available() {
+                tracing::error!(
+                    "Failed to add Sapling output: zebrad was compiled without the 'sapling-coinbase' feature"
+                );
+                return None;
+            }
+
             trace_err!(
                 builder.add_sapling_output::<String>(
                     Some(sapling_crypto::keys::OutgoingViewingKey([0u8; 32])),
@@ -269,14 +278,13 @@ impl TransactionTemplate<NegativeOrZero> {
             builder.add_transparent_output(&fs_addr, fs_amount)?;
         }
 
-        let sapling_prover = zebra_consensus::sapling_prover();
         let build_result = builder.build(
             &Default::default(),
             Default::default(),
             Default::default(),
             UnwrapErr(SysRng),
-            sapling_prover,
-            sapling_prover,
+            &sapling_prover,
+            &sapling_prover,
             &FeeRule::non_standard(Zatoshis::ZERO),
         )?;
 

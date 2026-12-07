@@ -36,7 +36,8 @@ pub(crate) const MAX_USER_COINBASE_DATA_LEN: usize =
 pub struct Config {
     /// Address for receiving miner subsidy and tx fees.
     ///
-    /// Used in coinbase tx constructed in `getblocktemplate` RPC.
+    /// Used in coinbase tx constructed in `getblocktemplate` RPC. An address the coinbase can pay
+    /// through Sapling needs the `sapling-coinbase` feature.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub miner_address: Option<ZcashAddress>,
 
