@@ -1,0 +1,109 @@
+name: Dispatch K8s Stateful Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Network target for the stateful test"
+        required: true
+        type: choice
+        default: mainnet
+        options:
+          - mainnet
+          - testnet
+      nextest_profile:
+        description: "Nextest profile in the Zebra tests image"
+        required: true
+        type: choice
+        default: ci-stateful
+        options:
+          - ci-stateful
+          - ci-e2e
+      nextest_filter:
+        description: "Exact single-test nextest filter expression"
+        required: true
+        type: string
+        default: "test(=stateful::rpc::rpc_get_block_from_cached_state)"
+      zebra_image:
+        description: "Optional pinned Zebra tests image digest (leave empty to use the target workflow default)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.target }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  dispatch-k8s-stateful-test:
+    name: Dispatch K8s stateful test
+    # Uses repository-scoped app credentials, so only ZcashFoundation/zebra runs it.
+    if: github.repository == 'ZcashFoundation/zebra'
+    runs-on: ubuntu-26.04
+    permissions: {}
+    steps:
+      - name: Validate configuration and inputs
+        env:
+          TARGET_REPO: ${{ vars.K8S_STATE_TEST_REPO }}
+          TARGET_WORKFLOW: ${{ vars.K8S_STATE_TEST_WORKFLOW }}
+          NEXTEST_FILTER: ${{ inputs.nextest_filter }}
+          ZEBRA_IMAGE: ${{ inputs.zebra_image }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TARGET_REPO}" || -z "${TARGET_WORKFLOW}" ]]; then
+            echo "::error::Repository variables K8S_STATE_TEST_REPO and K8S_STATE_TEST_WORKFLOW must be configured."
+            exit 1
+          fi
+          if ! [[ "${TARGET_REPO}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::K8S_STATE_TEST_REPO must be a repository name without owner prefix."
+            exit 1
+          fi
+          if ! [[ "${TARGET_WORKFLOW}" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]]; then
+            echo "::error::K8S_STATE_TEST_WORKFLOW must be a workflow filename (for example, test.yml)."
+            exit 1
+          fi
+          if [[ -z "${NEXTEST_FILTER}" ]] || ! [[ "${NEXTEST_FILTER}" =~ ^[A-Za-z0-9_:=().,\ -]+$ ]]; then
+            echo "::error::Invalid nextest_filter value."
+            exit 1
+          fi
+          if [[ -n "${ZEBRA_IMAGE}" ]] && ! [[ "${ZEBRA_IMAGE}" =~ ^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::zebra_image must be an immutable digest reference (<image>@sha256:<64-hex>)."
+            exit 1
+          fi
+
+      - name: Generate app token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.K8S_STATE_TEST_APP_ID }}
+          private-key: ${{ secrets.K8S_STATE_TEST_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ vars.K8S_STATE_TEST_REPO }}
+          permission-actions: write
+
+      - name: Dispatch external stateful test workflow
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_OWNER: ${{ github.repository_owner }}
+          TARGET_REPO: ${{ vars.K8S_STATE_TEST_REPO }}
+          TARGET_WORKFLOW: ${{ vars.K8S_STATE_TEST_WORKFLOW }}
+          TARGET: ${{ inputs.target }}
+          NEXTEST_PROFILE: ${{ inputs.nextest_profile }}
+          NEXTEST_FILTER: ${{ inputs.nextest_filter }}
+          ZEBRA_IMAGE: ${{ inputs.zebra_image }}
+        run: |
+          set -euo pipefail
+          args=(
+            "repos/${TARGET_OWNER}/${TARGET_REPO}/actions/workflows/${TARGET_WORKFLOW}/dispatches"
+            --field "ref=main"
+            --field "inputs[action]=state-test"
+            --field "inputs[target]=${TARGET}"
+            --field "inputs[nextest_profile]=${NEXTEST_PROFILE}"
+            --field "inputs[nextest_filter]=${NEXTEST_FILTER}"
+          )
+          if [[ -n "${ZEBRA_IMAGE}" ]]; then
+            args+=(--field "inputs[zebra_image]=${ZEBRA_IMAGE}")
+          fi
+          gh api "${args[@]}"
