@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: 'Added the `transparent::pq_address` module, which parses and encodes post-quantum lookup strings: [ZIP 316](https://zips.z.cash/zip-0316) Revision 2 `tu` Unified Addresses whose only data item is one post-quantum P2SH receiver. `parse` returns the scheme byte, the commitment and the canonical lookup string of the receiver, and `encode` returns the canonical lookup string.'
+time: 2026-12-07T23:53:47.498049582Z
