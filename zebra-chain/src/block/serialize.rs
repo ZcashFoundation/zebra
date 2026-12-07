@@ -438,6 +438,9 @@ fn scan_fixed_vector(bytes: &mut &[u8], item_size: usize) -> Option<usize> {
 /// to `Transaction::zcash_deserialize`, never this scanner.
 pub(super) fn scan_transaction(bytes: &mut &[u8]) -> Option<()> {
     let version = TxVersion::read(&mut *bytes).ok()?;
+    if version == TxVersion::V7 {
+        return scan_v7_transaction_body(bytes);
+    }
     if version.has_orchard() {
         // nConsensusBranchId, nLockTime, nExpiryHeight (V5 and V6).
         skip(bytes, 12)?;
@@ -496,6 +499,33 @@ pub(super) fn scan_transaction(bytes: &mut &[u8]) -> Option<()> {
                 skip(bytes, actions.checked_mul(64)?)?;
                 skip(bytes, 64)?; // bindingSig
             }
+        }
+    }
+    Some(())
+}
+
+/// Scans a V7 transaction after its version fields, using the layout in [ZIP 248].
+///
+/// Every bundle is an entry of a map and carries its own length, so the scan steps over the
+/// bundles without reading them.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+fn scan_v7_transaction_body(bytes: &mut &[u8]) -> Option<()> {
+    skip(bytes, 8)?; // nConsensusBranchId, nExpiryHeight
+    for _ in 0..scan_count(bytes)? {
+        // An mValuePoolDeltas entry: bundleType, bundleVariant, value.
+        scan_count(bytes)?;
+        scan_count(bytes)?;
+        skip(bytes, 8)?;
+    }
+    // mEffectBundles, then mAuthBundles.
+    for _ in 0..2 {
+        for _ in 0..scan_count(bytes)? {
+            // An entry: bundleType, bundleVariant, then the bundle's length and its bytes.
+            scan_count(bytes)?;
+            scan_count(bytes)?;
+            let bundle_len = scan_count(bytes)?;
+            skip(bytes, bundle_len)?;
         }
     }
     Some(())

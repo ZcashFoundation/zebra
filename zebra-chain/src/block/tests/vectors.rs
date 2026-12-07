@@ -257,6 +257,204 @@ fn parallel_decode_zip244_and_v6_pools() {
     }
 }
 
+/// The number of copies of a transaction in a block whose last transaction is past the serial
+/// prefix of the parallel decoder, however small the transaction is.
+pub(super) const PAST_SERIAL_PREFIX: usize = 65;
+
+/// Returns the bytes of V7 transactions with each combination of a transparent, a Sapling, an
+/// Orchard and an Ironwood bundle, apart from the empty one. The last two have a transparent,
+/// a Sapling and a fee entry in their value pool deltas, and no authorizing data.
+pub(super) fn v7_transactions() -> Vec<Vec<u8>> {
+    use crate::transaction::arbitrary::shielded::fake_bundle_for_branch;
+    use ::orchard::ValuePool;
+    use zcash_primitives::transaction::{Authorized, TransactionData};
+    use zcash_protocol::{consensus::BranchId, value::ZatBalance};
+
+    let v5: Vec<_> = zebra_test::zip0244::TEST_VECTORS
+        .iter()
+        .map(|vector| Transaction::zcash_deserialize(vector.tx.as_slice()).unwrap())
+        .collect();
+    let transparent = v5
+        .iter()
+        .find_map(|tx| tx.transparent_bundle().cloned())
+        .unwrap();
+    let sapling = v5
+        .iter()
+        .find_map(|tx| tx.sapling_bundle().cloned())
+        .unwrap();
+    // Outputs and no inputs, so the bundle has no authorizing data.
+    let outputs_only = Transaction::test_v6(
+        Nu8,
+        vec![],
+        vec![transparent::Output {
+            value: Amount::try_from(1).unwrap(),
+            lock_script: transparent::Script::new(&[]),
+        }],
+        LockTime::unlocked(),
+        Height(0),
+    )
+    .transparent_bundle()
+    .cloned()
+    .unwrap();
+
+    let mut transactions: Vec<_> = (1..16)
+        .map(|pools| {
+            TransactionData::<Authorized>::from_parts_v7(
+                BranchId::Nu8,
+                0,
+                0.into(),
+                (pools & 1 != 0).then(|| transparent.clone()),
+                (pools & 2 != 0).then(|| sapling.clone()),
+                (pools & 4 != 0)
+                    .then(|| fake_bundle_for_branch(BranchId::Nu8, ValuePool::Orchard, 2, 1))
+                    .flatten(),
+                (pools & 8 != 0)
+                    .then(|| fake_bundle_for_branch(BranchId::Nu8, ValuePool::Ironwood, 2, 2))
+                    .flatten(),
+            )
+        })
+        .collect();
+    // The transparent delta that leaves a fee of 1000 zatoshis.
+    let transparent_delta =
+        ZatBalance::from_i64(1000 - i64::from(*sapling.value_balance())).unwrap();
+    transactions.push(
+        TransactionData::<Authorized>::from_parts_v7_balanced(
+            BranchId::Nu8,
+            0,
+            0.into(),
+            transparent_delta,
+            Some(transparent),
+            Some(sapling),
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    transactions.push(TransactionData::<Authorized>::from_parts_v7(
+        BranchId::Nu8,
+        0,
+        0.into(),
+        Some(outputs_only),
+        None,
+        None,
+        None,
+    ));
+
+    transactions
+        .into_iter()
+        .map(|transaction| {
+            let mut encoded = Vec::new();
+            transaction.freeze().unwrap().write(&mut encoded).unwrap();
+            encoded
+        })
+        .collect()
+}
+
+/// The layout scan ends a V7 transaction where the decoder does, so the parallel decoder gets
+/// the range of every transaction in a block of V7 transactions. Those blocks decode the same
+/// as serially, also when the scan and the decoder disagree about a transaction.
+#[test]
+fn parallel_decode_v7_transactions() {
+    use crate::{
+        block::serialize::{scan_batch, scan_transaction},
+        transaction::arbitrary::shielded::fake_bundle_for_branch,
+    };
+    use zcash_protocol::consensus::BranchId;
+
+    let _init_guard = zebra_test::init();
+
+    let cv = fake_bundle_for_branch(BranchId::Nu8, ::orchard::ValuePool::Ironwood, 2, 2)
+        .unwrap()
+        .actions()
+        .iter()
+        .next()
+        .unwrap()
+        .cv_net()
+        .to_bytes();
+    let mut ranges = Vec::new();
+    let mut rejected_after_scan = 0;
+
+    let v7 = v7_transactions();
+    for encoded in &v7 {
+        let mut decoded = encoded.as_slice();
+        let transaction = Transaction::zcash_deserialize(&mut decoded).unwrap();
+        assert_eq!(transaction.version(), 7);
+        assert!(decoded.is_empty());
+
+        let mut trailing = encoded.clone();
+        trailing.extend_from_slice(&[0xaa, 0xbb]);
+        let mut scanned = trailing.as_slice();
+        assert_eq!(scan_transaction(&mut scanned), Some(()));
+        assert_eq!(scanned, &[0xaa, 0xbb], "scanner transaction boundary");
+
+        let bytes = block_with_repeated_transaction(encoded, PAST_SERIAL_PREFIX);
+        let body = bytes.len() - PAST_SERIAL_PREFIX * encoded.len();
+        scan_batch(&bytes[body..], PAST_SERIAL_PREFIX, &mut ranges);
+        let transaction_ranges: Vec<_> = (0..PAST_SERIAL_PREFIX)
+            .map(|index| index * encoded.len()..(index + 1) * encoded.len())
+            .collect();
+        assert_eq!(
+            ranges, transaction_ranges,
+            "the scan finds each transaction"
+        );
+        assert_parallel_decode_matches_serial(&bytes);
+        for end in [bytes.len() / 2, bytes.len() - 1] {
+            assert_parallel_decode_matches_serial(&bytes[..end]);
+        }
+
+        // The scan reads the last transaction before the decoder does.
+        let last = bytes.len() - encoded.len();
+
+        // The scan follows a changed count of value pool deltas to another end, or to none.
+        // The version fields, the consensus branch ID and the expiry height come before it.
+        let mut malformed = bytes.clone();
+        malformed[last + 16] ^= 0x01;
+        let mut scanned = &malformed[last..];
+        assert!(scan_transaction(&mut scanned).is_none() || !scanned.is_empty());
+        assert_parallel_decode_matches_serial(&malformed);
+
+        // The scan accepts this layout, but the canonical point decoder rejects it.
+        if let Some(cv_offset) = encoded.windows(cv.len()).position(|bytes| bytes == cv) {
+            let mut malformed = bytes.clone();
+            malformed[last + cv_offset..last + cv_offset + cv.len()].fill(0xff);
+            let mut scanned = &malformed[last..];
+            assert_eq!(scan_transaction(&mut scanned), Some(()));
+            assert!(scanned.is_empty());
+            assert!(Block::zcash_deserialize(malformed.as_slice()).is_err());
+            assert_parallel_decode_matches_serial(&malformed);
+            rejected_after_scan += 1;
+        }
+    }
+    // The Orchard bundle and the Ironwood bundle share the action with this value commitment.
+    assert_eq!(rejected_after_scan, 12, "each Orchard or Ironwood case");
+
+    // V5 and V7 transactions in turn.
+    let v5 = zebra_test::zip0244::TEST_VECTORS
+        .iter()
+        .map(|vector| vector.tx.as_slice());
+    let mixed: Vec<&[u8]> = v5
+        .zip(v7.iter().cycle())
+        .flat_map(|(v5, v7)| [v5, v7.as_slice()])
+        .cycle()
+        .take(128)
+        .collect();
+    let mut bytes = block_with_repeated_transaction(&[], mixed.len());
+    let body = bytes.len();
+    let mut transaction_ranges = Vec::new();
+    for transaction in mixed {
+        let start = bytes.len() - body;
+        bytes.extend_from_slice(transaction);
+        transaction_ranges.push(start..bytes.len() - body);
+    }
+    assert!(Block::zcash_deserialize(bytes.as_slice()).is_ok());
+    scan_batch(&bytes[body..], transaction_ranges.len(), &mut ranges);
+    assert_eq!(
+        ranges, transaction_ranges,
+        "the scan finds each transaction"
+    );
+    assert_parallel_decode_matches_serial(&bytes);
+}
+
 #[test]
 fn parallel_decode_large_transactions_keep_byte_prefix_bounds() {
     use crate::{

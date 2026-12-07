@@ -868,6 +868,15 @@ fn check_common_consensus_rules(
     network_upgrade: NetworkUpgrade,
     network: &Network,
 ) -> Result<(), TransactionError> {
+    // The V7 consensus rules are not implemented, so no V7 transaction is valid yet. Both
+    // verifiers reject it here, before they look up its inputs or build its sighash data.
+    if tx.tx_version() == TxVersion::V7 {
+        return Err(TransactionError::UnsupportedByNetworkUpgrade(
+            tx.version(),
+            network_upgrade,
+        ));
+    }
+
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
 
     if tx.is_coinbase() {

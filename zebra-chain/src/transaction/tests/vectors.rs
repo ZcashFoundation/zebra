@@ -1925,58 +1925,11 @@ fn serialized_transaction_into_bytes_matches_as_ref() {
     assert_eq!(serialized.into_bytes(), expected);
 }
 
-/// `zcash_primitives` parses V7 transactions, and Zebra rejects them.
+/// Without the overwintered bit, 7 is a Sprout transaction version, not V7.
 #[test]
-fn v7_transactions_are_rejected() {
+fn sprout_version_7_is_not_v7() {
     let _init_guard = zebra_test::init();
 
-    // `transparent_1in_1out` in the `zip_0248_tx` vectors of zcash/zcash-test-vectors#150.
-    let bytes = hex::decode(
-        "07000080385f756e9230e1428d61990502000010270000000000000500f0d8ffffffffffff010000\
-         3e015b0ce152a8049e294c4d6e66b164939daffa2ef6ee6921481cdd86b3cc4318d9614fc820905d\
-         042b015d1a241851580000075251006a53535201cfb1cd010000040100016a",
-    )
-    .expect("valid hex");
-
-    let upstream = zcash_primitives::transaction::Transaction::read(
-        &bytes[..],
-        zcash_protocol::consensus::BranchId::Nu8,
-    )
-    .expect("zcash_primitives parses the vector");
-    assert_eq!(upstream.version(), TxVersion::V7);
-
-    assert!(matches!(
-        Transaction::zcash_deserialize(&bytes[..]),
-        Err(SerializationError::Parse(
-            "v7 transactions are not supported"
-        ))
-    ));
-}
-
-/// V7 transactions are rejected from their header, before `zcash_primitives` reads them.
-#[test]
-fn v7_transactions_are_rejected_before_parsing() {
-    let _init_guard = zebra_test::init();
-
-    // Only the header is read, so the missing version group ID isn't reached.
-    let mut reader = &[0x07, 0x00, 0x00, 0x80, 0xff][..];
-    assert!(matches!(
-        Transaction::zcash_deserialize(&mut reader),
-        Err(SerializationError::Parse(
-            "v7 transactions are not supported"
-        ))
-    ));
-    assert_eq!(reader, [0xff]);
-
-    // A short header is an end of file error.
-    for len in 0..4 {
-        assert!(matches!(
-            Transaction::zcash_deserialize(&[0x07, 0x00, 0x00, 0x80][..len]),
-            Err(SerializationError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
-        ));
-    }
-
-    // Without the overwintered bit, 7 is a valid Sprout transaction version.
     let mut bytes = zebra_test::vectors::DUMMY_TX1.to_vec();
     bytes[0] = 7;
     bytes.push(0); // nJoinSplit, in version 2 and later
