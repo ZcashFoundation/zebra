@@ -29,6 +29,8 @@ lazy_static = { workspace = true }
 ripemd = { workspace = true }
 secp256k1 = { workspace = true }
 sha2 = { workspace = true }
+# The V7 tests build transactions with `zcash_primitives`, which takes these types.
+zcash_protocol = { workspace = true }
 zebra-test = { path = "../zebra-test" }
 
 # The tests build transactions with `Transaction::test_v*`, which are gated behind this feature.

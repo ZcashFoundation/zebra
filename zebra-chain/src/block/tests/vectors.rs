@@ -340,7 +340,7 @@ pub(crate) fn v7_transaction(
 /// Returns the bytes of V7 transactions with each combination of a transparent, a Sapling, an
 /// Orchard and an Ironwood bundle, apart from the empty one. The last two have a transparent,
 /// a Sapling and a fee entry in their value pool deltas, and no authorizing data.
-pub(super) fn v7_transactions() -> Vec<Vec<u8>> {
+pub(crate) fn v7_transactions() -> Vec<Vec<u8>> {
     use crate::transaction::arbitrary::shielded::fake_bundle_for_branch;
     use ::orchard::ValuePool;
     use zcash_primitives::transaction::zip248::BundleType;

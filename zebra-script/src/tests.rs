@@ -14,6 +14,7 @@ use zebra_test::prelude::*;
 use crate::{p2sh_sigop_count, Sigops};
 
 mod interpreter;
+mod v7;
 
 lazy_static::lazy_static! {
     pub static ref SCRIPT_PUBKEY: Vec<u8> = <Vec<u8>>::from_hex("76a914f47cac1e6fec195c055994e8064ffccce0044dd788ac")

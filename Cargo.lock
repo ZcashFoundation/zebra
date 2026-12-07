@@ -7255,8 +7255,7 @@ dependencies = [
 [[package]]
 name = "zcash_script"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6944ad759dda9a90e8f004cd9cc52987c563d176b9fd80d1c93cace3bf775eda"
+source = "git+https://github.com/ZcashFoundation/zcash_script?rev=a8bcc1bccb24f17dce3757b09db3bfcf8809b620#a8bcc1bccb24f17dce3757b09db3bfcf8809b620"
 dependencies = [
  "bip32",
  "bitflags",
@@ -7574,6 +7573,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.18",
  "zcash_primitives",
+ "zcash_protocol",
  "zcash_script",
  "zcash_transparent",
  "zebra-chain",

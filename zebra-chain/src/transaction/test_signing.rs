@@ -12,9 +12,12 @@ use zcash_primitives::transaction::{
         FeeRule as _,
     },
     sighash::{PrecomputedSighashData, SignableInput},
-    Authorized, TransactionData, TxVersion, Unauthorized,
+    Authorization, Authorized, TransactionData, TxVersion, Unauthorized,
 };
-use zcash_protocol::{consensus::BranchId, value::Zatoshis};
+use zcash_protocol::{
+    consensus::{BlockHeight, BranchId},
+    value::Zatoshis,
+};
 use zcash_transparent::{
     address::TransparentAddress,
     builder::{TransparentBuilder, TransparentSigningSet},
@@ -73,6 +76,40 @@ impl Transaction {
         inputs: &[(transparent::OutPoint, transparent::Output)],
         outputs: &[(transparent::Address, Amount<NonNegative>)],
     ) -> Result<Self, BoxError> {
+        Self::signed_transparent_with_version(network, target_height, key, inputs, outputs, None)
+    }
+
+    /// Builds and signs a V7 transaction ([ZIP 248]) like [`Transaction::signed_transparent`].
+    /// NU8 must be active at `target_height`.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn signed_transparent_v7(
+        network: &Network,
+        target_height: Height,
+        key: &TransparentSigningKey,
+        inputs: &[(transparent::OutPoint, transparent::Output)],
+        outputs: &[(transparent::Address, Amount<NonNegative>)],
+    ) -> Result<Self, BoxError> {
+        Self::signed_transparent_with_version(
+            network,
+            target_height,
+            key,
+            inputs,
+            outputs,
+            Some(TxVersion::V7),
+        )
+    }
+
+    /// Builds and signs the transaction of [`Transaction::signed_transparent`] with the given
+    /// version, or with the version that `zcash_primitives` suggests for `target_height`.
+    fn signed_transparent_with_version(
+        network: &Network,
+        target_height: Height,
+        key: &TransparentSigningKey,
+        inputs: &[(transparent::OutPoint, transparent::Output)],
+        outputs: &[(transparent::Address, Amount<NonNegative>)],
+        version: Option<TxVersion>,
+    ) -> Result<Self, BoxError> {
         let target_height = compat::height_to_block_height(target_height);
 
         // The change output counts towards the fee, so it is always added below.
@@ -130,18 +167,16 @@ impl Transaction {
             .ok_or("transaction has no transparent inputs or outputs")?;
 
         let branch_id = BranchId::for_height(network, target_height);
-        let version = TxVersion::suggested_for_branch(branch_id);
+        let version = version.unwrap_or_else(|| TxVersion::suggested_for_branch(branch_id));
         let expiry_height = target_height + default_tx_expiry_delta(branch_id);
 
-        let unauthed_tx = TransactionData::<Unauthorized>::from_parts(
+        let unauthed_tx = transparent_only::<Unauthorized>(
             version,
             branch_id,
-            0,
             expiry_height,
-            Some(bundle),
-            None,
-            None,
-            None,
+            bundle,
+            inputs,
+            fee,
         )?;
         let sighash_data = PrecomputedSighashData::new(unauthed_tx, &())?;
         let signed_bundle = sighash_data
@@ -152,25 +187,66 @@ impl Transaction {
             .apply_signatures(
                 |input| {
                     *sighash_data
-                        .signature_hash(&SignableInput::Transparent(input))
+                        .signature_hash(&SignableInput::transparent(version, input))
                         .expect("the input is from this transaction")
                         .as_ref()
                 },
                 &signing_set,
             )?;
 
-        let signed_tx = TransactionData::<Authorized>::from_parts(
+        let signed_tx = transparent_only::<Authorized>(
             version,
             branch_id,
-            0,
             expiry_height,
-            Some(signed_bundle),
-            None,
-            None,
-            None,
+            signed_bundle,
+            inputs,
+            fee,
         )?
         .freeze()?;
 
         Ok(Self(signed_tx))
     }
+}
+
+/// Returns the data of a transaction that has only a transparent bundle and no lock time.
+///
+/// A V7 transaction states how much value leaves the transparent pool, which is `fee`, the
+/// value of the `spent` outputs that `bundle` does not send to its outputs.
+fn transparent_only<A: Authorization>(
+    version: TxVersion,
+    branch_id: BranchId,
+    expiry_height: BlockHeight,
+    bundle: zcash_transparent::bundle::Bundle<A::TransparentAuth, Zatoshis>,
+    spent: &[(transparent::OutPoint, transparent::Output)],
+    fee: Zatoshis,
+) -> Result<TransactionData<A>, BoxError> {
+    if version == TxVersion::V7 {
+        return Ok(TransactionData::from_parts_v7_balanced(
+            branch_id,
+            0,
+            expiry_height,
+            fee.into(),
+            |prevout| {
+                let (_, output) = spent.iter().find(|(outpoint, _)| {
+                    (&outpoint.hash.0, outpoint.index) == (prevout.hash(), prevout.n())
+                })?;
+                Zatoshis::from_u64(output.value().into()).ok()
+            },
+            Zatoshis::ZERO,
+            Some(bundle),
+            None,
+            None,
+            None,
+        )?);
+    }
+    Ok(TransactionData::from_parts(
+        version,
+        branch_id,
+        0,
+        expiry_height,
+        Some(bundle),
+        None,
+        None,
+        None,
+    )?)
 }
