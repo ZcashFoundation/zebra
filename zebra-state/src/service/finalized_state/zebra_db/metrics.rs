@@ -15,10 +15,9 @@ pub(crate) fn block_precommit_metrics(block: &Block, hash: block::Hash, height: 
     let transparent_prevout_count = block
         .transactions
         .iter()
-        .flat_map(|t| t.inputs().into_iter())
-        .count()
-        // Each block has a single coinbase input which is not a previous output.
-        - 1;
+        // A coinbase input has no outpoint.
+        .flat_map(|t| t.spent_outpoints())
+        .count();
     let transparent_newout_count = block
         .transactions
         .iter()

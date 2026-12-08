@@ -242,6 +242,21 @@ impl Transaction {
         self.transparent_bundle().is_some_and(|b| b.is_coinbase())
     }
 
+    /// Returns the block height that this transaction states as a coinbase transaction, if any.
+    ///
+    /// This reads the first input, and does not check that the transaction is a valid coinbase
+    /// transaction. It converts only that input, because `inputs()` converts and copies them all.
+    pub fn coinbase_height(&self) -> Option<block::Height> {
+        let first = self.0.transparent_bundle()?.vin.first()?;
+
+        match compat::txin_to_input(first)
+            .expect("parsing checks the height of every null-prevout input")
+        {
+            transparent::Input::Coinbase { height, .. } => Some(height),
+            transparent::Input::PrevOut { .. } => None,
+        }
+    }
+
     /// Returns `true` if this transaction has valid inputs for a non-coinbase
     /// transaction, that is, none of its transparent inputs has a null prevout.
     ///

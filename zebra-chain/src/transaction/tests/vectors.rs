@@ -1801,6 +1801,7 @@ fn non_coinbase_with_null_prevout_input_is_not_valid_non_coinbase() {
         "the null-prevout input is parsed as a coinbase input"
     );
     assert!(!tx.is_coinbase(), "two inputs is never a coinbase");
+    assert_eq!(tx.coinbase_height(), Some(Height(1)));
     assert!(
         !tx.is_valid_non_coinbase(),
         "a non-coinbase transaction with a null-prevout input is invalid"
@@ -1814,6 +1815,7 @@ fn non_coinbase_with_null_prevout_input_is_not_valid_non_coinbase() {
         .zcash_deserialize_into()
         .expect("a single regular input parses");
     assert!(!tx.is_coinbase());
+    assert_eq!(tx.coinbase_height(), None);
     assert!(tx.is_valid_non_coinbase());
 }
 

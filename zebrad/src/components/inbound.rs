@@ -32,7 +32,6 @@ use zebra_chain::{
     parameters::{Network, NetworkUpgrade},
     serialization::ZcashSerialize,
     transaction::UnminedTxId,
-    transparent,
 };
 use zebra_consensus::{router::RouterError, VerifyBlockError};
 use zebra_network::{
@@ -826,13 +825,7 @@ fn screen_compact_header(
     compact.validate()?;
     let height = compact.prefilled[0]
         .1
-        .inputs()
-        .into_iter()
-        .next()
-        .and_then(|input| match input {
-            transparent::Input::Coinbase { height, .. } => Some(height),
-            _ => None,
-        })
+        .coinbase_height()
         .ok_or("compact coinbase has no height")?;
     if NetworkUpgrade::current(network, height) < NetworkUpgrade::Nu5 {
         return Err("compact authentication requires NU5 commitments".into());
