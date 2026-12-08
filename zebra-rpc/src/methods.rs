@@ -314,6 +314,10 @@ pub trait Rpc {
     /// V7 transactions have the same extra fields as in `getrawtransaction`.
     ///
     /// The undocumented `chainwork` field is not returned.
+    ///
+    /// With verbosity>=2, v7 transaction objects include `pqvin` and `pqvout` only when the
+    /// transaction has post-quantum inputs or outputs. Each `pqvout[].n` continues the output
+    /// numbering after the legacy outputs.
     #[method(name = "getblock")]
     async fn get_block(
         &self,
@@ -440,6 +444,9 @@ pub trait Rpc {
     ///
     /// The JSON object of a V7 transaction has `valuePoolDeltas`. A V7 coinbase transaction has an
     /// empty `vin`, and a `coinbase` object with its block height and miner data.
+    /// Verbose v7 transaction output includes `pqvin` and `pqvout` only when the
+    /// transaction has post-quantum inputs or outputs. Each `pqvout[].n` continues the
+    /// output numbering after the legacy outputs.
     #[method(name = "getrawtransaction")]
     async fn get_raw_transaction(
         &self,

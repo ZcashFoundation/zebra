@@ -417,6 +417,18 @@ pub struct TransactionObject {
     #[serde(rename = "vout")]
     pub(crate) outputs: Vec<Output>,
 
+    /// Post-quantum (PQ) transparent inputs of a v7 transaction, in encoding order,
+    /// omitted when the transaction has none.
+    #[serde(rename = "pqvin", default, skip_serializing_if = "Vec::is_empty")]
+    #[new(default)]
+    pub(crate) pq_inputs: Vec<PqInput>,
+
+    /// Post-quantum (PQ) transparent outputs of a v7 transaction, in encoding order,
+    /// omitted when the transaction has none.
+    #[serde(rename = "pqvout", default, skip_serializing_if = "Vec::is_empty")]
+    #[new(default)]
+    pub(crate) pq_outputs: Vec<PqOutput>,
+
     /// Sapling spends of the transaction.
     #[serde(rename = "vShieldedSpend")]
     pub(crate) shielded_spends: Vec<ShieldedSpend>,
@@ -853,6 +865,111 @@ pub struct ScriptSig {
     hex: Script,
 }
 
+/// A post-quantum (PQ) transparent input of a v7 transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqInput {
+    /// The id of the transaction that created the spent PQ output.
+    txid: String,
+    /// The output index of the spent PQ output.
+    vout: u32,
+    /// The script that the input's authorizing data carries.
+    #[serde(rename = "scriptSig")]
+    script_sig: PqScriptSig,
+    /// The input's sequence number.
+    sequence: u32,
+}
+
+impl PqInput {
+    fn from_input(input: &zebra_chain::transparent::PqInput) -> Self {
+        Self {
+            txid: input.outpoint.hash.encode_hex(),
+            vout: input.outpoint.index,
+            script_sig: PqScriptSig {
+                hex: input.unlock_script.clone(),
+            },
+            sequence: input.sequence,
+        }
+    }
+}
+
+/// The scriptSig of a post-quantum (PQ) input.
+///
+/// It has no `asm`: the asm renderer rejects pushes over 520 bytes, and every PQ
+/// signature is larger.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqScriptSig {
+    /// The hex.
+    hex: Script,
+}
+
+/// A post-quantum (PQ) transparent output of a v7 transaction.
+///
+/// A PQ output has no script. It names a format and a scheme, and commits to the script that
+/// may spend it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqOutput {
+    /// The value in ZEC.
+    value: f64,
+    /// The value in zats.
+    #[serde(rename = "valueZat")]
+    value_zat: i64,
+    /// The output index, which follows the legacy outputs: PQ output `j` of a
+    /// transaction with `k` legacy outputs has the index `k + j`.
+    n: u32,
+    /// The name of the parameter set that the output's format and scheme select, eg `bonsai`,
+    /// or `unknown` when consensus rules define no such set.
+    #[serde(rename = "parameterSet")]
+    parameter_set: String,
+    /// The output's format byte.
+    format: u8,
+    /// The output's scheme byte.
+    scheme: u8,
+    /// The commitment to the script that may spend the output, as hex.
+    #[serde(with = "arrayhex")]
+    commitment: [u8; zebra_chain::transparent::PQ_COMMITMENT_LEN],
+}
+
+impl PqOutput {
+    fn from_output(output: &zebra_chain::transparent::PqOutput, n: u32) -> Self {
+        let lock = &output.lock;
+        let parameter_set = if lock.format == zebra_chain::transparent::PqFormat::ZERO
+            && lock.scheme == zebra_chain::transparent::PqScheme::BONSAI
+        {
+            "bonsai"
+        } else {
+            "unknown"
+        };
+        Self {
+            value: Zec::from(output.value).lossy_zec(),
+            value_zat: output.value.zatoshis(),
+            n,
+            parameter_set: parameter_set.to_string(),
+            format: lock.format.to_u8(),
+            scheme: lock.scheme.to_u8(),
+            commitment: lock.commitment,
+        }
+    }
+}
+
+/// The PQ outputs of `tx` as verbose RPC objects.
+///
+/// PQ output `j` has the index `k + j`, where `k` is the number of legacy outputs, because
+/// that is its outpoint index.
+fn pq_output_objects(tx: &Transaction) -> Vec<PqOutput> {
+    let legacy_outputs = tx.outputs().len();
+
+    tx.pq_outputs()
+        .iter()
+        .enumerate()
+        .map(|(j, output)| {
+            let n = (legacy_outputs + j)
+                .try_into()
+                .expect("a decoded transaction has fewer than 2^32 outputs");
+            PqOutput::from_output(output, n)
+        })
+        .collect()
+}
+
 /// A Sprout JoinSplit of a transaction.
 #[allow(clippy::too_many_arguments)]
 #[serde_with::serde_as]
@@ -1103,6 +1220,8 @@ impl Default for TransactionObject {
             fee: None,
             inputs: Vec::new(),
             outputs: Vec::new(),
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
             shielded_spends: Vec::new(),
             shielded_outputs: Vec::new(),
             joinsplits: Vec::new(),
@@ -1215,6 +1334,8 @@ impl TransactionObject {
                     script_pub_key: ScriptPubKey::from_output(output, network),
                 })
                 .collect(),
+            pq_inputs: tx.pq_inputs().iter().map(PqInput::from_input).collect(),
+            pq_outputs: pq_output_objects(&tx),
             shielded_spends: tx
                 .sapling_spends()
                 .map(|spend| {
@@ -1852,3 +1973,6 @@ mod tests {
         assert!(TransactionObject::default().joinsplits.is_empty());
     }
 }
+
+#[cfg(test)]
+mod v7_tests;

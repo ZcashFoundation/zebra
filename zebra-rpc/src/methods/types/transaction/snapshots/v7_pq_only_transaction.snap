@@ -1,0 +1,52 @@
+---
+source: zebra-rpc/src/methods/types/transaction/v7_tests.rs
+expression: json
+---
+{
+  "authdigest": "febc4fc8c6d64b2b0e379a1f6e5ed0879830fa67fb60dc1763d13d06130539ba",
+  "confirmations": 1,
+  "expiryheight": 1000,
+  "height": 1000,
+  "hex": "0700008020a387879230e142e8030000000100005a000001020202020202020202020202020202020202020202020202020202020202020203000000070000000188130000000000000001cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc0000000001000009010006050102030405",
+  "in_active_chain": true,
+  "locktime": 0,
+  "orchard": {
+    "actions": [],
+    "valueBalance": 0.0,
+    "valueBalanceZat": 0
+  },
+  "overwintered": true,
+  "pqvin": [
+    {
+      "scriptSig": {
+        "hex": "050102030405"
+      },
+      "sequence": 7,
+      "txid": "0202020202020202020202020202020202020202020202020202020202020202",
+      "vout": 3
+    }
+  ],
+  "pqvout": [
+    {
+      "commitment": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "format": 0,
+      "n": 0,
+      "parameterSet": "bonsai",
+      "scheme": 1,
+      "value": 0.00005,
+      "valueZat": 5000
+    }
+  ],
+  "size": 124,
+  "txid": "f4a8c31aa57cbd794cdd25983319e3685f5549b18dd084062b6acdbc04325b6c",
+  "vShieldedOutput": [],
+  "vShieldedSpend": [],
+  "valueBalance": 0.0,
+  "valueBalanceZat": 0,
+  "valuePoolDeltas": [],
+  "version": 7,
+  "versiongroupid": "8787a320",
+  "vin": [],
+  "vjoinsplit": [],
+  "vout": []
+}

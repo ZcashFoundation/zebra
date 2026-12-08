@@ -11,6 +11,7 @@ use crate::{
     block::MAX_BLOCK_BYTES,
     serialization::ZcashSerialize,
     transaction::{Transaction, UnminedTx},
+    transparent,
 };
 
 #[cfg(test)]
@@ -29,6 +30,11 @@ const P2PKH_STANDARD_INPUT_SIZE: usize = 150;
 
 /// The standard size of p2pkh outputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
+
+/// The size of a post-quantum (PQ) input without its length-prefixed input script, for the
+/// ZIP-317 fee calculation, in bytes: a 36-byte outpoint, a 4-byte sequence number, and the
+/// 2-byte `TransparentSighashInfo` of its V7 authorization.
+const PQ_INPUT_SIZE_WITHOUT_SCRIPT: usize = 36 + 4 + 2;
 
 /// The weight ratio cap for ZIP-317 block production.
 /// `weight_ratio_cap` in ZIP-317.
@@ -140,17 +146,25 @@ pub fn conventional_fee_weight_ratio(
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
+    // Post-quantum (PQ) inputs and outputs count as transparent inputs and outputs, at their
+    // encoded sizes. There is no discount for the bytes of their signatures.
     let tx_in_total_size: usize = transaction
         .inputs()
         .iter()
         .map(|input| input.zcash_serialized_size())
+        .chain(transaction.pq_inputs().iter().map(|input| {
+            PQ_INPUT_SIZE_WITHOUT_SCRIPT + input.unlock_script.zcash_serialized_size()
+        }))
         .sum();
 
+    let pq_output_size =
+        usize::try_from(transparent::PqOutput::SERIALIZED_SIZE).expect("42 bytes fit in usize");
     let tx_out_total_size: usize = transaction
         .outputs()
         .iter()
         .map(|output| output.zcash_serialized_size())
-        .sum();
+        .sum::<usize>()
+        + transaction.pq_outputs().len() * pq_output_size;
 
     let n_join_split = transaction.joinsplit_count();
     let n_spends_sapling = transaction.sapling_spends_count();

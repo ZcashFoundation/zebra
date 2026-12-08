@@ -49,6 +49,8 @@ use crate::{
     BoxError,
 };
 
+mod relay;
+
 /// The height that NU8 activates at on [`network`].
 pub(crate) const NU8: Height = Height(10);
 
