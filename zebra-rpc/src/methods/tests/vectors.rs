@@ -5382,7 +5382,7 @@ fn tex_addresses_are_rejected_by_the_address_index() {
 
     // The underlying P2PKH address is still accepted, including alongside other addresses.
     GetAddressBalanceRequest::new(vec![P2PKH.to_string()])
-        .valid_addresses()
+        .valid_addresses(NetworkKind::Mainnet)
         .expect("a P2PKH address should be accepted");
 
     for addresses in [
@@ -5391,7 +5391,7 @@ fn tex_addresses_are_rejected_by_the_address_index() {
         vec![P2PKH.to_string(), TEX.to_string()],
     ] {
         let error = GetAddressBalanceRequest::new(addresses.clone())
-            .valid_addresses()
+            .valid_addresses(NetworkKind::Mainnet)
             .expect_err("a TEX address must be rejected");
 
         assert_eq!(
