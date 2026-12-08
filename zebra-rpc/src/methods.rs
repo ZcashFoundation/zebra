@@ -311,6 +311,8 @@ pub trait Rpc {
     /// Verbosity 3 resolves each spent output by reading its parent transaction, so it is more
     /// expensive than lower verbosities.
     ///
+    /// V7 transactions have the same extra fields as in `getrawtransaction`.
+    ///
     /// The undocumented `chainwork` field is not returned.
     #[method(name = "getblock")]
     async fn get_block(
@@ -433,6 +435,11 @@ pub trait Rpc {
     /// - `txid`: (string, required, example="mytxid") The transaction ID of the transaction to be returned.
     /// - `verbose`: (number, optional, default=0, example=1) If 0, return a string of hex-encoded data, otherwise return a JSON object.
     /// - `blockhash` (string, optional) The block in which to look for the transaction
+    ///
+    /// # Notes
+    ///
+    /// The JSON object of a V7 transaction has `valuePoolDeltas`. A V7 coinbase transaction has an
+    /// empty `vin`, and a `coinbase` object with its block height and miner data.
     #[method(name = "getrawtransaction")]
     async fn get_raw_transaction(
         &self,

@@ -30,8 +30,9 @@ pub use crate::methods::{
         submit_block::{SubmitBlockErrorResponse, SubmitBlockResponse},
         subsidy::{BlockSubsidy, FundingStream, GetBlockSubsidyResponse},
         transaction::{
-            Input, JoinSplit, Orchard, OrchardAction, OrchardFlags, Output, Prevout, ScriptPubKey,
-            ScriptSig, ShieldedOutput, ShieldedSpend, TransactionObject, TransactionTemplate,
+            CoinbaseObject, Input, JoinSplit, LockboxDeposit, MinerPoll, MinerSignal, Orchard,
+            OrchardAction, OrchardFlags, Output, Prevout, ScriptPubKey, ScriptSig, ShieldedOutput,
+            ShieldedSpend, TransactionObject, TransactionTemplate, ValuePoolDelta,
         },
         unified_address::ZListUnifiedReceiversResponse,
         validate_address::ValidateAddressResponse,

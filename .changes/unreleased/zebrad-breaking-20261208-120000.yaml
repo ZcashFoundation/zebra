@@ -1,4 +1,4 @@
 project: zebrad
 kind: breaking
-body: 'Changed block templates to have a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8. It has no transparent input: its coinbase bundle has the block height and the miner data. Update mining software that reads `coinbasetxn.data` to parse V7 transactions from NU8.'
+body: 'Changed block templates to have a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8. It has no transparent input: its coinbase bundle has the block height and the miner data. Update mining software that reads `coinbasetxn.data` to parse V7 transactions from NU8, and software that finds coinbase transactions by `vin[0].coinbase` in `getblock` or `getrawtransaction` to use the new `coinbase` object of the transaction.'
 time: 2026-12-08T12:00:00.000000000Z
