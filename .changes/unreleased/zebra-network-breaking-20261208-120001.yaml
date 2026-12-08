@@ -1,0 +1,4 @@
+project: zebra-network
+kind: breaking
+body: Changed `CURRENT_NETWORK_PROTOCOL_VERSION` to 170200 and the NU8 minimum peer versions to 170200 on Testnet and 170210 on Mainnet, as ZIP 204 assigns.
+time: 2026-12-08T12:00:01.000000Z

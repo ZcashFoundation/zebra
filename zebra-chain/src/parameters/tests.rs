@@ -238,7 +238,7 @@ fn nu7_branch_id_and_transaction_formats() {
     }
 }
 
-/// NU8 follows NU7 with its own branch ID, is unscheduled on public networks, and can be
+/// NU8 follows NU7 with its own branch ID, activates on Testnet only, and can be
 /// configured on Regtest, where it keeps NU7's block spacing and averaging window.
 #[test]
 fn nu8_branch_id_and_configured_activation() {
@@ -261,9 +261,15 @@ fn nu8_branch_id_and_configured_activation() {
         Nu8
     );
 
-    for network in test_networks::public() {
-        assert_eq!(Nu8.activation_height(&network), None, "{network}");
-    }
+    let testnet_height = block::Height(4_726_000);
+    let testnet = Network::new_default_testnet();
+    assert_eq!(Nu8.activation_height(&Network::Mainnet), None);
+    assert_eq!(Nu8.activation_height(&testnet), Some(testnet_height));
+    assert_eq!(
+        NetworkUpgrade::current(&testnet, testnet_height.previous().unwrap()),
+        Nu7
+    );
+    assert_eq!(NetworkUpgrade::current(&testnet, testnet_height), Nu8);
 
     let activation_heights: ConfiguredActivationHeights =
         serde_json::from_str(r#"{ "NU7": 10, "NU8": 20 }"#).unwrap();

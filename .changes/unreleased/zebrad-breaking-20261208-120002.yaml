@@ -1,0 +1,4 @@
+project: zebrad
+kind: breaking
+body: Activates NU8 on Testnet at height 4,726,000 and advertises network protocol version 170200. From NU8, Testnet nodes disconnect peers below 170200.
+time: 2026-12-08T12:00:02.000000Z

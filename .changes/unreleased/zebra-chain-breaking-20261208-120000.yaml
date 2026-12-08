@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Activated NU8 on Testnet at height 4,726,000. Mainnet has no NU8 activation height.
+time: 2026-12-08T12:00:00.000000Z
