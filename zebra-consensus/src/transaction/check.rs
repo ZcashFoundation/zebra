@@ -734,6 +734,17 @@ pub const MAX_STANDARD_TX_SIGOPS: u32 = 4000;
 /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L92-L99>
 pub const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1650;
 
+/// The maximum size in bytes of the input script of a standard post-quantum (PQ) input: 163 KiB.
+///
+/// Twenty signature pushes and the largest pushed body take 166,323 bytes. Rounding up to the
+/// next KiB leaves 589 bytes for other arguments, such as the empty signature slot of a 20-of-21
+/// threshold spend. Consensus allows 174,080 bytes, so this limit can rise without a network
+/// upgrade.
+///
+/// This is the relay policy of the draft post-quantum transparent ZIP:
+/// <https://github.com/zcash/zips/pull/1518>
+pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize = 163 * 1024;
+
 /// Classify a script using the `zcash_script` solver.
 ///
 /// Returns `Some(kind)` for standard script types, `None` for non-standard.
@@ -931,6 +942,50 @@ pub fn mempool_standard_input_scripts(
     // https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L137
     if !are_inputs_standard(tx, spent_outputs) {
         return Err(TransactionError::NonStandardInputs);
+    }
+
+    Ok(())
+}
+
+/// Standardness (policy) checks on a mempool transaction's post-quantum (PQ) inputs, applied
+/// *before* script verification, like [`mempool_standard_input_scripts`] for legacy inputs.
+///
+/// `pq_spent_outputs` must contain the PQ coin spent by each PQ input, in PQ input order.
+///
+/// Each PQ input script must reveal the body that its coin commits to, and be at most
+/// [`MAX_STANDARD_PQ_SCRIPTSIG_SIZE`] bytes. The legacy scriptSig size and push-only rules don't
+/// apply: one Bonsai signature is larger than the legacy size limit, and consensus already
+/// requires a PQ input script to be push-only. Consensus also limits a PQ input to 20 signature
+/// checks, so this policy adds no check limit.
+///
+/// # Errors
+///
+/// - An input that doesn't reveal the body of its coin fails with the script error that block
+///   verification returns. No honest peer relays such an input, so its peer gets the misbehavior
+///   score of an invalid script.
+/// - An input script above the size limit fails with [`TransactionError::NonStandardInputs`].
+pub fn mempool_standard_pq_inputs(
+    tx: &Transaction,
+    pq_spent_outputs: &[transparent::PqOutput],
+) -> Result<(), TransactionError> {
+    let pq_inputs = tx.pq_inputs();
+    if pq_inputs.len() != pq_spent_outputs.len() {
+        return Err(TransactionError::Other(format!(
+            "pq_spent_outputs must align with transaction PQ inputs: pq_inputs={}, \
+             pq_spent_outputs={}",
+            pq_inputs.len(),
+            pq_spent_outputs.len(),
+        )));
+    }
+
+    for (input, coin) in pq_inputs.iter().zip(pq_spent_outputs) {
+        // Consensus rule: the input script reveals the body that the coin commits to.
+        zebra_script::authenticate_pq_input(input, coin)?;
+
+        // Rule: the input script must be within the standard PQ size limit.
+        if input.unlock_script.as_raw_bytes().len() > MAX_STANDARD_PQ_SCRIPTSIG_SIZE {
+            return Err(TransactionError::NonStandardInputs);
+        }
     }
 
     Ok(())

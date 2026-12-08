@@ -213,6 +213,16 @@ pub(crate) fn check_standard_outputs(
         return Err(NonStandardTransactionError::MultiOpReturn);
     }
 
+    // Rule: post-quantum (PQ) outputs must not be dust. The legacy dust formula, applied to the
+    // 42 bytes of a PQ output, makes a PQ output below 57 zatoshis dust.
+    if transaction
+        .pq_outputs()
+        .iter()
+        .any(transparent::PqOutput::is_dust)
+    {
+        return Err(NonStandardTransactionError::IsDust);
+    }
+
     Ok(())
 }
 
@@ -315,6 +325,10 @@ impl Storage {
     /// Currently, we implement: per-transaction sigops limit, standard input script checks,
     /// input scriptSig size/push-only checks, standard output script checks (including OP_RETURN
     /// limits), and dust checks.
+    ///
+    /// For post-quantum (PQ) inputs and outputs, we implement the relay policy of the draft
+    /// post-quantum transparent ZIP: the PQ input script size limit, PQ checks in the sigops
+    /// limit, and PQ output dust checks.
     fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
         use zcash_script::script::{self, Evaluable as _};
 
@@ -339,6 +353,14 @@ impl Storage {
                 return self
                     .reject_non_standard(tx, NonStandardTransactionError::ScriptSigNotPushOnly);
             }
+        }
+
+        // Rule: post-quantum (PQ) input scripts must be within the standard PQ size limit. The
+        // legacy size and push-only rules above don't apply to PQ inputs.
+        if transaction.pq_inputs().iter().any(|input| {
+            input.unlock_script.as_raw_bytes().len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE
+        }) {
+            return self.reject_non_standard(tx, NonStandardTransactionError::ScriptSigTooLarge);
         }
 
         if !spent_outputs.is_empty() {
@@ -368,9 +390,10 @@ impl Storage {
                 return self.reject_non_standard(tx, NonStandardTransactionError::TooManySigops);
             }
         } else {
-            // No spent outputs available (e.g. shielded-only transaction).
-            // Only check legacy sigops.
-            if tx.legacy_sigop_count > policy::MAX_STANDARD_TX_SIGOPS {
+            // No legacy spent outputs (e.g. a shielded-only transaction, or one whose inputs are
+            // all PQ). The P2SH count holds only the signature checks of PQ inputs, so check the
+            // total.
+            if tx.block_sigop_count() > policy::MAX_STANDARD_TX_SIGOPS {
                 return self.reject_non_standard(tx, NonStandardTransactionError::TooManySigops);
             }
         }
