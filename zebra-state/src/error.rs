@@ -409,6 +409,22 @@ pub enum ValidateContextError {
     #[non_exhaustive]
     EarlyTransparentSpend { outpoint: transparent::OutPoint },
 
+    /// A legacy transparent input spends a post-quantum coin, or a post-quantum input spends a
+    /// legacy coin.
+    #[error(
+        "transparent spend of the wrong coin kind: a {} input spends {outpoint:?}, \
+         which is not a {} coin",
+        if *pq_input { "post-quantum" } else { "legacy" },
+        if *pq_input { "post-quantum" } else { "legacy" },
+    )]
+    #[non_exhaustive]
+    TransparentSpendKindMismatch {
+        /// The spent outpoint.
+        outpoint: transparent::OutPoint,
+        /// `true` if a post-quantum input spends the coin, and `false` if a legacy input does.
+        pq_input: bool,
+    },
+
     #[error(
         "unshielded transparent coinbase spend: {outpoint:?} \
          must be spent in a transaction which only has shielded outputs"
@@ -670,6 +686,10 @@ impl ValidateContextError {
             ValidateContextError::InvalidSubsidy { .. } => 100,
             // The parent's height is known, so the block is invalid on its own.
             ValidateContextError::NonSequentialFinalizedChild { .. } => 100,
+            // The txid of the transaction that created a coin commits to its legacy output count
+            // and its post-quantum outputs, so no chain can change the kind of the coin at an
+            // outpoint. A spend of the wrong kind is invalid on every chain.
+            ValidateContextError::TransparentSpendKindMismatch { .. } => 100,
             _other => 0,
         }
     }

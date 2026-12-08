@@ -516,7 +516,7 @@ pub enum ReadResponse {
     RawBlock(Option<SerializedBlock>),
 
     /// Response to [`ReadRequest::SpentOutputs`] with the outputs spent by the
-    /// non-coinbase inputs of the specified block, keyed by the spending
+    /// non-coinbase legacy and post-quantum inputs of the specified block, keyed by the spending
     /// [`OutPoint`](transparent::OutPoint), or `None` if the block was not found.
     ///
     /// An outpoint whose spent output could not be found in the best chain is

@@ -496,8 +496,8 @@ async fn nu7_nsm_mining_reorg_and_restart() -> Result<()> {
             .map_err(|err| eyre!(err))?
             .expect("persistent node must create a database version");
         assert_eq!(
-            version.major, 29,
-            "the ordinary node must use the v29 database"
+            version.major, 30,
+            "the ordinary node must use the v30 database"
         );
 
         // Reopen the actual node's state, including its synchronous non-finalized backup.

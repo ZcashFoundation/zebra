@@ -19,7 +19,7 @@ use crate::service::finalized_state::{
         block::MAX_ON_DISK_HEIGHT,
         transparent::{
             AddressBalanceLocation, AddressLocation, AddressTransaction, AddressUnspentOutput,
-            OutputLocation,
+            OutputLocation, StoredCoin,
         },
         FromDisk, IntoDisk, TransactionLocation,
     },
@@ -188,6 +188,35 @@ fn roundtrip_transparent_output() {
     let _init_guard = zebra_test::init();
 
     proptest!(|(val in any::<transparent::Output>())| assert_value_properties(val));
+}
+
+/// A stored coin round-trips with its kind, and a legacy coin keeps the bytes of its output.
+#[test]
+fn roundtrip_stored_coin() {
+    let _init_guard = zebra_test::init();
+
+    proptest!(
+        |(utxo in any::<transparent::Utxo>(), mut location in any::<OutputLocation>())| {
+            location.height_mut().0 %= MAX_ON_DISK_HEIGHT.0 + 1;
+
+            let coin = StoredCoin {
+                output: utxo.output.clone(),
+                pq_lock: utxo.pq_lock.as_deref().cloned(),
+            };
+            prop_assert_eq!(utxo.as_bytes(), coin.as_bytes());
+            if !utxo.is_pq() {
+                prop_assert_eq!(coin.as_bytes(), utxo.output.as_bytes());
+            }
+            assert_value_properties(coin);
+
+            let read = StoredCoin::from_bytes(utxo.as_bytes()).into_ordered_utxo(location);
+            prop_assert_eq!(read.tx_index_in_block, location.transaction_index().as_usize());
+            prop_assert_eq!(read.utxo.height, location.height());
+            prop_assert_eq!(read.utxo.from_coinbase, read.tx_index_in_block == 0);
+            prop_assert_eq!(&read.utxo.output, &utxo.output);
+            prop_assert_eq!(read.utxo.pq_lock, utxo.pq_lock);
+        }
+    );
 }
 
 #[test]
