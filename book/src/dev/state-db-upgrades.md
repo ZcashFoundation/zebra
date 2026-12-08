@@ -155,6 +155,11 @@ remain readable with zero in each missing pool. New writes use 64 bytes for the
 tip value pools and 68 bytes for per-height block info (four bytes of block size
 followed by the pools). Existing records need no rewrite or resync.
 
+v30 also stores the kind of each transparent coin in `utxo_by_out_loc`. A legacy row keeps its
+v29 bytes. A post-quantum (PQ) row is the coin's value with the top bit set, then its format,
+scheme and commitment. A legacy value is at most `MAX_MONEY`, so it never sets that bit. PQ rows
+only exist after NU8 activates, and a v29 reader panics if it reads one.
+
 Stop Zebra and direct database readers before upgrading. Keep a v29 backup
 outside the active cache for rollback. Disabling `state.delete_old_database`
 only disables cleanup; the upgrade still moves the directory. Restore the backup
@@ -350,7 +355,7 @@ We use the following rocksdb column families:
 | _Transparent_                      |                        |                               |         |
 | `balance_by_transparent_addr`      | `transparent::Address` | `AddressBalanceLocation`      | Update  |
 | `tx_loc_by_transparent_addr_loc`   | `AddressTransaction`   | `()`                          | Create  |
-| `utxo_by_out_loc`                  | `OutputLocation`       | `transparent::Output`         | Delete  |
+| `utxo_by_out_loc`                  | `OutputLocation`       | `StoredCoin`                  | Delete  |
 | `utxo_loc_by_transparent_addr_loc` | `AddressUnspentOutput` | `()`                          | Delete  |
 | `tx_loc_by_spent_out_loc`          | `OutputLocation`       | `TransactionLocation`         | Create  |
 | _Sprout_                           |                        |                               |         |
@@ -414,7 +419,10 @@ Block and Transaction Data:
 - `OutputLocation`: `TransactionLocation \|\| OutputIndex`
 - `AddressLocation`: the first `OutputLocation` used by a `transparent::Address`.
   Always has the same value for each address, even if the first output is spent.
-- `Utxo`: `Output`, derives extra fields from the `OutputLocation` key
+- `Utxo`: a `StoredCoin`, derives extra fields from the `OutputLocation` key
+- `StoredCoin`: a legacy coin is its `Output`. A post-quantum coin is its value with the top bit
+  set (64 bits, little-endian), then its format, scheme and commitment (34 bytes). A legacy value
+  never sets the top bit.
 - `AddressUnspentOutput`: `AddressLocation \|\| OutputLocation`,
   used instead of a `BTreeSet<OutputLocation>` value, to improve database performance
 - `AddressTransaction`: `AddressLocation \|\| TransactionLocation`
@@ -456,7 +464,7 @@ graph TD;
     AddressLocation -.->|"tx_loc_by_transparent_addr_loc<br/>(AddressTransaction[13])"| TransactionLocation;
     TransactionLocation ==> Height;
     TransactionLocation ==> TransactionIndex;
-    OutputLocation -->|utxo_by_out_loc| Output;
+    OutputLocation -->|utxo_by_out_loc| StoredCoin;
     OutputLocation ==> TransactionLocation;
     OutputLocation ==> OutputIndex;
     AddressLocation -.->|"utxo_loc_by_transparent_addr_loc<br/>(AddressUnspentOutput[16])"| OutputLocation;
@@ -611,7 +619,7 @@ So they should not be used for consensus-critical checks.
   rather than `OutPoint`. `OutPoint`s can be looked up using `tx_loc_by_hash`,
   and reconstructed using `hash_by_tx_loc`.
 
-- The `Utxo` type can be constructed from the `OutputLocation` and `Output` data,
+- The `Utxo` type can be constructed from the `OutputLocation` and `StoredCoin` data,
   `height: OutputLocation.height`, and
   `is_coinbase: OutputLocation.transaction_index == 0`
   (coinbase transactions are always the first transaction in a block).

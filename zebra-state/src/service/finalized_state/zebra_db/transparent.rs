@@ -24,7 +24,7 @@ use zebra_chain::{
     block::Height,
     parameters::Network,
     transaction::{self, Transaction},
-    transparent::{self, Input},
+    transparent,
 };
 
 use crate::{
@@ -35,7 +35,7 @@ use crate::{
             transparent::{
                 AddressBalanceLocation, AddressBalanceLocationChange, AddressBalanceLocationInner,
                 AddressBalanceLocationUpdates, AddressLocation, AddressTransaction,
-                AddressUnspentOutput, OutputLocation,
+                AddressUnspentOutput, OutputLocation, StoredCoin,
             },
             TransactionLocation,
         },
@@ -174,15 +174,9 @@ impl ZebraDb {
     ) -> Option<transparent::OrderedUtxo> {
         let utxo_by_out_loc = self.db.cf_handle("utxo_by_out_loc").unwrap();
 
-        let output = self.db.zs_get(&utxo_by_out_loc, &output_location)?;
+        let coin: StoredCoin = self.db.zs_get(&utxo_by_out_loc, &output_location)?;
 
-        let utxo = transparent::OrderedUtxo::new(
-            output,
-            output_location.height(),
-            output_location.transaction_index().as_usize(),
-        );
-
-        Some(utxo)
+        Some(coin.into_ordered_utxo(output_location))
     }
 
     /// Returns the unspent transparent outputs for a [`transparent::Address`] in the finalized
@@ -586,8 +580,8 @@ impl DiskWriteBatch {
         ) {
             for (tx_index, transaction) in transactions.iter().enumerate() {
                 // Debit transparent inputs first. Coinbase inputs have no outpoint, so
-                // `filter_map(Input::outpoint)` skips them.
-                for spent_outpoint in transaction.inputs().iter().filter_map(Input::outpoint) {
+                // `spent_outpoints()` skips them. Post-quantum coins have no address.
+                for spent_outpoint in transaction.spent_outpoints() {
                     let spent_utxo = spent_utxos_by_outpoint
                         .get(&spent_outpoint)
                         .expect("spent outpoint must already be resolved");
@@ -704,10 +698,11 @@ impl DiskWriteBatch {
                 self.zs_insert(&tx_loc_by_transparent_addr_loc, address_transaction, ());
             }
 
-            // Use the OutputLocation to store a copy of the new Output in the database.
+            // Use the OutputLocation to store a copy of the new Output in the database, with
+            // the lock of a post-quantum coin.
             // (For performance reasons, we don't want to deserialize the whole transaction
             // to get an output.)
-            self.zs_insert(&utxo_by_out_loc, new_output_location, unspent_output);
+            self.zs_insert(&utxo_by_out_loc, new_output_location, utxo);
         }
     }
 
@@ -800,10 +795,11 @@ impl DiskWriteBatch {
         let tx_loc_by_transparent_addr_loc =
             db.cf_handle("tx_loc_by_transparent_addr_loc").unwrap();
 
-        // Index the transparent addresses that spent in this transaction.
+        // Index the transparent addresses that spent in this transaction, and the spenders of
+        // its legacy and post-quantum inputs. Post-quantum coins have no address.
         //
         // Coinbase inputs represent new coins, so there are no UTXOs to mark as spent.
-        for spent_outpoint in transaction.inputs().iter().filter_map(Input::outpoint) {
+        for spent_outpoint in transaction.spent_outpoints() {
             let spent_utxo = spent_utxos_by_outpoint
                 .get(&spent_outpoint)
                 .expect("unexpected missing spent output");

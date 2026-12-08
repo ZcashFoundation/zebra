@@ -224,7 +224,8 @@ pub struct BlockResponse {
     pub miner_fee: Option<Amount<NonNegative>>,
 
     /// The total number of transparent signature operations counted for block
-    /// verification in this transaction: legacy sigops plus P2SH sigops.
+    /// verification in this transaction: legacy sigops plus P2SH sigops, plus the
+    /// signature checks of its post-quantum (PQ) inputs.
     ///
     /// This value is used to enforce the block-level `MAX_BLOCK_SIGOPS` limit.
     pub sigops: u32,
@@ -323,15 +324,21 @@ where
 
             // Load spent UTXOs from the block context and state.
             // The UTXOs are required for almost all the async checks.
-            let (spent_utxos, spent_outputs) =
+            let (spent_utxos, spent_outputs, pq_spent_outputs) =
                 Self::block_spent_utxos(tx.clone(), known_utxos, state.clone()).await?;
 
-            // A V7 transaction states its transparent value balance, which needs the spent
-            // outputs to check.
-            check::v7_transparent_delta_matches_spent_values(tx.as_ref(), &spent_outputs)?;
+            check::transparent_delta_matches_spent_coins(tx.as_ref(), &spent_utxos)?;
 
-            let cached_ffi_transaction =
-                Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
+            let cached_ffi_transaction = Arc::new(
+                CachedFfiTransaction::new(
+                    tx.clone(),
+                    Arc::new(spent_outputs),
+                    Arc::new(pq_spent_outputs),
+                    &network,
+                    nu,
+                )
+                .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?,
+            );
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
@@ -386,8 +393,15 @@ where
     /// Looks up UTXOs spent by `tx` from the best chain state, also checking
     /// `known_utxos` for UTXOs from earlier transactions in the same block.
     ///
-    /// Returns an `OutPoint -> Utxo` map and a vec of `Output`s in the same
-    /// order as the matching inputs in `tx`.
+    /// Returns an `OutPoint -> Utxo` map of the coins that the legacy and post-quantum (PQ)
+    /// inputs spend, a vec of `Output`s in the same order as the matching legacy inputs in `tx`,
+    /// and a vec of `PqOutput`s in the same order as the PQ inputs.
+    ///
+    /// # Consensus
+    ///
+    /// A legacy input spends only a legacy coin, and a PQ input spends only a PQ coin. The txid of
+    /// the transaction that created a coin commits to its legacy output count and its PQ outputs,
+    /// so the kind of the coin at an outpoint never changes.
     async fn block_spent_utxos(
         tx: Arc<Transaction>,
         known_utxos: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
@@ -396,6 +410,7 @@ where
         (
             HashMap<transparent::OutPoint, transparent::Utxo>,
             Vec<transparent::Output>,
+            Vec<transparent::PqOutput>,
         ),
         TransactionError,
     > {
@@ -406,28 +421,12 @@ where
 
         for (input_idx, input) in inputs.iter().enumerate() {
             if let transparent::Input::PrevOut { outpoint, .. } = input {
-                tracing::trace!("awaiting outpoint lookup");
-
-                let utxo = if let Some(output) = known_utxos.get(outpoint) {
-                    tracing::trace!("UTXO in known_utxos, discarding query");
-                    output.utxo.clone()
-                } else {
-                    let response = state
-                        .clone()
-                        .oneshot(zebra_state::Request::AwaitUtxo(*outpoint))
-                        .await
-                        .map_err(|boxed_error| match boxed_error.downcast::<Elapsed>() {
-                            Ok(_) => TransactionError::TransparentInputNotFound,
-                            Err(boxed_error) => TransactionError::from(boxed_error),
-                        })?;
-
-                    if let zebra_state::Response::Utxo(utxo) = response {
-                        utxo
-                    } else {
-                        unreachable!("AwaitUtxo always responds with Utxo")
-                    }
-                };
-                tracing::trace!(?utxo, "got UTXO");
+                let utxo = Self::block_spent_utxo(*outpoint, &known_utxos, state.clone()).await?;
+                if utxo.is_pq() {
+                    return Err(TransactionError::LegacyInputSpendsPqCoin {
+                        input_index: input_idx,
+                    });
+                }
                 spent_outputs[input_idx] = Some(utxo.output.clone());
                 spent_utxos.insert(*outpoint, utxo);
             }
@@ -435,7 +434,50 @@ where
 
         let spent_outputs: Vec<transparent::Output> = spent_outputs.into_iter().flatten().collect();
 
-        Ok((spent_utxos, spent_outputs))
+        let pq_inputs = tx.pq_inputs();
+        let mut pq_spent_outputs = Vec::with_capacity(pq_inputs.len());
+        for (pq_input_index, input) in pq_inputs.iter().enumerate() {
+            let utxo = Self::block_spent_utxo(input.outpoint, &known_utxos, state.clone()).await?;
+            let pq_output = utxo
+                .pq_output()
+                .ok_or(TransactionError::PqInputSpendsLegacyCoin { pq_input_index })?;
+            pq_spent_outputs.push(pq_output);
+            spent_utxos.insert(input.outpoint, utxo);
+        }
+
+        Ok((spent_utxos, spent_outputs, pq_spent_outputs))
+    }
+
+    /// Looks up the UTXO at `outpoint` in `known_utxos`, the outputs of earlier transactions in
+    /// the same block, or waits for it in the state.
+    async fn block_spent_utxo(
+        outpoint: transparent::OutPoint,
+        known_utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+        state: Timeout<ZS>,
+    ) -> Result<transparent::Utxo, TransactionError> {
+        tracing::trace!("awaiting outpoint lookup");
+
+        let utxo = if let Some(output) = known_utxos.get(&outpoint) {
+            tracing::trace!("UTXO in known_utxos, discarding query");
+            output.utxo.clone()
+        } else {
+            let response = state
+                .oneshot(zebra_state::Request::AwaitUtxo(outpoint))
+                .await
+                .map_err(|boxed_error| match boxed_error.downcast::<Elapsed>() {
+                    Ok(_) => TransactionError::TransparentInputNotFound,
+                    Err(boxed_error) => TransactionError::from(boxed_error),
+                })?;
+
+            if let zebra_state::Response::Utxo(utxo) = response {
+                utxo
+            } else {
+                unreachable!("AwaitUtxo always responds with Utxo")
+            }
+        };
+        tracing::trace!(?utxo, "got UTXO");
+
+        Ok(utxo)
     }
 }
 
@@ -519,12 +561,10 @@ where
 
             // Load spent UTXOs from state.
             // The UTXOs are required for almost all the async checks.
-            let (spent_utxos, spent_outputs, spent_mempool_outpoints) =
+            let (spent_utxos, spent_outputs, pq_spent_outputs, spent_mempool_outpoints) =
                 Self::mempool_spent_utxos(tx.clone(), height, state.clone(), mempool.clone()).await?;
 
-            // A V7 transaction states its transparent value balance, which needs the spent
-            // outputs to check.
-            check::v7_transparent_delta_matches_spent_values(tx.as_ref(), &spent_outputs)?;
+            check::transparent_delta_matches_spent_coins(tx.as_ref(), &spent_utxos)?;
 
             // Mempool transactions have no block context, so there are no outputs from
             // earlier transactions in the same block to consider.
@@ -539,8 +579,13 @@ where
             // Reject transactions above the standard sigop limit before script verification
             // checks every one of their signatures, in the same order as zcashd:
             // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1901-L1905
+            //
+            // The P2SH count includes the signature checks of PQ inputs, as
+            // `CachedFfiTransaction::p2sh_sigops` does for block verification. Blocks that reuse
+            // this verification count `p2sh_sigops`, so the two counts must agree.
             let sigops = tx.sigops();
-            let p2sh_sigops = zebra_script::p2sh_sigop_count(tx.as_ref(), &spent_outputs);
+            let p2sh_sigops = zebra_script::p2sh_sigop_count(tx.as_ref(), &spent_outputs)
+                .saturating_add(zebra_script::pq_sigop_count(tx.as_ref(), &pq_spent_outputs));
             let total_sigops = sigops.saturating_add(p2sh_sigops);
             if total_sigops > check::MAX_STANDARD_TX_SIGOPS {
                 return Err(TransactionError::NonStandardSigops { sigops: total_sigops });
@@ -551,8 +596,16 @@ where
             let unpaid_actions = transaction::zip317::unpaid_actions(&unmined_tx, miner_fee);
             transaction::zip317::mempool_checks(unpaid_actions, miner_fee, unmined_tx.size)?;
 
-            let cached_ffi_transaction =
-                Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
+            let cached_ffi_transaction = Arc::new(
+                CachedFfiTransaction::new(
+                    tx.clone(),
+                    Arc::new(spent_outputs),
+                    Arc::new(pq_spent_outputs),
+                    &network,
+                    nu,
+                )
+                .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?,
+            );
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
@@ -684,14 +737,26 @@ where
     }
 
     /// Looks up UTXOs spent by a mempool `tx`, first querying the best chain state
-    /// and then the mempool for inputs whose outputs are not present in the best chain.
+    /// and then the mempool for legacy inputs whose outputs are not present in the best chain.
     ///
     /// `height` is the next block height, used to construct `Utxo` values for
     /// outputs sourced from the mempool.
     ///
-    /// Returns an `OutPoint -> Utxo` map, a vec of `Output`s in the same order
-    /// as the matching inputs in `tx`, and a vec of `OutPoint`s that were
-    /// sourced from the mempool rather than the best chain.
+    /// Returns an `OutPoint -> Utxo` map of the coins that the legacy and post-quantum (PQ)
+    /// inputs spend, a vec of `Output`s in the same order as the matching legacy inputs in `tx`,
+    /// a vec of `PqOutput`s in the same order as the PQ inputs, and a vec of `OutPoint`s that
+    /// were sourced from the mempool rather than the best chain.
+    ///
+    /// # Consensus
+    ///
+    /// A legacy input spends only a legacy coin, and a PQ input spends only a PQ coin, as in
+    /// [`BlockTxVerifier::block_spent_utxos`]. The mempool indexes only the legacy outputs of its
+    /// transactions, so every output it returns is a legacy coin.
+    ///
+    /// # Relay policy
+    ///
+    /// A PQ input spends only an unspent coin in the best chain: this function never asks the
+    /// mempool for the coin of a PQ input.
     async fn mempool_spent_utxos(
         tx: Arc<Transaction>,
         height: block::Height,
@@ -701,6 +766,7 @@ where
         (
             HashMap<transparent::OutPoint, transparent::Utxo>,
             Vec<transparent::Output>,
+            Vec<transparent::PqOutput>,
             Vec<transparent::OutPoint>,
         ),
         TransactionError,
@@ -715,28 +781,32 @@ where
 
         for (input_idx, input) in inputs.iter().enumerate() {
             if let transparent::Input::PrevOut { outpoint, .. } = input {
-                tracing::trace!("awaiting outpoint lookup");
-
-                let query = state
-                    .clone()
-                    .oneshot(zs::Request::UnspentBestChainUtxo(*outpoint));
-
-                let zebra_state::Response::UnspentBestChainUtxo(utxo) = query
-                    .await
-                    .map_err(|_| TransactionError::TransparentInputNotFound)?
-                else {
-                    unreachable!("UnspentBestChainUtxo always responds with Option<Utxo>")
-                };
-
-                let Some(utxo) = utxo else {
+                let Some(utxo) = Self::best_chain_utxo(*outpoint, state.clone()).await? else {
                     spent_mempool_outpoints.push((input_idx, *outpoint));
                     continue;
                 };
 
-                tracing::trace!(?utxo, "got UTXO");
+                if utxo.is_pq() {
+                    return Err(TransactionError::LegacyInputSpendsPqCoin {
+                        input_index: input_idx,
+                    });
+                }
                 spent_outputs[input_idx] = Some(utxo.output.clone());
                 spent_utxos.insert(*outpoint, utxo);
             }
+        }
+
+        let pq_inputs = tx.pq_inputs();
+        let mut pq_spent_outputs = Vec::with_capacity(pq_inputs.len());
+        for (pq_input_index, input) in pq_inputs.iter().enumerate() {
+            let utxo = Self::best_chain_utxo(input.outpoint, state.clone())
+                .await?
+                .ok_or(TransactionError::PqInputNotInBestChain { pq_input_index })?;
+            let pq_output = utxo
+                .pq_output()
+                .ok_or(TransactionError::PqInputSpendsLegacyCoin { pq_input_index })?;
+            pq_spent_outputs.push(pq_output);
+            spent_utxos.insert(input.outpoint, utxo);
         }
 
         if let Some(mempool) = mempool {
@@ -779,7 +849,33 @@ where
             .map(|(_, op)| op)
             .collect();
 
-        Ok((spent_utxos, spent_outputs, spent_mempool_outpoints))
+        Ok((
+            spent_utxos,
+            spent_outputs,
+            pq_spent_outputs,
+            spent_mempool_outpoints,
+        ))
+    }
+
+    /// Returns the unspent UTXO at `outpoint` in the best chain, or `None` if the best chain
+    /// has no unspent UTXO there.
+    async fn best_chain_utxo(
+        outpoint: transparent::OutPoint,
+        state: Timeout<ZS>,
+    ) -> Result<Option<transparent::Utxo>, TransactionError> {
+        tracing::trace!("awaiting outpoint lookup");
+
+        let query = state.oneshot(zs::Request::UnspentBestChainUtxo(outpoint));
+
+        let zebra_state::Response::UnspentBestChainUtxo(utxo) = query
+            .await
+            .map_err(|_| TransactionError::TransparentInputNotFound)?
+        else {
+            unreachable!("UnspentBestChainUtxo always responds with Option<Utxo>")
+        };
+        tracing::trace!(?utxo, "got UTXO");
+
+        Ok(utxo)
     }
 }
 
@@ -877,9 +973,6 @@ fn check_common_consensus_rules(
     network_upgrade: NetworkUpgrade,
     network: &Network,
 ) -> Result<(), TransactionError> {
-    // This comes first because the other checks don't see post-quantum inputs and outputs, so they
-    // could reject a valid transaction with an error that bans the peer that sent it.
-    check::no_pq_transparent_data(tx)?;
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
 
     if tx.is_coinbase() {
@@ -937,10 +1030,17 @@ fn check_structure_and_network_rules(
     check::sapling_value_balance_non_negative(tx, network_upgrade)?;
     check::coinbase_sapling_outputs_empty(tx, network_upgrade)?;
 
-    // The ZIP 248 and ZIP 233 rules that need no chain state, checked by `zcash_primitives`.
-    // This call comes after `check::consensus_branch_id`, so a V7 transaction (which must carry
-    // a post-NU8 branch ID) verified before NU8 is rejected by the branch ID / version gates.
-    // From NU8 onward, ZIP 233 is active and a positive NSM delta maps to `V7NsmAddsValue`.
+    // The ZIP 248 and ZIP 233 rules that need no chain state, checked by `zcash_primitives`. This
+    // call comes after the branch ID check, so a V7 transaction made for a later network upgrade
+    // gets the branch ID error, which doesn't count against the peer that sent it. From NU8
+    // onward, ZIP 233 is active and a positive NSM delta maps to `V7NsmAddsValue`.
+    //
+    // They count post-quantum (PQ) inputs and outputs as transparent inputs and outputs: a
+    // coinbase transaction has no PQ inputs, no PQ input spends the null outpoint, the legacy
+    // and PQ inputs spend distinct coins, every PQ output uses a defined format and scheme pair,
+    // and the legacy and PQ outputs total at most `MAX_MONEY`.
+    // `check::transparent_delta_matches_spent_coins` checks the transparent value pool delta
+    // against the spent coins, which the library leaves to the caller.
     if tx.tx_version() == TxVersion::V7 {
         tx.check_v7_consensus_rules().map_err(|error| match error {
             zcash_primitives::transaction::V7ConsensusError::Zip233DeltaPositive { .. } => {
@@ -1468,7 +1568,8 @@ fn verify_v7_transaction_network_upgrade(
 /// Verifies if a transaction's transparent inputs are valid using the provided
 /// `script_verifier` and `cached_ffi_transaction`.
 ///
-/// Returns the asynchronous script verification checks for transparent inputs in `tx`.
+/// Returns the asynchronous script verification checks for the legacy and post-quantum (PQ)
+/// transparent inputs in `tx`, one check per input.
 fn verify_transparent_inputs_and_outputs(
     tx: &Transaction,
     script_verifier: script::Verifier,
@@ -1476,16 +1577,25 @@ fn verify_transparent_inputs_and_outputs(
 ) -> Result<AsyncChecks, TransactionError> {
     if tx.is_coinbase() {
         // The script verifier only verifies PrevOut inputs and their corresponding UTXOs.
-        // Coinbase transactions don't have any PrevOut inputs.
+        // Coinbase transactions don't have any PrevOut inputs, and the ZIP 248 rules reject a
+        // V7 coinbase transaction with PQ inputs.
         Ok(AsyncChecks::new())
     } else {
         // feed all of the inputs to the script verifier
-        let inputs = tx.inputs();
+        let (legacy_count, pq_count) = tx.transparent_bundle().map_or((0, 0), |bundle| {
+            (bundle.vin().len(), bundle.pq_inputs().len())
+        });
 
-        let script_checks = (0..inputs.len())
-            .map(move |input_index| {
+        let legacy_inputs =
+            (0..legacy_count).map(|input_index| (script::InputKind::Legacy, input_index));
+        let pq_inputs = (0..pq_count).map(|input_index| (script::InputKind::Pq, input_index));
+
+        let script_checks = legacy_inputs
+            .chain(pq_inputs)
+            .map(move |(kind, input_index)| {
                 let request = script::Request {
                     cached_ffi_transaction: cached_ffi_transaction.clone(),
+                    kind,
                     input_index,
                 };
 

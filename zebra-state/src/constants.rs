@@ -48,6 +48,10 @@ const DATABASE_FORMAT_VERSION: u64 = 30;
 /// - 30.0.0: reuse v29 caches without rewriting historical value pools or block info.
 ///   New records support the Future Dev and Legal Defense Fund Lockbox. Keep a separate
 ///   v29 backup for rollback because startup moves the network directory to v30.
+///   Post-quantum (PQ) transparent coins share this version. A PQ coin's `utxo_by_out_loc` row is
+///   its value with the top bit set, then its format, scheme and commitment. Legacy rows keep
+///   their bytes, because a legacy value is at most `MAX_MONEY` and never sets that bit. A v29
+///   reader panics on a PQ row, so it must not open a v30 database.
 /// - 29.0.0: the NU7 Network Sustainability Mechanism pool widens new `ValueBalance` writes from
 ///   48 to 56 bytes and `BlockInfo` writes from 52 to 60 bytes. Legacy records remain readable with
 ///   a zero NSM balance. The registered upgrade reuses compatible v28 state by moving its network

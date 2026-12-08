@@ -120,8 +120,12 @@ fn format_upgrades(
             "add NSM value balance",
             Version::new(29, 0, 0),
         )),
+        // Historical value pools and block info keep their bytes, and new writes use the wider
+        // FDLDF layout. Legacy UTXO rows also keep their bytes, and only new post-quantum coins
+        // use the flagged layout. So existing rows need no rewrite. The major version stops v29
+        // readers from opening a database that can hold either.
         Box::new(no_migration::NoMigration::new(
-            "add FDLDF value balance",
+            "add FDLDF value balance and post-quantum transparent coins",
             Version::new(30, 0, 0),
         )),
     ] as [Box<dyn DiskFormatUpgrade>; 8])

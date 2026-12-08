@@ -1376,8 +1376,9 @@ pub enum ReadRequest {
     /// [`block::Height`] using `.into()`.
     BlockHeader(HashOrHeight),
 
-    /// Looks up the transparent outputs spent by the non-coinbase inputs of a
-    /// block, using a block hash or height, in the current best chain.
+    /// Looks up the transparent outputs spent by the non-coinbase legacy and
+    /// post-quantum inputs of a block, using a block hash or height, in the current
+    /// best chain.
     ///
     /// Returns
     ///

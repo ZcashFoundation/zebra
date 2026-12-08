@@ -1,5 +1,5 @@
-//! Tests for [`Transaction::signed_transparent`], `Transaction::signed_transparent_v7` and
-//! `Transaction::v7_coinbase`.
+//! Tests for [`Transaction::signed_transparent`], `Transaction::signed_transparent_v7`,
+//! `Transaction::v7_coinbase` and the post-quantum (PQ) signing helpers.
 //!
 //! Signature validity is not checked here before V7: the regtest integration test in `zebrad`
 //! sends those transactions through consensus verification, which is the only oracle that
@@ -230,7 +230,11 @@ fn signed_transparent_v7_signs_the_zip_248_sighash() {
     assert_eq!(*hash_type, 0x01, "V7 signatures use SIGHASH_ALL");
 
     let sighash = tx
-        .sighasher(NetworkUpgrade::Nu8, Arc::new(vec![coin.clone()]))
+        .sighasher(
+            NetworkUpgrade::Nu8,
+            Arc::new(vec![coin.clone()]),
+            Arc::new(Vec::new()),
+        )
         .expect("the transaction has the NU8 branch ID and an output for its input")
         .sighash(
             HashType::ALL,
@@ -525,4 +529,91 @@ fn v7_coinbase_reports_what_zcash_primitives_does_not_build() {
             "{name}: unexpected error: {error}"
         );
     }
+}
+
+/// A [`transaction::PqSigningKey`] owns coins locked to the format 0 commitment to its single-key
+/// body, and signs the message of a PQ input with a Bonsai signature and the `SIGHASH_ALL` byte.
+/// Its unlock scripts use the shortest pushes.
+#[test]
+fn a_pq_signing_key_signs_the_message_of_a_pq_input() {
+    use crate::transaction::{
+        test_signing_pq::{minimal_push, pq_unlock_script},
+        LockTime, PqSigningKey,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let key = PqSigningKey::from_seed(&[0x11; PqSigningKey::SEED_BYTES]);
+    let public_key = key.public_key();
+    assert_eq!(key.body(), [&[40][..], &public_key, &[0xba]].concat());
+    assert_eq!(
+        key.lock().commitment,
+        transparent::pq_commitment(&key.body())
+    );
+
+    let coin =
+        transparent::PqOutput::new(Amount::try_from(10_000).expect("valid amount"), key.lock());
+    let tx = Transaction::test_v7(
+        Vec::new(),
+        Vec::new(),
+        vec![transparent::PqInput {
+            outpoint: transparent::OutPoint {
+                hash: transaction::Hash([1; 32]),
+                index: 0,
+            },
+            sequence: u32::MAX,
+            unlock_script: transparent::Script::new(&[]),
+        }],
+        Vec::new(),
+        LockTime::unlocked(),
+        Height(10),
+    );
+    let sighasher = tx
+        .sighasher(
+            NetworkUpgrade::Nu8,
+            std::sync::Arc::new(Vec::new()),
+            std::sync::Arc::new(vec![coin]),
+        )
+        .expect("the transaction has the NU8 branch ID and its PQ coin");
+    let signature = key.sign_pq_input(&sighasher, NetworkKind::Regtest, 0);
+    let (hash_type, signature) = signature.split_last().expect("a signature");
+    assert_eq!(*hash_type, 0x01, "PQ signatures use SIGHASH_ALL");
+
+    let message = |network| {
+        sighasher
+            .pq_signed_message(network, 0)
+            .expect("the transaction has a PQ input")
+    };
+    assert!(zpq_blake2_160::verify(
+        &public_key,
+        &message(NetworkKind::Regtest),
+        signature
+    ));
+    assert!(!zpq_blake2_160::verify(
+        &public_key,
+        &message(NetworkKind::Mainnet),
+        signature
+    ));
+
+    for (data, push) in [
+        (&[][..], vec![0x00]),
+        (&[0x01], vec![0x51]),
+        (&[0x10], vec![0x60]),
+        (&[0x81], vec![0x4f]),
+        (&[0x11], vec![0x01, 0x11]),
+        (&[0x00], vec![0x01, 0x00]),
+    ] {
+        assert_eq!(minimal_push(data), push, "{data:02x?}");
+    }
+    for (len, prefix) in [
+        (75, vec![75]),
+        (76, vec![0x4c, 76]),
+        (256, vec![0x4d, 0x00, 0x01]),
+    ] {
+        assert_eq!(minimal_push(&vec![7; len])[..prefix.len()], prefix[..]);
+    }
+    assert_eq!(
+        pq_unlock_script(&[&[], &[0x02]], &[0x51, 0x52]).as_raw_bytes(),
+        [0x00, 0x52, 0x02, 0x51, 0x52]
+    );
 }

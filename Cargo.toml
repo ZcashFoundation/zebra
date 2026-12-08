@@ -192,6 +192,9 @@ vergen-git2 = { version = "9", default-features = false }
 x25519-dalek = "3.0.0"
 zcash_note_encryption = "0.5.1"
 zcash_script = "0.6.1"
+# The Bonsai signature scheme of post-quantum transparent inputs. The exact pin keeps a later
+# release candidate from changing which signatures verify.
+zpq-blake2-160 = { version = "=0.4.0-rc.1", default-features = false }
 config = { version = "0.15.14", default-features = false, features = ["toml"] }
 which = "8.0.0"
 
@@ -303,6 +306,20 @@ incremental = false
 codegen-units = 16
 
 [profile.dev.package.bitvec]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+incremental = false
+codegen-units = 16
+
+[profile.dev.package.zpq-blake2-160]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+incremental = false
+codegen-units = 16
+
+[profile.dev.package.blake2]
 opt-level = 3
 debug-assertions = false
 overflow-checks = false

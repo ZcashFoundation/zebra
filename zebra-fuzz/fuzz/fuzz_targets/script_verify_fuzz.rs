@@ -93,8 +93,8 @@
 //! 3. **Sigop counter panic** — `zebra_script::legacy_sigop_count`
 //!    walks raw script bytes; a slip in its push-length handling
 //!    could slice past the end of the script.
-//! 4. **Sighasher Rust-panic** — `CachedFfiTransaction::new` calls
-//!    `transaction.sighasher(nu, all_previous_outputs)`, which
+//! 4. **Sighasher Rust-panic** — `CachedFfiTransaction::new_legacy` calls
+//!    `SigHasher::new(tx, nu, all_previous_outputs, pq_spent_outputs)`, which
 //!    routes through `librustzcash` for V5+ and through
 //!    `zebra-chain`'s own implementation for V4. Either path can
 //!    `.expect(...)` on a malformed bundle layout that survived
@@ -114,7 +114,7 @@ use zebra_script::CachedFfiTransaction;
 
 /// Reasonable NetworkUpgrade choices for sighasher construction.
 ///
-/// `CachedFfiTransaction::new` calls `transaction.sighasher(nu, ...)`
+/// `CachedFfiTransaction::new_legacy` calls `SigHasher::new(tx, nu, ...)`
 /// which only succeeds when the (version, NU) pair is consistent.
 /// We list the most-traffic ones; the selector index is `nu_sel %
 /// NU_CHOICES.len()`. Picking an inconsistent NU just produces an
@@ -247,7 +247,7 @@ fuzz_target!(|data: &[u8]| {
 });
 
 /// Drive a single (tx, prev_outputs, NU, input_index) tuple through
-/// `CachedFfiTransaction::new` + `is_valid`.
+/// `CachedFfiTransaction::new_legacy` + `is_valid`.
 ///
 /// Both calls are wrapped in `panic::catch_unwind` so a Rust-side
 /// panic on one tuple does not abort the iteration — libfuzzer can
@@ -260,7 +260,7 @@ fn drive_is_valid(
     inputs_len: usize,
 ) {
     // ───────────────────────────────────────────────────────────────────
-    // Invariant S-1: CachedFfiTransaction::new must not Rust-panic.
+    // Invariant S-1: CachedFfiTransaction::new_legacy must not Rust-panic.
     //
     // Constructor failure (returns Err) is the expected graceful path
     // for inconsistent (version, NU) pairs or malformed bundles — that
@@ -268,7 +268,7 @@ fn drive_is_valid(
     // error-handling case in `transaction.sighasher`.
     // ───────────────────────────────────────────────────────────────────
     let cached = match panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        CachedFfiTransaction::new(tx.clone(), prev_outputs, nu)
+        CachedFfiTransaction::new_legacy(tx.clone(), prev_outputs, nu)
     })) {
         Ok(Ok(c)) => c,
         // Constructor returned Err — graceful failure, skip.

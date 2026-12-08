@@ -81,3 +81,21 @@ fn v7_errors_have_their_misbehavior_scores() {
         assert_eq!(error.mempool_misbehavior_score(), score, "{error:?}");
     }
 }
+
+/// A transaction that breaks a rule for post-quantum (PQ) spends that holds on every chain earns a
+/// ban-worthy mempool misbehaviour score. Whether the coin of a PQ input is in the best chain
+/// depends on the tip, so a peer can relay that transaction honestly.
+#[test]
+fn pq_spend_errors_have_their_misbehavior_scores() {
+    for error in [
+        TransactionError::LegacyInputSpendsPqCoin { input_index: 0 },
+        TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 },
+    ] {
+        assert_eq!(error.mempool_misbehavior_score(), 100, "{error:?}");
+    }
+
+    assert_eq!(
+        TransactionError::PqInputNotInBestChain { pq_input_index: 0 }.mempool_misbehavior_score(),
+        0
+    );
+}

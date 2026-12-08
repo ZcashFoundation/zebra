@@ -1861,10 +1861,11 @@ impl Chain {
         let location = self.tx_loc_by_hash.get(&outpoint.hash)?;
         let block = self.blocks.get(&location.height)?;
 
-        // `new_outputs` can also contain unrelated outputs, which are ignored.
+        // `new_outputs` can also contain unrelated outputs, which are ignored. Post-quantum
+        // outputs follow the legacy outputs.
         let output_count = block.block.transactions[location.index.as_usize()]
             .transparent_bundle()
-            .map_or(0, |bundle| bundle.vout().len());
+            .map_or(0, |bundle| bundle.vout().len() + bundle.pq_outputs().len());
         if usize::try_from(outpoint.index).ok()? >= output_count {
             return None;
         }

@@ -8,19 +8,20 @@
 mod tests;
 
 use core::fmt;
-use std::{io, sync::Arc};
+use std::{io, num::NonZeroUsize, sync::Arc};
 
 use thiserror::Error;
 
 use zcash_script::{
     interpreter::{self, CallbackTransactionSignatureChecker, Flags},
     opcode::PossiblyBad,
+    pq,
     script::{self, Evaluable as _},
     Opcode,
 };
 use zcash_transparent::bundle as zp_transparent;
 use zebra_chain::{
-    parameters::{ConsensusBranchId, NetworkUpgrade},
+    parameters::{ConsensusBranchId, Network, NetworkKind, NetworkUpgrade},
     serialization::{sha256d, CompactSizeMessage, ZcashSerialize},
     transaction::{HashType, SigHasher, UnminedTxId},
     transparent,
@@ -48,6 +49,14 @@ pub enum Error {
     TxInvalid(#[from] zebra_chain::Error),
     /// a signature of a V7 transaction input does not have the `SIGHASH_ALL` hash type
     SighashTypeNotAll,
+    /// the transaction spends post-quantum coins, but the caller did not supply them
+    PqCoinsMissing,
+    /// the spending script of a post-quantum input failed
+    Pq(#[source] pq::Error),
+    /// the body of a post-quantum input does not match the commitment of the coin that it spends
+    PqCommitmentMismatch,
+    /// the coin that a post-quantum input spends has a lock that no consensus rule defines
+    PqLockUndefined,
 }
 
 impl fmt::Display for Error {
@@ -66,6 +75,17 @@ impl fmt::Display for Error {
                 "a signature of a V7 transaction input does not have the SIGHASH_ALL hash type"
                     .to_owned()
             }
+            Error::PqCoinsMissing => {
+                "the transaction spends post-quantum coins, but the caller did not supply them"
+                    .to_owned()
+            }
+            Error::Pq(e) => format!("post-quantum input script failed: {e}"),
+            Error::PqCommitmentMismatch => "the body of a post-quantum input does not match the \
+                 commitment of the coin that it spends"
+                .to_owned(),
+            Error::PqLockUndefined => "the coin that a post-quantum input spends has a lock that \
+                 no consensus rule defines"
+                .to_owned(),
         })
     }
 }
@@ -83,24 +103,56 @@ pub struct CachedFfiTransaction {
     /// being verified.
     all_previous_outputs: Arc<Vec<transparent::Output>>,
 
+    /// The post-quantum (PQ) coins that the PQ inputs of the transaction spend, in PQ input order.
+    pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
+
     /// The sighasher context to use to compute sighashes.
     sighasher: SigHasher,
+
+    /// The kind of network that the transaction is verified for. The signatures of PQ inputs
+    /// commit to it.
+    network: NetworkKind,
 
     /// The commitment returned by [`Self::context_digest`], computed by [`Self::new`] when an
     /// input script can pass verification.
     context_digest: Option<[u8; 32]>,
+
+    /// The commitment returned by [`Self::pq_context_digest`], computed by [`Self::new`] when
+    /// a PQ input script can pass verification.
+    pq_context_digest: Option<[u8; 32]>,
+}
+
+/// The kind of input that a verification context digest is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputKind {
+    /// A legacy transparent input, which [`CachedFfiTransaction::is_valid`] verifies.
+    Legacy = 0,
+    /// A post-quantum (PQ) input, which [`CachedFfiTransaction::is_valid_pq`] verifies.
+    Pq = 1,
 }
 
 impl CachedFfiTransaction {
-    /// Construct a `CachedFfiTransaction` from a `Transaction` and the outputs
-    /// from previous transactions that match each input in the transaction
-    /// being verified.
+    /// Construct a `CachedFfiTransaction` from a `Transaction`, the outputs from previous
+    /// transactions that match each input in the transaction being verified, and the
+    /// post-quantum (PQ) coins that its PQ inputs spend, for verification on `network`.
+    ///
+    /// `all_previous_outputs` follows the order of the transparent inputs, and `pq_spent_outputs`
+    /// the order of the PQ inputs. Every V7 signature hash commits to the PQ coins, so the
+    /// signatures of the transparent inputs depend on them too. The signatures of PQ inputs also
+    /// commit to the kind of `network`.
     pub fn new(
         transaction: Arc<zebra_chain::transaction::Transaction>,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
+        network: &Network,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
-        let sighasher = SigHasher::new(&transaction, nu, all_previous_outputs.clone())?;
+        let sighasher = SigHasher::new(
+            &transaction,
+            nu,
+            all_previous_outputs.clone(),
+            pq_spent_outputs.clone(),
+        )?;
         // `SigHasher::new` has already rejected network upgrades without a consensus branch ID.
         let branch_id = nu
             .branch_id()
@@ -108,23 +160,55 @@ impl CachedFfiTransaction {
         let mut cached = Self {
             transaction,
             all_previous_outputs,
+            pq_spent_outputs,
             sighasher,
+            network: network.kind(),
             context_digest: None,
+            pq_context_digest: None,
         };
 
-        // `is_valid` rejects every input of a coinbase transaction, or of a transaction whose
-        // spent outputs don't match its inputs, so there is no success to commit to.
-        if !cached.transaction.is_coinbase()
-            && !cached.vin().is_empty()
+        // `is_valid` and `is_valid_pq` reject every input of a coinbase transaction, or of a
+        // transaction whose spent outputs don't match its inputs, so there is no success to
+        // commit to.
+        let outputs_match = !cached.transaction.is_coinbase()
             && cached.all_previous_outputs.len() == cached.vin().len()
-        {
-            let mut digest = sha256d::Writer::default();
-            if cached.write_context(branch_id, &mut digest).is_ok() {
-                cached.context_digest = Some(digest.finish());
-            }
+            && cached.pq_spent_outputs.len() == cached.pq_vin().len();
+        if outputs_match && !cached.vin().is_empty() {
+            cached.context_digest = cached.digest_context(branch_id, InputKind::Legacy);
+        }
+        if outputs_match && !cached.pq_vin().is_empty() {
+            cached.pq_context_digest = cached.digest_context(branch_id, InputKind::Pq);
         }
 
         Ok(cached)
+    }
+
+    /// Construct a `CachedFfiTransaction` from a `Transaction` that spends no post-quantum (PQ)
+    /// coins, and the outputs from previous transactions that match each input in the
+    /// transaction being verified.
+    ///
+    /// Returns [`Error::PqCoinsMissing`] if the transaction has a PQ input. Use [`Self::new`] to
+    /// supply the coins that its PQ inputs spend.
+    pub fn new_legacy(
+        transaction: Arc<zebra_chain::transaction::Transaction>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        nu: NetworkUpgrade,
+    ) -> Result<Self, Error> {
+        if transaction
+            .transparent_bundle()
+            .is_some_and(|bundle| !bundle.pq_inputs().is_empty())
+        {
+            return Err(Error::PqCoinsMissing);
+        }
+
+        // Only the signatures of PQ inputs commit to the network, so any network will do.
+        Self::new(
+            transaction,
+            all_previous_outputs,
+            Arc::new(Vec::new()),
+            &Network::Mainnet,
+            nu,
+        )
     }
 
     /// Returns the transparent inputs of this transaction, borrowed from the underlying
@@ -133,6 +217,15 @@ impl CachedFfiTransaction {
         self.transaction
             .transparent_bundle()
             .map(|bundle| bundle.vin())
+            .unwrap_or_default()
+    }
+
+    /// Returns the post-quantum (PQ) inputs of this transaction, borrowed from the underlying
+    /// `zcash_primitives` transaction.
+    fn pq_vin(&self) -> &[zp_transparent::pq::Input<zp_transparent::Authorized>] {
+        self.transaction
+            .transparent_bundle()
+            .map(|bundle| bundle.pq_inputs())
             .unwrap_or_default()
     }
 
@@ -162,10 +255,12 @@ impl CachedFfiTransaction {
     ///
     /// It commits to the transaction's [`UnminedTxId`], whose legacy hash or authorizing data
     /// digest covers every signature script, to the consensus branch ID that sighashes are
-    /// computed under, and to the number of spent outputs and each one's value and length-prefixed
-    /// `scriptPubKey`, in input order. The script verification flags depend only on the transaction
-    /// version, which the ID commits to. Callers can remember a successful [`Self::is_valid`] under this digest and the
-    /// input index.
+    /// computed under, to the number of spent outputs and each one's value and length-prefixed
+    /// `scriptPubKey`, in input order, and to the number of spent post-quantum (PQ) coins and
+    /// each one's value and lock, in PQ input order. A V7 sighash commits to the PQ coins. The
+    /// script verification flags depend only on the transaction version, which the ID commits
+    /// to. Callers can remember a successful [`Self::is_valid`] under this digest and the input
+    /// index.
     ///
     /// [`Self::new`] computes the digest alongside the sighash precomputation, so this only copies
     /// it. It is `None` for coinbase transactions, transactions without transparent inputs, spent
@@ -174,16 +269,47 @@ impl CachedFfiTransaction {
         self.context_digest
     }
 
-    /// Writes the verification context that [`Self::context_digest`] commits to, with sighashes
-    /// computed under `branch_id`.
+    /// Returns a commitment to everything [`Self::is_valid_pq`] reads except the PQ input index.
+    ///
+    /// It commits to what [`Self::context_digest`] commits to, to the kind of network that the
+    /// signatures of PQ inputs sign for, and to the input kind, so it never equals a
+    /// [`Self::context_digest`]. Callers can remember a successful [`Self::is_valid_pq`] under
+    /// this digest and the PQ input index.
+    ///
+    /// It is `None` for coinbase transactions, transactions without PQ inputs, spent outputs or
+    /// PQ coins that don't match the inputs one to one, and spent outputs too large to encode.
+    pub fn pq_context_digest(&self) -> Option<[u8; 32]> {
+        self.pq_context_digest
+    }
+
+    /// Returns the digest of the verification context of an input of `kind`, with sighashes
+    /// computed under `branch_id`, or `None` if the context is too large to encode.
+    fn digest_context(&self, branch_id: ConsensusBranchId, kind: InputKind) -> Option<[u8; 32]> {
+        let mut digest = sha256d::Writer::default();
+        self.write_context(branch_id, kind, &mut digest).ok()?;
+        Some(digest.finish())
+    }
+
+    /// Writes the verification context of an input of `kind`, which [`Self::context_digest`] or
+    /// [`Self::pq_context_digest`] commits to, with sighashes computed under `branch_id`.
     ///
     /// Every field is fixed-size or length-prefixed, so different contexts never write the same
     /// bytes.
     fn write_context(
         &self,
         branch_id: ConsensusBranchId,
+        kind: InputKind,
         mut writer: impl io::Write,
     ) -> io::Result<()> {
+        writer.write_all(&[kind as u8])?;
+        if kind == InputKind::Pq {
+            let network: u8 = match self.network {
+                NetworkKind::Mainnet => 0,
+                NetworkKind::Testnet => 1,
+                NetworkKind::Regtest => 2,
+            };
+            writer.write_all(&[network])?;
+        }
         match self.transaction.unmined_id() {
             UnminedTxId::Legacy(id) => {
                 writer.write_all(&[0])?;
@@ -200,6 +326,11 @@ impl CachedFfiTransaction {
         for output in self.all_previous_outputs.iter() {
             output.zcash_serialize(&mut writer)?;
         }
+        CompactSizeMessage::try_from(self.pq_spent_outputs.len())?.zcash_serialize(&mut writer)?;
+        for coin in self.pq_spent_outputs.iter() {
+            writer.write_all(&coin.value.zatoshis().to_le_bytes())?;
+            writer.write_all(&coin.lock.lookup_key())?;
+        }
         Ok(())
     }
 
@@ -214,9 +345,62 @@ impl CachedFfiTransaction {
     /// This must be included in the block-wide `MAX_BLOCK_SIGOPS` total to match zcashd's consensus
     /// behavior.
     ///
+    /// The total also counts the signature checks of the post-quantum (PQ) inputs, see
+    /// [`pq_sigop_count`].
+    ///
     /// [`GetP2SHSigOpCount()`]: https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L840-L852
     pub fn p2sh_sigops(&self) -> u32 {
         p2sh_sigop_count(&self.transaction, &self.all_previous_outputs)
+            .saturating_add(pq_sigop_count(&self.transaction, &self.pq_spent_outputs))
+    }
+
+    /// Verifies that post-quantum (PQ) input `pq_input_index` of the transaction spends the PQ
+    /// coin that it refers to ([ZIP 248]).
+    ///
+    /// The unlock script of the input pushes arguments, then a body: the script that the coin's
+    /// commitment commits to. The body runs on the arguments under the PQ script
+    /// rules of `zcash_script`. Its checking opcodes verify Bonsai signatures of
+    /// [`SigHasher::pq_signed_message`], for the kind of network given to [`Self::new`].
+    ///
+    /// Returns [`Error::PqCommitmentMismatch`] if the body does not match the coin,
+    /// [`Error::ScriptInvalid`] if the body ends false, [`Error::SighashTypeNotAll`] if a
+    /// non-empty signature does not end with `SIGHASH_ALL`, and [`Error::Pq`] for every other
+    /// script failure.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
+        let input = self.pq_vin().get(pq_input_index).ok_or(Error::TxIndex)?;
+        let coin = self
+            .pq_spent_outputs
+            .get(pq_input_index)
+            .filter(|_| self.pq_spent_outputs.len() == self.pq_vin().len())
+            .ok_or(Error::TxIndex)?;
+        let spend = authenticate_pq_spend(&input.script_sig().0 .0, &coin.lock)?;
+        let message = self
+            .sighasher
+            .pq_signed_message(self.network, pq_input_index)
+            .ok_or(Error::TxIndex)?;
+
+        // A PQ signature has no hash type other than `SIGHASH_ALL`, and its message holds the
+        // digest, so the lock time checks never ask for a digest.
+        let no_sighash = |_: &script::Code, _: &zcash_script::signature::HashType| None;
+        let checker = PqSignatureChecker {
+            message: &message,
+            lock_time: CallbackTransactionSignatureChecker {
+                sighash: &no_sighash,
+                lock_time: i64::from(self.transaction.raw_lock_time()),
+                is_final: input.sequence() == u32::MAX,
+            },
+        };
+        match pq::eval_script(&spend, BONSAI_SIZES, &checker) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::ScriptInvalid),
+            Err(pq::Error::Script(script::Error::Interpreter(
+                _,
+                interpreter::Error::SigHashNotAll,
+            ))) => Err(Error::SighashTypeNotAll),
+            Err(error) => Err(Error::Pq(error)),
+        }
     }
 
     /// Verify if the script in the input at `input_index` of a transaction correctly spends the
@@ -346,6 +530,109 @@ impl CachedFfiTransaction {
             Err((component, error)) => Err(Error::Interpreter { component, error }),
         }
     }
+}
+
+/// The key and signature sizes of Bonsai, the signature scheme of every post-quantum (PQ) lock
+/// that consensus rules define. The evaluator enforces them at every signature check, and
+/// charges each check one signature's worth of the input script.
+const BONSAI_SIZES: pq::SchemeSizes = pq::SchemeSizes {
+    public_key_bytes: zpq_blake2_160::PUBLIC_KEY_BYTES,
+    signature_bytes: match NonZeroUsize::new(zpq_blake2_160::SIGNATURE_BYTES) {
+        Some(bytes) => bytes,
+        None => panic!("a Bonsai signature is not empty"),
+    },
+};
+
+// The PQ evaluator bounds each argument at the largest one that a defined scheme needs: a
+// signature and its hash type byte. A scheme with larger signatures must raise that bound.
+const _: () = assert!(pq::MAX_ARGUMENT_BYTES == zpq_blake2_160::SIGNATURE_BYTES + 1);
+
+/// Returns the spend of a coin locked by `lock` that `unlock_script` makes, if the body that it
+/// reveals matches the commitment of the lock.
+///
+/// The scan only applies the cheap size and push rules, so an oversized script is rejected
+/// before it is hashed.
+fn authenticate_pq_spend<'a>(
+    unlock_script: &'a [u8],
+    lock: &transparent::PqLock,
+) -> Result<pq::SpendingInput<'a>, Error> {
+    // Bonsai in format 0 is the only lock that consensus rules define.
+    if !lock.is_defined() {
+        return Err(Error::PqLockUndefined);
+    }
+    let spend = pq::SpendingInput::scan(unlock_script).map_err(Error::Pq)?;
+    if transparent::pq_commitment(spend.body()) != lock.commitment {
+        return Err(Error::PqCommitmentMismatch);
+    }
+
+    Ok(spend)
+}
+
+/// Checks the Bonsai signatures and the lock time of a post-quantum (PQ) input.
+struct PqSignatureChecker<'a> {
+    /// The message that every signature of the input signs.
+    message: &'a [u8],
+    /// The checker of the legacy lock time rules, which PQ inputs share.
+    lock_time: CallbackTransactionSignatureChecker<'a>,
+}
+
+impl pq::SignatureChecker for PqSignatureChecker<'_> {
+    fn check_signature(
+        &self,
+        signature: &[u8],
+        public_key: &[u8],
+        _script_code: &script::Code,
+    ) -> Result<bool, interpreter::Error> {
+        // The evaluator decides an empty signature itself, and has checked the sizes of this
+        // key and signature, and that the signature ends with its `SIGHASH_ALL` byte.
+        let (_hash_type, signature) = signature
+            .split_last()
+            .ok_or(interpreter::Error::PqSignatureSize)?;
+
+        Ok(zpq_blake2_160::verify(public_key, self.message, signature))
+    }
+
+    fn check_lock_time(&self, lock_time: i64) -> bool {
+        interpreter::SignatureChecker::check_lock_time(&self.lock_time, lock_time)
+    }
+}
+
+/// Returns the most signature checks that post-quantum (PQ) input `input` can run when it spends
+/// `coin`: the checking opcodes of the body that it reveals, or what the length of its unlock
+/// script pays for, whichever is fewer.
+///
+/// The legacy counter must not count a PQ input: it stops at the large pushes of the input,
+/// and it reads the PQ checking opcodes as unknown opcodes. An input whose body does not match
+/// the coin counts nothing here, and fails verification.
+pub fn pq_input_sigop_count(input: &transparent::PqInput, coin: &transparent::PqOutput) -> u32 {
+    pq_script_sigop_count(input.unlock_script.as_raw_bytes(), &coin.lock)
+}
+
+/// Returns the signature checks of the PQ input with `unlock_script` that spends a coin locked
+/// by `lock`, see [`pq_input_sigop_count`].
+fn pq_script_sigop_count(unlock_script: &[u8], lock: &transparent::PqLock) -> u32 {
+    authenticate_pq_spend(unlock_script, lock).map_or(0, |spend| spend.sigop_count(BONSAI_SIZES))
+}
+
+/// Returns the signature checks of all post-quantum (PQ) inputs of `tx`, see
+/// [`pq_input_sigop_count`].
+///
+/// `pq_spent_outputs` holds the PQ coin that each PQ input spends, in PQ input order. A PQ input
+/// without one counts nothing here, and verification rejects its transaction.
+pub fn pq_sigop_count(
+    tx: &zebra_chain::transaction::Transaction,
+    pq_spent_outputs: &[transparent::PqOutput],
+) -> u32 {
+    let Some(bundle) = tx.transparent_bundle() else {
+        return 0;
+    };
+
+    bundle
+        .pq_inputs()
+        .iter()
+        .zip(pq_spent_outputs)
+        .map(|(input, coin)| pq_script_sigop_count(&input.script_sig().0 .0, &coin.lock))
+        .fold(0, u32::saturating_add)
 }
 
 /// Trait for counting the number of transparent signature operations in the transparent inputs and

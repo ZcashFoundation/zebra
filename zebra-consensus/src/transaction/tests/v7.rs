@@ -959,21 +959,25 @@ async fn v7_transparent_delta_must_match_the_spent_values() {
 }
 
 /// The transparent delta check compares the stated delta, zero if there is none, with the
-/// spent values minus the outputs, and passes every transaction of an earlier version.
+/// spent values minus the outputs, and passes every transaction of an earlier version. A
+/// transaction whose spent coins are missing fails it.
 #[test]
 fn v7_transparent_delta_check() {
-    let spent_values = |values: &[u64]| -> Vec<transparent::Output> {
-        values
-            .iter()
-            .map(|value| {
-                transparent::Output::new(
+    // The coins of the first `values.len()` inputs of `transaction`, worth `values`.
+    let spent_values = |transaction: &Transaction, values: &[u64]| {
+        transaction
+            .spent_outpoints()
+            .zip(values)
+            .map(|(outpoint, value)| {
+                let output = transparent::Output::new(
                     (*value)
                         .try_into()
                         .expect("the test values are valid amounts"),
                     transparent::Script::new(&[]),
-                )
+                );
+                (outpoint, transparent::Utxo::new(output, Height(1), false))
             })
-            .collect()
+            .collect::<HashMap<_, _>>()
     };
     // Spends two outputs, creates 9,000 zatoshis, and states a delta of 1,000.
     let two_inputs = V7Parts {
@@ -1016,11 +1020,8 @@ fn v7_transparent_delta_check() {
             &[(&[2_500, 7_500], true), (&[2_500], false)],
         ),
         ("no delta", no_delta, &[(&[9_000], true), (&[9_001], false)]),
-        (
-            "a negative delta",
-            unshielding,
-            &[(&[], true), (&[1], false)],
-        ),
+        // It spends no coin, so no spent value can be wrong for it.
+        ("a negative delta", unshielding, &[(&[], true)]),
     ];
     for (name, parts, spent_and_verdicts) in cases {
         let (transaction, library_verdict) = parts.build();
@@ -1029,13 +1030,15 @@ fn v7_transparent_delta_check() {
         for &(spent, passes) in spent_and_verdicts {
             let expected = if passes {
                 Ok(())
+            } else if spent.len() < transaction.spent_outpoints().count() {
+                Err(TransactionError::TransparentInputNotFound)
             } else {
                 Err(TransactionError::SpentValueDeltaMismatch)
             };
             assert_eq!(
-                check::v7_transparent_delta_matches_spent_values(
+                check::transparent_delta_matches_spent_coins(
                     &transaction,
-                    &spent_values(spent)
+                    &spent_values(&transaction, spent)
                 ),
                 expected,
                 "{name}, spent values {spent:?}"
@@ -1059,7 +1062,7 @@ fn v7_transparent_delta_check() {
     );
     for spent in [&[][..], &[1], &[10_000]] {
         assert_eq!(
-            check::v7_transparent_delta_matches_spent_values(&v6, &spent_values(spent)),
+            check::transparent_delta_matches_spent_coins(&v6, &spent_values(&v6, spent)),
             Ok(())
         );
     }
@@ -1370,135 +1373,6 @@ async fn v7_coinbase_follows_the_coinbase_rules() {
         verdicts(&v6_coinbase, NU8_HEIGHT, Utxos::new()).await,
         [Ok(()), Err(TransactionError::CoinbaseInMempool)],
     );
-}
-
-/// The verifiers reject a V7 transaction with post-quantum (PQ) inputs or outputs, including one
-/// with no legacy inputs or outputs, without penalizing the peer that sent it. The block context
-/// rules, which the block verifier runs alone on a transaction from the mempool, reject it too.
-#[tokio::test]
-async fn v7_transaction_with_pq_data_is_rejected() {
-    use zcash_transparent::bundle::pq;
-
-    let pq_input = || pq::Input::new(outpoint(2), Script::default(), 0).expect("not null");
-    let pq_output = |value, scheme| {
-        pq::Output::new(
-            Zatoshis::const_from_u64(value),
-            scheme,
-            pq::Commitment::from_bytes([3; 32]),
-        )
-    };
-    let bonsai = pq::Scheme::BONSAI;
-    let bundle = |inputs: &[_], outputs: &[_], pq_inputs, pq_outputs| {
-        let legacy = transparent_bundle(inputs, outputs).expect("the helper always returns one");
-        bundle::Bundle::from_parts(
-            legacy.vin().to_vec(),
-            legacy.vout().to_vec(),
-            pq_inputs,
-            pq_outputs,
-            bundle::Authorized,
-        )
-    };
-    let spend = |bundle| V7Parts {
-        transparent: Some(bundle),
-        ..valid_spend()
-    };
-    let coinbase = |bundle| V7Parts {
-        transparent: Some(bundle),
-        ..coinbase(&[])
-    };
-
-    let legacy_input = [outpoint(1)];
-    // The name of the case, the transaction, and whether `zcash_primitives` accepts it.
-    let cases = [
-        (
-            "spend with a PQ input",
-            spend(bundle(&[], &[9_000], vec![pq_input()], vec![])),
-            true,
-        ),
-        (
-            "spend with a PQ output",
-            spend(bundle(
-                &legacy_input,
-                &[],
-                vec![],
-                vec![pq_output(9_000, bonsai)],
-            )),
-            true,
-        ),
-        (
-            "spend with legacy and PQ data",
-            spend(bundle(
-                &legacy_input,
-                &[4_000],
-                vec![pq_input()],
-                vec![pq_output(5_000, bonsai)],
-            )),
-            true,
-        ),
-        (
-            "spend with only PQ data",
-            spend(bundle(
-                &[],
-                &[],
-                vec![pq_input()],
-                vec![pq_output(9_000, bonsai)],
-            )),
-            true,
-        ),
-        (
-            "spend with an undefined PQ scheme",
-            spend(bundle(
-                &legacy_input,
-                &[],
-                vec![],
-                vec![pq_output(9_000, pq::Scheme::from_byte(2))],
-            )),
-            false,
-        ),
-        (
-            "coinbase with a PQ input",
-            coinbase(bundle(&[], &[1_000], vec![pq_input()], vec![])),
-            false,
-        ),
-        (
-            "coinbase with a PQ output",
-            coinbase(bundle(&[], &[400], vec![], vec![pq_output(600, bonsai)])),
-            true,
-        ),
-        (
-            "coinbase with only a PQ output",
-            coinbase(bundle(&[], &[], vec![], vec![pq_output(1_000, bonsai)])),
-            true,
-        ),
-    ];
-
-    let unsupported = TransactionError::PqTransparentUnsupported;
-    assert_eq!(unsupported.mempool_misbehavior_score(), 0);
-
-    for (name, parts, library_accepts) in cases {
-        let (transaction, library_verdict) = parts.build();
-        assert_eq!(library_verdict.is_ok(), library_accepts, "{name}");
-        let mempool_error = if transaction.is_coinbase() {
-            TransactionError::CoinbaseInMempool
-        } else {
-            unsupported.clone()
-        };
-        assert_eq!(
-            verdicts(&transaction, NU8_HEIGHT, Utxos::new()).await,
-            [Err(unsupported.clone()), Err(mempool_error)],
-            "{name}"
-        );
-        let block = BlockContext {
-            height: NU8_HEIGHT,
-            time: DateTime::<Utc>::MAX_UTC,
-            network_upgrade: NetworkUpgrade::Nu8,
-        };
-        assert_eq!(
-            check_block_context_rules(&transaction, &block, &network()),
-            Err(unsupported.clone()),
-            "{name}"
-        );
-    }
 }
 
 /// From NU8, both verifiers accept a signed V7 transaction that removes value from circulation

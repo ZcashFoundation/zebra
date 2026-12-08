@@ -76,7 +76,8 @@ block is not yet in the best chain.
 
 Database format v30 adds the Future Dev and Legal Defense Fund Lockbox balance.
 Zebra reuses compatible v29 state and reads older records with a zero lockbox
-balance. Stop the writer and readers, keep a v29 backup outside the cache for
+balance. Legacy coin records keep their v29 bytes, and a v29 reader cannot
+read the post-quantum coins that v30 writes after NU8 activates. Stop the writer and readers, keep a v29 backup outside the cache for
 rollback, and upgrade direct database readers along with the node. Start the
 writer first so it can move the network directory to `state/v30`.
 See [Upgrading the State Database](../dev/state-db-upgrades.md#upgrading-the-state-database)

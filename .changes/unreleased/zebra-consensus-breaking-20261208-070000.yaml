@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: breaking
+body: 'The block and mempool transaction verifiers accept V7 transactions with post-quantum (PQ) transparent inputs and outputs from NU8 ([ZIP 248](https://zips.z.cash/zip-0248)). They run one script check for each PQ input, and count its signature checks as sigops. A legacy input spends only a legacy coin and a PQ input only a PQ coin, with the errors `TransactionError::LegacyInputSpendsPqCoin` and `TransactionError::PqInputSpendsLegacyCoin`. The V7 transaction rules of `zcash_primitives` cover PQ inputs and outputs, and the transparent value pool delta must equal the value of the legacy and PQ coins spent, less the legacy and PQ outputs. The mempool takes the coin of a PQ input only from the best chain, with the error `TransactionError::PqInputNotInBestChain`, whose misbehavior score is 0. `script::Request` has a `kind` field, a `script::InputKind`.'
+time: 2026-12-08T07:00:00.000000000Z

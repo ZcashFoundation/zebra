@@ -22,7 +22,7 @@ use zebra_chain::{
     block::Height,
     parameters::{Network, NetworkUpgrade},
     primitives::zcash_note_encryption,
-    transaction::{LockTime, Transaction},
+    transaction::{LockTime, Transaction, TxVersion},
     transparent,
 };
 
@@ -340,68 +340,6 @@ pub fn coinbase_sapling_outputs_empty(
         && tx.sapling_outputs().next().is_some()
     {
         return Err(TransactionError::CoinbaseHasSaplingOutputs);
-    }
-
-    Ok(())
-}
-
-/// Rejects a transaction with post-quantum (PQ) transparent inputs or outputs.
-///
-/// Zebra parses them, but doesn't verify PQ spends or track PQ coins yet. The transaction may be
-/// valid, so the error is not scored.
-pub(crate) fn no_pq_transparent_data(tx: &Transaction) -> Result<(), TransactionError> {
-    if tx.has_pq_transparent_data() {
-        return Err(TransactionError::PqTransparentUnsupported);
-    }
-
-    Ok(())
-}
-
-/// Checks that the transparent value pool delta that a V7 transaction states is the value that
-/// it really moves: the total value of `spent_outputs`, the outputs that its transparent inputs
-/// spend, minus the total value of its transparent outputs. A missing delta is zero.
-///
-/// Earlier transaction versions state no delta, so they always pass.
-///
-/// # Consensus
-///
-/// > A full validator MUST verify that the value pool delta for `bundleType = 0` equals the
-/// > total value of the transparent inputs minus the total value of the transparent outputs.
-/// > (The input values are not encoded in the transaction itself; they are obtained from the
-/// > UTXOs being spent.)
-///
-/// <https://zips.z.cash/zip-0248#transparent-bundle>
-///
-/// `zcash_primitives` checks that the stated deltas of a V7 transaction, its fee included, sum
-/// to zero, but it can't see the spent outputs. So the stated fee is the fee that the
-/// transaction pays only if this check passes. Zebra calculates fees from the spent outputs.
-pub fn v7_transparent_delta_matches_spent_values(
-    tx: &Transaction,
-    spent_outputs: &[transparent::Output],
-) -> Result<(), TransactionError> {
-    let is_v7 = tx.tx_version() == zebra_chain::transaction::TxVersion::V7;
-
-    if !is_v7 {
-        return Ok(());
-    }
-
-    // A total of valid amounts can be larger than any valid amount. The fee calculation rejects
-    // such a total; this check only compares the totals, so it adds them in a wider type.
-    let total_value = |outputs: &[transparent::Output]| {
-        outputs.iter().try_fold(0_i128, |total, output| {
-            total.checked_add(output.value().zatoshis().into())
-        })
-    };
-    let spent_minus_created = total_value(spent_outputs)
-        .zip(total_value(&tx.outputs()))
-        .and_then(|(spent, created)| spent.checked_sub(created));
-    let stated_delta = tx
-        .value_pool_deltas()
-        .value_delta(BundleType::TRANSPARENT)
-        .map_or(0, i64::from);
-
-    if spent_minus_created != Some(stated_delta.into()) {
-        return Err(TransactionError::SpentValueDeltaMismatch);
     }
 
     Ok(())
@@ -797,6 +735,68 @@ pub fn tx_transparent_coinbase_spends_maturity(
             .expect("load_spent_utxos_fut.await should return an error if a utxo is missing");
 
         zebra_state::check::transparent_coinbase_spend(spend, spend_restriction, &utxo)?;
+    }
+
+    Ok(())
+}
+
+/// Checks that the transparent value pool delta of a V7 `tx` equals the value of the coins that
+/// its legacy and post-quantum (PQ) inputs spend, less the value of its legacy and PQ outputs.
+/// Earlier transaction versions state no value pool deltas.
+///
+/// `spent_utxos` must hold the coin of every legacy and PQ input of `tx`.
+///
+/// # Consensus
+///
+/// > A full validator MUST verify that the value pool delta for `bundleType = 0` equals the
+/// > total value of the transparent inputs minus the total value of the transparent outputs.
+/// > (The input values are not encoded in the transaction itself; they are obtained from the
+/// > UTXOs being spent.)
+///
+/// <https://zips.z.cash/zip-0248#transparent-bundle>
+///
+/// Transparent inputs and outputs include both kinds. `zcash_primitives` checks that the stated
+/// deltas of a V7 transaction, its fee included, sum to zero, but it can't see the spent coins.
+/// So the stated fee is the fee that the transaction pays only if this check passes. Zebra
+/// calculates fees from the spent coins.
+///
+/// The spent coins and the outputs fix the delta, so a mismatch never depends on the chain tip.
+pub fn transparent_delta_matches_spent_coins(
+    tx: &Transaction,
+    spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
+) -> Result<(), TransactionError> {
+    if tx.tx_version() != TxVersion::V7 {
+        return Ok(());
+    }
+
+    // Each value is at most `MAX_MONEY`, and a transaction has at most 2^17 inputs and fits in a
+    // block, so the sums can't overflow an `i128`.
+    let mut spent: i128 = 0;
+    for outpoint in tx.spent_outpoints() {
+        let utxo = spent_utxos
+            .get(&outpoint)
+            .ok_or(TransactionError::TransparentInputNotFound)?;
+        spent += i128::from(utxo.output.value().zatoshis());
+    }
+    let created: i128 = tx
+        .outputs()
+        .iter()
+        .map(|output| i128::from(output.value().zatoshis()))
+        .chain(
+            tx.pq_outputs()
+                .iter()
+                .map(|output| i128::from(output.value().zatoshis())),
+        )
+        .sum();
+
+    let delta = tx
+        .value_pool_deltas()
+        .value_delta(BundleType::TRANSPARENT)
+        .map_or(0, i64::from);
+    let spent_less_created = spent - created;
+
+    if i128::from(delta) != spent_less_created {
+        return Err(TransactionError::SpentValueDeltaMismatch);
     }
 
     Ok(())

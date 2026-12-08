@@ -12,7 +12,7 @@ use zebra_chain::{
 };
 use zebra_script::CachedFfiTransaction;
 
-use super::{Request, Verifier, VERIFIER};
+use super::{InputKind, Request, Verifier, VERIFIER};
 
 /// Calling the script `Verifier` with an `input_index` past the end of the transaction's
 /// inputs must return an error instead of panicking.
@@ -46,7 +46,7 @@ async fn verifier_returns_error_for_out_of_range_input_index() {
         .collect();
 
     let cached = Arc::new(
-        CachedFfiTransaction::new(
+        CachedFfiTransaction::new_legacy(
             tx.clone(),
             Arc::new(previous_outputs),
             NetworkUpgrade::Sapling,
@@ -58,6 +58,7 @@ async fn verifier_returns_error_for_out_of_range_input_index() {
     let result = Verifier
         .oneshot(Request {
             cached_ffi_transaction: cached,
+            kind: InputKind::Legacy,
             input_index: out_of_range,
         })
         .await;
@@ -134,9 +135,10 @@ fn request(
 ) -> Request {
     Request {
         cached_ffi_transaction: Arc::new(
-            CachedFfiTransaction::new(Arc::new(tx.clone()), Arc::new(spent.to_vec()), nu)
+            CachedFfiTransaction::new_legacy(Arc::new(tx.clone()), Arc::new(spent.to_vec()), nu)
                 .expect("the transaction and network upgrade are consistent"),
         ),
+        kind: InputKind::Legacy,
         input_index,
     }
 }
@@ -206,7 +208,7 @@ async fn cached_script_success_needs_the_same_transaction_spent_outputs_and_inpu
     // Spent outputs that don't match the inputs are rejected instead of panicking.
     let mut extra = spent.clone();
     extra.push(spent[0].clone());
-    CachedFfiTransaction::new(Arc::new(tx), Arc::new(extra), nu)
+    CachedFfiTransaction::new_legacy(Arc::new(tx), Arc::new(extra), nu)
         .expect_err("spent outputs must match the inputs");
 }
 
