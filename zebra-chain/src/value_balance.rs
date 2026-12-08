@@ -210,6 +210,7 @@ where
             self.orchard,
             self.deferred,
             self.ironwood,
+            self.fdldf,
         ]
         .into_iter()
         .map(|amount| i128::from(amount.zatoshis()))
