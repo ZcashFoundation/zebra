@@ -331,7 +331,7 @@ where
             check::v7_transparent_delta_matches_spent_values(tx.as_ref(), &spent_outputs)?;
 
             let cached_ffi_transaction =
-                Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), Arc::new(Vec::new()), nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
+                Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), Arc::new(Vec::new()), &network, nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
@@ -554,7 +554,7 @@ where
             // Both verifiers refuse a transaction with post-quantum (PQ) entries before this, so
             // the transaction spends no PQ coins.
             let cached_ffi_transaction =
-                Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), Arc::new(Vec::new()), nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
+                Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), Arc::new(Vec::new()), &network, nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
 
             tracing::trace!(?tx_id, "got state UTXOs");
 

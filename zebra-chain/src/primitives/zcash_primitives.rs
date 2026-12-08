@@ -15,7 +15,10 @@ use crate::{
     Error,
 };
 
-use crate::{parameters::NetworkUpgrade, transaction::Transaction};
+use crate::{
+    parameters::{NetworkKind, NetworkUpgrade},
+    transaction::Transaction,
+};
 
 // TODO: move copied and modified code to a separate module.
 //
@@ -267,6 +270,32 @@ pub(crate) fn check_v7_signature_positions(
     Ok(())
 }
 
+/// The prefix of the signing context of a post-quantum (PQ) output: the network name and the
+/// output's format and scheme bytes follow it.
+const PQ_SIGNING_CONTEXT_PREFIX: &[u8] = b"ZCASH/PQ/OUT/";
+
+/// Returns the message that a signature of a post-quantum (PQ) input signs: the length of the
+/// signing context of the spent coin, that context, then the input's V7 signature hash.
+///
+/// The signing context is `ZCASH/PQ/OUT/`, the network name, and the format and scheme bytes of
+/// the spent coin, so a signature for one network or lock kind is not valid for another.
+fn pq_signed_message(network: NetworkKind, lock: transparent::PqLock, digest: SigHash) -> Vec<u8> {
+    let name: &[u8] = match network {
+        NetworkKind::Mainnet => b"main",
+        NetworkKind::Testnet => b"test",
+        NetworkKind::Regtest => b"regtest",
+    };
+    let context_len = PQ_SIGNING_CONTEXT_PREFIX.len() + name.len() + 2;
+
+    let mut message = Vec::with_capacity(1 + context_len + digest.0.len());
+    message.push(u8::try_from(context_len).expect("the signing context is under 255 bytes"));
+    message.extend_from_slice(PQ_SIGNING_CONTEXT_PREFIX);
+    message.extend_from_slice(name);
+    message.extend_from_slice(&[lock.format.to_u8(), lock.scheme.to_u8()]);
+    message.extend_from_slice(&digest.0);
+    message
+}
+
 /// Precomputed data used for sighash or txid computation.
 #[derive(Debug)]
 pub(crate) struct PrecomputedTxData {
@@ -499,6 +528,30 @@ impl PrecomputedTxData {
             .signature_hash(&input)
             .expect("the transaction is V7 and has this PQ input");
         Some(SigHash(*sighash.as_ref()))
+    }
+
+    /// Returns the message that the signatures of post-quantum (PQ) input `index` of a V7
+    /// transaction sign on a network of `network` kind.
+    ///
+    /// Returns `None` if the transaction is not V7 or has no PQ input `index`.
+    pub(crate) fn pq_signed_message(&self, network: NetworkKind, index: usize) -> Option<Vec<u8>> {
+        // `zcash_primitives` panics on a PQ input that the transaction does not have.
+        if !self.has_v7_pq_input(index) {
+            return None;
+        }
+
+        let digest = self.v7_pq_input_sighash(index)?;
+        let lock = self
+            .sighash_data
+            .tx()
+            .transparent_bundle()?
+            .authorization
+            .pq_inputs
+            .get(index)?
+            .1
+            .lock;
+
+        Some(pq_signed_message(network, lock, digest))
     }
 
     /// Returns `true` if the transaction is V7 and has a PQ input `index`.

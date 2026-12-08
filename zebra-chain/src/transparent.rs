@@ -23,7 +23,7 @@ use crate::{
 };
 
 pub use address::Address;
-pub use pq::{PqInput, PqLock, PqOutput, PQ_LOOKUP_KEY_BYTES};
+pub use pq::{PqFormat, PqInput, PqLock, PqOutput, PqScheme, PQ_COMMITMENT_LEN, PQ_LOOKUP_KEY_BYTES};
 pub use script::Script;
 pub use utxo::{
     created_utxo, new_ordered_outputs, new_outputs, outputs_from_utxos, utxos_from_ordered_utxos,

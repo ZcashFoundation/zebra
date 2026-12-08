@@ -125,7 +125,7 @@ fn zip248_valid_vectors() {
 
 /// Checks the bytes, identifiers and signature hashes of each post-quantum corpus vector. The
 /// signature hashes of the legacy inputs and of the post-quantum (PQ) inputs commit to the PQ
-/// coins that the transaction spends.
+/// coins that the transaction spends. Also checks the message that each PQ signature signs.
 #[test]
 fn zip248_pq_vectors() {
     let _init_guard = zebra_test::init();
@@ -176,15 +176,40 @@ fn zip248_pq_vectors() {
                 }
                 Some(("pq", index)) => {
                     pq_signatures += 1;
-                    hasher
-                        .v7_pq_input_sighash(index.parse().expect("a PQ input index"))
-                        .expect("the transaction has this PQ input")
+                    let index = index.parse().expect("a PQ input index");
+                    let sighash = hasher
+                        .v7_pq_input_sighash(index)
+                        .expect("the transaction has this PQ input");
+
+                    // A PQ signature signs the length of its signing context, the context, then
+                    // the sighash. The context names the network, and the format and scheme of
+                    // the Bonsai coin that the input spends.
+                    for (network, context) in [
+                        (NetworkKind::Mainnet, &b"ZCASH/PQ/OUT/main\x00\x01"[..]),
+                        (NetworkKind::Testnet, b"ZCASH/PQ/OUT/test\x00\x01"),
+                        (NetworkKind::Regtest, b"ZCASH/PQ/OUT/regtest\x00\x01"),
+                    ] {
+                        let context_len = u8::try_from(context.len()).expect("a short context");
+                        let message = [&[context_len][..], context, &sighash.0].concat();
+                        assert_eq!(
+                            hasher.pq_signed_message(network, index),
+                            Some(message),
+                            "{name} {label} {network:?}"
+                        );
+                    }
+
+                    sighash
                 }
                 _ => panic!("{name}: unknown signature label {label}"),
             };
             assert_eq!(sighash.0, *expected, "{name} {label}");
         }
         assert_eq!(hasher.v7_pq_input_sighash(pq_spent.len()), None, "{name}");
+        assert_eq!(
+            hasher.pq_signed_message(NetworkKind::Mainnet, pq_spent.len()),
+            None,
+            "{name}"
+        );
 
         // Without the PQ coins, a transaction that spends them has no signature hashes.
         if !pq_spent.is_empty() {

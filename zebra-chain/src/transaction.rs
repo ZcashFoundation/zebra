@@ -22,6 +22,8 @@ mod unmined;
 pub mod arbitrary;
 #[cfg(any(test, feature = "proptest-impl"))]
 mod test_signing;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub mod test_signing_pq;
 #[cfg(test)]
 mod test_signing_tests;
 #[cfg(test)]
@@ -43,6 +45,8 @@ pub use sighash::{HashType, SigHash, SigHasher};
 pub use test_signing::TransparentSigningKey;
 #[cfg(any(test, feature = "proptest-impl"))]
 pub use test_signing::V7Coinbase;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub use test_signing_pq::PqSigningKey;
 pub use unmined::{
     zip317, UnminedTx, UnminedTxId, VerifiedUnminedTx, MEMPOOL_TRANSACTION_COST_THRESHOLD,
 };
