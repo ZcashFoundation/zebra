@@ -46,7 +46,7 @@ async fn verifier_returns_error_for_out_of_range_input_index() {
         .collect();
 
     let cached = Arc::new(
-        CachedFfiTransaction::new(
+        CachedFfiTransaction::new_legacy(
             tx.clone(),
             Arc::new(previous_outputs),
             NetworkUpgrade::Sapling,
@@ -134,7 +134,7 @@ fn request(
 ) -> Request {
     Request {
         cached_ffi_transaction: Arc::new(
-            CachedFfiTransaction::new(Arc::new(tx.clone()), Arc::new(spent.to_vec()), nu)
+            CachedFfiTransaction::new_legacy(Arc::new(tx.clone()), Arc::new(spent.to_vec()), nu)
                 .expect("the transaction and network upgrade are consistent"),
         ),
         input_index,
@@ -206,7 +206,7 @@ async fn cached_script_success_needs_the_same_transaction_spent_outputs_and_inpu
     // Spent outputs that don't match the inputs are rejected instead of panicking.
     let mut extra = spent.clone();
     extra.push(spent[0].clone());
-    CachedFfiTransaction::new(Arc::new(tx), Arc::new(extra), nu)
+    CachedFfiTransaction::new_legacy(Arc::new(tx), Arc::new(extra), nu)
         .expect_err("spent outputs must match the inputs");
 }
 

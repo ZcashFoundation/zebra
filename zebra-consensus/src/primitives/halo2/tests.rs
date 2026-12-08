@@ -89,7 +89,11 @@ fn pre_nu6_2_transaction_bundle_and_sighash(
             }
 
             let all_previous_outputs: Arc<Vec<transparent::Output>> = Arc::new(Vec::new());
-            let Ok(sighasher) = tx.sighasher(NetworkUpgrade::Nu5, all_previous_outputs) else {
+            let Ok(sighasher) = tx.sighasher(
+                NetworkUpgrade::Nu5,
+                all_previous_outputs,
+                Arc::new(Vec::new()),
+            ) else {
                 continue;
             };
             let Some(bundle) = sighasher.orchard_bundle() else {
@@ -475,7 +479,11 @@ fn cache_key_changes_when_the_authorizing_data_changes() {
     );
 
     let garbage_sighasher = garbage
-        .sighasher(NetworkUpgrade::Nu5, Arc::new(Vec::new()))
+        .sighasher(
+            NetworkUpgrade::Nu5,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        )
         .expect("the corrupt transaction still has a sighasher");
     let garbage_bundle = garbage_sighasher
         .orchard_bundle()

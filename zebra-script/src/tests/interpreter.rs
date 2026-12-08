@@ -53,7 +53,7 @@ fn previous_outputs(lock_script: &[u8], inputs: usize) -> Arc<Vec<Output>> {
 /// Verifies input `input_index` of a [`spend`] with `unlock_scripts`, when each of its inputs
 /// spends an output locked by `lock_script`.
 fn is_valid(unlock_scripts: &[&[u8]], lock_script: &[u8], input_index: usize) -> Result<(), Error> {
-    CachedFfiTransaction::new(
+    CachedFfiTransaction::new_legacy(
         Arc::new(spend(unlock_scripts)),
         previous_outputs(lock_script, unlock_scripts.len()),
         NetworkUpgrade::Nu5,
@@ -99,6 +99,7 @@ fn unavailable_sighash_fails_only_its_signature_check() {
         &spend(&[&[], &[]]),
         NetworkUpgrade::Nu5,
         previous_outputs(&lock_script, 2),
+        Arc::new(Vec::new()),
     )
     .expect("NU5 has a consensus branch ID, and each input has a spent output");
 

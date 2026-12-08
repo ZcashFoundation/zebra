@@ -64,7 +64,11 @@ fn extract_halo2_items_from_blocks() -> Vec<Item> {
 
             let all_previous_outputs: Arc<Vec<transparent::Output>> = Arc::new(Vec::new());
 
-            let Ok(sighasher) = tx.sighasher(NetworkUpgrade::Nu5, all_previous_outputs) else {
+            let Ok(sighasher) = tx.sighasher(
+                NetworkUpgrade::Nu5,
+                all_previous_outputs,
+                Arc::new(Vec::new()),
+            ) else {
                 continue;
             };
 
