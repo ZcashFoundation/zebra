@@ -576,6 +576,11 @@ where
             // the script interpreter.
             check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
 
+            // Reject post-quantum (PQ) input scripts above the standard size limit, and fail
+            // PQ inputs that don't reveal the body of their coin with a script error, also before
+            // verifying any signature.
+            check::mempool_standard_pq_inputs(tx.as_ref(), &pq_spent_outputs)?;
+
             // Reject transactions above the standard sigop limit before script verification
             // checks every one of their signatures, in the same order as zcashd:
             // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1901-L1905

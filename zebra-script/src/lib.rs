@@ -574,6 +574,20 @@ fn authenticate_pq_spend<'a>(
     Ok(spend)
 }
 
+/// Checks that post-quantum (PQ) input `input` reveals the body that `coin` commits to, in an
+/// input script that is push-only and within the consensus size limits. It doesn't run the body
+/// or check any signature.
+///
+/// [`CachedFfiTransaction::is_valid_pq`] runs this check first, and returns the same error for
+/// an input that fails it. The mempool runs it before the signature checks, so that an input that
+/// can never be valid fails with a script error.
+pub fn authenticate_pq_input(
+    input: &transparent::PqInput,
+    coin: &transparent::PqOutput,
+) -> Result<(), Error> {
+    authenticate_pq_spend(input.unlock_script.as_raw_bytes(), &coin.lock).map(|_| ())
+}
+
 /// Checks the Bonsai signatures and the lock time of a post-quantum (PQ) input.
 struct PqSignatureChecker<'a> {
     /// The message that every signature of the input signs.
