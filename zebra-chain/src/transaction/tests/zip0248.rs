@@ -12,7 +12,7 @@ use zcash_primitives::transaction::zip248::BundleType;
 
 use crate::{
     block::Block,
-    parameters::NetworkUpgrade,
+    parameters::{NetworkKind, NetworkUpgrade},
     serialization::{SerializationError, ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
     transaction::{HashType, SigHash, SigHasher, Transaction},
     transparent, Error,

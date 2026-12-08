@@ -1439,22 +1439,30 @@ impl Transaction {
         lock_time: LockTime,
         expiry_height: block::Height,
     ) -> Self {
-        let transparent_bundle = zcash_transparent::bundle::Bundle {
-            vin: inputs.iter().map(compat::input_to_txin).collect(),
-            vout: outputs.iter().map(compat::output_to_txout).collect(),
-            pq_vin: pq_inputs.iter().map(Into::into).collect(),
-            pq_vout: pq_outputs.into_iter().map(Into::into).collect(),
-            authorization: zcash_transparent::bundle::Authorized,
-        };
-        let tx_data = zp_tx::TransactionData::from_parts_v7(
+        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+            inputs.iter().map(compat::input_to_txin).collect(),
+            outputs.iter().map(compat::output_to_txout).collect(),
+            zcash_transparent::bundle::Authorized,
+        )
+        .with_pq(
+            pq_inputs.iter().map(Into::into).collect(),
+            pq_outputs.into_iter().map(Into::into).collect(),
+        );
+        let tx_data = zp_tx::TransactionData::from_parts_with_value_pool_deltas(
+            zp_tx::TxVersion::V7,
             zcash_protocol::consensus::BranchId::Nu8,
             compat::lock_time_to_u32(&lock_time),
             compat::height_to_block_height(expiry_height),
+            zp_tx::zip248::ValuePoolDeltas::empty(),
             (!transparent_bundle.is_empty()).then_some(transparent_bundle),
             None,
             None,
             None,
-        );
+            None,
+            None,
+            Default::default(),
+        )
+        .expect("a transparent-only V7 transaction has valid parts");
 
         Transaction(tx_data.freeze().expect("built from valid components"))
     }

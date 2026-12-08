@@ -92,11 +92,11 @@ fn v7_with_null_input(coinbase_height: Option<u32>) -> Arc<Transaction> {
         0,
         0.into(),
         ValuePoolDeltas::empty(),
-        Some(bundle::Bundle {
-            vin: vec![TxIn::from_parts(OutPoint::NULL, height_one, u32::MAX)],
-            vout: vec![TxOut::new(Zatoshis::ZERO, Script::default())],
-            authorization: bundle::Authorized,
-        }),
+        Some(bundle::Bundle::from_parts(
+            vec![TxIn::from_parts(OutPoint::NULL, height_one, u32::MAX)],
+            vec![TxOut::new(Zatoshis::ZERO, Script::default())],
+            bundle::Authorized,
+        )),
         None,
         None,
         None,

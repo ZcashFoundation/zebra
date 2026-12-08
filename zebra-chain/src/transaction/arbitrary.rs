@@ -979,13 +979,11 @@ pub fn transaction_to_fake_v5(
             let lock_time_u32 =
                 compat::lock_time_to_u32(&trans.lock_time().unwrap_or(LockTime::unlocked()));
 
-            let transparent_bundle = Some(zcash_transparent::bundle::Bundle {
+            let transparent_bundle = Some(zcash_transparent::bundle::Bundle::from_parts(
                 vin,
                 vout,
-                pq_vin: Vec::new(),
-                pq_vout: Vec::new(),
-                authorization: zcash_transparent::bundle::Authorized,
-            });
+                zcash_transparent::bundle::Authorized,
+            ));
 
             // For V4, carry over the sapling bundle (already in zcash_primitives format)
             let sapling_bundle = trans.0.sapling_bundle().cloned();

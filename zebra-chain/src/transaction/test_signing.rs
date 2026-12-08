@@ -5,7 +5,7 @@
 
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sapling_crypto::prover::mock::{MockOutputProver, MockSpendProver};
-use secp256k1::{PublicKey, SecretKey};
+use secp256k1::{Message, PublicKey, SecretKey};
 use zcash_primitives::transaction::{
     builder::default_tx_expiry_delta,
     fees::{
@@ -285,11 +285,11 @@ impl Transaction {
             0,
             height,
             ValuePoolDeltas::empty(),
-            Some(Bundle {
-                vin: Vec::new(),
-                vout: vec![output],
-                authorization: zcash_transparent::bundle::Authorized,
-            }),
+            Some(Bundle::from_parts(
+                Vec::new(),
+                vec![output],
+                zcash_transparent::bundle::Authorized,
+            )),
             None,
             None,
             None,
