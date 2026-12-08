@@ -1101,6 +1101,50 @@ async fn mempool_request_with_present_input_is_accepted() {
     );
 }
 
+/// The mempool verifier rejects a transaction whose outputs are worth more than the output it
+/// spends. For mempool transactions, the fee calculation is the only check of this rule.
+#[tokio::test]
+async fn mempool_request_with_outputs_above_inputs_is_rejected() {
+    let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+    let verifier = MempoolTxVerifier::new_for_tests(&Network::Mainnet, state.clone());
+
+    let height = NetworkUpgrade::Canopy
+        .activation_height(&Network::Mainnet)
+        .expect("Canopy activation height is specified");
+    let fund_height = (height - 1).expect("fake source fund block height is too small");
+    let (input, mut output, known_utxos) = mock_transparent_transfer(
+        fund_height,
+        true,
+        0,
+        Amount::try_from(10_000).expect("valid value"),
+    );
+    output.value = Amount::try_from(10_001).expect("valid value");
+
+    let tx = Transaction::test_v4(vec![input], vec![output], LockTime::unlocked(), height);
+
+    tokio::spawn(async move {
+        for (outpoint, utxo) in known_utxos {
+            state
+                .expect_request(zebra_state::Request::UnspentBestChainUtxo(outpoint))
+                .await
+                .expect("verifier should call mock state service with correct request")
+                .respond(zebra_state::Response::UnspentBestChainUtxo(Some(utxo.utxo)));
+        }
+    });
+
+    let verifier_response = verifier
+        .oneshot(MempoolRequest {
+            transaction: std::sync::Arc::new(tx).into(),
+            height,
+        })
+        .await;
+
+    assert_eq!(
+        verifier_response.expect_err("the outputs are worth more than the input"),
+        TransactionError::IncorrectFee
+    );
+}
+
 #[tokio::test]
 async fn mempool_request_with_invalid_lock_time_is_rejected() {
     let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
