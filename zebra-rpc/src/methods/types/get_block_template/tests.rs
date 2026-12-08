@@ -269,18 +269,32 @@ fn coinbase() -> anyhow::Result<()> {
                         continue;
                     }
 
-                    TransactionTemplate::new_coinbase_with_parent_pools(
+                    let coinbase = TransactionTemplate::new_coinbase_with_parent_pools(
                         &net,
                         height,
                         &MinerParams::from(addr),
                         Amount::zero(),
                         Some(Amount::zero()),
-                    )?
-                    .data()
-                    .as_ref()
-                    // Deserialization contains checks for elementary consensus rules, which must
-                    // pass.
-                    .zcash_deserialize_into::<Transaction>()?;
+                    );
+
+                    // ZIP 219 forbids Sapling outputs in coinbase transactions from NU8, so a
+                    // coinbase transaction can't pay a Sapling address.
+                    if addr_type == MinerAddressType::Sapling
+                        && NetworkUpgrade::current(&net, height) >= NetworkUpgrade::Nu8
+                    {
+                        assert!(
+                            coinbase.is_err_and(|error| error.to_string().contains("(ZIP 219)")),
+                            "{nu:?} on {net:?}"
+                        );
+                        continue;
+                    }
+
+                    coinbase?
+                        .data()
+                        .as_ref()
+                        // Deserialization contains checks for elementary consensus rules, which must
+                        // pass.
+                        .zcash_deserialize_into::<Transaction>()?;
                 }
             }
         }
@@ -669,11 +683,17 @@ fn coinbase_skips_receivers_in_rejected_pools() {
     let unified = default_miner_address(net.kind(), &MinerAddressType::Unified);
     let sapling_addr = default_miner_address(net.kind(), &MinerAddressType::Sapling);
 
-    // The last regime of a network that never activates NU6.3 pays an Orchard receiver into the
-    // Orchard pool, and the last regime of one that never activates NU5 can't pay it.
+    // The last regime of a network that activates NU7 but never NU8 pays an Orchard receiver into
+    // the Ironwood pool and still pays a Sapling receiver, like Mainnet at NU6.3. The last regime
+    // of one that never activates NU6.3 pays an Orchard receiver into the Orchard pool, and the
+    // last regime of one that never activates NU5 can't pay it.
     let regtest = |activation_heights: ConfiguredActivationHeights| {
         Network::new_regtest(activation_heights.into())
     };
+    let without_nu8 = regtest(ConfiguredActivationHeights {
+        nu7: Some(1),
+        ..Default::default()
+    });
     let without_nu6_3 = regtest(ConfiguredActivationHeights {
         nu6_2: Some(1),
         ..Default::default()
@@ -683,6 +703,8 @@ fn coinbase_skips_receivers_in_rejected_pools() {
     assert!(scheduled(&without_nu6_3) && !scheduled(&without_nu5));
     let nu6_3_height = |net| NetworkUpgrade::Nu6_3.activation_height(net);
     assert_eq!(nu6_3_height(&without_nu6_3), None);
+    assert!(nu6_3_height(&without_nu8).is_some());
+    assert_eq!(NetworkUpgrade::Nu8.activation_height(&without_nu8), None);
 
     for (address, pools, height, paid) in [
         (ORCHARD, vec![], canopy, "no receiver"),
@@ -725,7 +747,7 @@ fn coinbase_skips_receivers_in_rejected_pools() {
 
         // Startup judges the address as the coinbase pays it from the last network upgrade on.
         let last_net = match height {
-            height if height == nu6_3 => &net,
+            height if height == nu6_3 => &without_nu8,
             height if height == before => &without_nu6_3,
             _ => &without_nu5,
         };

@@ -554,6 +554,21 @@ fn sapling_value_balance_frozen_at_nu8() {
         }
     }
 
+    let v6 = with_sapling_output(&zebra_chain::transaction::arbitrary::fake_v6_transaction(
+        NetworkUpgrade::Nu7,
+        None,
+        None,
+    ));
+    assert_eq!(v6.version(), 6);
+    for (value_balance, result) in [
+        (-1, Err(TransactionError::NegativeSaplingValueBalance)),
+        (0, Ok(())),
+        (1, Ok(())),
+    ] {
+        let tx = with_sapling_value_balance(&v6, value_balance);
+        assert_eq!(check::sapling_value_balance_non_negative(&tx, nu8), result);
+    }
+
     // A transaction with no Sapling bundle is unaffected.
     let no_sapling_tx = Transaction::test_v5(
         NetworkUpgrade::Nu5,
