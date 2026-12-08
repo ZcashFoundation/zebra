@@ -537,9 +537,9 @@ impl NonFinalizedState {
     // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
     /// Prefer this tip over other equal-work tips until it is extended or invalidated.
     ///
-    /// Known non-tip blocks, invalidated blocks, the best tip, and tips with less work than the
-    /// best tip are accepted unchanged, so the state changes only when the best tip does. The
-    /// latest call replaces the earlier preference, which is not persisted.
+    /// Known non-tip blocks, invalidated blocks, and tips with less work than the best tip are
+    /// accepted unchanged. A call on the best tip keeps it, and only drops an earlier preference
+    /// for another tip. The latest call replaces the earlier preference, which is not persisted.
     pub fn precious_block(
         &mut self,
         block_hash: Hash,
@@ -561,18 +561,24 @@ impl NonFinalizedState {
         let best_chain = self
             .best_chain()
             .expect("the requested tip belongs to a non-empty chain set");
-        if best_chain.non_finalized_tip_hash() == block_hash
-            || chain.partial_cumulative_work < best_chain.partial_cumulative_work
-        {
+        let is_best_tip = best_chain.non_finalized_tip_hash() == block_hash;
+        if !is_best_tip && chain.partial_cumulative_work < best_chain.partial_cumulative_work {
             return Ok(block_hash);
         }
 
         // The last call wins, so drop the earlier preference: one left on another chain would
-        // come back once this chain's preference is cleared by an extension or a rollback.
-        if let Some(mut superseded) = self.find_chain(|chain| chain.is_precious) {
+        // come back once this chain is extended and rolled back to an equal-work tip.
+        if let Some(mut superseded) = self
+            .find_chain(|chain| chain.is_precious && chain.non_finalized_tip_hash() != block_hash)
+        {
             self.chain_set.remove(&superseded);
             Arc::make_mut(&mut superseded).is_precious = false;
             self.chain_set.insert(superseded);
+        }
+
+        // The best tip already wins, so it doesn't need a preference of its own.
+        if is_best_tip {
+            return Ok(block_hash);
         }
 
         self.chain_set.remove(&chain);
