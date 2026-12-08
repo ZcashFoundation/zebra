@@ -1,0 +1,51 @@
+---
+source: zebra-rpc/src/methods/types/transaction/v7_tests.rs
+expression: json
+---
+{
+  "authdigest": "efd838aecc2b258047e5ef119418545f9f93695a7586341811012549ed4cc933",
+  "confirmations": 1,
+  "expiryheight": 1000,
+  "height": 1000,
+  "hex": "0700008020a387879230e142e8030000000100003a01010101010101010101010101010101010101010101010101010101010101010100000000ffffffff01905f01000000000001510000000000000100000401000151",
+  "in_active_chain": true,
+  "locktime": 0,
+  "orchard": {
+    "actions": [],
+    "valueBalance": 0.0,
+    "valueBalanceZat": 0
+  },
+  "overwintered": true,
+  "size": 87,
+  "txid": "f78211aa1c2aec19968db18dd249aac3a807ecb482992e879baf640b3d357c01",
+  "vShieldedOutput": [],
+  "vShieldedSpend": [],
+  "valueBalance": 0.0,
+  "valueBalanceZat": 0,
+  "version": 7,
+  "versiongroupid": "8787a320",
+  "vin": [
+    {
+      "scriptSig": {
+        "asm": "1",
+        "hex": "51"
+      },
+      "sequence": 4294967295,
+      "txid": "0101010101010101010101010101010101010101010101010101010101010101",
+      "vout": 0
+    }
+  ],
+  "vjoinsplit": [],
+  "vout": [
+    {
+      "n": 0,
+      "scriptPubKey": {
+        "asm": "1",
+        "hex": "51",
+        "type": "nonstandard"
+      },
+      "value": 0.0009,
+      "valueZat": 90000
+    }
+  ]
+}

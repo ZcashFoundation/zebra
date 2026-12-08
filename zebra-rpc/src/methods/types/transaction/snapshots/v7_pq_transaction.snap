@@ -1,0 +1,91 @@
+---
+source: zebra-rpc/src/methods/types/transaction/v7_tests.rs
+expression: json
+---
+{
+  "authdigest": "320d462e85567dd4df7239a3ed23d4826b9f52d98ec142a40c093a7be7f9848b",
+  "confirmations": 1,
+  "expiryheight": 1000,
+  "height": 1000,
+  "hex": "0700008020a387879230e142e803000000010000c001010101010101010101010101010101010101010101010101010101010101010100000000ffffffff02409c000000000000015130750000000000000151010202020202020202020202020202020202020202020202020202020202020202030000000700000002204e0000000000000001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa10270000000000000001bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb000000000100000d01000151010006050102030405",
+  "in_active_chain": true,
+  "locktime": 0,
+  "orchard": {
+    "actions": [],
+    "valueBalance": 0.0,
+    "valueBalanceZat": 0
+  },
+  "overwintered": true,
+  "pqvin": [
+    {
+      "scriptSig": {
+        "hex": "050102030405"
+      },
+      "sequence": 7,
+      "txid": "0202020202020202020202020202020202020202020202020202020202020202",
+      "vout": 3
+    }
+  ],
+  "pqvout": [
+    {
+      "commitment": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "format": 0,
+      "n": 2,
+      "parameterSet": "bonsai",
+      "scheme": 1,
+      "value": 0.0002,
+      "valueZat": 20000
+    },
+    {
+      "commitment": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "format": 0,
+      "n": 3,
+      "parameterSet": "bonsai",
+      "scheme": 1,
+      "value": 0.0001,
+      "valueZat": 10000
+    }
+  ],
+  "size": 230,
+  "txid": "5471835d99546288790e06c9e361eb23ad9dc9954eb076836fbf356bef3c46d5",
+  "vShieldedOutput": [],
+  "vShieldedSpend": [],
+  "valueBalance": 0.0,
+  "valueBalanceZat": 0,
+  "version": 7,
+  "versiongroupid": "8787a320",
+  "vin": [
+    {
+      "scriptSig": {
+        "asm": "1",
+        "hex": "51"
+      },
+      "sequence": 4294967295,
+      "txid": "0101010101010101010101010101010101010101010101010101010101010101",
+      "vout": 0
+    }
+  ],
+  "vjoinsplit": [],
+  "vout": [
+    {
+      "n": 0,
+      "scriptPubKey": {
+        "asm": "1",
+        "hex": "51",
+        "type": "nonstandard"
+      },
+      "value": 0.0004,
+      "valueZat": 40000
+    },
+    {
+      "n": 1,
+      "scriptPubKey": {
+        "asm": "1",
+        "hex": "51",
+        "type": "nonstandard"
+      },
+      "value": 0.0003,
+      "valueZat": 30000
+    }
+  ]
+}
