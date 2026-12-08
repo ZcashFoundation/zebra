@@ -11,6 +11,7 @@ use std::{
 use std::collections::HashMap;
 
 use semver::{Prerelease, Version};
+use tempfile::tempdir;
 use zebra_chain::{
     amount::NonNegative,
     block::{Block, Height},
@@ -97,6 +98,125 @@ fn dump_all_column_families(db: &ZebraDb) -> BTreeMap<&'static str, BTreeMap<Raw
         .iter()
         .map(|&cf_name| (cf_name, dump_column_family(db, cf_name)))
         .collect()
+}
+
+/// A populated v29 cache is adopted without rewriting historical records.
+#[test]
+fn fdldf_v29_cache_reuse() {
+    let _guard = zebra_test::init();
+
+    let cache = tempdir().unwrap();
+    let config = Config {
+        cache_dir: cache.path().to_owned(),
+        ..Config::default()
+    };
+    let network = Network::Mainnet;
+    let mut old = state_at_version(&config, &network, &Version::new(29, 0, 0));
+    let mut historical_bytes = Vec::new();
+
+    for height in 0..=1 {
+        old.commit_finalized_direct(load_block(&network, height).into(), None, "v29 fixture")
+            .unwrap();
+
+        let info = old.db.block_info(Height(height).into()).unwrap();
+        let pools = info.value_pools();
+        let pool_bytes = [
+            pools.transparent_amount(),
+            pools.sprout_amount(),
+            pools.sapling_amount(),
+            pools.orchard_amount(),
+            pools.deferred_amount(),
+            pools.ironwood_amount(),
+            pools.nsm_amount(),
+        ]
+        .map(|amount| amount.zatoshis().to_le_bytes())
+        .concat();
+
+        historical_bytes = [
+            &pool_bytes[..48],
+            &info.size().to_le_bytes(),
+            &pool_bytes[48..],
+        ]
+        .concat();
+
+        old.db
+            .put_cf(
+                &old.db.cf_handle(BLOCK_INFO).unwrap(),
+                Height(height).as_bytes(),
+                &historical_bytes,
+            )
+            .unwrap();
+        old.db
+            .put_cf(
+                &old.db.cf_handle(CHAIN_VALUE_POOLS).unwrap(),
+                [],
+                pool_bytes,
+            )
+            .unwrap();
+    }
+
+    let expected_tip = old.db.finalized_tip_hash();
+    let expected_info = old.db.block_info(Height(1).into()).unwrap();
+
+    old.db.shutdown(true);
+    drop(old);
+
+    let mut state = FinalizedState::new(&config, &network).unwrap();
+
+    wait_for_format_change_exit(&mut state.db);
+
+    assert_eq!(
+        state.db.format_version_on_disk().unwrap().unwrap().major,
+        30
+    );
+    assert!(!config.db_path(STATE_DATABASE_KIND, 29, &network).exists());
+    assert_eq!(state.db.finalized_tip_hash(), expected_tip);
+    assert_eq!(
+        state.db.finalized_value_pool(),
+        *expected_info.value_pools()
+    );
+    assert!(state.db.finalized_value_pool().fdldf_amount().is_zero());
+    assert_eq!(
+        state.db.block_info(Height(1).into()).unwrap(),
+        expected_info
+    );
+    assert_eq!(
+        state
+            .db
+            .get_pinned_cf(
+                &state.db.cf_handle(BLOCK_INFO).unwrap(),
+                Height(1).as_bytes()
+            )
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        historical_bytes
+    );
+
+    state.db.shutdown(true);
+}
+
+/// Opens the requested format for a historical fixture or an intermediate upgrade.
+fn state_at_version(config: &Config, network: &Network, version: &Version) -> FinalizedState {
+    let mut db = ZebraDb::new(
+        config,
+        STATE_DATABASE_KIND,
+        version,
+        network,
+        false,
+        STATE_COLUMN_FAMILIES_IN_CODE
+            .iter()
+            .map(ToString::to_string),
+        false,
+    )
+    .expect("fixture database opens at the requested version");
+
+    wait_for_format_change_exit(&mut db);
+
+    FinalizedState {
+        db,
+        debug_stop_at_height: None,
+    }
 }
 
 fn encode_v27_block_info(info: &BlockInfo) -> [u8; 44] {
