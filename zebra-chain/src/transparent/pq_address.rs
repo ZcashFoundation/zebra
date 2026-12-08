@@ -40,8 +40,8 @@
 //!
 //! [`parse`] accepts every scheme byte, because a consumer of an address must not reject a
 //! receiver whose scheme it does not know. Consensus rejects an output that pays a scheme
-//! that is not defined, so a key with an unknown scheme holds no coins. An address RPC
-//! therefore reports a zero balance for that key.
+//! that is not defined, so a key with an unknown scheme holds no coins. [`PqLookup::lock`]
+//! returns no lock for that key, and an address RPC reports a zero balance for it.
 //!
 //! The draft ZIP *Post-Quantum Transparent Protocol* (zcash/zips#1518) assigns typecode
 //! `0x04` provisionally. Every lookup string changes if the ZIP assigns another typecode.
@@ -49,9 +49,9 @@
 //! # The canonical string
 //!
 //! Every spelling of one key on one network has one canonical string: the lowercase
-//! encoding without metadata items. [`PqLookup::canonical`] returns it, and [`encode`]
-//! writes it. A reply names a key by its canonical string, whatever spelling the caller
-//! sent. Two spellings of one key therefore get one entry in a reply.
+//! encoding without metadata items. [`PqLookup::canonical`] returns it, and [`encode`] and
+//! [`encode_lock`] write it. A reply names a key by its canonical string, whatever spelling
+//! the caller sent. Two spellings of one key therefore get one entry in a reply.
 //!
 //! # A lookup string is not a payment address
 //!
@@ -88,10 +88,12 @@ use zcash_address::{
     constants::{mainnet, regtest, testnet},
     unified::{Bech32mZip316, ParseError, Typecode},
 };
+use zcash_transparent::bundle::{PqFormat, PqScheme};
 
 use crate::{
     parameters::NetworkKind,
     serialization::{CompactSize64, ZcashDeserialize, ZcashSerialize},
+    transparent::PqLock,
 };
 
 #[cfg(test)]
@@ -108,6 +110,9 @@ pub const COMMITMENT_LEN: usize = 32;
 
 /// The typecode of a PQ P2SH receiver, which the draft ZIP assigns provisionally.
 const PQ_P2SH_TYPECODE: u32 = 0x04;
+
+/// The PQ output format of the lock that a PQ P2SH receiver names.
+const PQ_P2SH_FORMAT: PqFormat = PqFormat::ZERO;
 
 /// The length in bytes of a PQ P2SH receiver: the scheme byte, then the commitment.
 const PQ_P2SH_RECEIVER_LEN: usize = 1 + COMMITMENT_LEN;
@@ -157,6 +162,20 @@ impl PqLookup {
     /// Returns the commitment of the receiver.
     pub fn commitment(&self) -> &[u8; COMMITMENT_LEN] {
         &self.commitment
+    }
+
+    /// Returns the lock that the receiver names, or `None` if consensus rules do not define
+    /// its scheme.
+    ///
+    /// Consensus rejects an output whose lock is not defined, so no coin has a lock that
+    /// this method does not return.
+    pub fn lock(&self) -> Option<PqLock> {
+        let lock = PqLock {
+            format: PQ_P2SH_FORMAT,
+            scheme: PqScheme::from_u8(self.scheme),
+            commitment: self.commitment,
+        };
+        PqLock::from_lookup_key(&lock.lookup_key())
     }
 
     /// Returns the canonical lookup string of the receiver. [`encode`] returns the same
@@ -233,6 +252,34 @@ pub fn encode(network: NetworkKind, scheme: u8, commitment: &[u8; COMMITMENT_LEN
         .expect("a 51-byte encoding is within the lengths that F4Jumble accepts");
     bech32::encode::<Bech32mZip316>(Hrp::parse_unchecked(hrp), &encoding)
         .expect("a 51-byte encoding is shorter than the Bech32m code length")
+}
+
+/// Encodes the canonical lookup string of `lock`.
+///
+/// Returns `None` if `lock` has a format other than 0, because a PQ P2SH receiver names only
+/// format 0 locks.
+pub fn encode_lock(network: NetworkKind, lock: &PqLock) -> Option<String> {
+    (lock.format == PQ_P2SH_FORMAT).then(|| encode(network, lock.scheme.to_u8(), &lock.commitment))
+}
+
+/// Returns `true` if `s` starts with the human-readable part of a `tu` address and the
+/// separator, in either case: `tu1`, `tutest1` or `turegtest1`.
+///
+/// A caller that accepts several kinds of address uses this to treat `s` as a lookup string,
+/// and to report why [`parse`] refuses it. No transparent address starts with these prefixes.
+pub fn has_lookup_prefix(s: &str) -> bool {
+    [
+        NetworkKind::Mainnet,
+        NetworkKind::Testnet,
+        NetworkKind::Regtest,
+    ]
+    .map(tu_hrp)
+    .iter()
+    .any(|hrp| {
+        s.get(..hrp.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(hrp))
+            && s.as_bytes().get(hrp.len()) == Some(&b'1')
+    })
 }
 
 /// Parses a lookup string for `network`.

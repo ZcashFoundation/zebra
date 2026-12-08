@@ -10,9 +10,12 @@ use proptest::prelude::*;
 use serde_json::Value;
 use zcash_address::unified::{self, Bech32mZip316, Container, Encoding, ParseError, Typecode};
 use zcash_protocol::consensus::NetworkType;
+use zcash_transparent::bundle::{PqFormat, PqScheme};
 
-use super::{encode, hrp_padding, parse, PqLookupError, MAX_LENGTH};
-use crate::parameters::NetworkKind;
+use super::{
+    encode, encode_lock, has_lookup_prefix, hrp_padding, parse, PqLookupError, MAX_LENGTH,
+};
+use crate::{parameters::NetworkKind, transparent::PqLock};
 
 /// The shared lookup string vectors from the `pq_lookup` module of `zcash_address` in
 /// librustzcash. An encoder independent of both parsers wrote them from the specifications.
@@ -529,4 +532,82 @@ fn errors_name_the_rule() {
         PqLookupError::TooLong(MAX_LENGTH + 1).to_string(),
         "Lookup string is 257 bytes long, more than the maximum of 256"
     );
+}
+
+#[test]
+fn lock_returns_a_lock_only_for_a_defined_scheme() {
+    let _init_guard = zebra_test::init();
+
+    let lookup = |scheme| {
+        parse(
+            &encode(NetworkKind::Mainnet, scheme, &[7; 32]),
+            NetworkKind::Mainnet,
+        )
+        .expect("every scheme byte parses")
+    };
+
+    assert_eq!(
+        lookup(BONSAI).lock(),
+        Some(PqLock {
+            format: PqFormat::ZERO,
+            scheme: PqScheme::BONSAI,
+            commitment: [7; 32],
+        })
+    );
+    for scheme in [0, 2, 7, 0xFF] {
+        assert_eq!(lookup(scheme).lock(), None, "scheme {scheme}");
+    }
+}
+
+#[test]
+fn encode_lock_writes_the_canonical_string_of_a_format_0_lock() {
+    let _init_guard = zebra_test::init();
+
+    let lock = |format, scheme| PqLock {
+        format: PqFormat::from_u8(format),
+        scheme: PqScheme::from_u8(scheme),
+        commitment: [9; 32],
+    };
+
+    for network in NETWORKS {
+        for scheme in [BONSAI, 7] {
+            assert_eq!(
+                encode_lock(network, &lock(0, scheme)),
+                Some(encode(network, scheme, &[9; 32]))
+            );
+        }
+        assert_eq!(encode_lock(network, &lock(1, BONSAI)), None);
+    }
+}
+
+#[test]
+fn has_lookup_prefix_accepts_only_the_tu_prefixes() {
+    let _init_guard = zebra_test::init();
+
+    for network in NETWORKS {
+        let lookup = encode(network, BONSAI, &[7; 32]);
+        for spelling in [lookup.clone(), lookup.to_uppercase(), mixed_case(&lookup)] {
+            assert!(has_lookup_prefix(&spelling), "{spelling}");
+        }
+        // A corrupted lookup string keeps its prefix, so a caller reports why `parse`
+        // refuses it.
+        assert!(has_lookup_prefix(&lookup[..lookup.len() - 10]));
+    }
+
+    for other in [
+        "",
+        "tu",
+        "tutest",
+        "tux1",
+        "tü1",
+        "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs",
+        "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd",
+        "tmRGc4CD1UyUdbSJmTUzcB6oDqk4qUaHnnh",
+        "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte",
+        "tpq1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clsffmksu",
+        "zu18hep7vt3t8agmltdp3h5gavs5yxs6m7pmsph97zdh550j5t59au5a3ett57sfmj6u0r8srqg6wcjgsyxkc0zder7",
+        "u15uquc8ds7gnqetlzvtddgwps7ppzmfw6xtrxqwjvfekncmcy573gqm6nl3anatwdse2ed2p85xc65vkk2vuamacn",
+    ] {
+        assert!(!has_lookup_prefix(other), "{other}");
+    }
 }
