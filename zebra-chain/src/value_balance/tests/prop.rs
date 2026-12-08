@@ -54,6 +54,21 @@ proptest! {
         prop_assert!(matches!(constrained, Err(ValueBalanceError::Fdldf(_))));
     }
 
+    /// Converting to a nonnegative balance preserves zero and positive FDLDF amounts.
+    #[test]
+    fn fdldf_constraint_conversion_preserves_nonnegative(
+        zatoshis in prop_oneof![Just(0), 0..=MAX_MONEY],
+    ) {
+        let _guard = zebra_test::init();
+
+        let mut pools = ValueBalance::<NegativeAllowed>::zero();
+        pools.set_fdldf_amount(Amount::try_from(zatoshis)?);
+
+        let constrained = pools.constrain::<NonNegative>()?;
+
+        prop_assert_eq!(constrained.fdldf_amount().zatoshis(), zatoshis);
+    }
+
     #[test]
     fn value_blance_add(
         value_balance1 in any::<ValueBalance<NegativeAllowed>>(),
