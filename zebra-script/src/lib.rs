@@ -36,6 +36,8 @@ pub enum Error {
     TxIndex,
     /// tx is a coinbase transaction and should not be verified
     TxCoinbase,
+    /// tx is a pre-Overwinter transaction, and Zebra can't compute its signature hashes
+    TxPreOverwinter,
     /// The interpreter rejected a script component.
     Interpreter {
         /// The component that failed.
@@ -55,6 +57,10 @@ impl fmt::Display for Error {
             Error::TxIndex => "input index out of bounds".to_owned(),
             Error::TxCoinbase => {
                 "tx is a coinbase transaction and should not be verified".to_owned()
+            }
+            Error::TxPreOverwinter => {
+                "tx is a pre-Overwinter transaction, and Zebra can't compute its signature hashes"
+                    .to_owned()
             }
             Error::Interpreter { component, error } => {
                 format!("{component:?} script failed: {error}")
@@ -106,9 +112,11 @@ impl CachedFfiTransaction {
             context_digest: None,
         };
 
-        // `is_valid` rejects every input of a coinbase transaction, or of a transaction whose
-        // spent outputs don't match its inputs, so there is no success to commit to.
+        // `is_valid` rejects every input of a coinbase transaction, of a pre-Overwinter
+        // transaction, or of a transaction whose spent outputs don't match its inputs, so there
+        // is no success to commit to.
         if !cached.transaction.is_coinbase()
+            && cached.transaction.is_overwintered()
             && !cached.vin().is_empty()
             && cached.all_previous_outputs.len() == cached.vin().len()
         {
@@ -162,8 +170,9 @@ impl CachedFfiTransaction {
     /// input index.
     ///
     /// [`Self::new`] computes the digest alongside the sighash precomputation, so this only copies
-    /// it. It is `None` for coinbase transactions, transactions without transparent inputs, spent
-    /// outputs that don't match the inputs one to one, and spent outputs too large to encode.
+    /// it. It is `None` for coinbase transactions, pre-Overwinter transactions, transactions
+    /// without transparent inputs, spent outputs that don't match the inputs one to one, and spent
+    /// outputs too large to encode.
     pub fn context_digest(&self) -> Option<[u8; 32]> {
         self.context_digest
     }
@@ -215,6 +224,10 @@ impl CachedFfiTransaction {
 
     /// Verify if the script in the input at `input_index` of a transaction correctly spends the
     /// matching [`transparent::Output`] it refers to.
+    ///
+    /// Returns [`Error::TxPreOverwinter`] for the inputs of a pre-Overwinter transaction, which is
+    /// one without the `fOverwintered` flag, such as a version 1 or 2 transaction. Zebra can't
+    /// compute the signature hashes of those transactions, so it can't verify their scripts.
     #[allow(clippy::unwrap_in_result)]
     pub fn is_valid(&self, input_index: usize) -> Result<(), Error> {
         let previous_output = self
@@ -238,6 +251,15 @@ impl CachedFfiTransaction {
 
         if *txin.prevout() == zp_transparent::OutPoint::NULL {
             Err(Error::TxCoinbase)?;
+        }
+
+        // `zcash_primitives` panics when it is asked for the signature hash of a pre-Overwinter
+        // transaction, so the sighash callback below must never run for one. The callback can't
+        // return `None` for them instead: zcashd does compute these signature hashes, so failing
+        // only the signature check would accept scripts that zcashd rejects, such as
+        // `<pubkey> OP_CHECKSIG OP_NOT` with a valid signature.
+        if !self.transaction.is_overwintered() {
+            Err(Error::TxPreOverwinter)?;
         }
 
         let signature_script: &[u8] = &txin.script_sig().0 .0;
