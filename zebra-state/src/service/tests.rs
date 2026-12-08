@@ -39,8 +39,8 @@ use crate::{
         StateService,
     },
     tests::setup::{partial_nu5_chain_strategy, transaction_v4_from_coinbase},
-    BoxError, CheckpointVerifiedBlock, CommitBlockError, Config, ReadRequest, Request, Response,
-    SemanticallyVerifiedBlock, ValidateContextError,
+    BoxError, CheckpointVerifiedBlock, CommitBlockError, Config, PreciousError, ReadRequest,
+    Request, Response, SemanticallyVerifiedBlock, ValidateContextError,
 };
 
 const LAST_BLOCK_HEIGHT: u32 = 10;
@@ -1671,4 +1671,72 @@ async fn queued_identical_replacement_keeps_earliest_receipt_time() {
             "a block that waits for its parent is validated as usual"
         );
     }
+}
+
+/// `Request::PreciousBlock` is answered from the database while the block write task is still
+/// committing checkpointed blocks, and by the block write task afterwards. Both answers find a
+/// finalized block and report an unknown one as [`PreciousError::MissingBlock`], which callers
+/// can still downcast to after the state is buffered.
+#[tokio::test(flavor = "multi_thread")]
+async fn precious_block_request_finds_blocks_in_both_write_phases() {
+    let _init_guard = zebra_test::init();
+    let (mut state, _, _, _) =
+        StateService::new(Config::ephemeral(), &Network::Mainnet, Height::MAX, 0).await;
+
+    let genesis: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let unknown = block::Hash([0; 32]);
+    let is_missing = |error: &BoxError| {
+        matches!(
+            error.downcast_ref(),
+            Some(PreciousError::MissingBlock(hash)) if *hash == unknown
+        )
+    };
+
+    state
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::CommitCheckpointVerifiedBlock(
+            CheckpointVerifiedBlock::from(genesis.clone()),
+        ))
+        .await
+        .expect("genesis is a valid checkpointed block");
+
+    for is_committing_checkpoints in [true, false] {
+        if !is_committing_checkpoints {
+            // The block write task now reads the non-finalized channel.
+            drop(state.block_write_sender.finalized.take());
+        }
+        assert_eq!(
+            state.block_write_sender.finalized.is_some(),
+            is_committing_checkpoints
+        );
+
+        let response = state
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::PreciousBlock(genesis.hash()))
+            .await
+            .expect("a finalized block is known");
+        assert_eq!(response, Response::Precious(genesis.hash()));
+
+        let error = state
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::PreciousBlock(unknown))
+            .await
+            .expect_err("the block is unknown");
+        assert!(is_missing(&error), "unexpected error: {error:?}");
+    }
+
+    let state = Buffer::new(BoxService::new(state), 1);
+    let error = state
+        .oneshot(Request::PreciousBlock(unknown))
+        .await
+        .expect_err("the block is unknown");
+    assert!(is_missing(&error), "unexpected error: {error:?}");
 }

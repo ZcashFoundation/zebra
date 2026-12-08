@@ -21,7 +21,7 @@ use crate::common::{
     config::{
         default_test_config, os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir,
     },
-    launch::{wait_for_mempool_activation, ZebradTestDirExt},
+    launch::{kill_and_assert_stopped, wait_for_mempool_activation, ZebradTestDirExt},
     regtest::MiningRpcMethods,
 };
 
@@ -1575,4 +1575,57 @@ async fn invalidate_and_reconsider_block() -> Result<()> {
     output.assert_failure()?;
 
     Ok(())
+}
+
+/// `preciousblock` accepts the best tip and a finalized block through the real RPC and state
+/// path, and reports an unknown block with the "Block not found" error (code -5).
+#[tokio::test(flavor = "multi_thread")]
+async fn precious_block_rpc_finds_known_blocks_and_rejects_unknown_blocks() -> Result<()> {
+    let _init_guard = zebra_test::init();
+    let net = Network::new_regtest(Default::default());
+    let mut config = os_assigned_rpc_port_config(false, &net)?;
+    config.state.ephemeral = false;
+
+    let test_dir = testdir()?.with_config(&mut config)?;
+
+    let mut child = test_dir.spawn_child(args!["start"])?;
+    let rpc_address = read_listen_addr_from_logs(&mut child, OPENED_RPC_ENDPOINT_MSG)?;
+
+    let rpc_client = RpcRequestClient::new(rpc_address);
+    wait_for_mempool_activation(&rpc_client).await?;
+    rpc_client.generate(3).await?;
+
+    let tip: String = rpc_client
+        .json_result_from_call("getbestblockhash", "[]")
+        .await
+        .map_err(|err| eyre!(err))?;
+    // The genesis block is the only checkpoint on Regtest, so it is finalized.
+    let finalized: String = rpc_client
+        .json_result_from_call("getblockhash", "[0]")
+        .await
+        .map_err(|err| eyre!(err))?;
+
+    for known_hash in [&tip, &finalized] {
+        let _: () = rpc_client
+            .json_result_from_call("preciousblock", serde_json::to_string(&[known_hash])?)
+            .await
+            .map_err(|err| eyre!(err))?;
+    }
+    let tip_after: String = rpc_client
+        .json_result_from_call("getbestblockhash", "[]")
+        .await
+        .map_err(|err| eyre!(err))?;
+    assert_eq!(tip_after, tip, "these calls must keep the best tip");
+
+    let unknown = serde_json::to_string(&["00".repeat(32)])?;
+    let response: serde_json::Value = serde_json::from_str(
+        &rpc_client
+            .text_from_call("preciousblock", unknown)
+            .await
+            .map_err(|err| eyre!(err))?,
+    )?;
+    assert_eq!(response["error"]["code"], -5, "response: {response}");
+    assert_eq!(response["error"]["message"], "Block not found");
+
+    kill_and_assert_stopped(child)
 }
