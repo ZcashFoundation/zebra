@@ -22,6 +22,25 @@ proptest! {
         prop_assert_eq!(pools, ValueBalance { fdldf: amount, ..before });
     }
 
+    /// Negating a balance reverses every pool amount independently.
+    #[test]
+    fn value_balance_negation(pools in any::<ValueBalance<NegativeAllowed>>()) {
+        let _guard = zebra_test::init();
+
+        let negated = -pools;
+
+        prop_assert_eq!(negated, ValueBalance {
+            transparent: -pools.transparent,
+            sprout: -pools.sprout,
+            sapling: -pools.sapling,
+            orchard: -pools.orchard,
+            deferred: -pools.deferred,
+            ironwood: -pools.ironwood,
+            nsm: -pools.nsm,
+            fdldf: -pools.fdldf,
+        });
+    }
+
     #[test]
     fn value_blance_add(
         value_balance1 in any::<ValueBalance<NegativeAllowed>>(),
