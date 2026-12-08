@@ -735,3 +735,369 @@ fn reserve_funded_payouts_follow_reissuance_and_parent() -> Result<(), BoxError>
 
     Ok(())
 }
+
+/// From the NSM reissuance height, the state checks the subsidy, the lockbox deposits and the
+/// fees that a V7 coinbase transaction ([ZIP 248]) states, because the subsidy depends on the
+/// chain value pools after the parent block. A coinbase that states a wrong value is rejected
+/// with the error of that value, also when its outputs are the ones of a valid coinbase. The
+/// deposits are also checked at the last height of the funding streams and at the first height
+/// after them.
+///
+/// The coinbase transactions are built by `zcash_primitives`, except the one with an unassigned
+/// lockbox identifier, which that library does not build.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+#[test]
+fn v7_coinbase_states_the_subsidy_of_its_parent_chain_value_pools() -> Result<(), BoxError> {
+    use std::collections::HashMap;
+
+    use zebra_chain::{
+        amount::DeferredPoolBalanceChange,
+        parameters::{
+            subsidy::FundingStreamReceiver::Deferred,
+            testnet::{
+                ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
+                ConfiguredFundingStreams, RegtestParameters,
+            },
+        },
+        serialization::ZcashSerialize,
+        transaction::{
+            Hash as TransactionHash, LockTime, Transaction, TransparentSigningKey, V7Coinbase,
+        },
+        transparent,
+    };
+    use SubsidyError::{
+        CoinbaseFeesMismatch as Fees, CoinbaseLockboxDepositsMismatch as Deposits,
+        CoinbaseSubsidyMismatch as Subsidy,
+    };
+
+    use crate::{
+        service::finalized_state::calculate_deferred_pool_balance_change, ContextuallyVerifiedBlock,
+    };
+
+    /// The fees of the transaction that some test blocks have, in zatoshis.
+    const FEES: u64 = 15;
+
+    /// What the V7 coinbase transaction of a test block states.
+    #[derive(Clone)]
+    struct Stated {
+        height: block::Height,
+        subsidy: u64,
+        /// The lockbox deposits, as a lockbox identifier and a value.
+        deposits: Vec<(u64, u64)>,
+        /// The total fees of the other transactions in the block.
+        fees: u64,
+    }
+
+    let _init_guard = zebra_test::init();
+
+    // The NSM reissuance starts at NU8. From NU8 to the height before `streams_end`, funding
+    // streams pay 12% of the block subsidy into the deferred pool.
+    let nu8 = block::Height(10);
+    let last_stream_height = block::Height(19);
+    let streams_end = block::Height(20);
+    let recipients =
+        [(Deferred, 12)].map(|(receiver, numerator)| ConfiguredFundingStreamRecipient {
+            numerator,
+            ..ConfiguredFundingStreamRecipient::new_for(receiver)
+        });
+    let network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu7: Some(5),
+            nu8: Some(nu8.0),
+            ..Default::default()
+        },
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(nu8..streams_end),
+            recipients: Some(recipients.to_vec()),
+        }]),
+        nsm_reissuance_height: Some(nu8),
+        ..Default::default()
+    });
+
+    // The parent block's NSM value balance adds to the scheduled subsidy.
+    let mut parent_pools = ValueBalance::zero();
+    parent_pools.set_nsm_amount(Amount::try_from(10_000_000_000_u64)?);
+    let total = subsidy::block_subsidy_with_parent_pools(nu8, &network, parent_pools)?;
+    let scheduled = subsidy::scheduled_block_subsidy(nu8, &network)?;
+    assert!(total > scheduled);
+
+    let amount = |zatoshis: u64| Amount::<NonNegative>::try_from(zatoshis).expect("valid amount");
+    let lockbox_value = |subsidy: u64| subsidy * 12 / 100;
+    let deferred = lockbox_value(u64::from(total));
+    assert!(deferred > 0);
+
+    // The subsidy is the same at each test height, and the state counts the lockbox
+    // deposit up to the last height before `streams_end`.
+    let stream_deposits = DeferredPoolBalanceChange::new(amount(deferred).constrain()?);
+    for (height, lockbox_change) in [
+        (nu8, stream_deposits),
+        (last_stream_height, stream_deposits),
+        (streams_end, DeferredPoolBalanceChange::zero()),
+    ] {
+        assert!(subsidy::nsm_reissuance_is_active(height, &network));
+        assert_eq!(
+            subsidy::block_subsidy_with_parent_pools(height, &network, parent_pools)?,
+            total,
+            "{height:?}"
+        );
+        assert_eq!(
+            calculate_deferred_pool_balance_change(height, &network, parent_pools)?,
+            lockbox_change,
+            "{height:?}"
+        );
+    }
+    let (total, scheduled) = (u64::from(total), u64::from(scheduled));
+
+    // A transaction that pays 15 zatoshis of fees: 9 are removed from circulation, and the miner
+    // gets 6. Fees of 14 zatoshis leave the miner the same value.
+    let header: Arc<block::Header> = zebra_test::vectors::DUMMY_HEADER.zcash_deserialize_into()?;
+    let outpoint = transparent::OutPoint::from_usize(TransactionHash([0; 32]), 0);
+    let utxos = HashMap::from([(
+        outpoint,
+        transparent::OrderedUtxo::from_utxo(
+            transparent::Utxo::new(
+                transparent::Output::new(amount(100), transparent::Script::new(&[])),
+                block::Height(1),
+                false,
+            ),
+            0,
+        ),
+    )]);
+    let spend = Arc::new(Transaction::test_v5(
+        NetworkUpgrade::Nu8,
+        vec![transparent::Input::PrevOut {
+            outpoint,
+            unlock_script: transparent::Script::new(&[]),
+            sequence: u32::MAX,
+        }],
+        vec![transparent::Output::new(
+            amount(100 - FEES),
+            transparent::Script::new(&[]),
+        )],
+        LockTime::unlocked(),
+        block::Height(0),
+    ));
+
+    // The coinbase transaction that `zcash_primitives` builds from the stated values. It pays
+    // the value that they leave to one transparent output.
+    let address = TransparentSigningKey::random().address(network.kind());
+    let built = |stated: Stated| -> Result<Transaction, BoxError> {
+        let mut coinbase = V7Coinbase {
+            height: stated.height,
+            block_subsidy: amount(stated.subsidy),
+            lockbox_deposits: stated
+                .deposits
+                .into_iter()
+                .map(|(id, value)| (id, amount(value)))
+                .collect(),
+            transaction_fees: amount(stated.fees),
+            ..Default::default()
+        };
+        coinbase.transparent_outputs = vec![(address, coinbase.payout()?)];
+
+        Transaction::v7_coinbase(&network, &coinbase)
+    };
+
+    // What a valid coinbase states at NU8, in a block with the transaction.
+    let valid = Stated {
+        height: nu8,
+        subsidy: total,
+        deposits: vec![(0, deferred)],
+        fees: FEES,
+    };
+    let with_deposits = |deposits: &[(u64, u64)]| Stated {
+        deposits: deposits.to_vec(),
+        ..valid.clone()
+    };
+    let with_fees = |fees| Stated {
+        fees,
+        ..valid.clone()
+    };
+    let at = |height, deposits: &[(u64, u64)]| Stated {
+        height,
+        ..with_deposits(deposits)
+    };
+
+    // `zcash_primitives` does not build a coinbase with an unassigned lockbox identifier. This
+    // one is the valid coinbase, with the lockbox identifier changed from 0 to 2 in its bytes.
+    let unassigned_lockbox: Transaction = {
+        let mut bytes = built(valid.clone())?.zcash_serialize_to_vec()?;
+        let deposits: Vec<u8> = [(0, deferred)]
+            .into_iter()
+            .flat_map(|(id, value)| std::iter::once(id).chain(value.to_le_bytes()))
+            .collect();
+        let position = bytes
+            .windows(deposits.len())
+            .position(|window| window == deposits)
+            .expect("the coinbase bundle has the deposit");
+        bytes[position] = 2;
+
+        bytes.zcash_deserialize_into()?
+    };
+    let unassigned_lockbox_deposits: Vec<(u64, u64)> = unassigned_lockbox
+        .coinbase_bundle()
+        .expect("the transaction has a coinbase bundle")
+        .lockbox_deposits()
+        .iter()
+        .map(|(id, value)| (id.to_u64(), u64::from(*value)))
+        .collect();
+    assert_eq!(unassigned_lockbox_deposits, [(2, deferred)]);
+
+    let scheduled_deferred = lockbox_value(scheduled);
+    // A coinbase, whether its block has the transaction that pays the fees, and the result of
+    // the state's check.
+    let cases = [
+        // Accepted.
+        ("the block's values", built(valid.clone())?, true, Ok(())),
+        (
+            "the block's values, in a block without fees",
+            built(with_fees(0))?,
+            false,
+            Ok(()),
+        ),
+        (
+            "a deposit at the last height of the funding streams",
+            built(at(last_stream_height, &[(0, deferred)]))?,
+            true,
+            Ok(()),
+        ),
+        (
+            "no deposit after the funding streams",
+            built(at(streams_end, &[]))?,
+            true,
+            Ok(()),
+        ),
+        // Rejected for the subsidy that the coinbase states.
+        (
+            "the scheduled subsidy and its deposits",
+            built(Stated {
+                subsidy: scheduled,
+                ..with_deposits(&[(0, scheduled_deferred)])
+            })?,
+            true,
+            Err(Subsidy),
+        ),
+        (
+            "a subsidy and a deposit that are one zatoshi more",
+            built(Stated {
+                subsidy: total + 1,
+                ..with_deposits(&[(0, deferred + 1)])
+            })?,
+            true,
+            Err(Subsidy),
+        ),
+        (
+            "a subsidy that is one zatoshi less",
+            built(Stated {
+                subsidy: total - 1,
+                ..valid.clone()
+            })?,
+            true,
+            Err(Subsidy),
+        ),
+        // Rejected for the deposits that the coinbase states.
+        (
+            "a deposit into the second lockbox, which has no funding stream",
+            built(with_deposits(&[(1, deferred)]))?,
+            true,
+            Err(Deposits),
+        ),
+        (
+            "a deposit that is one zatoshi more",
+            built(with_deposits(&[(0, deferred + 1)]))?,
+            true,
+            Err(Deposits),
+        ),
+        (
+            "no deposit",
+            built(with_deposits(&[]))?,
+            true,
+            Err(Deposits),
+        ),
+        (
+            "a deposit into an unassigned lockbox",
+            unassigned_lockbox,
+            true,
+            Err(Deposits),
+        ),
+        (
+            "a deposit after the funding streams",
+            built(at(streams_end, &[(0, deferred)]))?,
+            true,
+            Err(Deposits),
+        ),
+        (
+            "no deposit at the last height of the funding streams",
+            built(at(last_stream_height, &[]))?,
+            true,
+            Err(Deposits),
+        ),
+        // Rejected for the fees that the coinbase states.
+        (
+            "fees that are one zatoshi less",
+            built(with_fees(FEES - 1))?,
+            true,
+            Err(Fees),
+        ),
+        (
+            "fees that are one zatoshi more",
+            built(with_fees(FEES + 1))?,
+            true,
+            Err(Fees),
+        ),
+        (
+            "no fees, in a block with fees",
+            built(with_fees(0))?,
+            true,
+            Err(Fees),
+        ),
+        (
+            "fees, in a block without fees",
+            built(with_fees(10))?,
+            false,
+            Err(Fees),
+        ),
+    ];
+
+    for (name, coinbase, has_spend, expected) in cases {
+        let mut transactions = vec![Arc::new(coinbase)];
+        let (spent_utxos, block_fees) = if has_spend {
+            transactions.push(spend.clone());
+            (utxos.clone(), amount(FEES))
+        } else {
+            (HashMap::new(), amount(0))
+        };
+        let block = Block {
+            header: Arc::clone(&header),
+            transactions,
+        };
+        let height = block
+            .coinbase_height()
+            .expect("a V7 coinbase states its height");
+
+        // What the state does with a block, up to this check.
+        let lockbox_change =
+            calculate_deferred_pool_balance_change(height, &network, parent_pools)?;
+        let (contextual, fees) = ContextuallyVerifiedBlock::with_block_spent_utxos_and_fees(
+            Arc::new(block).into(),
+            spent_utxos,
+            lockbox_change,
+            &network,
+            parent_pools,
+        )?;
+        assert_eq!(fees, Some(block_fees), "{name}");
+
+        let result = nsm_subsidy_is_valid(&contextual, &network, parent_pools, block_fees);
+        let result = result.map_err(|error| match error {
+            ValidateContextError::InvalidSubsidy {
+                subsidy_error: CoinbaseTransactionError::Subsidy(subsidy_error),
+                ..
+            } => subsidy_error,
+            other => panic!("expected an invalid subsidy error, got {other:?}"),
+        });
+        assert_eq!(result, expected, "{name}");
+    }
+
+    Ok(())
+}

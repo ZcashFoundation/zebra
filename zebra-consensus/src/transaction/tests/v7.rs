@@ -15,7 +15,7 @@ use orchard::bundle::{BundleVersion, Flags};
 use tower::{service_fn, util::BoxCloneService, ServiceExt};
 
 use zcash_primitives::transaction::{
-    zip248::{BundleId, BundleType, BundleVariant, CoinbaseBundle, ValuePoolDeltas},
+    zip248::{BundleId, BundleType, BundleVariant, CoinbaseBundle, LockboxId, ValuePoolDeltas},
     Authorized, TransactionData, TxVersion, V7ConsensusError,
 };
 use zcash_protocol::{
@@ -30,20 +30,18 @@ use zcash_transparent::{
 
 use zebra_chain::{
     amount::Amount,
-    block::{Block, Height},
+    block::Height,
     parameters::{test_networks, testnet::ConfiguredActivationHeights, Network, NetworkUpgrade},
-    serialization::{ZcashDeserialize, ZcashDeserializeInto},
+    serialization::ZcashDeserializeInto,
     transaction::{
         self, arbitrary::fake_orchard_bundle, LockTime, Transaction, TransparentSigningKey,
+        V7Coinbase,
     },
     transparent,
 };
 use zebra_state as zs;
 
-use crate::{
-    error::{BlockError, TransactionError},
-    BoxError,
-};
+use crate::{error::TransactionError, BoxError};
 
 use super::{
     super::{
@@ -261,6 +259,16 @@ fn valid_spend() -> V7Parts {
     }
 }
 
+/// Returns the parts of a V7 transaction whose only input has a null prevout, like a coinbase
+/// transaction of an earlier version. It has no coinbase bundle, so it is not a coinbase
+/// transaction.
+pub(crate) fn null_input_spend() -> V7Parts {
+    V7Parts {
+        transparent: transparent_bundle(&[bundle::OutPoint::NULL], &[9_000]),
+        ..valid_spend()
+    }
+}
+
 /// Returns a coinbase bundle for [`NU8_HEIGHT`] with a subsidy of 1,000 zatoshis.
 fn coinbase_bundle() -> Option<CoinbaseBundle> {
     let bundle = CoinbaseBundle::from_parts(
@@ -288,6 +296,92 @@ pub(crate) fn coinbase(inputs: &[bundle::OutPoint]) -> V7Parts {
         coinbase: coinbase_bundle(),
         ..Default::default()
     }
+}
+
+/// Returns the parts of a V7 coinbase transaction that states `bundle` and `fees`, the total
+/// fees of its block, and that also spends `inputs`. Its only output pays what the stated
+/// values leave, as `zcash_primitives` requires.
+pub(crate) fn coinbase_stating(
+    bundle: CoinbaseBundle,
+    fees: u64,
+    inputs: &[bundle::OutPoint],
+) -> V7Parts {
+    let coinbase_delta = i64::from(bundle.value_pool_delta(Zatoshis::const_from_u64(fees)));
+    let fee_delta = i64::try_from(fees).expect("the test fees are valid amounts");
+    let payout = coinbase_delta + fee_delta;
+
+    let mut deltas = vec![
+        delta(BundleType::TRANSPARENT, -payout),
+        delta(BundleType::COINBASE, coinbase_delta),
+    ];
+    // A zero delta has no entry.
+    if fee_delta != 0 {
+        deltas.push(delta(BundleType::FEE, fee_delta));
+    }
+
+    V7Parts {
+        expiry_height: bundle.block_height().into(),
+        deltas,
+        transparent: transparent_bundle(
+            inputs,
+            &[u64::try_from(payout).expect("the test coinbases pay a positive value")],
+        ),
+        coinbase: Some(bundle),
+        ..Default::default()
+    }
+}
+
+/// Returns the parts of a V7 coinbase transaction with exactly these value pool deltas, output
+/// values and Ironwood bundle, whatever `bundle` states. A zero delta gets no entry.
+pub(crate) fn coinbase_with_deltas(
+    bundle: CoinbaseBundle,
+    deltas: &[(BundleType, i64)],
+    outputs: &[u64],
+    ironwood: Option<OrchardBundle>,
+) -> V7Parts {
+    V7Parts {
+        expiry_height: bundle.block_height().into(),
+        deltas: deltas
+            .iter()
+            .filter(|(_, value)| *value != 0)
+            .map(|&(bundle_type, value)| delta(bundle_type, value))
+            .collect(),
+        transparent: if outputs.is_empty() {
+            None
+        } else {
+            transparent_bundle(&[], outputs)
+        },
+        ironwood,
+        coinbase: Some(bundle),
+        ..Default::default()
+    }
+}
+
+/// Returns a coinbase bundle for `height` that states `subsidy` and `deposits`, which are
+/// lockbox identifiers and values, and has no miner data.
+pub(crate) fn coinbase_bundle_stating(
+    height: Height,
+    subsidy: u64,
+    deposits: &[(u64, u64)],
+) -> CoinbaseBundle {
+    let deposits = deposits
+        .iter()
+        .map(|&(id, value)| {
+            (
+                LockboxId::new(id).expect("the test identifiers are valid"),
+                Zatoshis::const_from_u64(value),
+            )
+        })
+        .collect();
+
+    CoinbaseBundle::from_parts(
+        height.0.into(),
+        Zatoshis::const_from_u64(subsidy),
+        deposits,
+        vec![],
+        None,
+    )
+    .expect("the test coinbase bundles have valid fields")
 }
 
 /// Returns UTXOs for the outputs that `transaction` spends, each holding `value` zatoshis and
@@ -620,10 +714,7 @@ async fn v7_transaction_that_breaks_a_rule_is_rejected() {
             // A coinbase transaction of an earlier version has this shape. A V7 transaction
             // is only a coinbase transaction if it has a coinbase bundle.
             "a null prevout as the only input",
-            V7Parts {
-                transparent: transparent_bundle(&[bundle::OutPoint::NULL], &[9_000]),
-                ..valid_spend()
-            },
+            null_input_spend(),
             NU8_HEIGHT,
             Err(Library::NullPrevout),
             None,
@@ -997,71 +1088,230 @@ fn v7_transaction_with_zeroed_ironwood_proof_and_signatures_is_rejected() {
     );
 }
 
-/// A V7 transaction with a coinbase bundle is rejected, because Zebra has no rules for one
-/// yet: in a block by its own error, before and from NU8, and in the mempool like any coinbase
-/// transaction. A V6 coinbase transaction stays valid from NU8.
+/// The block transaction verifier accepts a V7 coinbase transaction that follows the coinbase
+/// rules from NU8, and rejects one that breaks a rule with the error of that rule. The mempool
+/// rejects every one of them, like any coinbase transaction. A V6 coinbase transaction stays
+/// valid from NU8.
+///
+/// The transaction verifier does not compare the values that a coinbase bundle states with the
+/// block's: the block's subsidy checks do, and `block::tests::nu8` tests them.
 #[tokio::test]
-async fn v7_coinbase_is_not_supported() {
-    let block = Block::zcash_deserialize(&zebra_test::vectors::BLOCK_MAINNET_434873_BYTES[..])
-        .expect("the block vector deserializes");
-    assert_eq!(
-        crate::block::check::coinbase_is_first(&block).map(|_coinbase| ()),
-        Ok(()),
-        "a block without a V7 coinbase transaction passes"
-    );
+async fn v7_coinbase_follows_the_coinbase_rules() {
+    use TransactionError as Zebra;
+    use V7ConsensusError as Library;
 
-    for (name, parts, library_verdict) in [
-        ("a coinbase that follows the rules", coinbase(&[]), Ok(())),
+    let network = network();
+    let library = |error: Library| Zebra::V7ConsensusRule(error.to_string());
+    let next_height = (NU8_HEIGHT + 1).expect("the height is valid");
+
+    // Coinbase transactions that `zcash_primitives` builds. Each states a subsidy of 1,000
+    // zatoshis and pays it to one output.
+    let subsidy = Amount::try_from(1_000).expect("the value is a valid amount");
+    let built = |coinbase: V7Coinbase| {
+        Arc::new(
+            Transaction::v7_coinbase(&network, &coinbase)
+                .expect("zcash_primitives builds the test coinbase"),
+        )
+    };
+    let transparent_payout = |height| {
+        built(V7Coinbase {
+            height,
+            block_subsidy: subsidy,
+            transparent_outputs: vec![(
+                TransparentSigningKey::random().address(network.kind()),
+                subsidy,
+            )],
+            ..Default::default()
+        })
+    };
+    let for_next_height = transparent_payout(next_height);
+
+    // Coinbase transactions that `zcash_primitives` does not build, with what it says about
+    // their rules.
+    let made = |parts: V7Parts, expected_library_verdict: Result<(), Library>| {
+        let (transaction, library_verdict) = parts.build();
+        assert_eq!(library_verdict, expected_library_verdict);
+
+        transaction
+    };
+    let transparent_inputs = Library::CoinbaseTransparentInputs { tx_in_count: 1 };
+    let orchard_outputs_only = Flags::from_byte(0b10, BundleVersion::orchard_v3())
+        .expect("the outputs flag is a valid Orchard flag set");
+    let unassigned_lockbox = Library::UnregisteredLockboxId {
+        lockbox_id: LockboxId::new(2).expect("the identifier is valid"),
+    };
+    let expiry_mismatch = Library::CoinbaseExpiryHeightMismatch {
+        expiry_height: next_height.0.into(),
+        block_height: NU8_HEIGHT.0.into(),
+    };
+
+    // The name of the case, the coinbase transaction, the height that it is verified at, and
+    // the verdict of the block transaction verifier.
+    let cases: Vec<(&str, Arc<Transaction>, Height, Result<(), Zebra>)> = vec![
+        (
+            "a built coinbase",
+            transparent_payout(NU8_HEIGHT),
+            NU8_HEIGHT,
+            Ok(()),
+        ),
+        (
+            "a hand-made coinbase",
+            made(coinbase(&[]), Ok(())),
+            NU8_HEIGHT,
+            Ok(()),
+        ),
         (
             "a coinbase that spends an output",
-            coinbase(&[outpoint(1)]),
-            Err(V7ConsensusError::CoinbaseTransparentInputs { tx_in_count: 1 }),
+            made(coinbase(&[outpoint(1)]), Err(transparent_inputs.clone())),
+            NU8_HEIGHT,
+            Err(library(transparent_inputs.clone())),
         ),
         (
             "a coinbase with the input of an earlier version's coinbase",
-            coinbase(&[bundle::OutPoint::NULL]),
-            Err(V7ConsensusError::CoinbaseTransparentInputs { tx_in_count: 1 }),
+            made(
+                coinbase(&[bundle::OutPoint::NULL]),
+                Err(transparent_inputs.clone()),
+            ),
+            NU8_HEIGHT,
+            Err(library(transparent_inputs)),
         ),
-    ] {
-        let (transaction, verdict) = parts.build();
-        assert_eq!(verdict, library_verdict, "{name}");
+        (
+            "a coinbase with a ZIP 233 amount",
+            made(
+                V7Parts {
+                    deltas: vec![
+                        delta(BundleType::TRANSPARENT, -900),
+                        delta(BundleType::COINBASE, 1_000),
+                        delta(BundleType::ZIP233_NSM, -100),
+                    ],
+                    transparent: transparent_bundle(&[], &[900]),
+                    ..coinbase(&[])
+                },
+                Ok(()),
+            ),
+            NU8_HEIGHT,
+            Err(Zebra::V7Zip233NotActive),
+        ),
+        (
+            "a coinbase that pays a Sapling output",
+            made(
+                V7Parts {
+                    deltas: vec![
+                        delta(BundleType::SAPLING, -1_000),
+                        delta(BundleType::COINBASE, 1_000),
+                    ],
+                    transparent: None,
+                    sapling: sapling_bundle(-1_000),
+                    ..coinbase(&[])
+                },
+                Ok(()),
+            ),
+            NU8_HEIGHT,
+            Err(Zebra::NegativeSaplingValueBalance),
+        ),
+        (
+            "a coinbase with a Sapling output and no Sapling balance",
+            made(
+                V7Parts {
+                    sapling: sapling_bundle(0),
+                    ..coinbase(&[])
+                },
+                Ok(()),
+            ),
+            NU8_HEIGHT,
+            Err(Zebra::CoinbaseHasSaplingOutputs),
+        ),
+        (
+            "a coinbase with Orchard actions",
+            made(
+                V7Parts {
+                    orchard: shielded_bundle(orchard_outputs_only, 0, BundleVersion::orchard_v3()),
+                    ..coinbase(&[])
+                },
+                Err(Library::CoinbaseOrchardActions),
+            ),
+            NU8_HEIGHT,
+            Err(Zebra::CoinbaseHasOrchardActions),
+        ),
+        (
+            "a coinbase with an Ironwood bundle that enables spends",
+            made(
+                V7Parts {
+                    ironwood: shielded_bundle(Flags::ENABLED, 0, BundleVersion::ironwood_v3()),
+                    ..coinbase(&[])
+                },
+                Err(Library::CoinbaseEnableSpendsOrchardSet),
+            ),
+            NU8_HEIGHT,
+            Err(library(Library::CoinbaseEnableSpendsOrchardSet)),
+        ),
+        (
+            "a coinbase whose expiry height is not the height that it states",
+            made(
+                V7Parts {
+                    expiry_height: next_height.0,
+                    ..coinbase(&[])
+                },
+                Err(expiry_mismatch.clone()),
+            ),
+            NU8_HEIGHT,
+            Err(library(expiry_mismatch)),
+        ),
+        (
+            "a built coinbase for the next height",
+            for_next_height.clone(),
+            NU8_HEIGHT,
+            Err(Zebra::CoinbaseExpiryBlockHeight {
+                expiry_height: Some(next_height),
+                block_height: NU8_HEIGHT,
+                transaction_hash: for_next_height.hash(),
+            }),
+        ),
+        (
+            "a coinbase with a deposit into an unassigned lockbox",
+            made(
+                coinbase_stating(
+                    coinbase_bundle_stating(NU8_HEIGHT, 1_000, &[(2, 100)]),
+                    0,
+                    &[],
+                ),
+                Err(unassigned_lockbox.clone()),
+            ),
+            NU8_HEIGHT,
+            Err(library(unassigned_lockbox)),
+        ),
+        // Before NU8. The branch ID is checked first.
+        (
+            "a coinbase with the NU8 branch ID before NU8",
+            made(
+                coinbase_stating(coinbase_bundle_stating(NU7_HEIGHT, 1_000, &[]), 0, &[]),
+                Ok(()),
+            ),
+            NU7_HEIGHT,
+            Err(Zebra::WrongConsensusBranchId),
+        ),
+    ];
+
+    for (name, transaction, height, expected) in cases {
+        assert_eq!(transaction.version(), 7, "{name}");
         assert!(transaction.is_coinbase(), "{name}");
+        if let Err(error) = &expected {
+            let score = if *error == Zebra::V7Zip233NotActive {
+                0
+            } else {
+                100
+            };
+            assert_eq!(error.mempool_misbehavior_score(), score, "{name}");
+        }
+
+        // The state holds no output, and both verifiers fail in another way if they ask it
+        // for one.
         assert_eq!(
-            check::v7_coinbase_is_not_supported(&transaction),
-            Err(TransactionError::V7CoinbaseNotSupported),
+            verdicts(&transaction, height, Utxos::new()).await,
+            [expected, Err(Zebra::CoinbaseInMempool)],
             "{name}"
         );
-
-        for height in [NU7_HEIGHT, NU8_HEIGHT] {
-            assert_eq!(
-                verdicts(&transaction, height, Utxos::new()).await,
-                [
-                    Err(TransactionError::V7CoinbaseNotSupported),
-                    Err(TransactionError::CoinbaseInMempool)
-                ],
-                "{name} at {height:?}"
-            );
-        }
-
-        // The block check rejects it as the first transaction and as a later one.
-        let mut first = block.clone();
-        first.transactions[0] = transaction.clone();
-        let mut later = block.clone();
-        later.transactions.push(transaction);
-        for block in [first, later] {
-            assert_eq!(
-                crate::block::check::coinbase_is_first(&block).map(|_coinbase| ()),
-                Err(BlockError::Transaction(
-                    TransactionError::V7CoinbaseNotSupported
-                )),
-                "{name}"
-            );
-        }
     }
-
-    // A V7 transaction without a coinbase bundle passes the check.
-    let (transaction, _) = valid_spend().build();
-    assert_eq!(check::v7_coinbase_is_not_supported(&transaction), Ok(()));
 
     // The mock input's script is too short at this height, where the height takes one byte.
     let (_, output) = mock_coinbase_transparent_output(NU8_HEIGHT);

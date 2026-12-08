@@ -128,8 +128,19 @@ pub fn lock_time_has_passed(
 /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
 ///
 /// This check counts both `Coinbase` and `PrevOut` transparent inputs.
+///
+/// A V7 coinbase transaction has no input, and its coinbase bundle takes the place of one:
+///
+/// > [NU6.3 onward] If effectiveVersion ≥ 6, at least one of these input-side conditions MUST be
+/// > satisfied:
+/// > - effectiveVersion ≥ 7 and `mEffectBundles` contains an entry with
+/// >   `bundleType = CoinbaseBundleId`.
+///
+/// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
+///
+/// Only a V7 transaction can have a coinbase bundle, so this needs no version test.
 pub fn has_inputs_and_outputs(tx: &Transaction) -> Result<(), TransactionError> {
-    if !tx.has_transparent_or_shielded_inputs() {
+    if !tx.has_transparent_or_shielded_inputs() && tx.coinbase_bundle().is_none() {
         Err(TransactionError::NoInputs)
     } else if !tx.has_transparent_or_shielded_outputs() {
         Err(TransactionError::NoOutputs)
@@ -316,23 +327,6 @@ pub fn coinbase_sapling_outputs_empty(
         && tx.sapling_outputs().next().is_some()
     {
         return Err(TransactionError::CoinbaseHasSaplingOutputs);
-    }
-
-    Ok(())
-}
-
-/// Rejects a V7 transaction that has a coinbase bundle.
-///
-/// Zebra does not check the [ZIP 248] rules for a V7 coinbase transaction yet, so it accepts
-/// none, in any position of a block. A coinbase transaction of an earlier version stays valid
-/// from NU8.
-///
-/// Only a V7 transaction can have a coinbase bundle, so this check needs no version test.
-///
-/// [ZIP 248]: https://zips.z.cash/zip-0248
-pub(crate) fn v7_coinbase_is_not_supported(tx: &Transaction) -> Result<(), TransactionError> {
-    if tx.coinbase_bundle().is_some() {
-        return Err(TransactionError::V7CoinbaseNotSupported);
     }
 
     Ok(())

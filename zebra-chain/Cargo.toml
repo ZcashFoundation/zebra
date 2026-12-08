@@ -45,6 +45,7 @@ proptest-impl = [
     "tokio/tracing",
     "zebra-test",
     "nonempty",
+    "sapling-crypto/test-dependencies",
 ]
 
 bench = ["zebra-test"]
@@ -136,6 +137,8 @@ bounded-vec = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 sinsemilla = { workspace = true, features = ["test-dependencies"] }
+# The mock Sapling provers, for building V7 coinbase transactions in tests
+sapling-crypto = { workspace = true, features = ["test-dependencies"] }
 # Benchmarks
 criterion = { workspace = true, features = ["html_reports"] }
 

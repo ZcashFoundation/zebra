@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Changed
+body: 'Changed the count of spent transparent outputs behind the `state.finalized.cumulative.transparent_prevouts` metric to the number of inputs that spend a previous output, so that it counts a finalized block whose coinbase transaction has no transparent input. That is a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)). The count is unchanged for every block with an earlier coinbase transaction.'
+time: 2026-12-06T23:35:00.000000000Z
