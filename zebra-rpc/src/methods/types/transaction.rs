@@ -29,7 +29,7 @@ use zebra_chain::{
     },
     primitives::ed25519,
     sapling::ValueCommitment,
-    transaction::{self, SerializedTransaction, Transaction, VerifiedUnminedTx},
+    transaction::{self, SerializedTransaction, Transaction, TxVersion, VerifiedUnminedTx},
     transparent::{OutPoint, Script, Utxo},
 };
 use zebra_consensus::error::TransactionError;
@@ -545,6 +545,139 @@ pub struct TransactionObject {
     #[serde(rename = "blocktime", skip_serializing_if = "Option::is_none")]
     #[getter(copy)]
     pub(crate) block_time: Option<i64>,
+
+    /// The value pool deltas of a V7 transaction ([ZIP 248](https://zips.z.cash/zip-0248)), in
+    /// ascending order of bundle type.
+    #[serde(rename = "valuePoolDeltas", skip_serializing_if = "Option::is_none")]
+    #[new(default)]
+    pub(crate) value_pool_deltas: Option<Vec<ValuePoolDelta>>,
+
+    /// The coinbase bundle of a V7 coinbase transaction, which has no transparent input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[new(default)]
+    pub(crate) coinbase: Option<CoinbaseObject>,
+}
+
+/// The value that one bundle of a V7 transaction adds to the transaction, or takes from it if
+/// negative.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct ValuePoolDelta {
+    /// The bundle type: 0 is transparent, 1 coinbase, 2 Sapling, 3 Orchard, 4 Ironwood, 5 the
+    /// fee, and 6 the ZIP 233 amount.
+    #[getter(copy)]
+    bundle_type: u64,
+    /// The bundle variant.
+    #[getter(copy)]
+    bundle_variant: u64,
+    /// The value in ZEC.
+    #[getter(copy)]
+    value: f64,
+    /// The value in zatoshis.
+    #[getter(copy)]
+    value_zat: i64,
+}
+
+/// The coinbase bundle of a V7 coinbase transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct CoinbaseObject {
+    /// The height of the block.
+    #[getter(copy)]
+    block_height: u32,
+    /// The block subsidy in ZEC.
+    #[getter(copy)]
+    block_subsidy: f64,
+    /// The block subsidy in zatoshis.
+    #[getter(copy)]
+    block_subsidy_zat: i64,
+    /// The parts of the block subsidy that go into lockboxes.
+    lockbox_deposits: Vec<LockboxDeposit>,
+    /// The data that the miner chose, as hex.
+    #[serde(with = "crate::methods::hex_data::bytes")]
+    coinbase_data: Vec<u8>,
+    /// The miner's answers to a poll, if there are any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    miner_poll: Option<MinerPoll>,
+}
+
+/// A deposit into a lockbox in a V7 coinbase transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct LockboxDeposit {
+    /// The lockbox identifier.
+    #[getter(copy)]
+    lockbox_id: u64,
+    /// The value in ZEC.
+    #[getter(copy)]
+    value: f64,
+    /// The value in zatoshis.
+    #[getter(copy)]
+    value_zat: i64,
+}
+
+/// The miner's answers to a poll in a V7 coinbase transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct MinerPoll {
+    /// The digest of the poll, as hex in the transaction's byte order.
+    #[serde(with = "hex")]
+    #[getter(copy)]
+    poll_digest: [u8; 16],
+    /// The answers, in ascending order of signal code.
+    signals: Vec<MinerSignal>,
+}
+
+/// One of the miner's answers to a poll in a V7 coinbase transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct MinerSignal {
+    /// The code of the question.
+    #[getter(copy)]
+    signal_code: u8,
+    /// The miner's level of support.
+    #[getter(copy)]
+    level_of_support: u8,
+}
+
+impl From<&CoinbaseBundle> for CoinbaseObject {
+    fn from(bundle: &CoinbaseBundle) -> Self {
+        let (block_subsidy, block_subsidy_zat) = zec_and_zat(bundle.block_subsidy().into());
+
+        Self {
+            block_height: bundle.block_height().into(),
+            block_subsidy,
+            block_subsidy_zat,
+            lockbox_deposits: bundle
+                .lockbox_deposits()
+                .iter()
+                .map(|(lockbox_id, value)| {
+                    let (value, value_zat) = zec_and_zat((*value).into());
+                    LockboxDeposit::new(lockbox_id.to_u64(), value, value_zat)
+                })
+                .collect(),
+            coinbase_data: bundle.coinbase_data().to_vec(),
+            miner_poll: bundle.miner_signals().map(|poll| MinerPoll {
+                poll_digest: poll.poll_digest().to_bytes(),
+                signals: poll
+                    .signals()
+                    .iter()
+                    .map(|signal| MinerSignal {
+                        signal_code: signal.signal_code().to_u8(),
+                        level_of_support: signal.level_of_support().to_u8(),
+                    })
+                    .collect(),
+            }),
+        }
+    }
+}
+
+/// Returns `value` in ZEC and in zatoshis.
+fn zec_and_zat(value: ZatBalance) -> (f64, i64) {
+    let amount = Amount::<NegativeAllowed>::try_from(i64::from(value))
+        .expect("both types have the same range");
+
+    (Zec::from(amount).lossy_zec(), amount.zatoshis())
 }
 
 /// The transparent input of a transaction.
@@ -992,6 +1125,8 @@ impl Default for TransactionObject {
             expiry_height: None,
             block_hash: None,
             block_time: None,
+            value_pool_deltas: None,
+            coinbase: None,
         }
     }
 }
@@ -1199,6 +1334,22 @@ impl TransactionObject {
             },
             block_hash,
             block_time,
+            // Earlier versions don't encode the deltas that `zcash_primitives` derives for them.
+            value_pool_deltas: (tx.tx_version() == TxVersion::V7).then(|| {
+                tx.value_pool_deltas()
+                    .iter()
+                    .map(|(bundle_type, (bundle_variant, value))| {
+                        let (value, value_zat) = zec_and_zat(*value);
+                        ValuePoolDelta::new(
+                            bundle_type.to_u64(),
+                            bundle_variant.to_u64(),
+                            value,
+                            value_zat,
+                        )
+                    })
+                    .collect()
+            }),
+            coinbase: tx.coinbase_bundle().map(CoinbaseObject::from),
         }
     }
 
@@ -1285,6 +1436,112 @@ mod tests {
                     && tx.sprout_joinsplit_descriptions().next().is_none()
             })
             .expect("the mainnet block vectors contain a transparent-only transaction")
+    }
+
+    /// Returns the RPC object of `tx`.
+    fn object(tx: &Arc<Transaction>) -> TransactionObject {
+        let network = Network::Mainnet;
+        TransactionObject::from_transaction(
+            tx.clone(),
+            None,
+            None,
+            &network,
+            None,
+            None,
+            None,
+            tx.hash(),
+        )
+    }
+
+    /// The V7 fields have the same JSON as in Zakura, for the V7 coinbase and the V7 spend in
+    /// its RPC snapshots. Their post-quantum fields are removed, and the lockbox ID and the poll
+    /// digest are changed to values that show their encoding.
+    #[test]
+    fn v7_fields_match_zakura() {
+        let coinbase =
+            "0700008020a387879230e142e8030000030000e09a37dfffffffff0100103ec820000000000500102700\
+             00000000000200000c00012065c820000000000151010036e803000040be4025000000000101c0687804\
+             000000000af09f8cb83a20706f6f6c0201020300000102030405060708090a0b0c0d0e0f00";
+        let spend =
+            "0700008020a387879230e142e803000002000010270000000000000500f0d8ffffffffffff0100003801\
+             010101010101010101010101010101010101010101010101010101010101010100000000ffffffff0190\
+             5f0100000000000151000000000100000401000151";
+
+        let delta = |bundle_type: u64, value: f64, value_zat: i64| {
+            serde_json::json!({
+                "bundleType": bundle_type,
+                "bundleVariant": 0,
+                "value": value,
+                "valueZat": value_zat,
+            })
+        };
+        let coinbase_deltas = [
+            delta(0, -5.50004, -550_004_000),
+            delta(1, 5.49994, 549_994_000),
+            delta(5, 0.0001, 10_000),
+        ];
+        let spend_deltas = [delta(0, 0.0001, 10_000), delta(5, -0.0001, -10_000)];
+        let coinbase_object = serde_json::json!({
+            "blockHeight": 1000,
+            "blockSubsidy": 6.25,
+            "blockSubsidyZat": 625_000_000,
+            "lockboxDeposits": [{"lockboxId": 1, "value": 0.75, "valueZat": 75_000_000}],
+            "coinbaseData": "f09f8cb83a20706f6f6c",
+            "minerPoll": {
+                "pollDigest": "000102030405060708090a0b0c0d0e0f",
+                "signals": [
+                    {"signalCode": 1, "levelOfSupport": 2},
+                    {"signalCode": 3, "levelOfSupport": 0},
+                ],
+            },
+        });
+
+        for (tx, deltas, coinbase) in [
+            (coinbase, &coinbase_deltas[..], Some(&coinbase_object)),
+            (spend, &spend_deltas[..], None),
+        ] {
+            let tx: Arc<Transaction> = hex::decode(tx).unwrap().zcash_deserialize_into().unwrap();
+            let object = object(&tx);
+            let json = serde_json::to_value(&object).unwrap();
+            assert_eq!(json["valuePoolDeltas"], serde_json::json!(deltas));
+            assert_eq!(json.get("coinbase"), coinbase);
+            assert_eq!(json["versiongroupid"], "8787a320");
+
+            // Clients read the same object back.
+            assert_eq!(
+                serde_json::from_value::<TransactionObject>(json).unwrap(),
+                object
+            );
+        }
+    }
+
+    /// Earlier versions don't have the V7 fields, and neither does a pre-Overwinter transaction
+    /// with the version number 7.
+    #[test]
+    fn earlier_versions_have_no_v7_fields() {
+        let blocks = zebra_test::vectors::MAINNET_BLOCKS.values();
+        let mut transactions: Vec<Arc<Transaction>> = blocks
+            .flat_map(|bytes| {
+                let block: Block = bytes.zcash_deserialize_into().unwrap();
+                block.transactions
+            })
+            .collect();
+        let lock_time = transaction::LockTime::unlocked();
+        let mut sprout_7 = Transaction::test_v2(vec![], vec![], lock_time)
+            .zcash_serialize_to_vec()
+            .unwrap();
+        sprout_7[0] = 7;
+        transactions.push(sprout_7.zcash_deserialize_into().unwrap());
+        assert_eq!(transactions.last().unwrap().version(), 7);
+        // `zcash_primitives` derives deltas for these transactions.
+        assert!(transactions
+            .iter()
+            .any(|tx| !tx.value_pool_deltas().is_empty()));
+
+        for tx in &transactions {
+            let json = serde_json::to_value(object(tx)).unwrap();
+            assert!(json.get("valuePoolDeltas").is_none() && json.get("coinbase").is_none());
+        }
     }
 
     /// `add_prevouts` fills every input's `prevout` and computes the `fee` when all spent outputs

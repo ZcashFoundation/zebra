@@ -7277,6 +7277,28 @@ async fn regtest_v7_transaction_is_refused_before_nu8_and_mined_from_nu8() {
         v7.zcash_serialize_to_vec().unwrap()
     );
 
+    // `getrawtransaction` and `getblock` report both V7 transactions of the block.
+    let coinbase = &block_3.transactions[0];
+    let block = serde_json::to_value(rpc.get_block(NU8.to_string(), Some(3)).await.unwrap());
+    let block = block.unwrap();
+    assert_eq!(block["height"], NU8);
+    for (tx, json) in [coinbase, &v7]
+        .into_iter()
+        .zip(block["tx"].as_array().unwrap())
+    {
+        let block_hash = Some(block_3.hash().to_string());
+        let raw = rpc.get_raw_transaction(tx.hash().encode_hex(), Some(1), block_hash);
+        let raw = serde_json::to_value(raw.await.unwrap()).unwrap();
+        for field in ["txid", "valuePoolDeltas", "coinbase", "vin", "size"] {
+            assert_eq!(raw[field], json[field], "{field}");
+        }
+        assert!(raw["valuePoolDeltas"].is_array());
+        assert_eq!(raw["vin"], serde_json::json!([]));
+    }
+    assert_eq!(block["tx"][0]["coinbase"]["blockHeight"], NU8);
+    assert!(block["tx"][1].get("coinbase").is_none());
+    assert_eq!(block["tx"][1]["fee"], 0.0001);
+
     // The verifier now refuses the transaction: the state has its nullifier.
     let error = verify(NU8 + 1)
         .await
