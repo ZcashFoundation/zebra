@@ -1,0 +1,4 @@
+project: zebra-script
+kind: Fixed
+body: Fixed a panic in `CachedFfiTransaction::is_valid()` when a script of a pre-Overwinter transaction, such as a version 1 or 2 transaction, checks a signature. `is_valid()` now returns `Error::TxPreOverwinter` for every input of a pre-Overwinter transaction, including inputs that it used to verify because their scripts check no signature, and `context_digest()` returns `None` for those transactions.
+time: 2026-12-08T20:12:49.374482379Z
