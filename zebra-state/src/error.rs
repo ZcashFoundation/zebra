@@ -328,8 +328,8 @@ pub enum PreciousError {
     #[error("precious block request was unexpectedly dropped")]
     PreciousRequestDropped,
 
-    /// The block write task did not answer the precious block request in time. The request
-    /// stays queued, so the preference can still be applied later.
+    /// The block write task did not answer the precious block request in time. The task skips
+    /// the abandoned request, unless it was already processing it when the wait ended.
     #[error("timed out waiting for the block write task to process the precious block request")]
     PreciousRequestTimedOut,
 }
