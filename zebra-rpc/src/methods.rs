@@ -795,7 +795,8 @@ pub trait Rpc {
     /// wins, and the preference is lost on restart. Finalized blocks and known non-tip blocks
     /// succeed without changing the preference.
     ///
-    /// Returns null on success, or "Block not found" if the block hash is unknown.
+    /// Returns null on success, or the "Block not found" error (code -5) if the block hash is
+    /// unknown.
     ///
     /// # Parameters
     ///
@@ -3740,12 +3741,28 @@ where
             .parse()
             .map_error(server::error::LegacyCode::InvalidParameter)?;
 
-        self.state
+        let response = self
+            .state
             .clone()
             .oneshot(zebra_state::Request::PreciousBlock(block_hash))
-            .await
+            .await;
+
+        // Like `bitcoind`'s `preciousblock` and Zebra's `getblock`, an unknown block is an
+        // invalid address or key.
+        let code = if response.as_ref().is_err_and(|error| {
+            matches!(
+                error.downcast_ref(),
+                Some(zebra_state::PreciousError::MissingBlock(_))
+            )
+        }) {
+            server::error::LegacyCode::InvalidAddressOrKey
+        } else {
+            server::error::LegacyCode::Misc
+        };
+
+        response
             .map(|rsp| assert_eq!(rsp, zebra_state::Response::Precious(block_hash)))
-            .map_misc_error()
+            .map_error(code)
     }
 
     async fn reconsider_block(&self, block_hash: String) -> Result<Vec<block::Hash>> {

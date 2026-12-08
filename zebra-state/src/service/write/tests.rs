@@ -775,3 +775,41 @@ fn precious_response_follows_tip_and_snapshot_publication() {
         "the selected tip and read-state snapshot must be published before the response",
     );
 }
+
+/// A `preciousblock` call that keeps the best tip doesn't publish the state again.
+#[tokio::test]
+async fn precious_call_that_keeps_the_best_tip_does_not_publish() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized, root, first) = populated_state();
+    let second = root
+        .make_fake_child()
+        .set_work(10)
+        .set_block_commitment([1; 32]);
+    let mut prepared = second.prepare();
+    prepared.received_time = Some(std::time::Instant::now());
+    state.commit_block(prepared, &finalized.db).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+
+    let (tip_sender, _latest, _change) = ChainTipSender::new(None, &Network::Mainnet);
+    let (state_sender, snapshot) = watch::channel(state.clone());
+    let (sender, _resets, _rejections, worker) =
+        BlockWriteSender::spawn(finalized, state, tip_sender, state_sender, false, None);
+    let tx = sender.non_finalized.as_ref().unwrap();
+
+    // The best tip, then a block the state doesn't have.
+    for hash in [first.hash(), block::Hash([0; 32])] {
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+        tx.send(NonFinalizedWriteMessage::Precious { hash, rsp_tx })
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), rsp_rx)
+            .await
+            .expect("the write task answers")
+            .expect("the write task is running");
+    }
+    assert!(
+        !snapshot.has_changed().unwrap(),
+        "a call that keeps the best tip must not publish the state",
+    );
+
+    join_write_worker(sender, worker).await;
+}

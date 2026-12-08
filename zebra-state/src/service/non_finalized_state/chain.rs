@@ -2615,8 +2615,8 @@ impl Ord for Chain {
     ///
     /// Chains with higher cumulative Proof of Work are [`Ordering::Greater`].
     /// Equal-work ties first prefer the tip most recently marked by `preciousblock`, treating
-    /// it as received before other tips. This local preference is not persisted and is cleared
-    /// when the chain is extended or forked; it never overrides cumulative work.
+    /// it as received before other tips. This local preference is not persisted, is cleared when
+    /// the chain is extended, and isn't copied to forks; it never overrides cumulative work.
     /// Remaining ties prefer the earlier [`received_time`][3] stamp set by the block verifier,
     /// implementing the consensus rule quoted below. Sibling blocks on Zcash always have equal work
     /// (`nBits` is fully determined by their ancestors), so without first-received

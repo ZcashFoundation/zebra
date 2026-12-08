@@ -1197,8 +1197,9 @@ pub enum Request {
     // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
     /// Prefers the given block over equal-work chain tips in the non-finalized state.
     ///
-    /// Finalized blocks, known non-tip blocks, and lower-work tips succeed without changing state.
-    /// The latest call wins; the preference is lost when the tip changes or the node restarts.
+    /// Finalized blocks, known non-tip blocks, the best tip, and lower-work tips succeed without
+    /// changing state. The latest call wins; the preference lasts until the preferred tip is
+    /// extended or invalidated, or the node restarts.
     ///
     /// Returns [`Response::Precious`] with the requested hash, or a
     /// [`PreciousError`](crate::error::PreciousError) if the block was not found or the request

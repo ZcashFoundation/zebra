@@ -319,7 +319,8 @@ or the sidecar.
 equal cumulative work; higher-work chains always take precedence. The last call
 for competing equal-work tips wins. Preferences are not persisted and are lost
 on restart. Finalized blocks and known non-tip blocks succeed without changing
-the preference; an unknown hash returns `Block not found`.
+the preference; an unknown hash returns `Block not found` with error code -5, as
+in `bitcoind`.
 
 ## Notification transports
 

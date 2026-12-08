@@ -526,14 +526,20 @@ impl WriteBlockWorkerTask {
                 // (https://github.com/zakura-core/zakura/pull/1117).
                 NonFinalizedWriteMessage::Precious { hash, rsp_tx } => {
                     tracing::info!(?hash, "preferring a block in the non-finalized state");
+                    let best_tip = non_finalized_state.best_tip();
                     let result = non_finalized_state.precious_block(hash, &finalized_state.db);
-                    update_latest_chain_channels(
-                        non_finalized_state,
-                        &finalized_state.db,
-                        chain_tip_sender,
-                        non_finalized_state_sender,
-                        backup_dir_path.as_deref(),
-                    );
+
+                    // Publish a new best tip before answering, so the caller reads it next. A
+                    // call that keeps the best tip has nothing new to publish.
+                    if non_finalized_state.best_tip() != best_tip {
+                        update_latest_chain_channels(
+                            non_finalized_state,
+                            &finalized_state.db,
+                            chain_tip_sender,
+                            non_finalized_state_sender,
+                            backup_dir_path.as_deref(),
+                        );
+                    }
                     let _ = rsp_tx.send(result);
                     continue;
                 }

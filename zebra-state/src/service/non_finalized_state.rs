@@ -541,11 +541,11 @@ impl NonFinalizedState {
     // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
     // Apache License, Version 2.0, at your option.
     // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
-    /// Prefer this tip over other equal-work tips until it is extended or forked.
+    /// Prefer this tip over other equal-work tips until it is extended or invalidated.
     ///
-    /// Known non-tip blocks, tips with less work than the best chain, and repeats of the latest
-    /// call are accepted unchanged. Later calls take precedence; neither the preference nor its
-    /// counter is persisted.
+    /// Known non-tip blocks, the best tip, and tips with less work than the best tip are accepted
+    /// unchanged, so the state changes only when the best tip does. Later calls take precedence;
+    /// neither the preference nor its counter is persisted.
     pub fn precious_block(
         &mut self,
         block_hash: Hash,
@@ -559,13 +559,11 @@ impl NonFinalizedState {
             return Err(PreciousError::MissingBlock(block_hash));
         };
 
-        // A repeat of the latest call already holds the newest rank.
-        if chain.precious_rank == Some(self.precious_rank)
-            || chain.partial_cumulative_work
-                < self
-                    .best_chain()
-                    .expect("the requested tip belongs to a non-empty chain set")
-                    .partial_cumulative_work
+        let best_chain = self
+            .best_chain()
+            .expect("the requested tip belongs to a non-empty chain set");
+        if best_chain.non_finalized_tip_hash() == block_hash
+            || chain.partial_cumulative_work < best_chain.partial_cumulative_work
         {
             return Ok(block_hash);
         }

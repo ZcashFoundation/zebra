@@ -1273,28 +1273,20 @@ impl StateService {
     ) -> oneshot::Receiver<Result<block::Hash, PreciousError>> {
         let (rsp_tx, rsp_rx) = oneshot::channel();
 
-        // The writer drains finalized blocks before receiving non-finalized requests.
+        // The block write task reads non-finalized requests only after it has committed the
+        // checkpointed blocks, so it wouldn't answer until then. Its non-finalized state stays empty
+        // until then, so the only blocks it has are finalized.
         let sender = self
             .block_write_sender
             .non_finalized
             .as_ref()
             .filter(|_| self.block_write_sender.finalized.is_none());
         let Some(sender) = sender else {
-            let result = if self.read_service.db.contains_hash(hash) {
+            let _ = rsp_tx.send(if self.read_service.db.contains_hash(hash) {
                 Ok(hash)
-            } else if self.known_sent_hash(&hash).is_some()
-                || self.non_finalized_state_queued_blocks.has(hash)
-                || read::non_finalized_state_contains_block_hash(
-                    &self.read_service.latest_non_finalized_state(),
-                    hash,
-                )
-                .is_some()
-            {
-                Err(PreciousError::ProcessingCheckpointedBlocks)
             } else {
                 Err(PreciousError::MissingBlock(hash))
-            };
-            let _ = rsp_tx.send(result);
+            });
             return rsp_rx;
         };
 
