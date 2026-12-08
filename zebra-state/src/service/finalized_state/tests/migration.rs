@@ -816,11 +816,7 @@ fn exercise_spent_output_column(db: &ZebraDb, network: &Network, block_0: &Block
         hash: coinbase_tx.hash(),
         index: 0,
     };
-    let spent_utxo = transparent::Utxo {
-        output: coinbase_tx.outputs()[0].clone(),
-        height: Height(0),
-        from_coinbase: true,
-    };
+    let spent_utxo = transparent::Utxo::new(coinbase_tx.outputs()[0].clone(), Height(0), true);
     let finalized = finalized_spending_block(block_1, spent_outpoint);
 
     let new_outputs_by_out_loc = BTreeMap::new();

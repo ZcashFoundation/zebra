@@ -148,10 +148,14 @@ impl Transaction {
             return None;
         }
 
+        // The lock time applies to the whole transaction, so a post-quantum input's sequence
+        // number turns it on, as a legacy input's does. This lets a transaction with only
+        // post-quantum inputs use a lock time.
         let has_sequence_number_enabling_lock_time = self
             .inputs()
             .iter()
             .map(transparent::Input::sequence)
+            .chain(self.pq_inputs().iter().map(|input| input.sequence))
             .any(|seq| seq != u32::MAX);
 
         if has_sequence_number_enabling_lock_time {
@@ -222,24 +226,57 @@ impl Transaction {
         }
     }
 
-    /// Returns `true` if this transaction has transparent inputs.
+    /// Get the post-quantum inputs of a V7 transparent bundle, converted to Zebra types.
     ///
-    /// Reads the bundle's input count directly: `inputs()` rebuilds and converts the whole
+    /// Other transactions have no post-quantum inputs.
+    pub fn pq_inputs(&self) -> Vec<transparent::PqInput> {
+        self.0
+            .transparent_bundle()
+            .map(|bundle| {
+                bundle
+                    .pq_vin
+                    .iter()
+                    .map(transparent::PqInput::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Get the post-quantum outputs of a V7 transparent bundle, converted to Zebra types.
+    ///
+    /// Post-quantum output `j` has the output index `self.outputs().len() + j`. Other
+    /// transactions have no post-quantum outputs.
+    pub fn pq_outputs(&self) -> Vec<transparent::PqOutput> {
+        self.0
+            .transparent_bundle()
+            .map(|bundle| {
+                bundle
+                    .pq_vout
+                    .iter()
+                    .map(transparent::PqOutput::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if this transaction has legacy or post-quantum transparent inputs.
+    ///
+    /// Reads the bundle's input counts directly: `inputs()` rebuilds and converts the whole
     /// input vector, which is wasteful when only the count is needed.
     pub fn has_transparent_inputs(&self) -> bool {
         self.0
             .transparent_bundle()
-            .is_some_and(|bundle| !bundle.vin.is_empty())
+            .is_some_and(|bundle| bundle.has_inputs())
     }
 
-    /// Returns `true` if this transaction has transparent outputs.
+    /// Returns `true` if this transaction has legacy or post-quantum transparent outputs.
     ///
-    /// Reads the bundle's output count directly: `outputs()` rebuilds and converts the whole
+    /// Reads the bundle's output counts directly: `outputs()` rebuilds and converts the whole
     /// output vector, which is wasteful when only the count is needed.
     pub fn has_transparent_outputs(&self) -> bool {
         self.0
             .transparent_bundle()
-            .is_some_and(|bundle| !bundle.vout.is_empty())
+            .is_some_and(|bundle| !bundle.vout.is_empty() || !bundle.pq_vout.is_empty())
     }
 
     /// Returns `true` if this transaction has transparent inputs or outputs.
@@ -276,11 +313,15 @@ impl Transaction {
             })
     }
 
-    /// Returns the outpoints spent by this transaction's transparent inputs.
+    /// Returns the outpoints spent by this transaction's transparent inputs: those of its legacy
+    /// inputs, then those of its post-quantum inputs.
+    ///
+    /// Both kinds of coin share one UTXO set, so every check that looks for spends must see both.
     pub fn spent_outpoints(&self) -> impl Iterator<Item = transparent::OutPoint> + '_ {
         self.inputs()
             .into_iter()
             .filter_map(|input| input.outpoint())
+            .chain(self.pq_inputs().into_iter().map(|input| input.outpoint))
     }
 
     /// Compute the hash (txid) of this transaction.
@@ -694,18 +735,35 @@ impl Transaction {
 
     /// Return the transparent value balance,
     /// the change in the transaction value pool due to transparent inputs and outputs.
+    ///
+    /// # Panics
+    ///
+    /// If `outputs` doesn't have the output that a legacy or post-quantum input spends.
     pub fn transparent_value_balance_from_outputs(
         &self,
         outputs: &std::collections::HashMap<transparent::OutPoint, transparent::Output>,
     ) -> Result<ValueBalance<NegativeAllowed>, crate::value_balance::ValueBalanceError> {
-        self.transparent_value_balance_with(|input| input.value_from_outputs(outputs))
+        self.transparent_value_balance_with(
+            |input| input.value_from_outputs(outputs),
+            |outpoint| {
+                outputs
+                    .get(outpoint)
+                    .unwrap_or_else(|| panic!("provided Outputs don't have spent {outpoint:?}"))
+                    .value
+            },
+        )
     }
 
-    /// Computes the transparent balance using borrowed input values.
+    /// Computes the transparent balance using borrowed input values: `input_value` for legacy
+    /// inputs, and `pq_input_value` for the coin that a post-quantum input spends.
+    ///
+    /// Post-quantum coins have no value pool of their own. Their inputs and outputs count in the
+    /// transparent pool, beside the legacy ones.
     #[allow(clippy::unwrap_in_result)]
     fn transparent_value_balance_with(
         &self,
         input_value: impl Fn(&transparent::Input) -> Amount<NonNegative>,
+        pq_input_value: impl Fn(&transparent::OutPoint) -> Amount<NonNegative>,
     ) -> Result<ValueBalance<NegativeAllowed>, crate::value_balance::ValueBalanceError> {
         use crate::amount::Error as AmountError;
 
@@ -713,6 +771,11 @@ impl Transaction {
             .inputs()
             .iter()
             .map(input_value)
+            .chain(
+                self.pq_inputs()
+                    .iter()
+                    .map(|input| pq_input_value(&input.outpoint)),
+            )
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(crate::value_balance::ValueBalanceError::Transparent)?
             .constrain()
@@ -722,6 +785,7 @@ impl Transaction {
             .outputs()
             .iter()
             .map(|o| o.value())
+            .chain(self.pq_outputs().iter().map(transparent::PqOutput::value))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(crate::value_balance::ValueBalanceError::Transparent)?
             .constrain()
@@ -759,12 +823,22 @@ impl Transaction {
     ///
     /// # Panics
     ///
-    /// Panics if `utxos` omits a transparent input's UTXO.
+    /// Panics if `utxos` omits the UTXO of a legacy or post-quantum transparent input.
     pub fn value_balance<U: AsRef<transparent::Utxo>>(
         &self,
         utxos: &std::collections::HashMap<transparent::OutPoint, U>,
     ) -> Result<ValueBalance<NegativeAllowed>, crate::value_balance::ValueBalanceError> {
-        let transparent = self.transparent_value_balance_with(|input| input.value(utxos))?;
+        let transparent = self.transparent_value_balance_with(
+            |input| input.value(utxos),
+            |outpoint| {
+                utxos
+                    .get(outpoint)
+                    .unwrap_or_else(|| panic!("provided Utxos don't have spent {outpoint:?}"))
+                    .as_ref()
+                    .output
+                    .value()
+            },
+        )?;
         let sprout = self.sprout_value_balance()?;
         let sapling = self.sapling_value_balance();
         let orchard = self.orchard_value_balance();
@@ -780,6 +854,8 @@ impl Transaction {
         network: &crate::parameters::Network,
         spend_height: block::Height,
     ) -> transparent::CoinbaseSpendRestriction {
+        // A post-quantum output is a transparent output, so a coinbase spend into only
+        // post-quantum outputs is unshielded.
         if !self.has_transparent_outputs() || network.should_allow_unshielded_coinbase_spends() {
             transparent::CoinbaseSpendRestriction::CheckCoinbaseMaturity { spend_height }
         } else {
@@ -1275,6 +1351,38 @@ impl Transaction {
             inputs,
             outputs,
         )
+    }
+
+    /// Build a transparent-only V7 transaction with legacy and post-quantum inputs and outputs,
+    /// for tests.
+    ///
+    /// The transaction states no value pool deltas, so it is well formed but not balanced.
+    pub fn test_v7(
+        inputs: Vec<transparent::Input>,
+        outputs: Vec<transparent::Output>,
+        pq_inputs: Vec<transparent::PqInput>,
+        pq_outputs: Vec<transparent::PqOutput>,
+        lock_time: LockTime,
+        expiry_height: block::Height,
+    ) -> Self {
+        let transparent_bundle = zcash_transparent::bundle::Bundle {
+            vin: inputs.iter().map(compat::input_to_txin).collect(),
+            vout: outputs.iter().map(compat::output_to_txout).collect(),
+            pq_vin: pq_inputs.iter().map(Into::into).collect(),
+            pq_vout: pq_outputs.into_iter().map(Into::into).collect(),
+            authorization: zcash_transparent::bundle::Authorized,
+        };
+        let tx_data = zp_tx::TransactionData::from_parts_v7(
+            zcash_protocol::consensus::BranchId::Nu8,
+            compat::lock_time_to_u32(&lock_time),
+            compat::height_to_block_height(expiry_height),
+            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
+            None,
+            None,
+            None,
+        );
+
+        Transaction(tx_data.freeze().expect("built from valid components"))
     }
 
     fn build_transparent(

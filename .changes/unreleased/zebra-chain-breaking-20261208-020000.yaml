@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: '`transparent::Utxo` has a new public field, `pq_lock`, which is `None` for a legacy coin and holds the lock of a post-quantum (PQ) coin. Code that builds a `Utxo` with a struct literal must use `Utxo::new` or `Utxo::new_pq` instead. A V7 transaction numbers its PQ outputs after its legacy outputs, so `new_transaction_ordered_outputs` returns PQ coins at the indexes that follow the legacy outputs. `Transaction::spent_outpoints`, `has_transparent_inputs`, `has_transparent_outputs`, `lock_time`, `coinbase_spend_restriction`, `value_balance` and `transparent_value_balance_from_outputs` count PQ inputs and outputs as transparent ones.'
+time: 2026-12-08T02:00:00.000000000Z
