@@ -531,6 +531,13 @@ fn fdldf_block_info_layout() {
             pools,
             size,
         );
+
+        let encoded = info.as_bytes();
+
+        prop_assert_eq!(
+            encoded.as_slice(),
+            expected.as_slice(),
+        );
         prop_assert_eq!(
             BlockInfo::from_bytes(&expected),
             info.clone(),
