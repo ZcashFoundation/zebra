@@ -7255,7 +7255,7 @@ dependencies = [
 [[package]]
 name = "zcash_script"
 version = "0.6.1"
-source = "git+https://github.com/ZcashFoundation/zcash_script?rev=a8bcc1bccb24f17dce3757b09db3bfcf8809b620#a8bcc1bccb24f17dce3757b09db3bfcf8809b620"
+source = "git+https://github.com/ZcashFoundation/zcash_script?rev=fc93472adf05e429fd00a3a283be66d53b224256#fc93472adf05e429fd00a3a283be66d53b224256"
 dependencies = [
  "bip32",
  "bitflags",

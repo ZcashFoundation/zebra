@@ -64,6 +64,8 @@ fn spend(version: TxVersion, unlock_script: &[u8]) -> Transaction {
             Zatoshis::const_from_u64(OUTPUT_VALUE),
             Script(script::Code(vec![OP_0])),
         )],
+        pq_vin: Vec::new(),
+        pq_vout: Vec::new(),
         authorization: bundle::Authorized,
     };
 

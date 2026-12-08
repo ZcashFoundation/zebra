@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Updated `zcash_primitives` and `zcash_transparent` to a revision whose V7 transactions use the version group ID `0x8787A320` and carry post-quantum transparent inputs and outputs. A V7 transaction with the earlier placeholder version group ID no longer deserializes, and `zcash_transparent::bundle::Bundle` has two new fields, `pq_vin` and `pq_vout`. `Transaction::with_transparent_inputs` and `Transaction::with_transparent_outputs` keep a transaction's post-quantum inputs and outputs.
+time: 2026-12-08T01:00:00.000000000Z

@@ -1333,11 +1333,11 @@ impl Transaction {
         let transparent_bundle = if vin.is_empty() && vout.is_empty() {
             None
         } else {
-            Some(zcash_transparent::bundle::Bundle {
+            Some(zcash_transparent::bundle::Bundle::from_parts(
                 vin,
                 vout,
-                authorization: zcash_transparent::bundle::Authorized,
-            })
+                zcash_transparent::bundle::Authorized,
+            ))
         };
         let tx_data = zp_tx::TransactionData::from_parts(
             version,
@@ -1429,14 +1429,16 @@ impl Transaction {
         let vin: Vec<_> = inputs.iter().map(compat::input_to_txin).collect();
         let vout: Vec<_> = outputs.iter().map(compat::output_to_txout).collect();
 
-        (!vin.is_empty() || !vout.is_empty()).then_some(zcash_transparent::bundle::Bundle {
-            vin,
-            vout,
-            authorization: zcash_transparent::bundle::Authorized,
-        })
+        (!vin.is_empty() || !vout.is_empty()).then_some(zcash_transparent::bundle::Bundle::from_parts(
+                vin,
+                vout,
+                zcash_transparent::bundle::Authorized,
+            ))
     }
 
     /// Rebuild this transaction with new transparent inputs.
+    ///
+    /// Keeps the post-quantum inputs and outputs.
     ///
     /// Drops the transparent bundle if it ends up with no inputs and no outputs, because
     /// librustzcash hashes an empty bundle differently from an absent one, and the
@@ -1447,41 +1449,44 @@ impl Transaction {
             .iter()
             .map(crate::transaction::compat::input_to_txin)
             .collect();
-        let vout = self
+        let (vout, pq_vin, pq_vout) = self
             .0
             .transparent_bundle()
-            .map(|b| b.vout.clone())
+            .map(|b| (b.vout.clone(), b.pq_inputs().to_vec(), b.pq_outputs().to_vec()))
             .unwrap_or_default();
-        let transparent_bundle =
-            (!vin.is_empty() || !vout.is_empty()).then_some(zcash_transparent::bundle::Bundle {
-                vin,
-                vout,
-                authorization: zcash_transparent::bundle::Authorized,
-            });
-        self.rebuild_with_transparent(transparent_bundle)
+        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+            vin,
+            vout,
+            zcash_transparent::bundle::Authorized,
+        )
+        .with_pq(pq_vin, pq_vout);
+        self.rebuild_with_transparent(
+            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
+        )
     }
 
     /// Rebuild this transaction with new transparent outputs.
+    ///
+    /// Keeps the post-quantum inputs and outputs.
     pub fn with_transparent_outputs(self, outputs: Vec<transparent::Output>) -> Self {
-        let vin = self
+        let (vin, pq_vin, pq_vout) = self
             .0
             .transparent_bundle()
-            .map(|b| b.vin.clone())
+            .map(|b| (b.vin.clone(), b.pq_inputs().to_vec(), b.pq_outputs().to_vec()))
             .unwrap_or_default();
         let vout: Vec<_> = outputs
             .iter()
             .map(crate::transaction::compat::output_to_txout)
             .collect();
-        let transparent_bundle = if vin.is_empty() && vout.is_empty() {
-            None
-        } else {
-            Some(zcash_transparent::bundle::Bundle {
-                vin,
-                vout,
-                authorization: zcash_transparent::bundle::Authorized,
-            })
-        };
-        self.rebuild_with_transparent(transparent_bundle)
+        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+            vin,
+            vout,
+            zcash_transparent::bundle::Authorized,
+        )
+        .with_pq(pq_vin, pq_vout);
+        self.rebuild_with_transparent(
+            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
+        )
     }
 
     fn rebuild_with_transparent(
