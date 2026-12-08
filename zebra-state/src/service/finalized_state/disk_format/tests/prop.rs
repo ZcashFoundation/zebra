@@ -501,6 +501,51 @@ fn roundtrip_block_info() {
     );
 }
 
+/// The v30 record starts with the block size followed by the eight pool amounts.
+#[test]
+fn fdldf_block_info_layout() {
+    let _guard = zebra_test::init();
+
+    proptest!(|(
+        size in any::<u32>(),
+        mut pools in any::<ValueBalance<NonNegative>>(),
+        fdldf in any::<Amount<NonNegative>>(),
+    )| {
+        pools.set_fdldf_amount(fdldf);
+
+        let mut expected = size.to_le_bytes().to_vec();
+        for amount in [
+            pools.transparent_amount(),
+            pools.sprout_amount(),
+            pools.sapling_amount(),
+            pools.orchard_amount(),
+            pools.deferred_amount(),
+            pools.ironwood_amount(),
+            pools.nsm_amount(),
+            fdldf,
+        ] {
+            expected.extend(amount.zatoshis().to_le_bytes());
+        }
+
+        let info = BlockInfo::new(
+            pools,
+            size,
+        );
+        prop_assert_eq!(
+            BlockInfo::from_bytes(&expected),
+            info.clone(),
+        );
+
+        // The decoder must ignore bytes after the v30 record.
+        expected.push(0xff);
+
+        prop_assert_eq!(
+            BlockInfo::from_bytes(&expected),
+            info,
+        );
+    });
+}
+
 /// Read legacy records and preserve the v28 prefix when appending the NSM reserve.
 #[test]
 fn block_info_reads_every_record_layout() {
