@@ -52,6 +52,9 @@ const DATABASE_FORMAT_VERSION: u64 = 30;
 ///   its value with the top bit set, then its format, scheme and commitment. Legacy rows keep
 ///   their bytes, because a legacy value is at most `MAX_MONEY` and never sets that bit. A v29
 ///   reader panics on a PQ row, so it must not open a v30 database.
+///   The PQ key index adds the `balance_by_pq_key` column family, and PQ key rows in the
+///   address location column families. A reused v29 database has no PQ coins, so its PQ key
+///   index starts empty.
 /// - 29.0.0: the NU7 Network Sustainability Mechanism pool widens new `ValueBalance` writes from
 ///   48 to 56 bytes and `BlockInfo` writes from 52 to 60 bytes. Legacy records remain readable with
 ///   a zero NSM balance. The registered upgrade reuses compatible v28 state by moving its network

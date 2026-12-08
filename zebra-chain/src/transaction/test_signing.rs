@@ -388,8 +388,8 @@ impl Transaction {
     }
 
     /// Returns a V7 coinbase transaction ([ZIP 248]) for a block at `height` on `network`, whose
-    /// only outputs are the post-quantum (PQ) outputs `pq_outputs`. NU8 must be active at
-    /// `height` on `network`.
+    /// outputs are the legacy outputs `outputs`, then the post-quantum (PQ) outputs `pq_outputs`.
+    /// NU8 must be active at `height` on `network`.
     ///
     /// It states no subsidy, fees or value pool deltas, so it is well formed but doesn't balance
     /// against a block's subsidy. `zcash_primitives` doesn't build PQ outputs, so this
@@ -399,6 +399,7 @@ impl Transaction {
     pub fn test_v7_coinbase_with_pq_outputs(
         network: &Network,
         height: Height,
+        outputs: Vec<transparent::Output>,
         pq_outputs: Vec<transparent::PqOutput>,
     ) -> Result<Self, BoxError> {
         let height = compat::height_to_block_height(height);
@@ -418,7 +419,7 @@ impl Transaction {
             ValuePoolDeltas::empty(),
             Some(Bundle::from_parts(
                 Vec::new(),
-                Vec::new(),
+                outputs.iter().map(compat::output_to_txout).collect(),
                 Vec::new(),
                 pq_outputs,
                 zcash_transparent::bundle::Authorized,

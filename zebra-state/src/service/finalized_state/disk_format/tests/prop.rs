@@ -148,6 +148,16 @@ fn roundtrip_transparent_address() {
 }
 
 #[test]
+fn roundtrip_pq_lookup_key() {
+    let _init_guard = zebra_test::init();
+
+    proptest!(|(val in any::<transparent::PqLock>())| {
+        assert_eq!(val.as_bytes(), val.lookup_key());
+        assert_value_properties(val)
+    });
+}
+
+#[test]
 fn roundtrip_output_location() {
     let _init_guard = zebra_test::init();
 

@@ -1026,7 +1026,7 @@ fn test_get_address_utxos_chain_info_false() -> Result<(), Box<dyn std::error::E
             let height = utxo.height();
 
             Utxo::new(
-                *address,
+                address.clone(),
                 txid,
                 OutputIndex::from_index(output_index),
                 script,
@@ -1084,7 +1084,7 @@ fn test_get_address_utxos_chain_info_true() -> Result<(), Box<dyn std::error::Er
                 let height = utxo.height();
 
                 Utxo::new(
-                    *address,
+                    address.clone(),
                     txid,
                     OutputIndex::from_index(output_index),
                     script,

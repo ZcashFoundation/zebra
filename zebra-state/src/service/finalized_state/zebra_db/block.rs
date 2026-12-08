@@ -39,7 +39,9 @@ use crate::{
         disk_db::{DiskDb, DiskWriteBatch, ReadDisk, WriteDisk},
         disk_format::{
             block::TransactionLocation,
-            transparent::{AddressBalanceLocationUpdates, OutputLocation},
+            transparent::{
+                AddressBalanceLocationUpdates, OutputLocation, PqKeyBalanceLocationUpdates,
+            },
         },
         zebra_db::{metrics::block_precommit_metrics, ZebraDb},
         FromDisk, IntoDisk, RawBytes,
@@ -714,6 +716,13 @@ impl ZebraDb {
                 Some(self.address_balance_location(addr)?.into_new_change())
             }))
         };
+
+        // Get the current balances of the post-quantum (PQ) keys with changed balances/UTXOs,
+        // before the transactions in this block
+        let pq_key_balances = self.pq_key_balances_before_block(
+            new_outputs_by_out_loc.values(),
+            spent_utxos_by_out_loc.values(),
+        );
         record_phase!(phase_timer, "checkpoint_address_balances");
 
         let mut batch = DiskWriteBatch::new();
@@ -729,6 +738,7 @@ impl ZebraDb {
             #[cfg(feature = "indexer")]
             out_loc_by_outpoint,
             address_balances,
+            pq_key_balances,
             self.finalized_value_pool(),
             prev_note_commitment_trees,
         )?;
@@ -798,6 +808,7 @@ impl DiskWriteBatch {
             OutputLocation,
         >,
         address_balances: AddressBalanceLocationUpdates,
+        pq_key_balances: PqKeyBalanceLocationUpdates,
         value_pool: ValueBalance<NonNegative>,
         prev_note_commitment_trees: Option<NoteCommitmentTrees>,
     ) -> Result<(), CommitCheckpointVerifiedError> {
@@ -836,6 +847,7 @@ impl DiskWriteBatch {
                 #[cfg(feature = "indexer")]
                 &out_loc_by_outpoint,
                 address_balances,
+                pq_key_balances,
             );
         }
 

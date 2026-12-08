@@ -1,0 +1,4 @@
+project: zebra-state
+kind: breaking
+body: 'The state indexes post-quantum (PQ) transparent coins and their transactions by the 34-byte lookup key of each coin''s lock: its format, scheme and commitment. Key balances go in the new `balance_by_pq_key` column family, which joins database format v30.0.0, and key location rows share `utxo_loc_by_transparent_addr_loc` and `tx_loc_by_transparent_addr_loc` with address rows. Added `ReadRequest::PqKeyBalance`, `ReadRequest::TransactionIdsByPqKeys` and `ReadRequest::UtxosByPqKeys`, with the `ReadResponse::PqKeyBalance`, `ReadResponse::PqKeysTransactionIds` and `ReadResponse::PqKeyUtxos` responses and the `PqKeyUtxos` type. Code matching exhaustively on `ReadRequest` or `ReadResponse` must handle the new variants. `DiskWriteBatch::prepare_transparent_transaction_batch` takes the PQ key balances before the block.'
+time: 2026-12-08T04:00:00.000000000Z

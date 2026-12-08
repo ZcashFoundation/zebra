@@ -911,7 +911,11 @@ where
             )));
         }
 
-        if address.address.parse::<transparent::Address>().is_err() {
+        // A lookup string passes through: `getaddressbalance` parses it for this node's network,
+        // as it does for `GetTaddressBalance`.
+        if address.address.parse::<transparent::Address>().is_err()
+            && !transparent::pq_address::has_lookup_prefix(&address.address)
+        {
             return Err(Status::invalid_argument("invalid transparent address"));
         }
 
@@ -1212,6 +1216,29 @@ mod tests {
             2,
             "the server must stop reading at the first invalid address",
         );
+    }
+
+    /// A streamed lookup string reaches `getaddressbalance`, as it does through
+    /// `GetTaddressBalance`.
+    #[tokio::test]
+    async fn streamed_addresses_accept_lookup_strings() {
+        let _init_guard = zebra_test::init();
+
+        let lookup = transparent::pq_address::encode(
+            zebra_chain::parameters::NetworkKind::Regtest,
+            1,
+            &[7; 32],
+        );
+        let valid = "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd".to_string();
+        let addresses = futures::stream::iter(
+            [valid.clone(), lookup.clone()].map(|address| Ok(Address { address })),
+        );
+
+        let collected = collect_streamed_addresses(Box::pin(addresses))
+            .await
+            .expect("a lookup string must reach the address RPC");
+
+        assert_eq!(collected, vec![valid, lookup]);
     }
 
     /// The streamed address count is bounded, so a client can't buffer without limit.

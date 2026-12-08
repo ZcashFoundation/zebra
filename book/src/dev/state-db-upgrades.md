@@ -160,6 +160,12 @@ v29 bytes. A post-quantum (PQ) row is the coin's value with the top bit set, the
 scheme and commitment. A legacy value is at most `MAX_MONEY`, so it never sets that bit. PQ rows
 only exist after NU8 activates, and a v29 reader panics if it reads one.
 
+The v30 format also indexes PQ coins by the lookup key of their lock: the format, scheme and
+commitment, 34 bytes in all. The `balance_by_pq_key` column family holds each key's balance row,
+and the key's location rows share `utxo_loc_by_transparent_addr_loc` and
+`tx_loc_by_transparent_addr_loc` with address rows. A reused v29 database has no PQ coins, so its
+PQ key index starts empty.
+
 Stop Zebra and direct database readers before upgrading. Keep a v29 backup
 outside the active cache for rollback. Disabling `state.delete_old_database`
 only disables cleanup; the upgrade still moves the directory. Restore the backup
@@ -354,6 +360,7 @@ We use the following rocksdb column families:
 | `tx_loc_by_hash`                   | `transaction::Hash`    | `TransactionLocation`         | Create  |
 | _Transparent_                      |                        |                               |         |
 | `balance_by_transparent_addr`      | `transparent::Address` | `AddressBalanceLocation`      | Update  |
+| `balance_by_pq_key`                | `transparent::PqLock`  | `AddressBalanceLocation`      | Update  |
 | `tx_loc_by_transparent_addr_loc`   | `AddressTransaction`   | `()`                          | Create  |
 | `utxo_by_out_loc`                  | `OutputLocation`       | `StoredCoin`                  | Delete  |
 | `utxo_loc_by_transparent_addr_loc` | `AddressUnspentOutput` | `()`                          | Delete  |
@@ -417,8 +424,11 @@ Block and Transaction Data:
 - `OutputIndex`: 24 bits, big-endian, unsigned (max ~223,000 transfers in the 2 MB block limit)
 - transparent and shielded input indexes, and shielded output indexes: 16 bits, big-endian, unsigned (max ~49,000 transfers in the 2 MB block limit)
 - `OutputLocation`: `TransactionLocation \|\| OutputIndex`
-- `AddressLocation`: the first `OutputLocation` used by a `transparent::Address`.
-  Always has the same value for each address, even if the first output is spent.
+- `AddressLocation`: the first `OutputLocation` used by a `transparent::Address`, or by a
+  post-quantum (PQ) key. Always has the same value for each address or key, even if the first
+  output is spent.
+- `transparent::PqLock`: a PQ key, stored as its 34-byte lookup key: format, scheme and
+  commitment.
 - `Utxo`: a `StoredCoin`, derives extra fields from the `OutputLocation` key
 - `StoredCoin`: a legacy coin is its `Output`. A post-quantum coin is its value with the top bit
   set (64 bits, little-endian), then its format, scheme and commitment (34 bytes). A legacy value
@@ -458,6 +468,7 @@ but also is used to map each `AddressLocation` to multiple `TransactionLocation`
 ```mermaid
 graph TD;
     Address -->|"balance_by_transparent_addr<br/>"| AddressBalance;
+    PqLock -->|"balance_by_pq_key<br/>"| AddressBalance;
     AddressBalance ==> Amount;
     AddressBalance ==> AddressLocation;
     AddressLocation ==> FirstOutputLocation;
@@ -473,6 +484,7 @@ graph TD;
     Amount["Amount[8]"];
     Height["Height[3]"];
     Address["Address[21]"];
+    PqLock["PqLock[34]"];
     TransactionIndex["TransactionIndex[2]"];
     TransactionLocation["TransactionLocation[5]"];
     OutputIndex["OutputIndex[3]"];
@@ -646,6 +658,14 @@ So they should not be used for consensus-critical checks.
   so they are in chain order, and get good database performance.
   This column family also includes the `TransactionLocation`
   of the transaction for the `AddressLocation`.
+
+- `balance_by_pq_key` indexes post-quantum (PQ) coins by key, like
+  `balance_by_transparent_addr` indexes legacy coins by address. A PQ coin has no
+  script, so it has no address. A key's location is the location of its first PQ output,
+  so it never equals an address location. The key's location rows go in
+  `utxo_loc_by_transparent_addr_loc` and `tx_loc_by_transparent_addr_loc`, after that
+  location. A block write never deletes a key's balance row, because an unspent zero-value
+  coin leaves a zero balance row that still anchors the coin's location rows.
 
 - The `sprout_note_commitment_tree` stores the note commitment tree state
   at the tip of the finalized state, for the specific pool. There is always

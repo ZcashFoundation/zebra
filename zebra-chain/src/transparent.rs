@@ -4,6 +4,7 @@ mod address;
 mod keys;
 mod opcodes;
 mod pq;
+pub mod pq_address;
 mod script;
 pub(crate) mod serialize;
 mod utxo;

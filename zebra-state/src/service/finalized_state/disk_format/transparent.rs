@@ -214,33 +214,37 @@ impl<C: Constraint + Copy + std::fmt::Debug> AddressBalanceLocationInner<C> {
     }
 
     /// Updates the current balance by adding the supplied output's value.
-    #[allow(clippy::unwrap_in_result)]
     pub fn receive_output(
         &mut self,
         unspent_output: &transparent::Output,
     ) -> Result<(), amount::Error> {
-        self.balance = (self
-            .balance
-            .zatoshis()
-            .checked_add(unspent_output.value().zatoshis()))
-        .expect("ops handling taddr balances must not overflow")
-        .try_into()?;
-        self.received = self.received.saturating_add(unspent_output.value().into());
+        self.receive_value(unspent_output.value())
+    }
+
+    /// Updates the current balance and received balance by adding `value`.
+    #[allow(clippy::unwrap_in_result)]
+    pub fn receive_value(&mut self, value: Amount<NonNegative>) -> Result<(), amount::Error> {
+        self.balance = (self.balance.zatoshis().checked_add(value.zatoshis()))
+            .expect("ops handling taddr balances must not overflow")
+            .try_into()?;
+        self.received = self.received.saturating_add(value.into());
         Ok(())
     }
 
     /// Updates the current balance by subtracting the supplied output's value.
-    #[allow(clippy::unwrap_in_result)]
     pub fn spend_output(
         &mut self,
         spent_output: &transparent::Output,
     ) -> Result<(), amount::Error> {
-        self.balance = (self
-            .balance
-            .zatoshis()
-            .checked_sub(spent_output.value().zatoshis()))
-        .expect("ops handling taddr balances must not underflow")
-        .try_into()?;
+        self.spend_value(spent_output.value())
+    }
+
+    /// Updates the current balance by subtracting `value`.
+    #[allow(clippy::unwrap_in_result)]
+    pub fn spend_value(&mut self, value: Amount<NonNegative>) -> Result<(), amount::Error> {
+        self.balance = (self.balance.zatoshis().checked_sub(value.zatoshis()))
+            .expect("ops handling taddr balances must not underflow")
+            .try_into()?;
 
         Ok(())
     }
@@ -293,6 +297,13 @@ pub enum AddressBalanceLocationUpdates {
     /// A set of full [`AddressBalanceLocation`]s that should be inserted as the new values in the database.
     Insert(HashMap<transparent::Address, AddressBalanceLocation>),
 }
+
+/// The full balance locations of post-quantum (PQ) lookup keys, to insert as the new values in
+/// the database.
+///
+/// Unlike address balances, PQ key balances are never merged. No format upgrade writes them, so
+/// a block write is their only writer.
+pub type PqKeyBalanceLocationUpdates = HashMap<transparent::PqLock, AddressBalanceLocation>;
 
 impl From<HashMap<transparent::Address, AddressBalanceLocation>> for AddressBalanceLocationUpdates {
     fn from(value: HashMap<transparent::Address, AddressBalanceLocation>) -> Self {
@@ -654,6 +665,28 @@ impl FromDisk for transparent::Address {
         } else {
             transparent::Address::from_script_hash(network, hash_bytes)
         }
+    }
+}
+
+/// A post-quantum (PQ) lock is stored as its 34-byte lookup key: format, scheme and commitment.
+impl IntoDisk for transparent::PqLock {
+    type Bytes = [u8; transparent::PQ_LOOKUP_KEY_BYTES];
+
+    fn as_bytes(&self) -> Self::Bytes {
+        self.lookup_key()
+    }
+}
+
+#[cfg(any(test, feature = "proptest-impl"))]
+impl FromDisk for transparent::PqLock {
+    fn from_bytes(disk_bytes: impl AsRef<[u8]>) -> Self {
+        let lookup_key = disk_bytes
+            .as_ref()
+            .try_into()
+            .expect("stored PQ lookup keys are 34 bytes");
+
+        transparent::PqLock::from_lookup_key(lookup_key)
+            .expect("stored PQ lookup keys have a defined format and scheme")
     }
 }
 

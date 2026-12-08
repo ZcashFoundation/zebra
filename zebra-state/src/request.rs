@@ -1723,6 +1723,46 @@ pub enum ReadRequest {
         max_entries: Option<usize>,
     },
 
+    /// Looks up the total balance of the post-quantum (PQ) coins locked to the provided PQ
+    /// keys, in the best chain.
+    ///
+    /// Returns [`ReadResponse::PqKeyBalance`] with the balance and the total received funds.
+    PqKeyBalance(HashSet<transparent::PqLock>),
+
+    /// Looks up the IDs of the best chain transactions that send to or spend from the
+    /// provided PQ keys, in an inclusive height range, returning at most `max_entries` of them.
+    ///
+    /// Returns [`ReadResponse::PqKeysTransactionIds`] with the transaction IDs in chain order.
+    TransactionIdsByPqKeys {
+        /// The requested PQ keys.
+        keys: HashSet<transparent::PqLock>,
+
+        /// The blocks to be queried for transactions.
+        height_range: RangeInclusive<block::Height>,
+
+        /// The maximum number of transaction IDs to return, the first ones in chain order,
+        /// or `None` for no limit. The limit bounds the finalized index scan, not just the response.
+        max_entries: Option<usize>,
+    },
+
+    /// Looks up the unspent PQ coins locked to the provided PQ keys, in the provided height
+    /// range, returning at most `max_entries` of them.
+    ///
+    /// Returns [`ReadResponse::PqKeyUtxos`] with the coins in chain order, and the IDs of the
+    /// transactions that create them.
+    UtxosByPqKeys {
+        /// The PQ keys to look up coins for.
+        keys: HashSet<transparent::PqLock>,
+
+        /// The blocks to be queried for coins.
+        height_range: RangeInclusive<block::Height>,
+
+        /// The maximum number of coins to return, or `None` for no limit.
+        ///
+        /// The limit bounds the finalized index scan, not just the response.
+        max_entries: Option<usize>,
+    },
+
     /// Contextually validates anchors and nullifiers of a transaction on the best chain
     ///
     /// Returns [`ReadResponse::ValidBestChainTipNullifiersAndAnchors`].
@@ -1861,6 +1901,9 @@ impl ReadRequest {
             ReadRequest::AddressBalance { .. } => "address_balance",
             ReadRequest::TransactionIdsByAddresses { .. } => "transaction_ids_by_addresses",
             ReadRequest::UtxosByAddresses { .. } => "utxos_by_addresses",
+            ReadRequest::PqKeyBalance(_) => "pq_key_balance",
+            ReadRequest::TransactionIdsByPqKeys { .. } => "transaction_ids_by_pq_keys",
+            ReadRequest::UtxosByPqKeys { .. } => "utxos_by_pq_keys",
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
                 "best_chain_tip_nullifiers_anchors"
             }
