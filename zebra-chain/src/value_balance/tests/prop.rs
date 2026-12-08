@@ -43,6 +43,10 @@ proptest! {
         let expected = fields.map(|amount| amount.zatoshis().to_le_bytes()).concat();
 
         prop_assert_eq!(ValueBalance::from_bytes(&expected)?, pools);
+
+        let encoded = pools.to_bytes();
+
+        prop_assert_eq!(encoded.as_slice(), expected.as_slice());
     }
 
     /// Legacy records preserve the encoded amounts and zero-fill every missing pool.
