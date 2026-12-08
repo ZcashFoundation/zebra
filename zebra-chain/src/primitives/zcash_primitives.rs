@@ -15,7 +15,10 @@ use crate::{
     Error,
 };
 
-use crate::{parameters::NetworkUpgrade, transaction::Transaction};
+use crate::{
+    parameters::{NetworkKind, NetworkUpgrade},
+    transaction::Transaction,
+};
 
 // TODO: move copied and modified code to a separate module.
 //
@@ -465,6 +468,19 @@ impl PrecomputedTxData {
             zp_tx::sighash::V7SignatureContext::TransparentPqInput { index },
         );
         Some(SigHash(*self.sighash_data.signature_hash(&input).as_ref()))
+    }
+
+    /// Returns the message that the signatures of post-quantum (PQ) input `index` of a V7
+    /// transaction sign on a network of `network` kind.
+    ///
+    /// Returns `None` if the transaction is not V7 or has no PQ input `index`.
+    pub(crate) fn pq_signed_message(&self, network: NetworkKind, index: usize) -> Option<Vec<u8>> {
+        // `zcash_primitives` panics on a PQ input that the transaction does not have.
+        if !self.has_v7_pq_input(index) {
+            return None;
+        }
+
+        Some(self.sighash_data.pq_signed_message(network.into(), index))
     }
 
     /// Returns `true` if the transaction is V7 and has a PQ input `index`.
