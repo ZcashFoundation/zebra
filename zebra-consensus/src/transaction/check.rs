@@ -257,6 +257,69 @@ pub fn coinbase_orchard_component_empty(
     Ok(())
 }
 
+/// Checks that no new value is shielded into the Sapling pool from NU8 onward.
+///
+/// # Consensus
+///
+/// > [NU8 onward] v^{SaplingPoolBalance} MUST be nonnegative, where v^{SaplingPoolBalance} is the
+/// > transaction's Sapling balancing value as defined in § 4.13 'Balance and Binding Signature
+/// > (Sapling)'.
+///
+/// <https://github.com/zcash/zips/blob/main/zips/draft-valargroup-sapling-disable-deposits.md>
+/// <https://zips.z.cash/zip-0219>
+///
+/// That draft ZIP, "Disabling Sapling Pool Deposits", is reserved as ZIP 219. In v4, v5 and v6
+/// transactions the balancing value is the `valueBalanceSapling` field, which is zero when there
+/// are no Sapling spends or outputs. A transaction format with value pool deltas (ZIP 248) must
+/// apply this rule to the ZEC delta of its Sapling bundle.
+///
+/// Value can still leave the Sapling pool, or move between Sapling notes, so a zero or positive
+/// balance is accepted. The rule applies to every transaction version, and has no coinbase
+/// exemption.
+///
+/// (No-op before NU8.)
+pub fn sapling_value_balance_non_negative(
+    tx: &Transaction,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
+    if network_upgrade >= NetworkUpgrade::Nu8
+        && tx.sapling_value_balance().sapling_amount() < Amount::<NegativeAllowed>::zero()
+    {
+        return Err(TransactionError::NegativeSaplingValueBalance);
+    }
+
+    Ok(())
+}
+
+/// Checks that a coinbase transaction has no Sapling outputs from NU8 onward.
+///
+/// # Consensus
+///
+/// > [NU8 onward] A coinbase transaction MUST NOT contain any Sapling Output descriptions; that
+/// > is, nOutputsSapling MUST be zero.
+///
+/// <https://github.com/zcash/zips/blob/main/zips/draft-valargroup-sapling-disable-deposits.md>
+/// <https://zips.z.cash/zip-0219>
+///
+/// A coinbase transaction has no Sapling spends, so [`sapling_value_balance_non_negative`] already
+/// rejects a coinbase Sapling output with a non-zero value. This rule also rejects zero-valued
+/// outputs. It applies to every transaction version.
+///
+/// (No-op for non-coinbase transactions, and before NU8.)
+pub fn coinbase_sapling_outputs_empty(
+    tx: &Transaction,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
+    if network_upgrade >= NetworkUpgrade::Nu8
+        && tx.is_coinbase()
+        && tx.sapling_outputs().next().is_some()
+    {
+        return Err(TransactionError::CoinbaseHasSaplingOutputs);
+    }
+
+    Ok(())
+}
+
 /// Check that a coinbase transaction has no PrevOut inputs, JoinSplits, or spends.
 ///
 /// # Consensus

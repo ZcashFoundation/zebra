@@ -230,10 +230,25 @@ impl TransactionTemplate<NegativeOrZero> {
         use super::get_block_template::ShieldedPool::{self, Sapling};
         let rejected = |pool| miner_params.rejected_pools.contains(&pool);
         let orchard_pool = ShieldedPool::of_orchard_receiver(net, height);
+        // From NU8, ZIP 219 forbids Sapling outputs in coinbase transactions.
+        let sapling_pool = ShieldedPool::of_sapling_receiver(net, height);
+
+        let is_payable = |pools: &[ShieldedPool]| {
+            miner_params.can_be_paid_outside(pools, orchard_pool, sapling_pool)
+        };
+        // ZIP 219 asks block template software to reject a Sapling-only miner address with a clear
+        // error.
+        if !is_payable(&[]) && miner_params.can_be_paid_outside(&[], orchard_pool, Some(Sapling)) {
+            Err(TransactionError::CoinbaseConstruction(format!(
+                "the miner address has no receiver other than Sapling that a coinbase \
+                 transaction can pay, and coinbase transactions can't pay into the Sapling pool \
+                 from NU8 (ZIP 219), which is active at height {}. Use a unified address with an \
+                 Orchard or transparent receiver",
+                height.0,
+            )))?;
+        }
 
         // Name the rejected pools when they are what leaves the miner address without a receiver.
-        let is_payable =
-            |pools: &[ShieldedPool]| miner_params.can_be_paid_outside(pools, orchard_pool);
         if is_payable(&[]) && !is_payable(&miner_params.rejected_pools) {
             let pools = miner_params.rejected_pools.iter().map(ToString::to_string);
             Err(TransactionError::CoinbaseConstruction(format!(
@@ -244,6 +259,7 @@ impl TransactionTemplate<NegativeOrZero> {
             )))?;
         }
 
+        let pays_sapling = sapling_pool.is_some_and(|pool| !rejected(pool));
         match miner_params.addr() {
             Address::Unified(addr) => addr
                 .orchard()
@@ -251,7 +267,7 @@ impl TransactionTemplate<NegativeOrZero> {
                 .and_then(|addr| add_shielded_reward(&mut builder, addr))
                 .or_else(|| {
                     addr.sapling()
-                        .filter(|_| !rejected(Sapling))
+                        .filter(|_| pays_sapling)
                         .and_then(|addr| add_sapling_reward(&mut builder, addr))
                 })
                 .or_else(|| {
@@ -259,7 +275,7 @@ impl TransactionTemplate<NegativeOrZero> {
                         .and_then(|addr| add_transparent_reward(&mut builder, addr))
                 }),
 
-            Address::Sapling(addr) if !rejected(Sapling) => add_sapling_reward(&mut builder, addr),
+            Address::Sapling(addr) if pays_sapling => add_sapling_reward(&mut builder, addr),
 
             Address::Transparent(addr) => add_transparent_reward(&mut builder, addr),
 

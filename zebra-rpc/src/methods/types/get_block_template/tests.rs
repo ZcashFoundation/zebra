@@ -269,18 +269,32 @@ fn coinbase() -> anyhow::Result<()> {
                         continue;
                     }
 
-                    TransactionTemplate::new_coinbase_with_parent_pools(
+                    let coinbase = TransactionTemplate::new_coinbase_with_parent_pools(
                         &net,
                         height,
                         &MinerParams::from(addr),
                         Amount::zero(),
                         Some(Amount::zero()),
-                    )?
-                    .data()
-                    .as_ref()
-                    // Deserialization contains checks for elementary consensus rules, which must
-                    // pass.
-                    .zcash_deserialize_into::<Transaction>()?;
+                    );
+
+                    // ZIP 219 forbids Sapling outputs in coinbase transactions from NU8, so a
+                    // coinbase transaction can't pay a Sapling address.
+                    if addr_type == MinerAddressType::Sapling
+                        && NetworkUpgrade::current(&net, height) >= NetworkUpgrade::Nu8
+                    {
+                        assert!(
+                            coinbase.is_err_and(|error| error.to_string().contains("(ZIP 219)")),
+                            "{nu:?} on {net:?}"
+                        );
+                        continue;
+                    }
+
+                    coinbase?
+                        .data()
+                        .as_ref()
+                        // Deserialization contains checks for elementary consensus rules, which must
+                        // pass.
+                        .zcash_deserialize_into::<Transaction>()?;
                 }
             }
         }
@@ -669,11 +683,17 @@ fn coinbase_skips_receivers_in_rejected_pools() {
     let unified = default_miner_address(net.kind(), &MinerAddressType::Unified);
     let sapling_addr = default_miner_address(net.kind(), &MinerAddressType::Sapling);
 
-    // The last regime of a network that never activates NU6.3 pays an Orchard receiver into the
-    // Orchard pool, and the last regime of one that never activates NU5 can't pay it.
+    // The last regime of a network that activates NU7 but never NU8 pays an Orchard receiver into
+    // the Ironwood pool and still pays a Sapling receiver, like Mainnet at NU6.3. The last regime
+    // of one that never activates NU6.3 pays an Orchard receiver into the Orchard pool, and the
+    // last regime of one that never activates NU5 can't pay it.
     let regtest = |activation_heights: ConfiguredActivationHeights| {
         Network::new_regtest(activation_heights.into())
     };
+    let without_nu8 = regtest(ConfiguredActivationHeights {
+        nu7: Some(1),
+        ..Default::default()
+    });
     let without_nu6_3 = regtest(ConfiguredActivationHeights {
         nu6_2: Some(1),
         ..Default::default()
@@ -683,6 +703,8 @@ fn coinbase_skips_receivers_in_rejected_pools() {
     assert!(scheduled(&without_nu6_3) && !scheduled(&without_nu5));
     let nu6_3_height = |net| NetworkUpgrade::Nu6_3.activation_height(net);
     assert_eq!(nu6_3_height(&without_nu6_3), None);
+    assert!(nu6_3_height(&without_nu8).is_some());
+    assert_eq!(NetworkUpgrade::Nu8.activation_height(&without_nu8), None);
 
     for (address, pools, height, paid) in [
         (ORCHARD, vec![], canopy, "no receiver"),
@@ -710,6 +732,7 @@ fn coinbase_skips_receivers_in_rejected_pools() {
         // The error names the pools, as the config does, when the address has a receiver that a
         // coinbase transaction at this height can pay without them.
         let orchard_pool = super::ShieldedPool::of_orchard_receiver(&net, height);
+        let sapling_pool = super::ShieldedPool::of_sapling_receiver(&net, height);
         let names: Vec<_> = pools.iter().map(ToString::to_string).collect();
         assert_eq!(serde_json::json!(names), serde_json::json!(pools));
         let named = format!("rejected shielded pools ({})", names.join(", "));
@@ -717,14 +740,14 @@ fn coinbase_skips_receivers_in_rejected_pools() {
             let is_named = error.to_string().contains(&named);
             assert_eq!(
                 is_named,
-                params.can_be_paid_outside(&[], orchard_pool),
+                params.can_be_paid_outside(&[], orchard_pool, sapling_pool),
                 "{error}"
             );
         }
 
         // Startup judges the address as the coinbase pays it from the last network upgrade on.
         let last_net = match height {
-            height if height == nu6_3 => &net,
+            height if height == nu6_3 => &without_nu8,
             height if height == before => &without_nu6_3,
             _ => &without_nu5,
         };
@@ -744,6 +767,84 @@ fn coinbase_skips_receivers_in_rejected_pools() {
             Ok(_) => "transparent",
         };
         assert_eq!(paid_pool, paid, "{address}, {height:?}");
+    }
+}
+
+/// From NU8, ZIP 219 forbids Sapling outputs in coinbase transactions. The coinbase skips a Sapling
+/// receiver from NU8, and fails with an error that names ZIP 219 when the miner address has no
+/// other receiver. Startup refuses such an address on a network that schedules NU8.
+#[test]
+fn coinbase_skips_sapling_receivers_from_nu8() {
+    use zcash_keys::address::UnifiedAddress;
+    use zebra_chain::parameters::test_networks;
+
+    let _init_guard = zebra_test::init();
+    let heights = |nu8| ConfiguredActivationHeights {
+        nu7: Some(5),
+        nu8,
+        ..Default::default()
+    };
+    let net = test_networks::with_activations(heights(Some(10)));
+    let without_nu8 = test_networks::with_activations(heights(None));
+    let nu8 = NetworkUpgrade::Nu8.activation_height(&net).unwrap();
+    let before = nu8.previous().unwrap();
+
+    let decode = |addr_type| Address::decode(&net, default_miner_address(net.kind(), addr_type));
+    let sapling_addr = decode(&MinerAddressType::Sapling).expect("hard-coded address is valid");
+    let Some(Address::Unified(unified)) = decode(&MinerAddressType::Unified) else {
+        panic!("hard-coded Unified address is valid");
+    };
+    let sapling = unified.sapling().cloned();
+    let transparent = unified.transparent().cloned();
+    assert!(sapling.is_some() && transparent.is_some() && unified.orchard().is_some());
+    let unified_with = |sapling, transparent| {
+        Address::Unified(Box::new(
+            UnifiedAddress::from_receivers(None, sapling, transparent, None, None)
+                .expect("the address has a receiver"),
+        ))
+    };
+    let sapling_ua = unified_with(sapling, None);
+    let sapling_transparent_ua = unified_with(sapling, transparent);
+
+    for (address, height, paid) in [
+        (&sapling_addr, before, "sapling"),
+        (&sapling_addr, nu8, "no receiver"),
+        (&sapling_ua, nu8, "no receiver"),
+        (&sapling_transparent_ua, before, "sapling"),
+        (&sapling_transparent_ua, nu8, "transparent"),
+    ] {
+        let params = MinerParams::from(address.clone());
+        let coinbase = TransactionTemplate::new_coinbase(&net, height, &params, Amount::zero());
+        if let Err(error) = &coinbase {
+            assert!(error.to_string().contains("(ZIP 219)"), "{error}");
+        }
+
+        let tx: Result<Transaction, _> =
+            coinbase.map(|tx| tx.data.as_ref().zcash_deserialize_into().unwrap());
+        let paid_pool = match &tx {
+            Err(_) => "no receiver",
+            Ok(tx) if tx.has_sapling_shielded_data() => "sapling",
+            Ok(tx) if tx.has_orchard_shielded_data() || tx.has_ironwood_shielded_data() => {
+                "orchard"
+            }
+            Ok(_) => "transparent",
+        };
+        assert_eq!(paid_pool, paid, "{height:?}");
+    }
+
+    let full_ua = Address::Unified(unified);
+    for (address, is_sapling_only) in [
+        (&sapling_addr, true),
+        (&sapling_ua, true),
+        (&sapling_transparent_ua, false),
+        (&full_ua, false),
+    ] {
+        let params = MinerParams::from(address.clone());
+        assert_eq!(params.is_sapling_only(&net), is_sapling_only);
+        assert_eq!(params.has_receiver_outside(&[], &net), !is_sapling_only);
+        // A network that never schedules NU8 always pays a Sapling receiver.
+        assert!(!params.is_sapling_only(&without_nu8));
+        assert!(params.has_receiver_outside(&[], &without_nu8));
     }
 }
 

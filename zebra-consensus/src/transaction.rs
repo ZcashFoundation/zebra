@@ -890,7 +890,7 @@ fn check_common_consensus_rules(
     Ok(())
 }
 
-/// Performs basic structural validation and Orchard-related network upgrade rules.
+/// Performs basic structural validation and the shielded pool rules of network upgrades.
 fn check_structure_and_network_rules(
     tx: &Transaction,
     height: block::Height,
@@ -917,6 +917,13 @@ fn check_structure_and_network_rules(
     // coinbase value is routed to the Ironwood pool instead).
     check::coinbase_orchard_component_empty(tx, network_upgrade)?;
     check::consensus_branch_id(tx, height, network)?;
+    // [NU8 onward] The Sapling pool is closed to new value, and coinbase transactions can't create
+    // Sapling notes (ZIP 219). These rules run after the branch ID check, so the mempool rejects a
+    // transaction signed for NU7 by a peer that hasn't reached NU8 yet as `WrongConsensusBranchId`,
+    // which it doesn't score during the activation grace period. A v4 transaction has no branch ID,
+    // so the mempool's peer scoring exempts a v4 deposit instead.
+    check::sapling_value_balance_non_negative(tx, network_upgrade)?;
+    check::coinbase_sapling_outputs_empty(tx, network_upgrade)?;
 
     // Soft fork: temporarily require transactions to not contain Orchard actions.
     //

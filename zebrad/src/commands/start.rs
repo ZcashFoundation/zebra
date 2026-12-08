@@ -92,7 +92,7 @@ use tokio::{
 use tower::{builder::ServiceBuilder, util::BoxService, ServiceExt};
 use tracing::Instrument;
 
-use zebra_chain::block::genesis::regtest_genesis_block;
+use zebra_chain::{block::genesis::regtest_genesis_block, parameters::NetworkUpgrade};
 use zebra_consensus::router::BackgroundTaskHandles;
 use zebra_rpc::{
     config::rpc::StaticCredentialsError, methods::RpcImpl, server::RpcServer, MinerParams,
@@ -179,14 +179,31 @@ fn check_tcp_slow_start_after_idle() {
 #[cfg(not(target_os = "linux"))]
 fn check_tcp_slow_start_after_idle() {}
 
-/// Returns an error if `mempool.reject_shielded_pools` leaves `mining.miner_address` without a
-/// receiver that the coinbase transaction of a block template can pay.
+/// Returns an error if `mining.miner_address` has no receiver that the coinbase transaction of a
+/// block template can pay, because NU8 closes the Sapling pool to coinbase outputs, or because
+/// `mempool.reject_shielded_pools` leaves none.
 fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkError> {
     // Zebra starts without miner parameters when the miner address is missing or invalid.
     let network = &config.network.network;
     let Ok(miner_params) = MinerParams::new(network, config.mining.clone()) else {
         return Ok(());
     };
+
+    // ZIP 219 forbids Sapling outputs in coinbase transactions from NU8, and asks block template
+    // software to reject a Sapling-only miner address with a clear error.
+    if let Some(nu8) = NetworkUpgrade::Nu8
+        .activation_height(network)
+        .filter(|_| miner_params.is_sapling_only(network))
+    {
+        return Err(std::io::Error::other(format!(
+            "mining.miner_address has no receiver other than Sapling that a block template can \
+             pay, and coinbase transactions can't pay into the Sapling pool from NU8 (ZIP 219), \
+             which activates at height {} on {network}. Use a unified address with an Orchard or \
+             transparent receiver",
+            nu8.0,
+        ))
+        .into());
+    }
 
     // An address that no block template can pay without the list is not this check's to refuse.
     let has_receiver = |pools: &[ShieldedPool]| miner_params.has_receiver_outside(pools, network);
@@ -1289,7 +1306,10 @@ mod tests {
     #[test]
     fn rejected_shielded_pools_need_a_miner_address_receiver_outside_them() {
         use zebra_chain::parameters::{
-            testnet::ConfiguredActivationHeights, Network, NetworkKind::Mainnet,
+            testnet::ConfiguredActivationHeights,
+            Network,
+            NetworkKind::{self, Mainnet},
+            NetworkUpgrade,
         };
         use zebra_rpc::config::mining::{default_miner_address, MinerAddressType};
 
@@ -1300,15 +1320,19 @@ mod tests {
         const SHIELDED: &str = "u1447hfyu2pd04u5tpxzwt383pnvlvkscun86qjaduvpnk34w2j83usfuyd68s5l7h03x6q5hl0dncgl0js73h5wcw8phcurtp6mue5kegek20me0cql39xh666gn0pp2qv8lcdvvgsqwy5ameux6usxuq88ds0wht0kzu75275cg56cw2";
         let unified = default_miner_address(Mainnet, &MinerAddressType::Unified);
         let sapling = default_miner_address(Mainnet, &MinerAddressType::Sapling);
+        // A Sapling receiver is paid only on a network that doesn't schedule NU8 (ZIP 219).
+        let pays_sapling = NetworkUpgrade::Nu8
+            .activation_height(&Network::Mainnet)
+            .is_none();
 
         let cases: [(Option<&str>, &[ShieldedPool], bool); 8] = [
             (None, &[Sapling, Orchard, Ironwood], true),
             (Some(unified), &[Sapling, Orchard, Ironwood], true),
-            (Some(sapling), &[Orchard, Ironwood], true),
+            (Some(sapling), &[Orchard, Ironwood], pays_sapling),
             (Some(sapling), &[Sapling], false),
             (Some(ORCHARD), &[Sapling, Orchard], true),
             (Some(ORCHARD), &[Ironwood], false),
-            (Some(SHIELDED), &[Orchard, Ironwood], true),
+            (Some(SHIELDED), &[Orchard, Ironwood], pays_sapling),
             (Some(SHIELDED), &[Sapling, Ironwood], false),
         ];
         for (address, pools, starts) in cases {
@@ -1341,6 +1365,35 @@ mod tests {
 
             let result = StartCmd::default().override_config(config);
             assert_eq!(result.is_ok(), starts, "{nu6_3:?}, {pool:?}: {result:?}");
+        }
+
+        // ZIP 219 closes the Sapling pool to coinbase outputs from NU8, so a network that schedules
+        // NU8 refuses a miner address with only a Sapling receiver, whatever the list.
+        let sapling = default_miner_address(NetworkKind::Regtest, &MinerAddressType::Sapling);
+        let unified = default_miner_address(NetworkKind::Regtest, &MinerAddressType::Unified);
+        let heights = |nu8| ConfiguredActivationHeights {
+            nu7: Some(5),
+            nu8,
+            ..Default::default()
+        };
+        for (nu8, address, starts) in [
+            (None, sapling, true),
+            (Some(10), sapling, false),
+            (Some(10), unified, true),
+        ] {
+            let mut config = ZebradConfig::default();
+            config.network.network = Network::new_regtest(heights(nu8).into());
+            config.mining.miner_address = Some(address.parse().unwrap());
+
+            let result = StartCmd::default().override_config(config);
+            assert_eq!(result.is_ok(), starts, "{nu8:?}, {address}: {result:?}");
+            if let Err(error) = result {
+                let error = format!("{error:?}");
+                assert!(
+                    error.contains("at height 10") && error.contains("(ZIP 219)"),
+                    "{error}"
+                );
+            }
         }
 
         // An address that no block template can pay without the list is not refused for the list:

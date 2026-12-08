@@ -419,6 +419,390 @@ fn coinbase_orchard_component_empty_at_nu6_3() {
     .is_ok());
 }
 
+/// Returns a Regtest network that activates NU7 at height 5 and NU8 at height 10, and NU8's
+/// activation height.
+fn nu8_test_network() -> (Network, Height) {
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(5),
+        nu8: Some(10),
+        ..Default::default()
+    });
+    let nu8_height = NetworkUpgrade::Nu8
+        .activation_height(&network)
+        .expect("NU8 activation height is configured");
+
+    (network, nu8_height)
+}
+
+/// Returns a copy of the v4 or v5 transaction `tx` with `sapling_bundle`, rebuilt through its
+/// serialization like a transaction from a peer.
+fn with_sapling_bundle(
+    tx: &Transaction,
+    sapling_bundle: Option<
+        sapling_crypto::Bundle<
+            sapling_crypto::bundle::Authorized,
+            zcash_protocol::value::ZatBalance,
+        >,
+    >,
+) -> Transaction {
+    let parts: &zcash_primitives::transaction::TransactionData<
+        zcash_primitives::transaction::Authorized,
+    > = tx;
+    let data = zcash_primitives::transaction::TransactionData::from_parts(
+        parts.version(),
+        parts.consensus_branch_id(),
+        parts.lock_time(),
+        parts.expiry_height(),
+        parts.transparent_bundle().cloned(),
+        parts.sprout_bundle().cloned(),
+        sapling_bundle,
+        parts.orchard_bundle().cloned(),
+    );
+
+    let mut bytes = Vec::new();
+    data.freeze()
+        .expect("the components come from a valid transaction")
+        .write(&mut bytes)
+        .expect("the transaction serializes");
+    Transaction::zcash_deserialize(bytes.as_slice()).expect("the rebuilt transaction parses")
+}
+
+/// Returns a copy of `tx` whose Sapling bundle carries `value_balance`. Panics if `tx` has no
+/// Sapling bundle.
+fn with_sapling_value_balance(tx: &Transaction, value_balance: i64) -> Transaction {
+    let bundle = tx
+        .sapling_bundle()
+        .expect("the transaction has a Sapling bundle");
+
+    with_sapling_bundle(
+        tx,
+        sapling_crypto::Bundle::from_parts(
+            bundle.shielded_spends().to_vec(),
+            bundle.shielded_outputs().to_vec(),
+            zcash_protocol::value::ZatBalance::from_i64(value_balance)
+                .expect("the test uses a valid balance"),
+            *bundle.authorization(),
+        ),
+    )
+}
+
+/// Returns a copy of `tx` with a Sapling bundle that has one output, from a Mainnet transaction, and
+/// a zero value balance. The bundle is structurally valid, but its signatures and proofs are not.
+fn with_sapling_output(tx: &Transaction) -> Transaction {
+    let fixture = v5_transactions(Network::Mainnet.block_iter())
+        .find(|tx| tx.sapling_outputs().next().is_some())
+        .expect("Mainnet fixtures contain a V5 Sapling output");
+    let bundle = fixture.sapling_bundle().expect("fixture has Sapling data");
+
+    with_sapling_bundle(
+        tx,
+        sapling_crypto::Bundle::from_parts(
+            Vec::new(),
+            bundle.shielded_outputs()[..1].to_vec(),
+            zcash_protocol::value::ZatBalance::zero(),
+            *bundle.authorization(),
+        ),
+    )
+}
+
+/// Tests the ZIP 219 rule that the Sapling value balance MUST be nonnegative from NU8 onward, for
+/// every transaction version, at the activation boundary.
+#[test]
+fn sapling_value_balance_frozen_at_nu8() {
+    let _init_guard = zebra_test::init();
+
+    let (network, nu8_height) = nu8_test_network();
+    let pre_nu8_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let nu8 = NetworkUpgrade::current(&network, nu8_height);
+    let pre_nu8 = NetworkUpgrade::current(&network, pre_nu8_height);
+    assert_eq!((pre_nu8, nu8), (NetworkUpgrade::Nu7, NetworkUpgrade::Nu8));
+
+    for version in [4, 5] {
+        let tx = transactions_from_blocks(Network::Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .find(|tx| {
+                tx.version() == version && tx.has_sapling_shielded_data() && !tx.is_coinbase()
+            })
+            .expect("Mainnet fixtures contain V4 and V5 transactions with a Sapling bundle");
+
+        // A negative balance shields new value into the Sapling pool: rejected from NU8,
+        let deposit = with_sapling_value_balance(&tx, -1);
+        assert_eq!(
+            check::sapling_value_balance_non_negative(&deposit, nu8),
+            Err(TransactionError::NegativeSaplingValueBalance),
+            "v{}",
+            tx.version(),
+        );
+        // but allowed before NU8.
+        assert_eq!(
+            check::sapling_value_balance_non_negative(&deposit, pre_nu8),
+            Ok(())
+        );
+
+        // A zero balance (Sapling-to-Sapling transfers) and a positive balance (withdrawals) are
+        // allowed from NU8.
+        for value_balance in [0, 1] {
+            assert_eq!(
+                check::sapling_value_balance_non_negative(
+                    &with_sapling_value_balance(&tx, value_balance),
+                    nu8,
+                ),
+                Ok(()),
+                "v{}, balance {value_balance}",
+                tx.version(),
+            );
+        }
+    }
+
+    let v6 = with_sapling_output(&zebra_chain::transaction::arbitrary::fake_v6_transaction(
+        NetworkUpgrade::Nu7,
+        None,
+        None,
+    ));
+    assert_eq!(v6.version(), 6);
+    for (value_balance, result) in [
+        (-1, Err(TransactionError::NegativeSaplingValueBalance)),
+        (0, Ok(())),
+        (1, Ok(())),
+    ] {
+        let tx = with_sapling_value_balance(&v6, value_balance);
+        assert_eq!(check::sapling_value_balance_non_negative(&tx, nu8), result);
+    }
+
+    // A transaction with no Sapling bundle is unaffected.
+    let no_sapling_tx = Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        Vec::new(),
+        Vec::new(),
+        LockTime::Height(Height(0)),
+        Height(0),
+    );
+    assert_eq!(
+        check::sapling_value_balance_non_negative(&no_sapling_tx, nu8),
+        Ok(())
+    );
+}
+
+/// Tests the ZIP 219 rule that a coinbase transaction MUST NOT contain Sapling outputs from NU8
+/// onward, at the activation boundary.
+#[test]
+fn coinbase_sapling_outputs_empty_at_nu8() {
+    let _init_guard = zebra_test::init();
+
+    let (network, nu8_height) = nu8_test_network();
+    let pre_nu8_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let nu8 = NetworkUpgrade::current(&network, nu8_height);
+    let pre_nu8 = NetworkUpgrade::current(&network, pre_nu8_height);
+
+    let transactions = || {
+        transactions_from_blocks(Network::Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .filter(|tx| matches!(tx.version(), 4 | 5) && !tx.has_sapling_shielded_data())
+    };
+    for version in [4, 5] {
+        let coinbase = transactions()
+            .find(|tx| tx.is_coinbase() && tx.version() == version)
+            .expect("Mainnet fixtures contain V4 and V5 coinbase transactions");
+
+        // A coinbase with no Sapling outputs is accepted.
+        assert_eq!(
+            check::coinbase_sapling_outputs_empty(&coinbase, nu8),
+            Ok(())
+        );
+
+        // A Sapling output with a zero value balance passes the value balance rule, so this rule
+        // is what rejects it from NU8,
+        let with_output = with_sapling_output(&coinbase);
+        assert!(with_output.is_coinbase());
+        assert_eq!(
+            check::sapling_value_balance_non_negative(&with_output, nu8),
+            Ok(())
+        );
+        assert_eq!(
+            check::coinbase_sapling_outputs_empty(&with_output, nu8),
+            Err(TransactionError::CoinbaseHasSaplingOutputs),
+            "v{}",
+            coinbase.version(),
+        );
+        // but it's allowed before NU8.
+        assert_eq!(
+            check::coinbase_sapling_outputs_empty(&with_output, pre_nu8),
+            Ok(())
+        );
+    }
+
+    // The rule only constrains coinbase transactions.
+    let non_coinbase = transactions()
+        .find(|tx| !tx.is_coinbase())
+        .expect("a non-coinbase transaction without Sapling data");
+    assert_eq!(
+        check::coinbase_sapling_outputs_empty(&with_sapling_output(&non_coinbase), nu8),
+        Ok(())
+    );
+}
+
+/// Tests the ZIP 219 rules on real transactions from the block test vectors: a Sapling deposit, a
+/// transaction without Sapling data, a Sapling transfer that withdraws value, and a coinbase
+/// transaction that pays a Sapling output.
+#[test]
+fn sapling_rules_on_block_test_vectors() {
+    use NetworkUpgrade::{Nu7, Nu8};
+    use TransactionError::{CoinbaseHasSaplingOutputs, NegativeSaplingValueBalance};
+
+    let _init_guard = zebra_test::init();
+
+    let balance = |tx: &Transaction| i64::from(tx.sapling_value_balance().sapling_amount());
+    let has_outputs = |tx: &Transaction| tx.sapling_outputs().next().is_some();
+    let find = |kind: &dyn Fn(&Transaction) -> bool| {
+        test_networks::public()
+            .iter()
+            .flat_map(test_transactions)
+            .map(|(_, tx)| tx)
+            .find(|tx| kind(tx))
+            .expect("the block test vectors have a transaction of each kind")
+    };
+
+    let deposit = find(&|tx| !tx.is_coinbase() && balance(tx) < 0);
+    let no_sapling = find(&|tx| !tx.has_sapling_shielded_data());
+    let withdrawal =
+        find(&|tx| tx.sapling_spends_count() > 0 && has_outputs(tx) && balance(tx) > 0);
+    let coinbase = find(&|tx| tx.is_coinbase() && has_outputs(tx));
+    // A coinbase transaction has no Sapling spends, so its outputs make its balance negative.
+    assert!(balance(&coinbase) < 0);
+
+    // Each transaction, and the results of the balance rule and the coinbase rule from NU8. Both
+    // rules accept every transaction before NU8.
+    let cases = [
+        (&deposit, Err(NegativeSaplingValueBalance), Ok(())),
+        (&no_sapling, Ok(()), Ok(())),
+        (&withdrawal, Ok(()), Ok(())),
+        (
+            &coinbase,
+            Err(NegativeSaplingValueBalance),
+            Err(CoinbaseHasSaplingOutputs),
+        ),
+    ];
+    for (case, (tx, balance_from_nu8, coinbase_from_nu8)) in cases.into_iter().enumerate() {
+        for (upgrade, balance_rule, coinbase_rule) in [
+            (Nu7, Ok(()), Ok(())),
+            (Nu8, balance_from_nu8, coinbase_from_nu8),
+        ] {
+            assert_eq!(
+                check::sapling_value_balance_non_negative(tx, upgrade),
+                balance_rule,
+                "case {case} at {upgrade:?}",
+            );
+            assert_eq!(
+                check::coinbase_sapling_outputs_empty(tx, upgrade),
+                coinbase_rule,
+                "case {case} at {upgrade:?}",
+            );
+        }
+    }
+
+    // The rules that blocks and the mempool share check the balance first, like the Orchard
+    // rules, so they reject the coinbase transaction for its balance. These transactions are v4,
+    // which NU7 doesn't accept, so this calls the shared rules, which run before the version check.
+    let (network, nu8_height) = nu8_test_network();
+    let pre_nu8_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let shared_rules = |tx: &Transaction, height| {
+        let upgrade = NetworkUpgrade::current(&network, height);
+        super::check_structure_and_network_rules(tx, height, upgrade, &network)
+    };
+    for tx in [&deposit, &coinbase] {
+        assert_eq!(shared_rules(tx, pre_nu8_height), Ok(()));
+        assert_eq!(
+            shared_rules(tx, nu8_height),
+            Err(NegativeSaplingValueBalance)
+        );
+    }
+}
+
+/// The ZIP 219 rules run in both the block and the mempool transaction verifiers, after the
+/// consensus branch ID check.
+#[tokio::test]
+async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
+    let _init_guard = zebra_test::init();
+
+    let (network, nu8_height) = nu8_test_network();
+    let pre_nu8_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let block_at = |height| super::BlockContext {
+        height,
+        time: Utc::now(),
+        network_upgrade: NetworkUpgrade::current(&network, height),
+    };
+
+    // A v4 transaction carries no consensus branch ID, so it reaches these rules at NU8 without
+    // one, and they run before the version check that rejects v4 from NU7.
+    let v4 = transactions_from_blocks(Network::Mainnet.block_iter())
+        .map(|(_, tx)| tx)
+        .find(|tx| tx.version() == 4 && tx.has_sapling_shielded_data() && !tx.is_coinbase())
+        .expect("a V4 transaction with a Sapling bundle");
+    let deposit = with_sapling_value_balance(&v4, -1);
+    assert_eq!(
+        super::check_block_context_rules(&deposit, &block_at(nu8_height), &network),
+        Err(TransactionError::NegativeSaplingValueBalance),
+    );
+
+    let mut state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
+    let mempool_result = timeout(
+        test_timeout(),
+        MempoolTxVerifier::new_for_tests(&network, state.clone()).oneshot(MempoolRequest {
+            transaction: Arc::new(deposit).into(),
+            height: nu8_height,
+        }),
+    )
+    .await
+    .expect("the verifier rejects the transaction without waiting");
+    assert_eq!(
+        mempool_result,
+        Err(TransactionError::NegativeSaplingValueBalance)
+    );
+    state.expect_no_requests().await;
+
+    let v4_coinbase = transactions_from_blocks(Network::Mainnet.block_iter())
+        .map(|(_, tx)| tx)
+        .find(|tx| tx.version() == 4 && tx.is_coinbase() && !tx.has_sapling_shielded_data())
+        .expect("a V4 coinbase transaction");
+    assert_eq!(
+        super::check_block_context_rules(
+            &with_sapling_output(&v4_coinbase),
+            &block_at(nu8_height),
+            &network,
+        ),
+        Err(TransactionError::CoinbaseHasSaplingOutputs),
+    );
+
+    // A deposit signed for NU7, from a peer that hasn't reached NU8 yet, fails the branch ID
+    // check, which the mempool doesn't score during the activation grace period, instead of a
+    // rule that it scores.
+    let mut v5 = v5_transactions(Network::Mainnet.block_iter())
+        .find(|tx| {
+            tx.version() == 5 && tx.has_sapling_shielded_data() && !tx.has_orchard_shielded_data()
+        })
+        .expect("a V5 transaction with only a Sapling bundle");
+    v5.set_network_upgrade(NetworkUpgrade::Nu7);
+    let nu7_deposit = with_sapling_value_balance(&v5, -1);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &nu7_deposit,
+            nu8_height,
+            NetworkUpgrade::Nu8,
+            &network
+        ),
+        Err(TransactionError::WrongConsensusBranchId),
+    );
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &nu7_deposit,
+            pre_nu8_height,
+            NetworkUpgrade::Nu7,
+            &network,
+        ),
+        Ok(()),
+    );
+}
+
 /// Tests that a transaction revealing the same Ironwood nullifier twice is rejected as a
 /// double-spend, and that the Ironwood and Orchard nullifier sets are checked separately.
 #[test]
