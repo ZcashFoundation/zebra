@@ -1,10 +1,12 @@
 use proptest::{collection::vec, prelude::*};
+use zcash_transparent::bundle::{PqFormat, PqScheme, PQ_COMMITMENT_LEN};
 
 use crate::{
+    amount::{Amount, NonNegative},
     block,
     parameters::NetworkKind,
     serialization::TrustedPreallocate,
-    transparent::{Output, OutputIndex},
+    transparent::{Output, OutputIndex, PqInput, PqLock, PqOutput, Utxo},
     LedgerState,
 };
 
@@ -84,6 +86,71 @@ impl Arbitrary for OutputIndex {
         (0..=Output::max_allocation())
             .prop_map(OutputIndex::from_u64)
             .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for PqLock {
+    type Parameters = ();
+
+    /// Samples locks with the only defined format and scheme pair, format 0 with Bonsai.
+    fn arbitrary_with(_args: ()) -> Self::Strategy {
+        any::<[u8; PQ_COMMITMENT_LEN]>()
+            .prop_map(|commitment| PqLock {
+                format: PqFormat::ZERO,
+                scheme: PqScheme::BONSAI,
+                commitment,
+            })
+            .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for PqOutput {
+    type Parameters = ();
+
+    fn arbitrary_with(_args: ()) -> Self::Strategy {
+        (any::<Amount<NonNegative>>(), any::<PqLock>())
+            .prop_map(|(value, lock)| PqOutput::new(value, lock))
+            .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for PqInput {
+    type Parameters = ();
+
+    fn arbitrary_with(_args: ()) -> Self::Strategy {
+        (any::<OutPoint>(), any::<u32>(), any::<Script>())
+            .prop_map(|(outpoint, sequence, unlock_script)| PqInput {
+                outpoint,
+                sequence,
+                unlock_script,
+            })
+            .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for Utxo {
+    type Parameters = ();
+
+    /// Samples legacy and post-quantum coins, mostly legacy.
+    ///
+    /// A post-quantum coin comes from [`Utxo::new_pq`], so its legacy output always holds the
+    /// placeholder script.
+    fn arbitrary_with(_args: ()) -> Self::Strategy {
+        let legacy = (any::<Output>(), any::<block::Height>(), any::<bool>())
+            .prop_map(|(output, height, from_coinbase)| Utxo::new(output, height, from_coinbase));
+        let pq = (any::<PqOutput>(), any::<block::Height>(), any::<bool>()).prop_map(
+            |(output, height, from_coinbase)| Utxo::new_pq(output, height, from_coinbase),
+        );
+
+        prop_oneof![3 => legacy, 1 => pq].boxed()
     }
 
     type Strategy = BoxedStrategy<Self>;

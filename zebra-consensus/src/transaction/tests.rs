@@ -47,6 +47,8 @@ use super::{check, BlockRequest, BlockTxVerifier, MempoolRequest, MempoolTxVerif
 #[cfg(test)]
 mod epoch;
 #[cfg(test)]
+mod pq;
+#[cfg(test)]
 mod prop;
 #[cfg(test)]
 mod sigops;

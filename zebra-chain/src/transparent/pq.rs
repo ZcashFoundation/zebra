@@ -1,0 +1,291 @@
+//! Post-quantum (PQ) transparent outputs and inputs, which a V7 transparent bundle carries after
+//! its legacy ones.
+//!
+//! A PQ output is not a script. It is a value and a lock: a format, a signature scheme within that
+//! format, and a 32-byte commitment to the script that may spend it. A typed entry makes any code
+//! that ignores PQ data fail closed, where a script-shaped output would fail open wherever a node
+//! missed the PQ check.
+//!
+//! PQ coins live in the same UTXO set as legacy coins. PQ output `j` of transaction `T` has the
+//! outpoint `(T, n + j)`, where `n` is the number of legacy outputs of `T`. Each coin records its
+//! kind, so that a legacy input only spends a legacy coin, and a PQ input only a PQ coin.
+//!
+//! These types convert from and to the `zcash_transparent` types that the transaction holds.
+
+use zcash_protocol::value::Zatoshis;
+use zcash_transparent::bundle::pq;
+
+/// The length of a PQ output's commitment.
+pub const PQ_COMMITMENT_LEN: usize = pq::COMMITMENT_BYTES;
+
+/// The library's PQ output type.
+pub(crate) type PqTxOut<V> = pq::Output<V>;
+/// The library's PQ input type.
+pub(crate) type PqTxIn<A> = pq::Input<A>;
+
+/// The format byte of a PQ output. Any byte can be stored in a lookup key, but only defined
+/// format and scheme pairs can appear in a transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PqFormat(u8);
+
+impl PqFormat {
+    /// Format 0: a SHA-256 commitment to the spending script.
+    pub const ZERO: PqFormat = PqFormat(0);
+
+    /// Returns the format with this byte.
+    pub const fn from_u8(value: u8) -> Self {
+        Self(value)
+    }
+
+    /// Returns the format's byte.
+    pub const fn to_u8(self) -> u8 {
+        self.0
+    }
+}
+
+/// The signature scheme byte of a PQ output, within its format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PqScheme(u8);
+
+impl PqScheme {
+    /// Scheme 1: Bonsai signatures.
+    pub const BONSAI: PqScheme = PqScheme(1);
+
+    /// Returns the scheme with this byte.
+    pub const fn from_u8(value: u8) -> Self {
+        Self(value)
+    }
+
+    /// Returns the scheme's byte.
+    pub const fn to_u8(self) -> u8 {
+        self.0
+    }
+}
+
+use crate::{
+    amount::{Amount, NonNegative},
+    transaction,
+    transparent::{OutPoint, Script, ONE_THIRD_DUST_THRESHOLD_RATE},
+};
+
+/// The length of a PQ lookup key: a format byte, a scheme byte, and the commitment.
+pub const PQ_LOOKUP_KEY_BYTES: usize = 1 + 1 + PQ_COMMITMENT_LEN;
+
+/// What a PQ coin is locked to: the format and scheme of its output, and the commitment to the
+/// script that may spend it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PqLock {
+    /// How the commitment is computed, and which rules spend the coin.
+    pub format: PqFormat,
+    /// The signature scheme within `format`.
+    pub scheme: PqScheme,
+    /// The commitment to the script that may spend the coin.
+    pub commitment: [u8; PQ_COMMITMENT_LEN],
+}
+
+impl PqLock {
+    /// Returns the key that the node and wallets look this lock up by: its format, its scheme,
+    /// then its commitment.
+    pub fn lookup_key(&self) -> [u8; PQ_LOOKUP_KEY_BYTES] {
+        let mut key = [0; PQ_LOOKUP_KEY_BYTES];
+        key[0] = self.format.to_u8();
+        key[1] = self.scheme.to_u8();
+        key[2..].copy_from_slice(&self.commitment);
+        key
+    }
+
+    /// Returns the lock that `key` names, or `None` if consensus rules do not define its format
+    /// and scheme pair.
+    pub fn from_lookup_key(key: &[u8; PQ_LOOKUP_KEY_BYTES]) -> Option<Self> {
+        let [format, scheme, commitment @ ..] = key;
+        let lock = Self {
+            format: PqFormat::from_u8(*format),
+            scheme: PqScheme::from_u8(*scheme),
+            commitment: *commitment,
+        };
+
+        lock.protocol().is_some().then_some(lock)
+    }
+
+    /// Returns the library protocol of this lock, or `None` if consensus rules do not define
+    /// its format and scheme pair.
+    pub fn protocol(&self) -> Option<pq::Protocol> {
+        pq::Protocol::from_encoding(self.format.to_u8(), self.scheme.to_u8()).ok()
+    }
+}
+
+/// A PQ output of a V7 transparent bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PqOutput {
+    /// The output's value.
+    pub value: Amount<NonNegative>,
+    /// What the output is locked to.
+    pub lock: PqLock,
+}
+
+impl PqOutput {
+    /// The size of an encoded PQ output: an 8-byte value, a format byte, a scheme byte, and the
+    /// commitment.
+    pub const SERIALIZED_SIZE: u32 = 8 + PQ_LOOKUP_KEY_BYTES as u32;
+
+    /// Returns a new [`PqOutput`].
+    pub fn new(value: Amount<NonNegative>, lock: PqLock) -> Self {
+        Self { value, lock }
+    }
+
+    /// Returns the output's value.
+    pub fn value(&self) -> Amount<NonNegative> {
+        self.value
+    }
+
+    /// Returns `true` if the output is dust: worth less than relaying and spending it costs.
+    ///
+    /// This is the rule of [`super::Output::is_dust`], applied to this output's encoded size,
+    /// which puts the threshold at 57 zatoshis. It is a mempool policy, not a consensus rule.
+    pub fn is_dust(&self) -> bool {
+        let threshold = 3 * (ONE_THIRD_DUST_THRESHOLD_RATE * (Self::SERIALIZED_SIZE + 148) / 1000);
+        self.value.zatoshis() < i64::from(threshold)
+    }
+}
+
+impl From<&PqTxOut<Zatoshis>> for PqOutput {
+    fn from(output: &PqTxOut<Zatoshis>) -> Self {
+        Self {
+            value: Amount::try_from(u64::from(output.value()))
+                .expect("a `Zatoshis` value is always a valid non-negative `Amount`"),
+            lock: PqLock {
+                format: PqFormat::from_u8(output.protocol().format()),
+                scheme: PqScheme::from_u8(output.protocol().scheme()),
+                commitment: *output.commitment().as_bytes(),
+            },
+        }
+    }
+}
+
+impl From<PqOutput> for PqTxOut<Zatoshis> {
+    fn from(output: PqOutput) -> Self {
+        PqTxOut::new(
+            Zatoshis::from_nonnegative_i64(output.value.into())
+                .expect("an `Amount<NonNegative>` is always a valid `Zatoshis` value"),
+            output.lock.protocol().expect(
+                "a `PqOutput` comes from a parsed transaction or from the state, \
+                 and both only hold defined format and scheme pairs",
+            ),
+            pq::Commitment::from_bytes(output.lock.commitment),
+        )
+    }
+}
+
+/// A PQ input of a V7 transparent bundle: the PQ coin it spends, its sequence number, and its
+/// input script.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PqInput {
+    /// The PQ coin this input spends.
+    pub outpoint: OutPoint,
+    /// The input's sequence number.
+    pub sequence: u32,
+    /// The input's script: the arguments of the spend, then the script that the spent coin's
+    /// commitment commits to.
+    pub unlock_script: Script,
+}
+
+impl From<&PqTxIn<zcash_transparent::bundle::Authorized>> for PqInput {
+    fn from(input: &PqTxIn<zcash_transparent::bundle::Authorized>) -> Self {
+        Self {
+            outpoint: OutPoint {
+                hash: transaction::Hash(*input.prevout().hash()),
+                index: input.prevout().n(),
+            },
+            sequence: input.sequence(),
+            unlock_script: Script::new(&input.script_sig().0 .0),
+        }
+    }
+}
+
+impl From<&PqInput> for PqTxIn<zcash_transparent::bundle::Authorized> {
+    fn from(input: &PqInput) -> Self {
+        PqTxIn::new(
+            zcash_transparent::bundle::OutPoint::new(input.outpoint.hash.0, input.outpoint.index),
+            zcash_transparent::address::Script(zcash_script::script::Code(
+                input.unlock_script.as_raw_bytes().to_vec(),
+            )),
+            input.sequence,
+        )
+        .expect("a `PqInput` comes from a parsed transaction, which has no null PQ prevout")
+    }
+}
+
+#[cfg(any(test, feature = "proptest-impl"))]
+impl serde::Serialize for PqLock {
+    /// Serializes the lock as the hex encoding of its lookup key.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.lookup_key()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Bonsai lock with every commitment byte set to `byte`.
+    fn bonsai(byte: u8) -> PqLock {
+        PqLock {
+            format: PqFormat::ZERO,
+            scheme: PqScheme::BONSAI,
+            commitment: [byte; PQ_COMMITMENT_LEN],
+        }
+    }
+
+    #[test]
+    fn pq_outputs_below_57_zatoshis_are_dust() {
+        let output = |value: i64| PqOutput::new(value.try_into().expect("valid"), bonsai(0));
+
+        assert!(output(56).is_dust());
+        assert!(!output(57).is_dust());
+    }
+
+    #[test]
+    fn lookup_keys_are_the_format_and_scheme_then_the_commitment() {
+        let lock = bonsai(7);
+        let key = lock.lookup_key();
+
+        assert_eq!(key[..2], [0, 1]);
+        assert_eq!(key[2..], [7; PQ_COMMITMENT_LEN]);
+        assert_eq!(PqLock::from_lookup_key(&key), Some(lock));
+    }
+
+    #[test]
+    fn only_the_defined_format_and_scheme_pair_names_a_lock() {
+        let mut defined = Vec::new();
+        for format in 0..=u8::MAX {
+            for scheme in 0..=u8::MAX {
+                let mut key = [0; PQ_LOOKUP_KEY_BYTES];
+                key[0] = format;
+                key[1] = scheme;
+                if PqLock::from_lookup_key(&key).is_some() {
+                    defined.push((format, scheme));
+                }
+            }
+        }
+
+        assert_eq!(defined, [(0, 1)], "only format 0 with Bonsai is defined");
+    }
+
+    #[test]
+    fn pq_entries_convert_to_and_from_the_library_types() {
+        let output = PqOutput::new(1234.try_into().expect("valid"), bonsai(9));
+        let library = PqTxOut::<Zatoshis>::from(output);
+        assert_eq!(PqOutput::from(&library), output);
+
+        let input = PqInput {
+            outpoint: OutPoint {
+                hash: transaction::Hash([3; 32]),
+                index: 5,
+            },
+            sequence: 6,
+            unlock_script: Script::new(&[0x51, 0x52]),
+        };
+        let library = PqTxIn::from(&input);
+        assert_eq!(PqInput::from(&library), input);
+    }
+}

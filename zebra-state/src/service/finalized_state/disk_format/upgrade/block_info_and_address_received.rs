@@ -109,11 +109,7 @@ impl DiskFormatUpgrade for Upgrade {
                                     .get(outpoint.index as usize)
                                     .expect("output should exist");
 
-                                let utxo = Utxo {
-                                    output: output.clone(),
-                                    height: h,
-                                    from_coinbase: tx.is_coinbase(),
-                                };
+                                let utxo = Utxo::new(output.clone(), h, tx.is_coinbase());
                                 utxos.insert(outpoint, utxo);
                             }
                         }
