@@ -193,6 +193,54 @@ fn fdldf_v29_cache_reuse() {
         historical_bytes
     );
 
+    let next = load_block(&network, 2);
+    let next_hash = next.hash();
+
+    state
+        .commit_finalized_direct(next.into(), None, "post-upgrade block")
+        .unwrap();
+
+    let next_info = state.db.block_info(Height(2).into()).unwrap();
+    let pools = next_info.value_pools().to_bytes();
+    let info_bytes = [next_info.size().to_le_bytes().as_slice(), &pools].concat();
+
+    assert_eq!(
+        state
+            .db
+            .get_pinned_cf(
+                &state.db.cf_handle(BLOCK_INFO).unwrap(),
+                Height(2).as_bytes()
+            )
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        info_bytes
+    );
+    assert_eq!(
+        state
+            .db
+            .get_pinned_cf(&state.db.cf_handle(CHAIN_VALUE_POOLS).unwrap(), [])
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        pools
+    );
+
+    state.db.shutdown(true);
+    drop(state);
+
+    let mut state = FinalizedState::new(&config, &network).unwrap();
+
+    wait_for_format_change_exit(&mut state.db);
+
+    assert_eq!(state.db.finalized_tip_hash(), next_hash);
+    assert_eq!(state.db.finalized_value_pool(), *next_info.value_pools());
+    assert_eq!(
+        state.db.block_info(Height(1).into()).unwrap(),
+        expected_info
+    );
+    assert_eq!(state.db.block_info(Height(2).into()).unwrap(), next_info);
+
     state.db.shutdown(true);
 }
 
