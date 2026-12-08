@@ -187,6 +187,7 @@ fn intra_block_self_spend_chain_in_finalized_state() {
             (t0_output_outpoint, t0_output_location),
         ]),
         address_balances,
+        AddressBalanceLocationUpdates::Insert(HashMap::new()),
     );
 
     // Write the batch and confirm the final on-disk balance matches the consensus value

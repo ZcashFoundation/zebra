@@ -28,6 +28,8 @@ use crate::{
     BoxError,
 };
 
+use super::IndexKeys;
+
 /// Returns the total transparent balance and received balance for the supplied [`transparent::Address`]es.
 ///
 /// If the addresses do not exist in the non-finalized `chain` or finalized `db`, returns zero.
@@ -36,7 +38,19 @@ pub fn transparent_balance(
     db: &ZebraDb,
     addresses: HashSet<transparent::Address>,
 ) -> Result<(Amount<NonNegative>, u64), BoxError> {
-    let mut balance_result = finalized_transparent_balance(db, &addresses);
+    best_chain_balance(chain, db, &addresses)
+}
+
+/// Returns the total balance and received balance of `keys` in the finalized `db` and the
+/// non-finalized `chain`.
+///
+/// If the keys do not exist in the non-finalized `chain` or finalized `db`, returns zero.
+pub(crate) fn best_chain_balance<K: IndexKeys>(
+    chain: Option<Arc<Chain>>,
+    db: &ZebraDb,
+    keys: &K,
+) -> Result<(Amount<NonNegative>, u64), BoxError> {
+    let mut balance_result = finalized_transparent_balance(db, keys);
 
     // Retry the finalized balance query if it was interrupted by a finalizing block
     //
@@ -46,7 +60,7 @@ pub fn transparent_balance(
             break;
         }
 
-        balance_result = finalized_transparent_balance(db, &addresses);
+        balance_result = finalized_transparent_balance(db, keys);
     }
 
     let (mut balance, finalized_tip) = balance_result?;
@@ -55,8 +69,7 @@ pub fn transparent_balance(
     // different fork after the query took it.
     if let Some(chain) = chain_extending_finalized_tip(chain, finalized_tip) {
         let finalized_tip = finalized_tip.map(|(height, _hash)| height);
-        let chain_balance_change =
-            chain_transparent_balance_change(chain, &addresses, finalized_tip);
+        let chain_balance_change = chain_transparent_balance_change(chain, keys, finalized_tip);
 
         balance = apply_balance_change(balance, chain_balance_change)?;
     }
@@ -64,24 +77,24 @@ pub fn transparent_balance(
     Ok(balance)
 }
 
-/// Returns the total transparent balance for `addresses` in the finalized chain,
+/// Returns the total transparent balance for `keys` in the finalized chain,
 /// and the finalized tip the balances were queried at.
 ///
-/// If the addresses do not exist in the finalized `db`, returns zero.
+/// If the keys do not exist in the finalized `db`, returns zero.
 //
 // TODO: turn the return type into a struct?
-fn finalized_transparent_balance(
+fn finalized_transparent_balance<K: IndexKeys>(
     db: &ZebraDb,
-    addresses: &HashSet<transparent::Address>,
+    keys: &K,
 ) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError> {
     // # Correctness
     //
-    // The StateService can commit additional blocks while we are querying address balances.
+    // The StateService can commit additional blocks while we are querying balances.
 
     // Check if the finalized state changed while we were querying it
     let original_finalized_tip = db.tip();
 
-    let finalized_balance = db.partial_finalized_transparent_balance(addresses);
+    let finalized_balance = keys.finalized_balance(db);
 
     let finalized_tip = db.tip();
 
@@ -93,13 +106,13 @@ fn finalized_transparent_balance(
     Ok((finalized_balance, finalized_tip))
 }
 
-/// Returns the total transparent balance change for `addresses` in the non-finalized chain,
+/// Returns the total transparent balance change for `keys` in the non-finalized chain,
 /// matching the balance for the `finalized_tip`.
 ///
-/// If the addresses do not exist in the non-finalized `chain`, returns zero.
-fn chain_transparent_balance_change(
+/// If the keys do not exist in the non-finalized `chain`, returns zero.
+fn chain_transparent_balance_change<K: IndexKeys>(
     chain: Arc<Chain>,
-    addresses: &HashSet<transparent::Address>,
+    keys: &K,
     finalized_tip: Option<Height>,
 ) -> (Amount<NegativeAllowed>, u64) {
     // # Correctness
@@ -126,7 +139,7 @@ fn chain_transparent_balance_change(
 
     // Correctness: the finalized balance already includes the blocks below the required root,
     // so only the blocks from that root are added, and each block is counted once.
-    chain.partial_transparent_balance_change_from(addresses, required_chain_root)
+    keys.chain_balance_change(&chain, required_chain_root)
 }
 
 /// Add the supplied finalized and non-finalized balances together,
@@ -136,8 +149,8 @@ fn apply_balance_change(
     (chain_balance_change, chain_received_change): (Amount<NegativeAllowed>, u64),
 ) -> amount::Result<(Amount<NonNegative>, u64)> {
     let balance = finalized_balance.constrain()? + chain_balance_change;
-    // Addresses could receive more than the max money supply by sending to themselves,
-    // use u64::MAX if the addition overflows.
+    // Addresses and keys could receive more than the max money supply by sending to
+    // themselves, use u64::MAX if the addition overflows.
     let received = finalized_received.saturating_add(chain_received_change);
     Ok((balance?.constrain()?, received))
 }

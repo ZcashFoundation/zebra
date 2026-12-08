@@ -51,7 +51,9 @@ const DATABASE_FORMAT_VERSION: u64 = 30;
 ///   reuses v29 state by moving its network directory to `state/v30`, without a resync or record
 ///   migration. A v30 node reuses only v29 state. A v29 reader panics on a PQ row, so it must not
 ///   open a v30 database. Retain a v29 backup for rollback: disabling old-database cleanup does not
-///   prevent this move.
+///   prevent this move. The PQ key index adds the `balance_by_pq_key` column family, and PQ key
+///   rows in the address location column families. A reused v29 database has no PQ coins, so its
+///   PQ key index starts empty.
 /// - 29.0.0: the NU7 Network Sustainability Mechanism pool widens new `ValueBalance` writes from
 ///   48 to 56 bytes and `BlockInfo` writes from 52 to 60 bytes. Legacy records remain readable with
 ///   a zero NSM balance. The registered upgrade reuses compatible v28 state by moving its network

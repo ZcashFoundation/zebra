@@ -39,7 +39,7 @@ use crate::{
 #[cfg(feature = "indexer")]
 use crate::request::Spend;
 
-use self::index::BlockTransparentTransfers;
+use self::index::{AddressBlockTransfers, BlockTransparentTransfers, TransferKey};
 
 pub mod index;
 
@@ -1897,18 +1897,18 @@ impl Chain {
         .cloned()
     }
 
-    // Address index queries
+    // Address and PQ key index queries
 
-    /// Returns the transparent transfers of `addresses` in the blocks of this chain at
-    /// `heights`, in chain order.
-    fn transparent_transfers<'a>(
+    /// Returns the transparent transfers of `keys` in the blocks of this chain at `heights`, in
+    /// chain order. The keys are addresses or PQ locks.
+    fn transfers<'a, K: TransferKey>(
         &'a self,
-        addresses: &'a HashSet<transparent::Address>,
+        keys: &'a HashSet<K>,
         heights: impl RangeBounds<Height>,
-    ) -> impl Iterator<Item = &'a index::AddressBlockTransfers> + 'a {
+    ) -> impl Iterator<Item = &'a AddressBlockTransfers> + 'a {
         self.transparent_transfers_by_height
             .range(heights)
-            .flat_map(move |(_height, transfers)| transfers.for_addresses(addresses))
+            .flat_map(move |(_height, transfers)| transfers.for_keys(keys))
     }
 
     /// Returns a tuple of the transparent balance change and the total received funds for
@@ -1939,8 +1939,33 @@ impl Chain {
         addresses: &HashSet<transparent::Address>,
         min_height: Height,
     ) -> (Amount<NegativeAllowed>, u64) {
+        self.balance_change_from(addresses, min_height)
+    }
+
+    /// Returns the balance change and the total received funds for the PQ coins locked to `keys`
+    /// in the blocks of this chain at `min_height` and above.
+    ///
+    /// # Correctness
+    ///
+    /// Callers should apply this change to the finalized balance of `keys`, under the same
+    /// conditions as [`Self::partial_transparent_balance_change_from`].
+    pub(crate) fn partial_pq_balance_change_from(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+        min_height: Height,
+    ) -> (Amount<NegativeAllowed>, u64) {
+        self.balance_change_from(keys, min_height)
+    }
+
+    /// Returns the balance change and the total received funds for `keys` in the blocks of this
+    /// chain at `min_height` and above.
+    fn balance_change_from<K: TransferKey>(
+        &self,
+        keys: &HashSet<K>,
+        min_height: Height,
+    ) -> (Amount<NegativeAllowed>, u64) {
         // Sum in i128, so partial sums can't overflow before the total is checked.
-        let (balance, received) = self.transparent_transfers(addresses, min_height..).fold(
+        let (balance, received) = self.transfers(keys, min_height..).fold(
             (0i128, 0u64),
             |(balance, received), transfers| {
                 (
@@ -1986,8 +2011,63 @@ impl Chain {
         BTreeMap<OutputLocation, transparent::Output>,
         BTreeSet<OutputLocation>,
     ) {
+        let (created_utxos, spent_utxos) =
+            self.utxo_changes(addresses, query_height_range, max_entries);
+        let created_utxos = created_utxos
+            .into_iter()
+            .map(|(out_loc, utxo)| (out_loc, utxo.utxo.output.clone()))
+            .collect();
+
+        (created_utxos, spent_utxos)
+    }
+
+    /// Returns the UTXO changes for the PQ coins locked to `keys` in this non-finalized chain:
+    /// - the PQ coins created by this chain in `query_height_range` that it doesn't spend,
+    ///   at most `max_entries` of them, the first in chain order, and
+    /// - the PQ coins this chain spends.
+    ///
+    /// # Correctness
+    ///
+    /// Callers should apply these changes to the finalized state UTXOs, under the same
+    /// conditions as [`Self::partial_transparent_utxo_changes`].
+    pub fn partial_pq_utxo_changes(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+        query_height_range: &RangeInclusive<Height>,
+        max_entries: Option<usize>,
+    ) -> (
+        BTreeMap<OutputLocation, transparent::PqOutput>,
+        BTreeSet<OutputLocation>,
+    ) {
+        let (created_utxos, spent_utxos) = self.utxo_changes(keys, query_height_range, max_entries);
+        let created_utxos = created_utxos
+            .into_iter()
+            .map(|(out_loc, utxo)| {
+                let output = utxo
+                    .utxo
+                    .pq_output()
+                    .expect("the PQ key index only holds PQ coins");
+                (out_loc, output)
+            })
+            .collect();
+
+        (created_utxos, spent_utxos)
+    }
+
+    /// Returns the UTXOs created by this chain for `keys` in `query_height_range` that it
+    /// doesn't spend, at most `max_entries` of them, the first in chain order, and the outputs
+    /// of `keys` this chain spends.
+    fn utxo_changes<'a, K: TransferKey>(
+        &'a self,
+        keys: &'a HashSet<K>,
+        query_height_range: &RangeInclusive<Height>,
+        max_entries: Option<usize>,
+    ) -> (
+        BTreeMap<OutputLocation, &'a Arc<transparent::OrderedUtxo>>,
+        BTreeSet<OutputLocation>,
+    ) {
         let spent_utxos: BTreeSet<OutputLocation> = self
-            .transparent_transfers(addresses, ..)
+            .transfers(keys, ..)
             .flat_map(|transfers| transfers.spent())
             .copied()
             .collect();
@@ -1998,19 +2078,15 @@ impl Chain {
         }
 
         // Only keep the outputs that can be in the result, so the memory used by this query is
-        // bounded by `max_entries`, not by the number of outputs the addresses received.
+        // bounded by `max_entries`, not by the number of outputs the keys received.
         let mut created_utxos = BTreeMap::new();
-        for transfers in self.transparent_transfers(addresses, query_height_range.clone()) {
+        for transfers in self.transfers(keys, query_height_range.clone()) {
             for (out_loc, utxo) in transfers.created() {
                 if !spent_utxos.contains(out_loc) {
                     insert_within_limit(&mut created_utxos, *out_loc, utxo, max_entries);
                 }
             }
         }
-        let created_utxos = created_utxos
-            .into_iter()
-            .map(|(out_loc, utxo)| (out_loc, utxo.utxo.output.clone()))
-            .collect();
 
         (created_utxos, spent_utxos)
     }
@@ -2023,7 +2099,18 @@ impl Chain {
         &self,
         addresses: &HashSet<transparent::Address>,
     ) -> usize {
-        self.transparent_transfers(addresses, ..)
+        self.spent_utxo_count(addresses)
+    }
+
+    /// Returns the number of PQ coins locked to `keys` that this partial non-finalized chain
+    /// spends. See [`Self::partial_transparent_spent_utxo_count`].
+    pub fn partial_pq_spent_utxo_count(&self, keys: &HashSet<transparent::PqLock>) -> usize {
+        self.spent_utxo_count(keys)
+    }
+
+    /// Returns the number of UTXOs of `keys` that this chain spends.
+    fn spent_utxo_count<K: TransferKey>(&self, keys: &HashSet<K>) -> usize {
+        self.transfers(keys, ..)
             .map(|transfers| transfers.spent().len())
             .sum()
     }
@@ -2054,15 +2141,43 @@ impl Chain {
         query_height_range: RangeInclusive<Height>,
         max_entries: Option<usize>,
     ) -> BTreeMap<TransactionLocation, transaction::Hash> {
+        self.tx_ids(addresses, query_height_range, max_entries)
+    }
+
+    /// Returns the [`transaction::Hash`]es that send to or spend from the PQ coins locked to
+    /// `keys` in this non-finalized chain, filtered using the `query_height_range`, at most
+    /// `max_entries` of them, the first in chain order.
+    ///
+    /// # Correctness
+    ///
+    /// Callers should combine these transactions with the finalized state transactions, under
+    /// the same conditions as [`Self::partial_transparent_tx_ids`].
+    pub fn partial_pq_tx_ids(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+        query_height_range: RangeInclusive<Height>,
+        max_entries: Option<usize>,
+    ) -> BTreeMap<TransactionLocation, transaction::Hash> {
+        self.tx_ids(keys, query_height_range, max_entries)
+    }
+
+    /// Returns the [`transaction::Hash`]es that send to or spend from `keys` in this chain,
+    /// within `query_height_range`, at most `max_entries` of them, the first in chain order.
+    fn tx_ids<K: TransferKey>(
+        &self,
+        keys: &HashSet<K>,
+        query_height_range: RangeInclusive<Height>,
+        max_entries: Option<usize>,
+    ) -> BTreeMap<TransactionLocation, transaction::Hash> {
         // `BTreeMap::range` panics on a range that ends before it starts.
         if query_height_range.is_empty() {
             return BTreeMap::new();
         }
 
         // Keep the result bounded by `max_entries`, not by the number of transactions the
-        // addresses have in this chain.
+        // keys have in this chain.
         let mut tx_ids = BTreeMap::new();
-        for transfers in self.transparent_transfers(addresses, query_height_range) {
+        for transfers in self.transfers(keys, query_height_range) {
             for (tx_loc, tx_hash) in transfers.transactions() {
                 insert_within_limit(&mut tx_ids, *tx_loc, *tx_hash, max_entries);
             }
