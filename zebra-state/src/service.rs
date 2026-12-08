@@ -294,6 +294,12 @@ impl MiningCandidate {
 /// would be without early work.
 const MINING_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long a request waits for the block write task to answer it from its non-finalized queue.
+///
+/// The task answers between block commits, which take well under a second each. This bounds the
+/// wait when it is busy with a long queue of blocks.
+const WRITE_TASK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Publishes the early mining work on a block to `candidates`, and withdraws the work when the
 /// verifier's guard is dropped, or after [`MINING_CANDIDATE_TIMEOUT`].
 ///
@@ -1736,8 +1742,9 @@ impl Service<Request> for StateService {
 
                 let span = Span::current();
                 async move {
-                    rsp_rx
+                    tokio::time::timeout(WRITE_TASK_RESPONSE_TIMEOUT, rsp_rx)
                         .await
+                        .map_err(|_elapsed| PreciousError::PreciousRequestTimedOut)?
                         .map_err(|_recv_error| PreciousError::PreciousRequestDropped)
                         .and_then(|result| result)
                         .map_err(BoxError::from)
