@@ -320,10 +320,6 @@ pub enum PreciousError {
     #[error("Block not found")]
     MissingBlock(block::Hash),
 
-    /// The state is checkpointing blocks and cannot change non-finalized chain preferences.
-    #[error("cannot prefer blocks while still committing checkpointed blocks")]
-    ProcessingCheckpointedBlocks,
-
     /// Sending the precious block request to the block write task failed.
     #[error("failed to send precious block request to block write task")]
     SendPreciousRequestFailed,
