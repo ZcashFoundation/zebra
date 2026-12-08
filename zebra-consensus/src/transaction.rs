@@ -920,7 +920,8 @@ fn check_structure_and_network_rules(
     // [NU8 onward] The Sapling pool is closed to new value, and coinbase transactions can't create
     // Sapling notes (ZIP 219). These rules run after the branch ID check, so the mempool rejects a
     // transaction signed for NU7 by a peer that hasn't reached NU8 yet as `WrongConsensusBranchId`,
-    // which it doesn't score during the activation grace period.
+    // which it doesn't score during the activation grace period. A v4 transaction has no branch ID,
+    // so the mempool's peer scoring exempts a v4 deposit instead.
     check::sapling_value_balance_non_negative(tx, network_upgrade)?;
     check::coinbase_sapling_outputs_empty(tx, network_upgrade)?;
 

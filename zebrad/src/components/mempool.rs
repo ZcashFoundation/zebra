@@ -148,7 +148,18 @@ fn adjusted_mempool_misbehavior_score(
             | TransactionError::LockedUntilAfterBlockTime(_)
     );
 
-    if is_grace_mismatch || is_future_branch_id || is_tip_relative_lock_time {
+    // A v4 transaction can't be valid from NU7, and its version error isn't scored, because a peer
+    // that hasn't reached NU7 can relay one honestly. The ZIP 219 balance rule only applies from
+    // NU8, but it runs before the version check, so it rejects a v4 Sapling deposit first. Only v4
+    // transactions have a Sapling bundle and no branch ID.
+    let is_v4_sapling_deposit = matches!(error, TransactionError::NegativeSaplingValueBalance)
+        && transaction_upgrade.is_none();
+
+    if is_grace_mismatch
+        || is_future_branch_id
+        || is_tip_relative_lock_time
+        || is_v4_sapling_deposit
+    {
         0
     } else {
         error.mempool_misbehavior_score()

@@ -131,6 +131,50 @@ fn unscheduled_branch_id_keeps_mempool_score() {
     );
 }
 
+/// A v4 Sapling deposit has no peer score from NU8, like any other v4 transaction from NU7, so a
+/// peer that hasn't reached NU7 can relay one. A deposit with a branch ID keeps its score.
+#[test]
+fn v4_sapling_deposit_from_nu8_has_no_mempool_score() {
+    // NU7 has no height of its own, so it activates with NU8, and a peer one block behind is at
+    // NU6.3, which accepts v4 transactions.
+    let network = ParametersBuilder::default()
+        .with_slow_start_interval(zebra_chain::block::Height::MIN)
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu6_3: Some(5),
+            nu8: Some(10),
+            ..Default::default()
+        })
+        .expect("activation heights are valid")
+        .clear_funding_streams()
+        .to_network()
+        .expect("configured network is valid");
+    let nu8 = NetworkUpgrade::Nu8
+        .activation_height(&network)
+        .expect("NU8 has an activation height");
+    let before_nu8 = nu8.previous().expect("NU8 activates above Height::MIN");
+    assert_eq!(
+        NetworkUpgrade::current(&network, before_nu8),
+        NetworkUpgrade::Nu6_3
+    );
+
+    let score = |error: &TransactionError, transaction_upgrade, height| {
+        adjusted_mempool_misbehavior_score(error, transaction_upgrade, height, &network)
+    };
+    for height in [nu8, Height(10_000)] {
+        // The version error doesn't score a v4 transaction, and the deposit rule, which runs
+        // before it, doesn't either.
+        let v4_unsupported = TransactionError::UnsupportedByNetworkUpgrade(4, NetworkUpgrade::Nu8);
+        assert_eq!(score(&v4_unsupported, None, height), 0, "{height:?}");
+        let deposit = TransactionError::NegativeSaplingValueBalance;
+        assert_eq!(score(&deposit, None, height), 0, "{height:?}");
+        assert_eq!(
+            score(&deposit, Some(NetworkUpgrade::Nu8), height),
+            100,
+            "{height:?}"
+        );
+    }
+}
+
 /// A stale NU6.2 branch ID at a maximum-height NU6.3 activation does not panic.
 #[test]
 fn stale_branch_id_at_max_nu6_3_height_has_no_mempool_score() {
