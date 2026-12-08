@@ -665,8 +665,8 @@ impl SemanticallyVerifiedBlock {
             if let Some(bundle) = transaction.transparent_bundle() {
                 bytes += size_of_val(bundle.vin.as_slice())
                     + size_of_val(bundle.vout.as_slice())
-                    + size_of_val(bundle.pq_vin.as_slice())
-                    + size_of_val(bundle.pq_vout.as_slice());
+                    + size_of_val(bundle.pq_inputs())
+                    + size_of_val(bundle.pq_outputs());
             }
         }
 

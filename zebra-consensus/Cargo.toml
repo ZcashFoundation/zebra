@@ -93,6 +93,7 @@ nonempty = { workspace = true }
 secp256k1 = { workspace = true }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
+sha2 = { workspace = true }
 spandoc = { workspace = true }
 sinsemilla = { workspace = true, features = ["test-dependencies"] }
 tempfile = { workspace = true }

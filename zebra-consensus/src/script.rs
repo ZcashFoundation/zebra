@@ -45,21 +45,37 @@ pub struct Request {
     /// A cached transaction, with the previous outputs and sighash context the script verifier
     /// needs.
     pub cached_ffi_transaction: Arc<CachedFfiTransaction>,
-    /// The index of an input in `cached_ffi_transaction`, used for verifying this request
+    /// The kind of the input that this request verifies.
+    pub kind: InputKind,
+    /// The index of the input among the inputs of its kind in `cached_ffi_transaction`.
     ///
     /// Coinbase inputs are rejected by the script verifier, because they do not spend a UTXO.
     pub input_index: usize,
 }
 
+/// The kind of a transparent input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputKind {
+    /// A legacy input, which spends a legacy coin.
+    Legacy,
+    /// A post-quantum (PQ) input of a V7 transaction, which spends a PQ coin.
+    Pq,
+}
+
 impl CachedItem for Request {
     /// Returns the input index under the digest of everything else the script verification reads.
+    ///
+    /// The digest of a PQ input's context commits to the input kind, so a PQ input never shares
+    /// a key with the legacy input at the same index.
     fn cache_key(&self) -> Option<CacheKey> {
-        self.cached_ffi_transaction
-            .context_digest()
-            .map(|context| CacheKey::Transparent {
-                context,
-                input_index: self.input_index,
-            })
+        match self.kind {
+            InputKind::Legacy => self.cached_ffi_transaction.context_digest(),
+            InputKind::Pq => self.cached_ffi_transaction.pq_context_digest(),
+        }
+        .map(|context| CacheKey::Transparent {
+            context,
+            input_index: self.input_index,
+        })
     }
 }
 
@@ -76,14 +92,19 @@ static VERIFIER: LazyLock<Cached<ServiceFn<VerifyFn>>> = LazyLock::new(|| {
 fn verify(req: Request) -> BoxFuture<'static, Result<(), BoxError>> {
     let Request {
         cached_ffi_transaction,
+        kind,
         input_index,
     } = req;
 
     let span = tracing::trace_span!("script");
     async move {
         // Script verification is CPU-bound so run in Rayon thread
-        spawn_fifo_and_convert(move || cached_ffi_transaction.is_valid(input_index)).await?;
-        tracing::trace!(input_index, "script verification succeeded");
+        spawn_fifo_and_convert(move || match kind {
+            InputKind::Legacy => cached_ffi_transaction.is_valid(input_index),
+            InputKind::Pq => cached_ffi_transaction.is_valid_pq(input_index),
+        })
+        .await?;
+        tracing::trace!(?kind, input_index, "script verification succeeded");
 
         Ok(())
     }

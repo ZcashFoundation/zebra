@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: '`miner_fees_are_valid` counts the post-quantum (PQ) outputs of a coinbase transaction as transparent outputs. `Transaction::is_valid_non_coinbase` returns `false` for a transaction with a PQ input that spends the null outpoint ([ZIP 248](https://zips.z.cash/zip-0248)). `VerifiedUnminedTx::p2sh_sigop_count` includes the signature checks of PQ inputs.'
+time: 2026-12-08T07:00:00.000000000Z

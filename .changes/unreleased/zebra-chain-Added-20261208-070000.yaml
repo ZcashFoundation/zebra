@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: 'With the `proptest-impl` feature, `TransparentSigningKey::p2pkh_unlock_script` signs a legacy input of a transaction that `Transaction::signed_transparent` cannot build, such as a V7 transaction with post-quantum inputs.'
+time: 2026-12-08T07:00:00.000000000Z
