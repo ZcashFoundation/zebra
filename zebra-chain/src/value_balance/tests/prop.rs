@@ -69,6 +69,27 @@ proptest! {
         prop_assert_eq!(constrained.fdldf_amount().zatoshis(), zatoshis);
     }
 
+    /// FDLDF counts exactly once in issued supply, including at the cap.
+    #[test]
+    fn fdldf_total_within_cap(
+        (subtotal, mut pools, fdldf) in (0..=MAX_MONEY).prop_flat_map(|subtotal| {
+            let available_zatoshis = MAX_MONEY - subtotal;
+            (
+                Just(subtotal),
+                issued_pools(subtotal),
+                prop_oneof![Just(available_zatoshis), 0..=available_zatoshis],
+            )
+        }),
+        nsm in any::<Amount<NonNegative>>(),
+    ) {
+        let _guard = zebra_test::init();
+
+        pools.set_nsm_amount(nsm);
+        pools.set_fdldf_amount(Amount::try_from(fdldf)?);
+
+        prop_assert_eq!(pools.total()?.zatoshis(), subtotal + fdldf);
+    }
+
     #[test]
     fn value_blance_add(
         value_balance1 in any::<ValueBalance<NegativeAllowed>>(),
@@ -280,4 +301,45 @@ proptest! {
         }
     }
 
+}
+
+/// Distributes the subtotal among the six issued pools preceding FDLDF.
+fn issued_pools(subtotal: i64) -> impl Strategy<Value = ValueBalance<NonNegative>> {
+    distributed_balances(subtotal, 6).prop_map(|amounts| {
+        let [transparent, sprout, sapling, orchard, deferred, ironwood] =
+            amounts.try_into().expect("six amounts were requested");
+
+        ValueBalance {
+            transparent,
+            sprout,
+            sapling,
+            orchard,
+            deferred,
+            ironwood,
+            nsm: Amount::zero(),
+            fdldf: Amount::zero(),
+        }
+    })
+}
+
+/// Distributes a nonnegative zatoshi subtotal across at least one pool.
+fn distributed_balances(total: i64, bins: usize) -> BoxedStrategy<Vec<Amount<NonNegative>>> {
+    assert!((0..=MAX_MONEY).contains(&total) && bins > 0);
+
+    let to_amount = |zatoshis: i64| {
+        Amount::try_from(zatoshis).expect("each allocation is within the valid subtotal")
+    };
+
+    if bins == 1 {
+        return Just(vec![to_amount(total)]).boxed();
+    }
+
+    (0..=total)
+        .prop_flat_map(move |last_amount| {
+            distributed_balances(total - last_amount, bins - 1).prop_map(move |mut amounts| {
+                amounts.push(to_amount(last_amount));
+                amounts
+            })
+        })
+        .boxed()
 }
