@@ -48,6 +48,8 @@ pub enum Error {
     TxInvalid(#[from] zebra_chain::Error),
     /// a signature of a V7 transaction input does not have the `SIGHASH_ALL` hash type
     SighashTypeNotAll,
+    /// the transaction spends post-quantum coins, but the caller did not supply them
+    PqCoinsMissing,
 }
 
 impl fmt::Display for Error {
@@ -64,6 +66,10 @@ impl fmt::Display for Error {
             Error::TxInvalid(e) => format!("tx is invalid: {e}"),
             Error::SighashTypeNotAll => {
                 "a signature of a V7 transaction input does not have the SIGHASH_ALL hash type"
+                    .to_owned()
+            }
+            Error::PqCoinsMissing => {
+                "the transaction spends post-quantum coins, but the caller did not supply them"
                     .to_owned()
             }
         })
@@ -83,6 +89,9 @@ pub struct CachedFfiTransaction {
     /// being verified.
     all_previous_outputs: Arc<Vec<transparent::Output>>,
 
+    /// The post-quantum (PQ) coins that the PQ inputs of the transaction spend, in PQ input order.
+    pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
+
     /// The sighasher context to use to compute sighashes.
     sighasher: SigHasher,
 
@@ -92,15 +101,25 @@ pub struct CachedFfiTransaction {
 }
 
 impl CachedFfiTransaction {
-    /// Construct a `CachedFfiTransaction` from a `Transaction` and the outputs
-    /// from previous transactions that match each input in the transaction
-    /// being verified.
+    /// Construct a `CachedFfiTransaction` from a `Transaction`, the outputs from previous
+    /// transactions that match each input in the transaction being verified, and the
+    /// post-quantum (PQ) coins that its PQ inputs spend.
+    ///
+    /// `all_previous_outputs` follows the order of the transparent inputs, and `pq_spent_outputs`
+    /// the order of the PQ inputs. Every V7 signature hash commits to the PQ coins, so the
+    /// signatures of the transparent inputs depend on them too.
     pub fn new(
         transaction: Arc<zebra_chain::transaction::Transaction>,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
-        let sighasher = SigHasher::new(&transaction, nu, all_previous_outputs.clone())?;
+        let sighasher = SigHasher::new(
+            &transaction,
+            nu,
+            all_previous_outputs.clone(),
+            pq_spent_outputs.clone(),
+        )?;
         // `SigHasher::new` has already rejected network upgrades without a consensus branch ID.
         let branch_id = nu
             .branch_id()
@@ -108,6 +127,7 @@ impl CachedFfiTransaction {
         let mut cached = Self {
             transaction,
             all_previous_outputs,
+            pq_spent_outputs,
             sighasher,
             context_digest: None,
         };
@@ -125,6 +145,27 @@ impl CachedFfiTransaction {
         }
 
         Ok(cached)
+    }
+
+    /// Construct a `CachedFfiTransaction` from a `Transaction` that spends no post-quantum (PQ)
+    /// coins, and the outputs from previous transactions that match each input in the
+    /// transaction being verified.
+    ///
+    /// Returns [`Error::PqCoinsMissing`] if the transaction has a PQ input. Use [`Self::new`] to
+    /// supply the coins that its PQ inputs spend.
+    pub fn new_legacy(
+        transaction: Arc<zebra_chain::transaction::Transaction>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        nu: NetworkUpgrade,
+    ) -> Result<Self, Error> {
+        if transaction
+            .transparent_bundle()
+            .is_some_and(|bundle| !bundle.pq_vin.is_empty())
+        {
+            return Err(Error::PqCoinsMissing);
+        }
+
+        Self::new(transaction, all_previous_outputs, Arc::new(Vec::new()), nu)
     }
 
     /// Returns the transparent inputs of this transaction, borrowed from the underlying
@@ -162,10 +203,12 @@ impl CachedFfiTransaction {
     ///
     /// It commits to the transaction's [`UnminedTxId`], whose legacy hash or authorizing data
     /// digest covers every signature script, to the consensus branch ID that sighashes are
-    /// computed under, and to the number of spent outputs and each one's value and length-prefixed
-    /// `scriptPubKey`, in input order. The script verification flags depend only on the transaction
-    /// version, which the ID commits to. Callers can remember a successful [`Self::is_valid`] under this digest and the
-    /// input index.
+    /// computed under, to the number of spent outputs and each one's value and length-prefixed
+    /// `scriptPubKey`, in input order, and to the number of spent post-quantum (PQ) coins and
+    /// each one's value and lock, in PQ input order. A V7 sighash commits to the PQ coins. The
+    /// script verification flags depend only on the transaction version, which the ID commits
+    /// to. Callers can remember a successful [`Self::is_valid`] under this digest and the input
+    /// index.
     ///
     /// [`Self::new`] computes the digest alongside the sighash precomputation, so this only copies
     /// it. It is `None` for coinbase transactions, transactions without transparent inputs, spent
@@ -199,6 +242,11 @@ impl CachedFfiTransaction {
             .zcash_serialize(&mut writer)?;
         for output in self.all_previous_outputs.iter() {
             output.zcash_serialize(&mut writer)?;
+        }
+        CompactSizeMessage::try_from(self.pq_spent_outputs.len())?.zcash_serialize(&mut writer)?;
+        for coin in self.pq_spent_outputs.iter() {
+            writer.write_all(&coin.value.zatoshis().to_le_bytes())?;
+            writer.write_all(&coin.lock.lookup_key())?;
         }
         Ok(())
     }

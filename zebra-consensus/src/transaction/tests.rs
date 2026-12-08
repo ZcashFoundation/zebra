@@ -4251,7 +4251,13 @@ fn build_signed_v4_tx_with_joinsplit_data(
 
     // Compute the sighash
     let sighash = tx
-        .sighash(network_upgrade, HashType::ALL, Arc::new(Vec::new()), None)
+        .sighash(
+            network_upgrade,
+            HashType::ALL,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            None,
+        )
         .expect("sighash computation should succeed");
 
     // Sign the sighash
@@ -4396,7 +4402,13 @@ fn modify_joinsplit_bytes_and_resign(
         .expect("modified transaction should deserialize");
     let nu = NetworkUpgrade::current(network, height);
     let sighash = modified
-        .sighash(nu, HashType::ALL, Arc::new(Vec::new()), None)
+        .sighash(
+            nu,
+            HashType::ALL,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            None,
+        )
         .expect("network upgrade should be valid for tx");
     let sig = signing_key.sign(sighash.as_ref());
     let sig_offset = tx_bytes.len() - 64;
@@ -5836,7 +5848,7 @@ fn orchard_item(
     network_upgrade: NetworkUpgrade,
 ) -> crate::primitives::halo2::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), Arc::new(Vec::new()))
         .expect("a mainnet Orchard transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .orchard_bundle()
@@ -6081,7 +6093,7 @@ fn sapling_item(
     network_upgrade: NetworkUpgrade,
 ) -> crate::primitives::sapling::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), Arc::new(Vec::new()))
         .expect("a mainnet Sapling transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .sapling_bundle()

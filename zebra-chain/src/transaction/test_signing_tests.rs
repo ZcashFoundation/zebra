@@ -227,7 +227,11 @@ fn signed_transparent_v7_signs_the_zip_248_sighash() {
     assert_eq!(*hash_type, 0x01, "V7 signatures use SIGHASH_ALL");
 
     let sighash = tx
-        .sighasher(NetworkUpgrade::Nu8, Arc::new(vec![coin.clone()]))
+        .sighasher(
+            NetworkUpgrade::Nu8,
+            Arc::new(vec![coin.clone()]),
+            Arc::new(Vec::new()),
+        )
         .expect("the transaction has the NU8 branch ID and an output for its input")
         .sighash(
             HashType::ALL,

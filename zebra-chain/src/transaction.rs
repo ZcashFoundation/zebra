@@ -108,14 +108,19 @@ impl Transaction {
 
     /// Compute the sighash for this transaction.
     ///
+    /// `pq_spent_outputs` holds the post-quantum (PQ) coin that each PQ input spends, in PQ input
+    /// order, see [`SigHasher::new`].
+    ///
     /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
-    /// or if a V5 or later transaction isn't given one previous output for each transparent input.
-    /// Also returns an error for the shielded sighash of a V7 transaction, which has no shared one.
+    /// or if a V5 or later transaction isn't given one previous output for each transparent input
+    /// and one PQ coin for each PQ input. Also returns an error for the shielded sighash of a V7
+    /// transaction, which has no shared one.
     pub fn sighash(
         &self,
         network_upgrade: NetworkUpgrade,
         hash_type: sighash::HashType,
         all_previous_outputs: std::sync::Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: std::sync::Arc<Vec<transparent::PqOutput>>,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> Result<sighash::SigHash, Error> {
         if self.tx_version() == TxVersion::V7 && input_index_script_code.is_none() {
@@ -124,20 +129,35 @@ impl Transaction {
             ));
         }
 
-        let hasher = sighash::SigHasher::new(self, network_upgrade, all_previous_outputs)?;
+        let hasher = sighash::SigHasher::new(
+            self,
+            network_upgrade,
+            all_previous_outputs,
+            pq_spent_outputs,
+        )?;
         Ok(hasher.sighash(hash_type, input_index_script_code))
     }
 
     /// Returns a [`SigHasher`] for this transaction.
     ///
+    /// `pq_spent_outputs` holds the post-quantum (PQ) coin that each PQ input spends, in PQ input
+    /// order, see [`SigHasher::new`].
+    ///
     /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
-    /// or if a V5 or later transaction isn't given one previous output for each transparent input.
+    /// or if a V5 or later transaction isn't given one previous output for each transparent input
+    /// and one PQ coin for each PQ input.
     pub fn sighasher(
         &self,
         network_upgrade: NetworkUpgrade,
         all_previous_outputs: std::sync::Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: std::sync::Arc<Vec<transparent::PqOutput>>,
     ) -> Result<sighash::SigHasher, Error> {
-        sighash::SigHasher::new(self, network_upgrade, all_previous_outputs)
+        sighash::SigHasher::new(
+            self,
+            network_upgrade,
+            all_previous_outputs,
+            pq_spent_outputs,
+        )
     }
 
     /// Get this transaction's lock time.

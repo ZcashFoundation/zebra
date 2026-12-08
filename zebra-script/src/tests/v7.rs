@@ -137,6 +137,7 @@ fn sighash(
         &spend(version, &[]),
         network_upgrade(version),
         previous_outputs(lock_script),
+        Arc::new(Vec::new()),
     )
     .expect("the transaction has the branch ID of its network upgrade and one spent output")
     .sighash(hash_type, Some((0, script_code.to_vec())))
@@ -181,7 +182,7 @@ fn hash160(data: &[u8]) -> [u8; 20] {
 /// Verifies the input of a [`spend`] of `version` with `unlock_script`, which spends an output
 /// locked by `lock_script`.
 fn is_valid(version: TxVersion, unlock_script: &[u8], lock_script: &[u8]) -> Result<(), Error> {
-    CachedFfiTransaction::new(
+    CachedFfiTransaction::new_legacy(
         Arc::new(spend(version, unlock_script)),
         previous_outputs(lock_script),
         network_upgrade(version),
@@ -228,7 +229,7 @@ fn v7_inputs_signed_by_zcash_primitives_are_valid() {
     let tx = Arc::new(tx);
     let mut spent_outputs: Vec<_> = coins.into_iter().map(|(_, output)| output).collect();
     let is_valid = |spent_outputs: &[transparent::Output], input_index| {
-        CachedFfiTransaction::new(
+        CachedFfiTransaction::new_legacy(
             tx.clone(),
             Arc::new(spent_outputs.to_vec()),
             NetworkUpgrade::Nu8,

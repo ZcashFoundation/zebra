@@ -289,7 +289,11 @@ fn sighasher_preserves_the_ironwood_bundle() {
     assert!(tx.has_ironwood_shielded_data());
 
     let sighasher = tx
-        .sighasher(NetworkUpgrade::Nu6_3, std::sync::Arc::new(Vec::new()))
+        .sighasher(
+            NetworkUpgrade::Nu6_3,
+            std::sync::Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        )
         .expect("a v6 transaction at NU6.3 has a valid branch ID");
 
     let bundle = sighasher
@@ -670,6 +674,7 @@ fn test_vec143_1() -> Result<()> {
         &transaction,
         NetworkUpgrade::Overwinter,
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
     )
     .expect("network upgrade is valid for tx");
 
@@ -707,6 +712,7 @@ fn test_vec143_2() -> Result<()> {
         &transaction,
         NetworkUpgrade::Overwinter,
         Arc::new(all_previous_outputs),
+        Arc::new(Vec::new()),
     )
     .expect("network upgrade is valid for tx");
 
@@ -735,8 +741,13 @@ fn test_vec243_1() -> Result<()> {
 
     let transaction = ZIP243_1.zcash_deserialize_into::<Transaction>()?;
 
-    let hasher = SigHasher::new(&transaction, NetworkUpgrade::Sapling, Arc::new(Vec::new()))
-        .expect("network upgrade is valid for tx");
+    let hasher = SigHasher::new(
+        &transaction,
+        NetworkUpgrade::Sapling,
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+    )
+    .expect("network upgrade is valid for tx");
 
     let hash = hasher.sighash(HashType::ALL, None);
     let expected = "63d18534de5f2d1c9e169b73f9c783718adbef5c8a7d55b5e7a37affa1dd3ff3";
@@ -750,9 +761,13 @@ fn test_vec243_1() -> Result<()> {
     let _guard = span.enter();
     assert_eq!(expected, result);
 
-    let precomputed_tx_data =
-        PrecomputedTxData::new(&transaction, NetworkUpgrade::Sapling, Arc::new(Vec::new()))
-            .expect("network upgrade is valid for tx");
+    let precomputed_tx_data = PrecomputedTxData::new(
+        &transaction,
+        NetworkUpgrade::Sapling,
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+    )
+    .expect("network upgrade is valid for tx");
     let alt_sighash =
         crate::primitives::zcash_primitives::sighash(&precomputed_tx_data, HashType::ALL, None);
     let result = hex::encode(alt_sighash);
@@ -780,6 +795,7 @@ fn test_vec243_2() -> Result<()> {
         &transaction,
         NetworkUpgrade::Sapling,
         Arc::new(all_previous_outputs),
+        Arc::new(Vec::new()),
     )
     .expect("network upgrade is valid for tx");
 
@@ -810,6 +826,7 @@ fn test_vec243_2() -> Result<()> {
         &transaction,
         NetworkUpgrade::Sapling,
         Arc::new(all_previous_outputs),
+        Arc::new(Vec::new()),
     )
     .expect("network upgrade is valid for tx");
     let alt_sighash = crate::primitives::zcash_primitives::sighash(
@@ -843,6 +860,7 @@ fn test_vec243_3() -> Result<()> {
         &transaction,
         NetworkUpgrade::Sapling,
         Arc::new(all_previous_outputs),
+        Arc::new(Vec::new()),
     )
     .expect("network upgrade is valid for tx");
 
@@ -875,6 +893,7 @@ fn test_vec243_3() -> Result<()> {
         &transaction,
         NetworkUpgrade::Sapling,
         Arc::new(all_previous_outputs),
+        Arc::new(Vec::new()),
     )
     .expect("network upgrade is valid for tx");
     let alt_sighash = crate::primitives::zcash_primitives::sighash(
@@ -914,6 +933,7 @@ fn zip143_sighash() -> Result<()> {
                     NetworkUpgrade::try_from(test.consensus_branch_id).expect("network upgrade"),
                     HashType::from_bits(test.hash_type).expect("must be a valid HashType"),
                     Arc::new(all_previous_outputs),
+                    Arc::new(Vec::new()),
                     input_index.map(|input_index| {
                         (
                             input_index,
@@ -956,6 +976,7 @@ fn zip243_sighash() -> Result<()> {
                     NetworkUpgrade::try_from(test.consensus_branch_id).expect("network upgrade"),
                     HashType::from_bits(test.hash_type).expect("must be a valid HashType"),
                     Arc::new(all_previous_outputs),
+                    Arc::new(Vec::new()),
                     input_index.map(|input_index| {
                         (
                             input_index,
@@ -996,6 +1017,7 @@ fn zip244_sighash() -> Result<()> {
                     NetworkUpgrade::Nu5,
                     HashType::ALL,
                     all_previous_outputs.clone(),
+                    Arc::new(Vec::new()),
                     None,
                 )
                 .expect("network upgrade is valid for tx"),
@@ -1010,6 +1032,7 @@ fn zip244_sighash() -> Result<()> {
                         NetworkUpgrade::Nu5,
                         HashType::ALL,
                         all_previous_outputs,
+                        Arc::new(Vec::new()),
                         test.transparent_input
                             .map(|idx| (idx as _, test.script_pubkeys[idx as usize].clone())),
                     )
@@ -1082,9 +1105,13 @@ fn v7_sighashes_match_zcash_primitives() {
             })
             .collect();
 
-        let precomputed =
-            PrecomputedTxData::new(&tx, NetworkUpgrade::Nu8, Arc::new(previous_outputs.clone()))
-                .expect("the transaction has the NU8 branch ID and an output for each input");
+        let precomputed = PrecomputedTxData::new(
+            &tx,
+            NetworkUpgrade::Nu8,
+            Arc::new(previous_outputs.clone()),
+            Arc::new(Vec::new()),
+        )
+        .expect("the transaction has the NU8 branch ID and an output for each input");
         assert_eq!(precomputed.txid(), Some(tx.hash()));
         assert_eq!(
             ironwood_actions(precomputed.ironwood_bundle().as_ref()),
@@ -1096,7 +1123,11 @@ fn v7_sighashes_match_zcash_primitives() {
         ));
 
         let sighasher = tx
-            .sighasher(NetworkUpgrade::Nu8, Arc::new(previous_outputs.clone()))
+            .sighasher(
+                NetworkUpgrade::Nu8,
+                Arc::new(previous_outputs.clone()),
+                Arc::new(Vec::new()),
+            )
             .expect("the transaction has the NU8 branch ID and an output for each input");
         let library = PrecomputedSighashData::new_zip244_with_context(
             tx.inner().clone().into_data(),
@@ -1183,16 +1214,185 @@ fn v7_sighashes_match_zcash_primitives() {
         ),
     );
     let sighasher = v6
-        .sighasher(NetworkUpgrade::Nu6_3, Arc::new(Vec::new()))
+        .sighasher(
+            NetworkUpgrade::Nu6_3,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        )
         .expect("the transaction has the NU6.3 branch ID and no inputs");
     assert_eq!(sighasher.v7_sapling_sighashes(), None);
     assert_eq!(sighasher.v7_orchard_sighashes(), None);
     assert_eq!(sighasher.v7_ironwood_sighashes(), None);
 }
 
+/// Returns each signature hash of the V7 transaction `tx`, which spends `previous_outputs` and
+/// the post-quantum (PQ) coins `pq_coins`, labelled by the signature that signs it.
+fn every_v7_sighash(
+    tx: &Transaction,
+    previous_outputs: &[transparent::Output],
+    pq_coins: &[transparent::PqOutput],
+) -> Vec<(String, SigHash)> {
+    let sighasher = tx
+        .sighasher(
+            NetworkUpgrade::Nu8,
+            Arc::new(previous_outputs.to_vec()),
+            Arc::new(pq_coins.to_vec()),
+        )
+        .expect("the transaction has the NU8 branch ID, a spent output and a PQ coin per input");
+
+    let mut sighashes = Vec::new();
+    for (index, output) in previous_outputs.iter().enumerate() {
+        let script_code = output.lock_script.as_raw_bytes().to_vec();
+        sighashes.push((
+            format!("transparent input {index}"),
+            sighasher.sighash(HashType::ALL, Some((index, script_code))),
+        ));
+    }
+    for index in 0..pq_coins.len() {
+        sighashes.push((
+            format!("PQ input {index}"),
+            sighasher
+                .v7_pq_input_sighash(index)
+                .expect("the transaction has this PQ input"),
+        ));
+    }
+    for (bundle, bundle_sighashes) in [
+        ("Sapling", sighasher.v7_sapling_sighashes()),
+        ("Orchard", sighasher.v7_orchard_sighashes()),
+        ("Ironwood", sighasher.v7_ironwood_sighashes()),
+    ] {
+        let (positions, binding) = bundle_sighashes.expect("the transaction has each bundle");
+        for (index, sighash) in positions.into_iter().enumerate() {
+            sighashes.push((format!("{bundle} position {index}"), sighash));
+        }
+        sighashes.push((format!("{bundle} binding"), binding));
+    }
+
+    sighashes
+}
+
+/// Every signer of a V7 transaction with transparent inputs, PQ inputs, and Sapling, Orchard
+/// and Ironwood bundles commits to each PQ coin that the transaction spends ([ZIP 248]).
+///
+/// The transparent delta pins only the total value of the spent PQ coins. Another split of that
+/// total, another lock, another order of the coins, or another total changes every signature
+/// hash. So a host that shows two signers different descriptions of the coins gets signatures
+/// that are not valid together.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248#s-4b-pq_spent_outputs_digest
+#[test]
+fn every_signer_commits_to_each_spent_pq_coin() {
+    use zcash_primitives::transaction::{Authorized, TransactionData};
+    use zcash_transparent::bundle::{PqFormat, PqScheme};
+
+    use crate::transaction::arbitrary::fake_bundle_for_branch;
+
+    let _init_guard = zebra_test::init();
+
+    let v5: Vec<Transaction> = zip0244::TEST_VECTORS
+        .iter()
+        .map(|vector| {
+            vector
+                .tx
+                .zcash_deserialize_into()
+                .expect("the ZIP 244 test transactions are valid")
+        })
+        .collect();
+    let mut transparent_bundle = v5
+        .iter()
+        .filter_map(|tx| tx.transparent_bundle())
+        .find(|bundle| !bundle.vin.is_empty())
+        .cloned()
+        .expect("a ZIP 244 test transaction has a transparent input");
+    transparent_bundle.pq_vin = [(2, 5, 0xffff_fffe, &[0x51][..]), (3, 1, 0, &[0xaa, 0xbb])]
+        .iter()
+        .map(|&(byte, index, sequence, unlock_script)| {
+            (&transparent::PqInput {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([byte; 32]),
+                    index,
+                },
+                sequence,
+                unlock_script: Script::new(unlock_script),
+            })
+                .into()
+        })
+        .collect();
+    let sapling = v5
+        .iter()
+        .filter_map(|tx| tx.sapling_bundle())
+        .find(|bundle| !bundle.shielded_spends().is_empty())
+        .cloned()
+        .expect("a ZIP 244 test transaction has a Sapling spend");
+    let data = TransactionData::<Authorized>::from_parts_v7(
+        BranchId::Nu8,
+        0,
+        0.into(),
+        Some(transparent_bundle),
+        Some(sapling),
+        fake_bundle_for_branch(BranchId::Nu8, ::orchard::ValuePool::Orchard, 2, 1),
+        fake_bundle_for_branch(BranchId::Nu8, ::orchard::ValuePool::Ironwood, 2, 2),
+    );
+    let mut bytes = Vec::new();
+    data.freeze()
+        .expect("the transaction has a valid format")
+        .write(&mut bytes)
+        .expect("writing to a vector does not fail");
+    let tx: Transaction = bytes
+        .zcash_deserialize_into()
+        .expect("Zebra reads a transaction that zcash_primitives wrote");
+
+    // Each input spends another amount and script.
+    let previous_outputs: Vec<_> = (1..=tx.inputs().len())
+        .map(|input| transparent::Output {
+            value: Amount::try_from(u64::try_from(input).expect("a small count"))
+                .expect("a small amount"),
+            lock_script: Script::new(&vec![0x51; input]),
+        })
+        .collect();
+    let coin = |value: i64, commitment: u8| {
+        transparent::PqOutput::new(
+            value.try_into().expect("a small amount"),
+            transparent::PqLock {
+                format: PqFormat::ZERO,
+                scheme: PqScheme::BONSAI,
+                commitment: [commitment; 32],
+            },
+        )
+    };
+    let coins = [coin(2000, 0x33), coin(1, 0x44)];
+    let other_coins = [
+        ("values swapped", [coin(1, 0x33), coin(2000, 0x44)]),
+        ("coin 0 relocked", [coin(2000, 0x99), coin(1, 0x44)]),
+        ("coins swapped", [coin(1, 0x44), coin(2000, 0x33)]),
+        ("one value changed", [coin(2001, 0x33), coin(1, 0x44)]),
+    ];
+
+    let sighashes = every_v7_sighash(&tx, &previous_outputs, &coins);
+    // Each input, each Sapling spend, each action, and each binding signature has a sighash.
+    let positions = tx.inputs().len()
+        + coins.len()
+        + tx.sapling_bundle()
+            .map_or(0, |bundle| bundle.shielded_spends().len())
+        + tx.orchard_bundle()
+            .map_or(0, |bundle| bundle.actions().len())
+        + tx.ironwood_bundle()
+            .map_or(0, |bundle| bundle.actions().len());
+    assert_eq!(sighashes.len(), positions + 3);
+    for (story, other_coins) in &other_coins {
+        let other_sighashes = every_v7_sighash(&tx, &previous_outputs, other_coins);
+        for ((label, sighash), (_, other_sighash)) in sighashes.iter().zip(&other_sighashes) {
+            assert_ne!(
+                sighash, other_sighash,
+                "the {label} sighash does not commit to the PQ coins: {story}",
+            );
+        }
+    }
+}
+
 /// A V7 sighash encodes the position of a signature in two bytes, so transaction data with
-/// 65,536 transparent inputs, Sapling spends, Orchard actions or Ironwood actions is accepted
-/// for hashing, and data with one more is an error.
+/// 65,536 transparent inputs, post-quantum (PQ) inputs, Sapling spends, Orchard actions or
+/// Ironwood actions is accepted for hashing, and data with one more is an error.
 #[test]
 fn v7_sighash_positions_fit_in_two_bytes() {
     use zcash_primitives::transaction::{Authorized, TransactionData};
@@ -1229,6 +1429,24 @@ fn v7_sighash_positions_fit_in_two_bytes() {
         )
         .transparent_bundle()
         .cloned()
+    };
+    let pq = |inputs: usize| zcash_transparent::bundle::Bundle {
+        vin: Vec::new(),
+        vout: Vec::new(),
+        pq_vin: vec![
+            (&transparent::PqInput {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([1; 32]),
+                    index: 0,
+                },
+                sequence: u32::MAX,
+                unlock_script: Script::new(&[0; 2]),
+            })
+                .into();
+            inputs
+        ],
+        pq_vout: Vec::new(),
+        authorization: zcash_transparent::bundle::Authorized,
     };
     let sapling = |spends: usize| {
         let bundle = zip0244::TEST_VECTORS
@@ -1267,12 +1485,16 @@ fn v7_sighash_positions_fit_in_two_bytes() {
     };
 
     for count in [MAX_POSITIONS, MAX_POSITIONS + 1] {
-        for kind in 0..4 {
+        for kind in 0..5 {
             let data = TransactionData::<Authorized>::from_parts_v7(
                 BranchId::Nu8,
                 0,
                 0.into(),
-                (kind == 0).then(|| transparent(count)).flatten(),
+                match kind {
+                    0 => transparent(count),
+                    4 => Some(pq(count)),
+                    _ => None,
+                },
                 (kind == 1).then(|| sapling(count)).flatten(),
                 (kind == 2)
                     .then(|| actions(::orchard::ValuePool::Orchard, count))
@@ -1325,8 +1547,13 @@ fn sprout_version_7_is_not_a_v7_transaction() {
     assert_eq!(tx.version(), 7);
     assert!(!tx.is_overwintered());
 
-    PrecomputedTxData::new(&tx, NetworkUpgrade::Canopy, Arc::new(Vec::new()))
-        .expect("the limit on V7 signature positions is for V7 transactions only");
+    PrecomputedTxData::new(
+        &tx,
+        NetworkUpgrade::Canopy,
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+    )
+    .expect("the limit on V7 signature positions is for V7 transactions only");
 }
 
 /// Real Orchard proofs from mined transactions must have the canonical size, and padding
@@ -1385,29 +1612,53 @@ fn consensus_branch_id() {
 
             // All computations should succeed under the tx nu.
 
-            PrecomputedTxData::new(&tx, tx_nu, Arc::new(Vec::new()))
+            PrecomputedTxData::new(&tx, tx_nu, Arc::new(Vec::new()), Arc::new(Vec::new()))
                 .expect("network upgrade is valid for tx");
-            sighash::SigHasher::new(&tx, tx_nu, Arc::new(Vec::new()))
+            sighash::SigHasher::new(&tx, tx_nu, Arc::new(Vec::new()), Arc::new(Vec::new()))
                 .expect("network upgrade is valid for tx");
-            tx.sighash(tx_nu, HashType::ALL, Arc::new(Vec::new()), None)
-                .expect("network upgrade is valid for tx");
+            tx.sighash(
+                tx_nu,
+                HashType::ALL,
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+                None,
+            )
+            .expect("network upgrade is valid for tx");
 
             // All computations should fail under an nu other than the tx one.
 
-            let err = PrecomputedTxData::new(&tx, any_other_nu, Arc::new(Vec::new())).unwrap_err();
+            let err = PrecomputedTxData::new(
+                &tx,
+                any_other_nu,
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, crate::Error::InvalidConsensusBranchId),
                 "precomputing tx sighash data errors under nu other than the tx one"
             );
 
-            let err = sighash::SigHasher::new(&tx, any_other_nu, Arc::new(Vec::new())).unwrap_err();
+            let err = sighash::SigHasher::new(
+                &tx,
+                any_other_nu,
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, crate::Error::InvalidConsensusBranchId),
                 "creating the sighasher errors under nu other than the tx one"
             );
 
             let err = tx
-                .sighash(any_other_nu, HashType::ALL, Arc::new(Vec::new()), None)
+                .sighash(
+                    any_other_nu,
+                    HashType::ALL,
+                    Arc::new(Vec::new()),
+                    Arc::new(Vec::new()),
+                    None,
+                )
                 .unwrap_err();
             assert!(
                 matches!(err, crate::Error::InvalidConsensusBranchId),
@@ -1457,7 +1708,13 @@ fn binding_signatures() {
                     }
 
                     let sighash = tx
-                        .sighash(nu, HashType::ALL, Arc::new(Vec::new()), None)
+                        .sighash(
+                            nu,
+                            HashType::ALL,
+                            Arc::new(Vec::new()),
+                            Arc::new(Vec::new()),
+                            None,
+                        )
                         .expect("network upgrade is valid for tx");
 
                     // Compute binding verification key from spend and output CVs.
@@ -2195,7 +2452,7 @@ fn sighash_of_every_input_is_linear_in_the_number_of_inputs() {
         let start = std::time::Instant::now();
 
         let sighasher = transaction
-            .sighasher(nu, all_previous_outputs.clone())
+            .sighasher(nu, all_previous_outputs.clone(), Arc::new(Vec::new()))
             .expect("network upgrade is valid for the transaction");
         let mut sighashes = std::collections::HashSet::new();
         for input_index in 0..all_previous_outputs.len() {
@@ -2285,11 +2542,15 @@ fn sighasher_checks_the_previous_output_count() {
     for (tx, nu) in [(&v5, NetworkUpgrade::Nu5), (&v6, NetworkUpgrade::Nu6_3)] {
         for count in [0, 1, 3] {
             assert!(
-                matches!(tx.sighasher(nu, outputs(count)), Err(Error::Conversion(_))),
+                matches!(
+                    tx.sighasher(nu, outputs(count), Arc::new(Vec::new())),
+                    Err(Error::Conversion(_))
+                ),
                 "{count} previous outputs for 2 inputs",
             );
         }
-        tx.sighasher(nu, outputs(2)).expect("matching count");
+        tx.sighasher(nu, outputs(2), Arc::new(Vec::new()))
+            .expect("matching count");
     }
 
     let v4 = Transaction::test_v4(
@@ -2299,7 +2560,7 @@ fn sighasher_checks_the_previous_output_count() {
         block::Height(0),
     );
     for count in 0..=3 {
-        v4.sighasher(NetworkUpgrade::Canopy, outputs(count))
+        v4.sighasher(NetworkUpgrade::Canopy, outputs(count), Arc::new(Vec::new()))
             .expect("V4 sighashes don't commit to the other previous outputs");
     }
 
@@ -2316,6 +2577,6 @@ fn sighasher_checks_the_previous_output_count() {
     );
     assert!(coinbase.is_coinbase());
     coinbase
-        .sighasher(NetworkUpgrade::Nu5, outputs(0))
+        .sighasher(NetworkUpgrade::Nu5, outputs(0), Arc::new(Vec::new()))
         .expect("a coinbase input has no previous output");
 }

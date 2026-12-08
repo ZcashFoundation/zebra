@@ -71,7 +71,12 @@ fn zip248_valid_vectors() {
                 lock_script: transparent::Script::new(script),
             })
             .collect();
-        let hasher = match SigHasher::new(&tx, NetworkUpgrade::Nu8, Arc::new(spent)) {
+        let hasher = match SigHasher::new(
+            &tx,
+            NetworkUpgrade::Nu8,
+            Arc::new(spent),
+            Arc::new(Vec::new()),
+        ) {
             Ok(hasher) => hasher,
             Err(error) => {
                 check(&format!("sighasher: {error:?}"), false);
@@ -118,11 +123,14 @@ fn zip248_valid_vectors() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Checks the bytes, identifiers and legacy signature hashes of each post-quantum corpus vector.
+/// Checks the bytes, identifiers and signature hashes of each post-quantum corpus vector. The
+/// signature hashes of the legacy inputs and of the post-quantum (PQ) inputs commit to the PQ
+/// coins that the transaction spends.
 #[test]
 fn zip248_pq_vectors() {
     let _init_guard = zebra_test::init();
 
+    let mut pq_signatures = 0;
     for test in pq::TEST_VECTORS {
         let name = test.name;
         let tx: Transaction = test.tx.zcash_deserialize_into().expect(name);
@@ -136,11 +144,6 @@ fn zip248_pq_vectors() {
         let rules = tx.check_v7_consensus_rules();
         assert!(rules.is_ok(), "{name}: {rules:?}");
 
-        // Zebra does not give the signature hasher the post-quantum coins that a transaction
-        // spends yet, so it can only hash a transaction without post-quantum inputs.
-        if !test.pq_spent_outputs.is_empty() {
-            continue;
-        }
         let spent: Vec<_> = test
             .amounts
             .iter()
@@ -150,7 +153,14 @@ fn zip248_pq_vectors() {
                 lock_script: transparent::Script::new(script),
             })
             .collect();
-        let hasher = SigHasher::new(&tx, NetworkUpgrade::Nu8, Arc::new(spent)).expect(name);
+        let pq_spent: Vec<_> = test.pq_spent_outputs.iter().map(pq_coin).collect();
+        let hasher = SigHasher::new(
+            &tx,
+            NetworkUpgrade::Nu8,
+            Arc::new(spent.clone()),
+            Arc::new(pq_spent.clone()),
+        )
+        .expect(name);
         let labels: Vec<_> = test
             .signature_labels
             .split(';')
@@ -158,15 +168,49 @@ fn zip248_pq_vectors() {
             .collect();
         assert_eq!(labels.len(), test.signature_digests.len(), "{name}");
         for (label, expected) in labels.iter().zip(test.signature_digests) {
-            let index: usize = label
-                .strip_prefix("t ")
-                .and_then(|index| index.parse().ok())
-                .expect("only legacy inputs sign a transaction without post-quantum inputs");
-            let script_code = test.script_pubkeys[index].to_vec();
-            let sighash = hasher.sighash(HashType::ALL, Some((index, script_code)));
+            let sighash = match label.split_once(' ') {
+                Some(("t", index)) => {
+                    let index: usize = index.parse().expect("a legacy input index");
+                    let script_code = test.script_pubkeys[index].to_vec();
+                    hasher.sighash(HashType::ALL, Some((index, script_code)))
+                }
+                Some(("pq", index)) => {
+                    pq_signatures += 1;
+                    hasher
+                        .v7_pq_input_sighash(index.parse().expect("a PQ input index"))
+                        .expect("the transaction has this PQ input")
+                }
+                _ => panic!("{name}: unknown signature label {label}"),
+            };
             assert_eq!(sighash.0, *expected, "{name} {label}");
         }
+        assert_eq!(hasher.v7_pq_input_sighash(pq_spent.len()), None, "{name}");
+
+        // Without the PQ coins, a transaction that spends them has no signature hashes.
+        if !pq_spent.is_empty() {
+            let missing = SigHasher::new(
+                &tx,
+                NetworkUpgrade::Nu8,
+                Arc::new(spent),
+                Arc::new(pq_spent[1..].to_vec()),
+            );
+            assert!(missing.is_err(), "{name}");
+        }
     }
+
+    // The MIXED and PQ_ONLY vectors each sign two PQ inputs.
+    assert_eq!(pq_signatures, 4);
+}
+
+/// Decodes a spent PQ coin of the post-quantum corpus: its value, then its format, scheme and
+/// commitment.
+fn pq_coin(encoded: &[u8; 42]) -> transparent::PqOutput {
+    let (value, lock) = encoded.split_at(8);
+    let value = i64::from_le_bytes(value.try_into().expect("8 bytes"));
+    let lock = transparent::PqLock::from_lookup_key(lock.try_into().expect("34 bytes"))
+        .expect("the corpus spends coins with defined locks");
+
+    transparent::PqOutput::new(value.try_into().expect("valid amount"), lock)
 }
 
 /// Checks that each invalid v7 vector fails to parse, or fails the rules that need no chain state.
@@ -302,7 +346,7 @@ fn v7_has_no_shared_sighash() {
 
     let tx: Transaction = pq::TEST_VECTORS[0].tx.zcash_deserialize_into().unwrap();
     assert!(matches!(
-        tx.sighash(NetworkUpgrade::Nu8, HashType::ALL, Arc::new(vec![]), None),
+        tx.sighash(NetworkUpgrade::Nu8, HashType::ALL, Arc::new(vec![]), Arc::new(Vec::new()), None),
         Err(Error::Conversion(error)) if error == "a V7 transaction has no shared shielded sighash"
     ));
 }

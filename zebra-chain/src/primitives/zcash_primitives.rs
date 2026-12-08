@@ -24,6 +24,8 @@ use crate::{parameters::NetworkUpgrade, transaction::Transaction};
 #[derive(Clone, Debug)]
 struct TransparentAuth {
     all_prev_outputs: Arc<Vec<transparent::Output>>,
+    /// The post-quantum (PQ) coin that each PQ input spends, in PQ input order.
+    pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
 }
 
 impl zcash_transparent::bundle::Authorization for TransparentAuth {
@@ -53,6 +55,14 @@ impl zcash_transparent::sighash::TransparentAuthorizingContext<Zatoshis> for Tra
                     prevout.lock_script.as_raw_bytes().into(),
                 ))
             })
+            .collect()
+    }
+
+    fn pq_spent_outputs(&self) -> Vec<zcash_transparent::bundle::PqTxOut<Zatoshis>> {
+        self.pq_spent_outputs
+            .iter()
+            .copied()
+            .map(Into::into)
             .collect()
     }
 }
@@ -208,26 +218,29 @@ impl From<Script> for zcash_transparent::address::Script {
     }
 }
 
-/// The number of transparent inputs, Sapling spends, Orchard actions or Ironwood actions whose
-/// position a V7 signature hash can encode: [ZIP 248] gives the position two bytes.
+/// The number of transparent inputs, post-quantum (PQ) inputs, Sapling spends, Orchard actions or
+/// Ironwood actions whose position a V7 signature hash can encode: [ZIP 248] gives the position
+/// two bytes.
 ///
 /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
 const MAX_V7_SIGNATURE_POSITIONS: usize = 1 << 16;
 
 /// Returns an error if a V7 signature hash can't encode the position of each transparent input,
-/// Sapling spend, Orchard action and Ironwood action of `data`. `zcash_primitives` panics when
-/// it is asked for the signature hash of such a position.
+/// PQ input, Sapling spend, Orchard action and Ironwood action of `data`. `zcash_primitives`
+/// panics when it is asked for the signature hash of such a position.
 ///
 /// No [`Transaction`] has one today. `zcash_primitives` limits each bundle of a V7 transaction
 /// to the size of a block when it reads or freezes the transaction, and the effecting data
-/// alone takes 40 bytes for a transparent input, 96 for a Sapling spend and 820 for an action,
-/// so there are at most 50,000 of any of them. This check does not rely on those sizes.
+/// alone takes 40 bytes for a transparent or PQ input, 96 for a Sapling spend and 820 for an
+/// action, so there are at most 50,000 of any of them. This check does not rely on those sizes.
 pub(crate) fn check_v7_signature_positions(
     data: &zp_tx::TransactionData<zp_tx::Authorized>,
 ) -> Result<(), Error> {
     let counts = [
         data.transparent_bundle()
             .map_or(0, |bundle| bundle.vin.len()),
+        data.transparent_bundle()
+            .map_or(0, |bundle| bundle.pq_vin.len()),
         data.sapling_bundle()
             .map_or(0, |bundle| bundle.shielded_spends().len()),
         data.orchard_bundle()
@@ -241,8 +254,8 @@ pub(crate) fn check_v7_signature_positions(
     {
         return Err(Error::Conversion(format!(
             "a V7 signature hash can't encode a position past {MAX_V7_SIGNATURE_POSITIONS}, but \
-             the transaction has {counts:?} transparent inputs, Sapling spends, Orchard actions \
-             and Ironwood actions"
+             the transaction has {counts:?} transparent inputs, PQ inputs, Sapling spends, \
+             Orchard actions and Ironwood actions"
         )));
     }
 
@@ -265,12 +278,18 @@ impl PrecomputedTxData {
     ///
     /// For V4 transactions, uses the network upgrade's consensus branch ID for the sighash,
     /// which must match the branch ID used when the transaction was signed.
+    ///
+    /// `pq_spent_outputs` holds the post-quantum (PQ) coin that each PQ input of `tx` spends, in
+    /// PQ input order. Every V7 signature hash commits to them.
+    ///
     /// Returns an error if `nu` doesn't have a valid consensus branch ID, or if a V5 or later
-    /// transaction isn't given one previous output for each transparent input.
+    /// transaction isn't given one previous output for each transparent input and one PQ coin
+    /// for each PQ input.
     pub(crate) fn new(
         tx: &Transaction,
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
     ) -> Result<PrecomputedTxData, Error> {
         let branch_id = nu
             .branch_id()
@@ -284,7 +303,7 @@ impl PrecomputedTxData {
             return Err(Error::InvalidConsensusBranchId);
         }
 
-        Self::from_transaction_with_branch_id(tx, branch_id, all_previous_outputs)
+        Self::from_transaction_with_branch_id(tx, branch_id, all_previous_outputs, pq_spent_outputs)
     }
 
     /// Computes precomputed sighash data with an explicit consensus branch ID.
@@ -292,12 +311,13 @@ impl PrecomputedTxData {
     /// Clones the transaction to get an owned `TransactionData` for `map_authorization`,
     /// reconstructing with the correct `branch_id` for V1-V4 sighash computation.
     ///
-    /// Returns an error for a V7 transaction with more transparent inputs, Sapling spends,
-    /// Orchard actions or Ironwood actions than [`MAX_V7_SIGNATURE_POSITIONS`].
+    /// Returns an error for a V7 transaction with more transparent inputs, post-quantum inputs,
+    /// Sapling spends, Orchard actions or Ironwood actions than [`MAX_V7_SIGNATURE_POSITIONS`].
     fn from_transaction_with_branch_id(
         tx: &crate::transaction::Transaction,
         branch_id: zcash_protocol::consensus::BranchId,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
     ) -> Result<PrecomputedTxData, Error> {
         let inner = tx.inner();
 
@@ -338,6 +358,7 @@ impl PrecomputedTxData {
                 MapTransparent {
                     auth: TransparentAuth {
                         all_prev_outputs: all_previous_outputs.clone(),
+                        pq_spent_outputs,
                     },
                 },
                 IdentityMap,
@@ -428,6 +449,32 @@ impl PrecomputedTxData {
             |index| IronwoodAction { index },
             IronwoodBinding,
         )
+    }
+
+    /// Returns the signature hash that the signatures of post-quantum (PQ) input `index` of a V7
+    /// transaction sign.
+    ///
+    /// Returns `None` if the transaction is not V7 or has no PQ input `index`.
+    pub(crate) fn v7_pq_input_sighash(&self, index: usize) -> Option<SigHash> {
+        // `zcash_primitives` panics on a PQ input that the transaction does not have.
+        if !self.has_v7_pq_input(index) {
+            return None;
+        }
+
+        let input = zp_tx::sighash::SignableInput::V7(
+            zp_tx::sighash::V7SignatureContext::TransparentPqInput { index },
+        );
+        Some(SigHash(*self.sighash_data.signature_hash(&input).as_ref()))
+    }
+
+    /// Returns `true` if the transaction is V7 and has a PQ input `index`.
+    fn has_v7_pq_input(&self, index: usize) -> bool {
+        let tx = self.sighash_data.tx();
+
+        tx.version() == zp_tx::TxVersion::V7
+            && tx
+                .transparent_bundle()
+                .is_some_and(|bundle| index < bundle.pq_vin.len())
     }
 
     /// Returns the signature hashes of the first `count` positions of a bundle of a V7
