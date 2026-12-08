@@ -37,7 +37,7 @@ use crate::{
 };
 
 use super::zebra_db::transparent::{
-    fetch_add_balance_and_received, BALANCE_BY_TRANSPARENT_ADDR,
+    fetch_add_balance_and_received, BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR,
     BALANCE_BY_TRANSPARENT_ADDR_MERGE_OP,
 };
 // Doc-only imports
@@ -1005,7 +1005,8 @@ impl DiskDb {
             .map(move |cf_name: String| {
                 let mut cf_options = db_options.clone();
 
-                if cf_name == BALANCE_BY_TRANSPARENT_ADDR {
+                // The PQ key balances use the address balance format and merge operator.
+                if cf_name == BALANCE_BY_TRANSPARENT_ADDR || cf_name == BALANCE_BY_PQ_KEY {
                     cf_options.set_merge_operator_associative(
                         BALANCE_BY_TRANSPARENT_ADDR_MERGE_OP,
                         fetch_add_balance_and_received,

@@ -29,15 +29,15 @@ use crate::{
     CheckpointVerifiedBlock, Config, SemanticallyVerifiedBlock, ValidateContextError,
 };
 
-fn amount(zatoshis: i64) -> Amount<NonNegative> {
+pub(super) fn amount(zatoshis: i64) -> Amount<NonNegative> {
     Amount::try_from(zatoshis).expect("test amounts are valid")
 }
 
-fn address() -> Address {
+pub(super) fn address() -> Address {
     Address::from_script_hash(NetworkKind::Mainnet, [0x42; 20])
 }
 
-fn outpoint(transaction: &Transaction, index: u32) -> OutPoint {
+pub(super) fn outpoint(transaction: &Transaction, index: u32) -> OutPoint {
     OutPoint {
         hash: transaction.hash(),
         index,
@@ -45,7 +45,7 @@ fn outpoint(transaction: &Transaction, index: u32) -> OutPoint {
 }
 
 /// Returns a coinbase transaction at `height` that pays `zatoshis` to [`address`].
-fn coinbase_tx(height: Height, zatoshis: i64) -> Arc<Transaction> {
+pub(super) fn coinbase_tx(height: Height, zatoshis: i64) -> Arc<Transaction> {
     Arc::new(Transaction::test_v1(
         vec![Input::Coinbase {
             height,
@@ -58,7 +58,7 @@ fn coinbase_tx(height: Height, zatoshis: i64) -> Arc<Transaction> {
 }
 
 /// Returns a child of `parent` with `transactions`. The first transaction must be a coinbase.
-fn child_block(parent: &Block, transactions: Vec<Arc<Transaction>>) -> Arc<Block> {
+pub(super) fn child_block(parent: &Block, transactions: Vec<Arc<Transaction>>) -> Arc<Block> {
     let mut header = *parent.header;
     header.previous_block_hash = parent.hash();
 
@@ -68,13 +68,13 @@ fn child_block(parent: &Block, transactions: Vec<Arc<Transaction>>) -> Arc<Block
     })
 }
 
-fn genesis() -> Arc<Block> {
+pub(super) fn genesis() -> Arc<Block> {
     zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
         .zcash_deserialize_into()
         .expect("mainnet genesis test vector deserializes")
 }
 
-fn commit(state: &mut FinalizedState, block: &Arc<Block>) {
+pub(super) fn commit(state: &mut FinalizedState, block: &Arc<Block>) {
     state
         .commit_finalized_direct(
             CheckpointVerifiedBlock::from(block.clone()).into(),

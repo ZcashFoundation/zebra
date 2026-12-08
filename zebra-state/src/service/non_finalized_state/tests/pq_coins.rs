@@ -27,10 +27,10 @@ use crate::{
 };
 
 /// The value of each coin the tests move.
-const TRANSFER_VALUE: i64 = 1_000;
+pub(super) const TRANSFER_VALUE: i64 = 1_000;
 
 /// Returns a legacy output of [`TRANSFER_VALUE`] that pays a P2PKH address made from `seed`.
-fn legacy_output(seed: u8) -> transparent::Output {
+pub(super) fn legacy_output(seed: u8) -> transparent::Output {
     transparent::Output::new(
         Amount::try_from(TRANSFER_VALUE).expect("valid amount"),
         transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [seed; 20]).script(),
@@ -38,13 +38,13 @@ fn legacy_output(seed: u8) -> transparent::Output {
 }
 
 /// Returns a PQ output of [`TRANSFER_VALUE`].
-fn transfer_pq_output() -> transparent::PqOutput {
+pub(super) fn transfer_pq_output() -> transparent::PqOutput {
     pq_output(TRANSFER_VALUE, 3)
 }
 
 /// Returns a child of `parent` that holds `parent`'s coinbase, with its height incremented, and
 /// `transactions`.
-fn child_with(parent: &Arc<Block>, transactions: Vec<Transaction>) -> Arc<Block> {
+pub(super) fn child_with(parent: &Arc<Block>, transactions: Vec<Transaction>) -> Arc<Block> {
     let mut block = Block::clone(&parent.make_fake_child());
     block.transactions.truncate(1);
     block
@@ -59,7 +59,7 @@ fn child_with(parent: &Arc<Block>, transactions: Vec<Transaction>) -> Arc<Block>
 
 /// Runs the state's spend checks on `block` against `chain`, then returns the block with the coins
 /// it spends.
-fn contextual(
+pub(super) fn contextual(
     block: Arc<Block>,
     chain: &Chain,
     finalized: &FinalizedState,
@@ -82,7 +82,7 @@ fn contextual(
 /// [`TRANSFER_VALUE`] that it creates.
 ///
 /// The block spends a coin that no state holds, so it is pushed with that coin supplied.
-fn fixtures() -> (FinalizedState, Chain, Arc<Block>, transparent::OutPoint) {
+pub(super) fn fixtures() -> (FinalizedState, Chain, Arc<Block>, transparent::OutPoint) {
     let network = Network::Mainnet;
     let finalized = FinalizedState::new(&Config::ephemeral(), &network)
         .expect("opening an ephemeral database succeeds");

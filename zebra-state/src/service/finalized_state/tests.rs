@@ -5,6 +5,7 @@
 mod indexer;
 mod migration;
 mod pq_coins;
+mod pq_key_index;
 mod prop;
 mod transparent;
 mod vectors;

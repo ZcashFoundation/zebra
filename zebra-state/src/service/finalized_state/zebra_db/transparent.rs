@@ -1,7 +1,8 @@
 //! Provides high-level access to database:
 //! - unspent [`transparent::Output`]s (UTXOs),
-//! - spent [`transparent::Output`]s, and
-//! - transparent address indexes.
+//! - spent [`transparent::Output`]s,
+//! - transparent address indexes, and
+//! - the post-quantum (PQ) key index, in [`pq_index`].
 //!
 //! This module makes sure that:
 //! - all disk writes happen inside a RocksDB transaction, and
@@ -35,7 +36,7 @@ use crate::{
             transparent::{
                 AddressBalanceLocation, AddressBalanceLocationChange, AddressBalanceLocationInner,
                 AddressBalanceLocationUpdates, AddressLocation, AddressTransaction,
-                AddressUnspentOutput, OutputLocation, StoredCoin,
+                AddressUnspentOutput, OutputLocation, PqKeyBalanceLocationUpdates, StoredCoin,
             },
             TransactionLocation,
         },
@@ -45,6 +46,10 @@ use crate::{
 };
 
 use super::super::TypedColumnFamily;
+
+pub(crate) mod pq_index;
+
+pub use pq_index::BALANCE_BY_PQ_KEY;
 
 /// The name of the transaction hash by spent outpoints column family.
 pub const TX_LOC_BY_SPENT_OUT_LOC: &str = "tx_loc_by_spent_out_loc";
@@ -370,19 +375,10 @@ impl ZebraDb {
         &self,
         addresses: &HashSet<transparent::Address>,
     ) -> (Amount<NonNegative>, u64) {
-        let balance: amount::Result<(Amount<NonNegative>, u64)> = addresses
-            .iter()
-            .filter_map(|address| self.address_balance(address))
-            .try_fold(
-                (Amount::zero(), 0),
-                |(a_balance, a_received): (Amount<NonNegative>, u64), (b_balance, b_received)| {
-                    let received = a_received.saturating_add(b_received);
-                    Ok(((a_balance + b_balance)?, received))
-                },
-            );
-
-        balance.expect(
-            "unexpected amount overflow: value balances are valid, so partial sum should be valid",
+        sum_balances(
+            addresses
+                .iter()
+                .filter_map(|address| self.address_balance(address)),
         )
     }
 
@@ -468,8 +464,28 @@ impl ZebraDb {
     }
 }
 
+/// Returns the total of finalized `balances` and received totals.
+///
+/// The received total saturates at `u64::MAX`, because coins sent back to the same address or
+/// key count again each time.
+fn sum_balances(
+    balances: impl IntoIterator<Item = (Amount<NonNegative>, u64)>,
+) -> (Amount<NonNegative>, u64) {
+    let balance: amount::Result<(Amount<NonNegative>, u64)> = balances.into_iter().try_fold(
+        (Amount::zero(), 0),
+        |(a_balance, a_received): (Amount<NonNegative>, u64), (b_balance, b_received)| {
+            let received = a_received.saturating_add(b_received);
+            Ok(((a_balance + b_balance)?, received))
+        },
+    );
+
+    balance.expect(
+        "unexpected amount overflow: value balances are valid, so partial sum should be valid",
+    )
+}
+
 /// Drops the last entries of `set` until it has at most `limit`, so memory and lookups stay
-/// bounded by the limit across all addresses, not just per address.
+/// bounded by the limit across all addresses or keys, not just per address or key.
 fn truncate_to_limit<T: Ord>(set: &mut BTreeSet<T>, limit: Option<usize>) {
     if let Some(limit) = limit {
         while set.len() > limit {
@@ -481,6 +497,10 @@ fn truncate_to_limit<T: Ord>(set: &mut BTreeSet<T>, limit: Option<usize>) {
 impl DiskWriteBatch {
     /// Prepare a database batch containing `finalized.block`'s transparent transaction indexes,
     /// and return it (without actually writing anything).
+    ///
+    /// The indexes are the address index, the spender index, and the post-quantum (PQ) key
+    /// index. `address_balances` and `pq_key_balances` hold the balances of the addresses and
+    /// PQ keys that the block changes, before the block.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_transparent_transaction_batch(
         &mut self,
@@ -495,6 +515,7 @@ impl DiskWriteBatch {
             OutputLocation,
         >,
         mut address_balances: AddressBalanceLocationUpdates,
+        pq_key_balances: PqKeyBalanceLocationUpdates,
     ) {
         let db = &zebra_db.db;
         let FinalizedBlock { block, height, .. } = finalized;
@@ -544,6 +565,17 @@ impl DiskWriteBatch {
         }
 
         self.prepare_transparent_balances_batch(db, address_balances);
+
+        // Index the PQ coins this block creates and spends, by key.
+        self.prepare_pq_key_index_batch(
+            db,
+            *height,
+            &block.transactions,
+            new_outputs_by_out_loc,
+            spent_utxos_by_outpoint,
+            spent_utxos_by_out_loc,
+            pq_key_balances,
+        );
     }
 
     /// Update `address_balances` in memory for the transparent transfers in `transactions`,
