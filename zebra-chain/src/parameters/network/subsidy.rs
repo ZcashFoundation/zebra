@@ -28,7 +28,9 @@ use crate::{
     value_balance::ValueBalance,
 };
 
-pub use check::{miner_fees_are_valid, subsidy_is_valid, CoinbaseTransactionError};
+pub use check::{
+    miner_fees_are_valid, subsidy_is_valid, v7_lockbox_deposits, CoinbaseTransactionError,
+};
 
 use constants::{
     BLOSSOM_POW_TARGET_SPACING_RATIO, FUNDING_STREAM_RECEIVER_DENOMINATOR,

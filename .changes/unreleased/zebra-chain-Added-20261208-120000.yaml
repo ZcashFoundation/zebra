@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: 'Added `parameters::subsidy::v7_lockbox_deposits`, the lockbox deposits that a V7 coinbase transaction must state.'
+time: 2026-12-08T12:00:00.000000000Z

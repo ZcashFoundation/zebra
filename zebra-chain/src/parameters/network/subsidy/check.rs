@@ -229,6 +229,25 @@ fn lockbox_id(receiver: FundingStreamReceiver) -> Option<u64> {
     (receiver == FundingStreamReceiver::Deferred).then_some(0)
 }
 
+/// Returns the lockbox deposits that a V7 coinbase transaction ([ZIP 248]) must state at `height`,
+/// as a lockbox identifier and a value, in ascending order of identifier.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules
+pub fn v7_lockbox_deposits(
+    height: Height,
+    net: &Network,
+    block_subsidy: Amount<NonNegative>,
+) -> Result<Vec<(u64, Amount<NonNegative>)>, SubsidyError> {
+    let mut deposits: Vec<_> = funding_stream_values(height, net, block_subsidy)?
+        .into_iter()
+        .filter_map(|(receiver, value)| Some((lockbox_id(receiver)?, value)))
+        .filter(|(_lockbox_id, value)| !value.is_zero())
+        .collect();
+    deposits.sort_unstable_by_key(|(lockbox_id, _value)| *lockbox_id);
+
+    Ok(deposits)
+}
+
 /// Returns `Ok(())` if `coinbase`, the coinbase bundle of a V7 coinbase transaction, states the
 /// block subsidy and the lockbox deposits of the block at `height`.
 ///
@@ -266,14 +285,9 @@ fn stated_subsidy_and_lockbox_deposits_are_valid(
         Err(SubsidyError::CoinbaseSubsidyMismatch)?;
     }
 
-    let mut expected_deposits: Vec<(u64, u64)> =
-        funding_stream_values(height, net, expected_block_subsidy)?
-            .into_iter()
-            .filter_map(|(receiver, value)| Some((lockbox_id(receiver)?, u64::from(value))))
-            .filter(|(_lockbox_id, value)| *value != 0)
-            .collect();
-    expected_deposits.sort_unstable();
-
+    let expected_deposits = v7_lockbox_deposits(height, net, expected_block_subsidy)?
+        .into_iter()
+        .map(|(lockbox_id, value)| (lockbox_id, u64::from(value)));
     let stated_deposits = coinbase
         .lockbox_deposits()
         .iter()
