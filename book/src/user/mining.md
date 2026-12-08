@@ -47,7 +47,7 @@ A miner address is required. Zebra accepts:
 
 - a transparent `p2pkh` or `p2sh` address,
 - a Unified Address, or
-- a Sapling shielded address, until NU8 (see [Sapling payouts](#sapling-payouts)).
+- a Sapling shielded address, on a network with no NU8 activation height (see [Sapling payouts](#sapling-payouts)).
 
 ```toml
 [mining]
