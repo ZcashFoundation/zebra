@@ -232,7 +232,7 @@ where
             deferred: self.deferred.constrain().map_err(Deferred)?,
             ironwood: self.ironwood.constrain().map_err(Ironwood)?,
             nsm: self.nsm.constrain().map_err(Nsm)?,
-            fdldf: Amount::zero(),
+            fdldf: self.fdldf.constrain().map_err(Fdldf)?,
         })
     }
 }
