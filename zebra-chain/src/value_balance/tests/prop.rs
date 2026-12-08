@@ -90,6 +90,23 @@ proptest! {
         prop_assert_eq!(pools.total()?.zatoshis(), subtotal + fdldf);
     }
 
+    /// FDLDF alone can push otherwise valid pools above the issued supply cap.
+    #[test]
+    fn fdldf_total_over_cap(
+        (mut pools, fdldf) in (1..=MAX_MONEY).prop_flat_map(|subtotal| {
+            let first_excess = MAX_MONEY - subtotal + 1;
+            (issued_pools(subtotal), prop_oneof![Just(first_excess), first_excess..=MAX_MONEY])
+        }),
+        nsm in any::<Amount<NonNegative>>(),
+    ) {
+        let _guard = zebra_test::init();
+
+        pools.set_nsm_amount(nsm);
+        pools.set_fdldf_amount(Amount::try_from(fdldf)?);
+
+        prop_assert!(pools.total().is_err());
+    }
+
     #[test]
     fn value_blance_add(
         value_balance1 in any::<ValueBalance<NegativeAllowed>>(),
