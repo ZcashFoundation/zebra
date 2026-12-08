@@ -290,10 +290,60 @@ pub enum TransactionError {
         sigops: u32,
     },
 
-    /// A V7 transaction has post-quantum transparent inputs or outputs, which Zebra does not
-    /// verify yet.
-    #[error("post-quantum transparent inputs and outputs are not supported yet")]
-    PqTransparentUnsupported,
+    /// A legacy transparent input spends a post-quantum (PQ) coin.
+    ///
+    /// A legacy input spends only a legacy coin, and a PQ input spends only a PQ coin. The txid
+    /// of the transaction that created a coin fixes the coin's kind, so the mismatch never
+    /// depends on the chain tip.
+    #[error("legacy transparent input {input_index} spends a post-quantum coin")]
+    LegacyInputSpendsPqCoin {
+        /// The index of the input among the legacy inputs.
+        input_index: usize,
+    },
+
+    /// A post-quantum (PQ) transparent input spends a legacy coin.
+    ///
+    /// See [`TransactionError::LegacyInputSpendsPqCoin`].
+    #[error("post-quantum transparent input {pq_input_index} spends a legacy coin")]
+    PqInputSpendsLegacyCoin {
+        /// The index of the input among the PQ inputs.
+        pq_input_index: usize,
+    },
+
+    /// A post-quantum (PQ) transparent input of a mempool transaction doesn't spend an unspent
+    /// coin in the best chain.
+    ///
+    /// Relay policy: the mempool doesn't let a PQ input spend an unmined coin, so it never looks
+    /// for the coin in the mempool. Blocks have no such rule.
+    #[error(
+        "post-quantum transparent input {pq_input_index} doesn't spend an unspent coin in the \
+         best chain"
+    )]
+    PqInputNotInBestChain {
+        /// The index of the input among the PQ inputs.
+        pq_input_index: usize,
+    },
+
+    /// A V7 transaction breaks a [ZIP 248] rule that depends only on the transaction.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    #[error("transaction breaks a ZIP 248 rule: {0}")]
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    V7Rule(zcash_primitives::transaction::V7ConsensusError),
+
+    /// The transparent value pool delta of a V7 transaction differs from the value of the coins
+    /// that its legacy and post-quantum inputs spend, less the value of its legacy and
+    /// post-quantum outputs.
+    #[error(
+        "the transparent value pool delta {delta} differs from the spent coins less the \
+         transparent outputs, {spent_less_created}"
+    )]
+    TransparentDeltaMismatch {
+        /// The transparent value pool delta that the transaction states.
+        delta: i64,
+        /// The value of the spent coins, less the value of the transparent outputs.
+        spent_less_created: i128,
+    },
 
     #[error("transaction uses an incorrect consensus branch id")]
     WrongConsensusBranchId,
@@ -461,11 +511,15 @@ impl TransactionError {
             | WrongConsensusBranchId
             | MissingConsensusBranchId
             | LockedUntilAfterBlockHeight(_)
-            | LockedUntilAfterBlockTime(_) => 100,
+            | LockedUntilAfterBlockTime(_)
+            | LegacyInputSpendsPqCoin { .. }
+            | PqInputSpendsLegacyCoin { .. }
+            | V7Rule(_)
+            | TransparentDeltaMismatch { .. } => 100,
 
-            // Zebra refuses post-quantum transparent entries only because it does not verify
-            // them yet, so a peer that relays them may be honest.
-            PqTransparentUnsupported => 0,
+            // Whether the coin is in the best chain depends on the tip, so a peer whose tip
+            // is ahead can honestly relay the transaction.
+            PqInputNotInBestChain { .. } => 0,
 
             // Standardness (policy) rejections must not be punished: non-standard
             // transactions are consensus-valid, and zcashd relays a reject message

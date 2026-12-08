@@ -3,7 +3,7 @@
 //! Regtest tests use this to put real, signed, spendable transactions into block templates and
 //! blocks.
 
-use secp256k1::{PublicKey, SecretKey};
+use secp256k1::{Message, PublicKey, SecretKey};
 use zcash_primitives::transaction::{
     builder::default_tx_expiry_delta,
     fees::{
@@ -28,7 +28,7 @@ use crate::{
     amount::{Amount, NonNegative},
     block::Height,
     parameters::{Network, NetworkKind},
-    transaction::{compat, Transaction},
+    transaction::{compat, HashType, SigHasher, Transaction},
     transparent, BoxError,
 };
 
@@ -60,6 +60,43 @@ impl TransparentSigningKey {
             }
             _ => unreachable!("a public key always hashes to a P2PKH address"),
         }
+    }
+
+    /// Returns the unlock script of legacy input `index` of the transaction that `sighasher`
+    /// hashes, which spends `spent_output`, a pay-to-public-key-hash output of this key: a
+    /// `SIGHASH_ALL` signature of this key, then its public key.
+    ///
+    /// Use it for transactions that [`Transaction::signed_transparent`] can't build, such as
+    /// V7 transactions with post-quantum inputs.
+    ///
+    /// # Panics
+    ///
+    /// If the transaction has no legacy input `index`.
+    pub fn p2pkh_unlock_script(
+        &self,
+        sighasher: &SigHasher,
+        index: usize,
+        spent_output: &transparent::Output,
+    ) -> transparent::Script {
+        let sighash = sighasher.sighash(
+            HashType::ALL,
+            Some((index, spent_output.lock_script.as_raw_bytes().to_vec())),
+        );
+        let mut signature = self
+            .secret
+            .sign_ecdsa(Message::from_digest(sighash.0))
+            .serialize_der()
+            .to_vec();
+        signature.push(u8::try_from(HashType::ALL.bits()).expect("hash types fit in a byte"));
+        let public_key = self.public.serialize();
+
+        let mut script = Vec::new();
+        for push in [&signature[..], &public_key[..]] {
+            script.push(u8::try_from(push.len()).expect("signatures and keys are short pushes"));
+            script.extend_from_slice(push);
+        }
+
+        transparent::Script::new(&script)
     }
 }
 

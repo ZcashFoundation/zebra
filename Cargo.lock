@@ -7397,6 +7397,7 @@ dependencies = [
  "rayon",
  "sapling-crypto",
  "serde",
+ "sha2 0.10.9",
  "sinsemilla",
  "spandoc",
  "thiserror 2.0.18",

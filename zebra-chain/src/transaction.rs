@@ -314,7 +314,8 @@ impl Transaction {
     }
 
     /// Returns `true` if this is not a coinbase transaction, and has valid inputs for a
-    /// non-coinbase transaction, that is, none of its transparent inputs has a null prevout.
+    /// non-coinbase transaction, that is, none of its legacy or post-quantum transparent inputs
+    /// has a null prevout.
     ///
     /// A V7 coinbase transaction has a coinbase bundle, and no null prevout.
     ///
@@ -323,6 +324,10 @@ impl Transaction {
     /// > A transparent input in a non-coinbase transaction MUST NOT have a null prevout.
     ///
     /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
+    ///
+    /// > A PQ input MUST NOT reference the null outpoint.
+    ///
+    /// <https://zips.z.cash/zip-0248>
     ///
     /// Note that a transaction can return `false` from both [`Transaction::is_coinbase`] and
     /// this method, for example a transaction with a null-prevout input alongside other
@@ -333,7 +338,9 @@ impl Transaction {
                 bundle
                     .vin
                     .iter()
-                    .all(|txin| *txin.prevout() != zcash_transparent::bundle::OutPoint::NULL)
+                    .map(|txin| txin.prevout())
+                    .chain(bundle.pq_vin.iter().map(|txin| txin.prevout()))
+                    .all(|prevout| *prevout != zcash_transparent::bundle::OutPoint::NULL)
             })
     }
 

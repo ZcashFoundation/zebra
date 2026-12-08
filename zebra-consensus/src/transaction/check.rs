@@ -11,6 +11,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 
+use zcash_primitives::transaction::zip248::BundleType;
 use zcash_script::{
     opcode::PossiblyBad,
     script::{self, Evaluable as _},
@@ -21,7 +22,7 @@ use zebra_chain::{
     block::Height,
     parameters::{Network, NetworkUpgrade},
     primitives::zcash_note_encryption,
-    transaction::{LockTime, Transaction},
+    transaction::{LockTime, Transaction, TxVersion},
     transparent,
 };
 
@@ -647,6 +648,68 @@ pub fn tx_transparent_coinbase_spends_maturity(
             .expect("load_spent_utxos_fut.await should return an error if a utxo is missing");
 
         zebra_state::check::transparent_coinbase_spend(spend, spend_restriction, &utxo)?;
+    }
+
+    Ok(())
+}
+
+/// Checks that the transparent value pool delta of a V7 `tx` equals the value of the coins that
+/// its legacy and post-quantum (PQ) inputs spend, less the value of its legacy and PQ outputs.
+/// Earlier transaction versions state no value pool deltas.
+///
+/// `spent_utxos` must hold the coin of every legacy and PQ input of `tx`.
+///
+/// # Consensus
+///
+/// > A full validator MUST verify that the value pool delta for `bundleType = 0` equals the
+/// > total value of the transparent inputs minus the total value of the transparent outputs
+///
+/// <https://zips.z.cash/zip-0248>
+///
+/// Transparent inputs and outputs include both kinds. The ZIP 248 rules in `zcash_primitives`
+/// check the delta against the outputs only, because they don't know the values of the spent
+/// coins.
+///
+/// The spent coins and the outputs fix the delta, so a mismatch never depends on the chain tip.
+pub fn transparent_delta_matches_spent_coins(
+    tx: &Transaction,
+    spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
+) -> Result<(), TransactionError> {
+    if tx.tx_version() != TxVersion::V7 {
+        return Ok(());
+    }
+
+    // Each value is at most `MAX_MONEY`, and a transaction has at most 2^17 inputs and fits in a
+    // block, so the sums can't overflow an `i128`.
+    let mut spent: i128 = 0;
+    for outpoint in tx.spent_outpoints() {
+        let utxo = spent_utxos
+            .get(&outpoint)
+            .ok_or(TransactionError::TransparentInputNotFound)?;
+        spent += i128::from(utxo.output.value().zatoshis());
+    }
+    let created: i128 = tx
+        .outputs()
+        .iter()
+        .map(|output| i128::from(output.value().zatoshis()))
+        .chain(
+            tx.pq_outputs()
+                .iter()
+                .map(|output| i128::from(output.value().zatoshis())),
+        )
+        .sum();
+
+    let delta = tx
+        .value_pool_deltas()
+        .value_delta(BundleType::TRANSPARENT)
+        .map_or(0, i64::from);
+    let spent_less_created = spent - created;
+
+    if i128::from(delta) != spent_less_created {
+        return Err(TransactionError::TransparentDeltaMismatch {
+            delta,
+            spent_less_created,
+        });
     }
 
     Ok(())
