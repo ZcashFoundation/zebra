@@ -181,6 +181,14 @@ impl FromDisk for BlockInfo {
         // Preserve the v28 pool-and-size prefix; append NSM after the block size.
         // Legacy layouts leave newer pools zero; ignore forward-compatible trailing bytes.
         match bytes.len() {
+            68.. => {
+                let size =
+                    u32::from_le_bytes(bytes[..4].try_into().expect("size occupies four bytes"));
+                let pools = ValueBalance::from_bytes(&bytes[4..68])
+                    .expect("stored v30 record contains valid nonnegative pools");
+
+                BlockInfo::new(pools, size)
+            }
             60.. => {
                 let mut value_pools = ValueBalance::<NonNegative>::from_bytes(&bytes[..48])
                     .expect("must work for 48 bytes");
