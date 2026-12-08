@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: 'Changed `client::TransactionTemplate::new_coinbase` and `new_coinbase_with_parent_pools` to build a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8, except at a height that has lockbox disbursements.'
+time: 2026-12-08T12:00:00.000000000Z

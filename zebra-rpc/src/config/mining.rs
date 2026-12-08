@@ -13,7 +13,7 @@ use zebra_chain::parameters::NetworkKind;
 /// The maximum length of the optional, arbitrary data in the script sig field of a coinbase tx.
 pub(crate) const MAX_MINER_DATA_LEN: usize = MAX_COINBASE_SCRIPT_LEN - MAX_COINBASE_HEIGHT_LEN;
 
-/// The marker Zebra prepends to the coinbase input of every block it builds.
+/// The marker Zebra prepends to the coinbase data of every block it builds.
 ///
 /// The zebra emoji (`U+1F993`), 4 UTF-8 bytes.
 pub(crate) const ZEBRA_COINBASE_MARKER: &str = "🦓";
@@ -26,6 +26,8 @@ pub(crate) const ZEBRA_COINBASE_SEPARATOR: &str = ": ";
 /// The coinbase data is the marker, separator, and user data in a single push, so the user
 /// portion is [`MAX_MINER_DATA_LEN`] minus the marker, separator, and the 2-byte `OP_PUSHDATA1`
 /// opcode (for pushes over 75 bytes).
+///
+/// A V7 coinbase bundle has the same data without the push, within its limit of 94 bytes.
 pub(crate) const MAX_USER_COINBASE_DATA_LEN: usize =
     MAX_MINER_DATA_LEN - ZEBRA_COINBASE_MARKER.len() - ZEBRA_COINBASE_SEPARATOR.len() - 2;
 
@@ -40,7 +42,7 @@ pub struct Config {
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub miner_address: Option<ZcashAddress>,
 
-    /// Optional tag that Zebra appends to the coinbase input of every block it builds, after the
+    /// Optional tag that Zebra appends to the coinbase data of every block it builds, after the
     /// Zebra `🦓` marker and a `: ` separator.
     ///
     /// Limited to `MAX_USER_COINBASE_DATA_LEN` bytes.
@@ -73,7 +75,7 @@ impl Config {
     }
 }
 
-/// Operator-configured data appended to the coinbase input of every block Zebra builds, after
+/// Operator-configured data appended to the coinbase data of every block Zebra builds, after
 /// Zebra's `🦓` marker and `: ` separator.
 ///
 /// Validated on construction to fit within the coinbase data budget, so an oversized value can't

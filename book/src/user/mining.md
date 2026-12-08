@@ -72,7 +72,7 @@ Once the configured network has an NU8 activation height, Zebra refuses to start
 
 [#extra-coinbase-data]: #extra-coinbase-data
 
-Zebra prepends a `🦓` marker to the coinbase input of every block it builds. Setting `extra_coinbase_data` adds your own tag (such as a pool name) after it, separated by `": "`:
+Zebra prepends a `🦓` marker to the coinbase data of every block it builds. Setting `extra_coinbase_data` adds your own tag (such as a pool name) after it, separated by `": "`:
 
 ```toml
 [mining]
@@ -82,11 +82,11 @@ extra_coinbase_data = "/MyPoolName/"
 
 How it's used:
 
-- Inserted into the coinbase input script, after the block height, `🦓` marker, and `": "` separator.
+- Inserted into the coinbase input script, after the block height, `🦓` marker, and `": "` separator. From NU8, the coinbase is a v7 transaction ([ZIP 248](https://zips.z.cash/zip-0248)) without an input, and its coinbase bundle has the marker, separator, and your data instead.
 - Limited to 86 bytes. If exceeded, Zebra refuses to start.
 - Optional. If unset, the block still carries the `🦓` marker, just no extra data.
 
-You can confirm the marker is applied by calling `getblocktemplate` and checking the `coinbasetxn.data` field (see [Testing the setup](#testing-the-setup)): after the height bytes you'll see the `🦓` marker (`f0 9f a6 93`), then — if `extra_coinbase_data` is set — the `": "` separator (`3a 20`) and your text.
+You can confirm the marker is applied by calling `getblocktemplate` and checking the `coinbasetxn.data` field (see [Testing the setup](#testing-the-setup)): after the height bytes (and, from NU8, the block subsidy and the lockbox deposits) you'll see the `🦓` marker (`f0 9f a6 93`), then — if `extra_coinbase_data` is set — the `": "` separator (`3a 20`) and your text.
 
 ### Miner memo
 

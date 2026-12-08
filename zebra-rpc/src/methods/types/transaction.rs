@@ -12,8 +12,9 @@ use zcash_script::script::Asm;
 
 use zcash_keys::address::Address;
 use zcash_primitives::transaction::{
-    builder::{BuildConfig, Builder},
+    builder::{BuildConfig, Builder, V7CoinbaseConfig},
     fees::fixed::FeeRule,
+    zip248::{CoinbaseBundle, LockboxId},
 };
 use zcash_protocol::{consensus::BlockHeight, memo::MemoBytes, value::ZatBalance, value::Zatoshis};
 use zebra_chain::{
@@ -22,7 +23,7 @@ use zebra_chain::{
     parameters::{
         subsidy::{
             block_subsidy, funding_stream_address, funding_stream_values, miner_subsidy,
-            nsm_fee_contribution,
+            nsm_fee_contribution, v7_lockbox_deposits,
         },
         Network, NetworkUpgrade,
     },
@@ -142,6 +143,11 @@ impl TransactionTemplate<NegativeOrZero> {
     /// The parent's NSM value balance is required from the NSM reissuance height, because it
     /// determines the block subsidy.
     /// The payout and negative `fee` include only net miner fees after the NSM contribution.
+    ///
+    /// From NU8, this is a V7 transaction ([ZIP 248]), except at a height that has lockbox
+    /// disbursements.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn new_coinbase_with_parent_pools(
         net: &Network,
         height: Height,
@@ -164,18 +170,24 @@ impl TransactionTemplate<NegativeOrZero> {
         let miner_reward = miner_subsidy(height, net, block_subsidy)? + miner_fees;
         let miner_reward = Zatoshis::try_from(miner_reward?)?;
 
-        let mut builder = Builder::new(
-            net,
-            BlockHeight::from(height),
+        // No V7 coinbase is valid in a block that has lockbox disbursements: it states the whole
+        // funding stream as its deposit. An earlier version stays valid.
+        let is_v7 = NetworkUpgrade::current(net, height) >= NetworkUpgrade::Nu8
+            && net.lockbox_disbursements(height).is_empty();
+        let build_config = if is_v7 {
+            let bundle = v7_coinbase_bundle(net, height, miner_params, block_subsidy)?;
+            BuildConfig::V7Coinbase(V7CoinbaseConfig::new(bundle, txs_fee.try_into()?))
+        } else {
             BuildConfig::Coinbase {
                 miner_data: miner_params.data().clone(),
-            },
-        );
+            }
+        };
+        let mut builder = Builder::new(net, BlockHeight::from(height), build_config);
 
         let default_memo = MemoBytes::empty();
         let memo = miner_params.memo().unwrap_or(&default_memo);
 
-        // ZIP-233 was dropped from the v6 transaction format, so no burn amount is set here. The
+        // Zebra doesn't accept ZIP 233 amounts, so no burn amount is set here. The
         // fees ZIP 235 removes from circulation are left out of the miner reward above, and need
         // no transaction field.
 
@@ -333,6 +345,36 @@ impl TransactionTemplate<NegativeOrZero> {
             required: true,
         })
     }
+}
+
+/// Returns the coinbase bundle of the V7 coinbase transaction of a block at `height`.
+fn v7_coinbase_bundle(
+    net: &Network,
+    height: Height,
+    miner_params: &MinerParams,
+    block_subsidy: Amount<NonNegative>,
+) -> Result<CoinbaseBundle, TransactionError> {
+    let invalid = || TransactionError::CoinbaseConstruction("invalid coinbase bundle".to_string());
+
+    let lockbox_deposits = v7_lockbox_deposits(height, net, block_subsidy)?
+        .into_iter()
+        .map(|(lockbox_id, value)| {
+            let lockbox_id = LockboxId::new(lockbox_id).ok_or_else(invalid)?;
+            Ok((lockbox_id, value.try_into()?))
+        })
+        .collect::<Result<_, TransactionError>>()?;
+
+    // The bundle has the miner data itself, not a script that pushes it.
+    let miner_data = miner_params.data().as_ref().map(|data| data.value());
+
+    CoinbaseBundle::from_parts(
+        height.into(),
+        block_subsidy.try_into()?,
+        lockbox_deposits,
+        miner_data.unwrap_or_default(),
+        None,
+    )
+    .ok_or_else(invalid)
 }
 
 /// A Transaction object as returned by `getrawtransaction` and `getblock` RPC

@@ -311,3 +311,98 @@ fn reserves_shielded_budget_for_sapling_coinbase() {
         sizing_tx.zcash_serialized_size()
     );
 }
+
+/// The fees of a block add at most `V7_COINBASE_FEE_BYTES` to its V7 coinbase, and transaction
+/// selection leaves exactly that much space for them, or none before V7.
+#[test]
+fn reserves_space_for_the_fees_of_a_v7_coinbase() {
+    use super::{super::CoinbaseCache, V7_COINBASE_FEE_BYTES};
+    use crate::config::mining::{default_miner_address, MinerAddressType};
+    use zebra_chain::parameters::{
+        subsidy::{nsm_reissuance_is_active, scheduled_block_subsidy},
+        testnet::ConfiguredActivationHeights,
+    };
+
+    let _init_guard = zebra_test::init();
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu7: Some(1),
+            nu8: Some(2),
+            ..Default::default()
+        }
+        .into(),
+    );
+    // The scheduled block subsidy is zero from some height. The search steps by 1,000 blocks.
+    let no_subsidy = (1..)
+        .map(|thousands| Height(thousands * 1_000))
+        .find(|height| scheduled_block_subsidy(*height, &network) == Ok(Amount::zero()))
+        .expect("the block subsidy halves until it is zero");
+
+    let transparent =
+        MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
+    let unified = default_miner_address(network.kind(), &MinerAddressType::Unified);
+    let ironwood = MinerParams::from(Address::decode(&network, unified).unwrap());
+
+    let mut unmined_tx = Network::Mainnet
+        .unmined_transactions_in_blocks(..)
+        .next()
+        .expect("should not be empty");
+    let fees = unmined_tx.miner_fee;
+    assert!(fees.zatoshis() > 1);
+
+    // Each height and miner, and the bytes that the fees add to the coinbase.
+    for (height, miner, fee_bytes) in [
+        (Height(1), &transparent, 0),
+        (Height(2), &transparent, 10),
+        (no_subsidy, &transparent, V7_COINBASE_FEE_BYTES),
+        (no_subsidy, &ironwood, V7_COINBASE_FEE_BYTES),
+    ] {
+        let parent_nsm_value_balance =
+            nsm_reissuance_is_active(height, &network).then(Amount::zero);
+        let coinbase = |fees| {
+            TransactionTemplate::new_coinbase_with_parent_pools(
+                &network,
+                height,
+                miner,
+                fees,
+                parent_nsm_value_balance,
+            )
+            .expect("valid coinbase transaction template")
+        };
+        let sizing = coinbase(Amount::zero());
+        let sizing_size = sizing.data.as_ref().len();
+        let with_fees_size = coinbase(fees).data.as_ref().len();
+        assert_eq!(with_fees_size - sizing_size, fee_bytes, "{height:?}");
+
+        // Transaction selection takes the sizing coinbase from the cache.
+        let cache = CoinbaseCache::default();
+        cache.store(height, Amount::zero(), parent_nsm_value_balance, sizing);
+
+        let safe_budget = usize::try_from(MAX_BLOCK_BYTES).expect("fits in memory")
+            - Header::serialized_size(&network)
+            - max_transaction_count_size()
+            - sizing_size
+            - if height < Height(2) {
+                0
+            } else {
+                V7_COINBASE_FEE_BYTES
+            };
+        let mut selected = |size| {
+            unmined_tx.transaction.size = size;
+
+            select_mempool_transactions(
+                &network,
+                height,
+                miner,
+                vec![unmined_tx.clone()],
+                TransactionDependencies::default(),
+                Some(&cache),
+                parent_nsm_value_balance,
+            )
+            .expect("the sizing coinbase is cached")
+            .len()
+        };
+        assert_eq!(selected(safe_budget), 1, "{height:?}");
+        assert_eq!(selected(safe_budget + 1), 0, "{height:?}");
+    }
+}
