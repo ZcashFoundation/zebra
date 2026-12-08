@@ -869,6 +869,14 @@ fn check_common_consensus_rules(
     network_upgrade: NetworkUpgrade,
     network: &Network,
 ) -> Result<(), TransactionError> {
+    // TODO: remove this check when Zebra verifies post-quantum transparent spends.
+    if tx
+        .transparent_bundle()
+        .is_some_and(|bundle| bundle.has_pq_entries())
+    {
+        return Err(TransactionError::PqTransparentUnsupported);
+    }
+
     // LOCAL ONLY: upstream rejects every V7 transaction here until its v7 verification lands.
     // This stand-in accepts a V7 transaction from NU8 if it has no shielded data.
     if tx.tx_version() == TxVersion::V7 {

@@ -6336,6 +6336,97 @@ async fn v7_transaction_is_not_supported_yet() {
     }
 }
 
+/// Until Zebra verifies post-quantum transparent spends, the block and mempool verifiers reject a
+/// V7 transaction with a post-quantum output, without penalizing the peer that sent it.
+#[tokio::test]
+async fn v7_transaction_with_a_pq_output_is_not_supported_yet() {
+    use zcash_primitives::transaction::{Authorized, TransactionData};
+    use zcash_protocol::{
+        consensus::BranchId,
+        value::{ZatBalance, Zatoshis},
+    };
+    use zcash_transparent::{
+        address::Script,
+        bundle::{self, OutPoint, PqFormat, PqScheme, PqTxOut, TxIn},
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu8: Some(10),
+        ..Default::default()
+    });
+    let height = Height(10);
+    let state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
+
+    // One legacy input that spends 10_000 zatoshis, and one post-quantum output of 9_000.
+    let bundle = bundle::Bundle {
+        vin: vec![TxIn::from_parts(
+            OutPoint::new([1; 32], 0),
+            Script(zcash_script::script::Code(vec![])),
+            u32::MAX,
+        )],
+        vout: Vec::new(),
+        pq_vin: Vec::new(),
+        pq_vout: vec![PqTxOut::new(
+            Zatoshis::const_from_u64(9_000),
+            PqFormat::ZERO,
+            PqScheme::BONSAI,
+            [7; 32],
+        )],
+        authorization: bundle::Authorized,
+    };
+    let mut bytes = Vec::new();
+    TransactionData::<Authorized>::from_parts_v7_balanced(
+        BranchId::Nu8,
+        0,
+        0.into(),
+        ZatBalance::const_from_i64(1_000),
+        Some(bundle),
+        None,
+        None,
+        None,
+    )
+    .expect("the transaction balances")
+    .freeze()
+    .expect("a V7 transaction with a post-quantum output is well formed")
+    .write(&mut bytes)
+    .expect("writing to a Vec never fails");
+    let tx: Arc<Transaction> = bytes
+        .zcash_deserialize_into()
+        .expect("a V7 transaction deserializes");
+
+    let block_rsp = BlockTxVerifier::new(&network, state.clone())
+        .oneshot(BlockRequest {
+            transaction_hash: tx.hash(),
+            transaction: tx.clone(),
+            known_utxos: Arc::new(HashMap::new()),
+            height,
+            time: DateTime::<Utc>::MAX_UTC,
+        })
+        .await;
+    assert_eq!(
+        block_rsp.err(),
+        Some(TransactionError::PqTransparentUnsupported)
+    );
+
+    let mempool_rsp = MempoolTxVerifier::new_for_tests(&network, state)
+        .oneshot(MempoolRequest {
+            transaction: tx.into(),
+            height,
+        })
+        .await;
+    assert_eq!(
+        mempool_rsp.err(),
+        Some(TransactionError::PqTransparentUnsupported)
+    );
+
+    assert_eq!(
+        TransactionError::PqTransparentUnsupported.mempool_misbehavior_score(),
+        0
+    );
+}
+
 /// An input with a null prevout hash and an index other than `0xFFFFFFFF` is not a coinbase
 /// input: it parses as a regular `PrevOut` input, is rejected in the coinbase position of a
 /// block, and is a spend of a nonexistent UTXO otherwise. Rejected at parse time before the

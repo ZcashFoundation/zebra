@@ -290,6 +290,11 @@ pub enum TransactionError {
         sigops: u32,
     },
 
+    /// A V7 transaction has post-quantum transparent inputs or outputs, which Zebra does not
+    /// verify yet.
+    #[error("post-quantum transparent inputs and outputs are not supported yet")]
+    PqTransparentUnsupported,
+
     #[error("transaction uses an incorrect consensus branch id")]
     WrongConsensusBranchId,
 
@@ -457,6 +462,10 @@ impl TransactionError {
             | MissingConsensusBranchId
             | LockedUntilAfterBlockHeight(_)
             | LockedUntilAfterBlockTime(_) => 100,
+
+            // Zebra refuses post-quantum transparent entries only because it does not verify
+            // them yet, so a peer that relays them may be honest.
+            PqTransparentUnsupported => 0,
 
             // Standardness (policy) rejections must not be punished: non-standard
             // transactions are consensus-valid, and zcashd relays a reject message

@@ -426,18 +426,20 @@ result_large_err = "allow"
 # revisions that branch uses. When the supporting crates are released,
 # remove these and raise the version requirements above.
 [patch.crates-io]
-# The `SigHashAllOnly` interpreter flag (ZcashFoundation/zcash_script#323). Remove this when
-# zcash_script 0.7 is released and librustzcash uses it.
-zcash_script = { git = "https://github.com/ZcashFoundation/zcash_script", rev = "4aad3e9748448f7b8064c217d680a29f6ca57109" }
-equihash = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
-f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
-zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
-zcash_history = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
-zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "29c64d3886684bfc81905a13060a2039eaea109c" }
+# The post-quantum transparent branches live on valargroup's forks until they are proposed
+# upstream. librustzcash `zip248-pq-transparent` sits on zcash/librustzcash#2271, and
+# zcash_script `pq-evaluator` sits on the `SigHashAllOnly` interpreter flag
+# (ZcashFoundation/zcash_script#323).
+zcash_script = { git = "https://github.com/valargroup/zcash_script", rev = "eb64bac46dc38e7c4e85fcc8c0bee659a93632c6" }
+equihash = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
+f4jumble = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
+zcash_address = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
+zcash_encoding = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
+zcash_history = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
+zcash_keys = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
+zcash_primitives = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
+zcash_proofs = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
+zcash_protocol = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
+zcash_transparent = { git = "https://github.com/valargroup/librustzcash", rev = "e74ff1ab13e0db184841c456c7fbfce0c2210bdb" }
 sapling-crypto = { git = "https://github.com/zcash/sapling-crypto", rev = "c870a25ab3323d4c113105f48be959dd7d142995" }
 orchard = { git = "https://github.com/zcash/orchard", rev = "413c112358751f77439410d5ecd69d665d48e777" }

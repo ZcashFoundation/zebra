@@ -1481,7 +1481,7 @@ checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 [[package]]
 name = "equihash"
 version = "0.3.1"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -1518,7 +1518,7 @@ dependencies = [
 [[package]]
 name = "f4jumble"
 version = "0.1.2"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "blake2b_simd",
 ]
@@ -7111,7 +7111,7 @@ dependencies = [
 [[package]]
 name = "zcash_address"
 version = "0.14.0"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "bech32",
  "bs58",
@@ -7124,7 +7124,7 @@ dependencies = [
 [[package]]
 name = "zcash_encoding"
 version = "0.5.1"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "corez",
  "hex",
@@ -7134,7 +7134,7 @@ dependencies = [
 [[package]]
 name = "zcash_history"
 version = "0.6.0"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -7145,7 +7145,7 @@ dependencies = [
 [[package]]
 name = "zcash_keys"
 version = "0.17.0"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "bech32",
  "bip32",
@@ -7188,7 +7188,7 @@ dependencies = [
 [[package]]
 name = "zcash_primitives"
 version = "0.31.1"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -7216,7 +7216,7 @@ dependencies = [
 [[package]]
 name = "zcash_proofs"
 version = "0.31.0"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "bellman",
  "blake2b_simd",
@@ -7238,7 +7238,7 @@ dependencies = [
 [[package]]
 name = "zcash_protocol"
 version = "0.11.0"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "corez",
  "document-features",
@@ -7250,7 +7250,7 @@ dependencies = [
 [[package]]
 name = "zcash_script"
 version = "0.6.1"
-source = "git+https://github.com/ZcashFoundation/zcash_script?rev=4aad3e9748448f7b8064c217d680a29f6ca57109#4aad3e9748448f7b8064c217d680a29f6ca57109"
+source = "git+https://github.com/valargroup/zcash_script?rev=eb64bac46dc38e7c4e85fcc8c0bee659a93632c6#eb64bac46dc38e7c4e85fcc8c0bee659a93632c6"
 dependencies = [
  "bip32",
  "bitflags",
@@ -7275,7 +7275,7 @@ dependencies = [
 [[package]]
 name = "zcash_transparent"
 version = "0.12.0"
-source = "git+https://github.com/zcash/librustzcash?rev=29c64d3886684bfc81905a13060a2039eaea109c#29c64d3886684bfc81905a13060a2039eaea109c"
+source = "git+https://github.com/valargroup/librustzcash?rev=e74ff1ab13e0db184841c456c7fbfce0c2210bdb#e74ff1ab13e0db184841c456c7fbfce0c2210bdb"
 dependencies = [
  "bip32",
  "corez",
