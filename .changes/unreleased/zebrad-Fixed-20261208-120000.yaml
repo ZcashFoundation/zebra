@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: '`invalidateblock` and `reconsiderblock` now publish the new best tip before they return, so a call made right after them no longer reads the previous tip.'
+time: 2026-12-08T12:00:00.000000000+00:00
