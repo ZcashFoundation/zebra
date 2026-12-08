@@ -22,7 +22,7 @@ use zcash_protocol::{
 use zcash_script::{interpreter, pq, script};
 use zcash_transparent::{
     address::Script,
-    bundle::{self, PqFormat, PqScheme, PqTxOut, TxIn, TxOut},
+    bundle::{self, TxIn, TxOut},
 };
 use zebra_chain::{
     amount::{Amount, NonNegative, MAX_MONEY},
@@ -126,8 +126,8 @@ pub(crate) fn pq_input(outpoint: OutPoint) -> transparent::PqInput {
 /// Returns the lock of a PQ coin that the script `body` spends.
 pub(crate) fn lock_to(body: &[u8]) -> transparent::PqLock {
     transparent::PqLock {
-        format: PqFormat::ZERO,
-        scheme: PqScheme::BONSAI,
+        format: transparent::PqFormat::ZERO,
+        scheme: transparent::PqScheme::BONSAI,
         commitment: Sha256::digest(body).into(),
     }
 }
@@ -193,25 +193,56 @@ impl V7Parts {
             && self.outputs.is_empty()
             && self.pq_inputs.is_empty()
             && self.pq_outputs.is_empty());
-        let bundle = has_bundle.then(|| bundle::Bundle {
-            vin: self.inputs.iter().map(tx_in).collect(),
-            vout: self.outputs.iter().map(tx_out).collect(),
-            pq_vin: self.pq_inputs.iter().map(Into::into).collect(),
-            pq_vout: self.pq_outputs.iter().copied().map(PqTxOut::from).collect(),
-            authorization: bundle::Authorized,
+        let bundle = has_bundle.then(|| {
+            bundle::Bundle::from_parts(
+                self.inputs.iter().map(tx_in).collect(),
+                self.outputs.iter().map(tx_out).collect(),
+                self.pq_inputs.iter().map(Into::into).collect(),
+                self.pq_outputs
+                    .iter()
+                    .copied()
+                    .map(bundle::pq::Output::from)
+                    .collect(),
+                bundle::Authorized,
+            )
         });
 
-        TransactionData::from_parts_v7_balanced(
+        // The parts state their transparent delta without the values of the coins they spend,
+        // so they can state a delta that doesn't match those coins. librustzcash#3465 only
+        // checks the delta against the coins in its balancing constructor, so these parts build
+        // the value pool deltas that it would: the transparent delta, paid as the fee.
+        let delta = ZatBalance::from_i64(self.transparent_delta).expect("a valid delta");
+        let deltas = ValuePoolDeltas::from_entries([
+            (
+                BundleId::new(BundleType::TRANSPARENT, BundleVariant::DEFAULT),
+                delta,
+            ),
+            (
+                BundleId::new(BundleType::ZIP233_NSM, BundleVariant::DEFAULT),
+                ZatBalance::zero(),
+            ),
+            (
+                BundleId::new(BundleType::FEE, BundleVariant::DEFAULT),
+                -delta,
+            ),
+        ])
+        .expect("distinct bundle types");
+
+        TransactionData::from_parts_with_value_pool_deltas(
+            TxVersion::V7,
             BranchId::Nu8,
             lock_time_u32(self.lock_time),
             self.expiry_height.0.into(),
-            ZatBalance::from_i64(self.transparent_delta).expect("a valid delta"),
+            deltas,
             bundle,
             None,
             None,
             None,
+            None,
+            None,
+            BTreeMap::new(),
         )
-        .expect("the fee is a valid amount")
+        .expect("valid V7 parts")
     }
 
     /// Returns the transaction with these parts, as Zebra reads it.
@@ -295,13 +326,17 @@ pub(crate) fn v7_coinbase(
         ),
     ])
     .expect("distinct bundle types");
-    let bundle = bundle::Bundle {
-        vin: Vec::new(),
-        vout: outputs.iter().map(tx_out).collect(),
-        pq_vin: pq_inputs.iter().map(Into::into).collect(),
-        pq_vout: pq_outputs.iter().copied().map(PqTxOut::from).collect(),
-        authorization: bundle::Authorized,
-    };
+    let bundle = bundle::Bundle::from_parts(
+        Vec::new(),
+        outputs.iter().map(tx_out).collect(),
+        pq_inputs.iter().map(Into::into).collect(),
+        pq_outputs
+            .iter()
+            .copied()
+            .map(bundle::pq::Output::from)
+            .collect(),
+        bundle::Authorized,
+    );
 
     read(
         TransactionData::from_parts_with_value_pool_deltas(
@@ -905,13 +940,15 @@ fn a_transparent_delta_needs_a_legacy_or_pq_input_or_output() {
     assert_eq!(
         data.check_v7_consensus_rules(),
         Err(V7ConsensusError::MissingEffectBundle {
-            bundle_type: BundleType::TRANSPARENT.to_u64(),
+            bundle_type: BundleType::TRANSPARENT,
         }),
     );
 }
 
-/// Zebra doesn't read a PQ output whose format and scheme aren't a defined pair, or whose value is
-/// above `MAX_MONEY`, so no verifier sees it.
+/// Zebra doesn't read a PQ output whose value is above `MAX_MONEY`, so no verifier sees it.
+///
+/// Since librustzcash#3465 b27644e884, a scheme byte is any byte: Zebra reads a format 0 output
+/// with an unassigned scheme, and the V7 consensus rules that every verifier checks reject it.
 #[test]
 fn a_pq_output_with_an_undefined_lock_or_an_out_of_range_value_does_not_parse() {
     let _init_guard = zebra_test::init();
@@ -942,9 +979,14 @@ fn a_pq_output_with_an_undefined_lock_or_an_out_of_range_value_does_not_parse() 
     let max_money = u64::try_from(MAX_MONEY).expect("a positive amount");
     bytes[start..start + 8].copy_from_slice(&(max_money + 1).to_le_bytes());
 
-    for bytes in [undefined_scheme, bytes] {
-        assert!(bytes.zcash_deserialize_into::<Transaction>().is_err());
-    }
+    let undefined_scheme: Transaction = undefined_scheme
+        .zcash_deserialize_into()
+        .expect("a transaction reads an unassigned scheme byte");
+    assert!(matches!(
+        undefined_scheme.check_v7_consensus_rules(),
+        Err(V7ConsensusError::UndefinedPqOutputProtocol { index: 0, .. })
+    ));
+    assert!(bytes.zcash_deserialize_into::<Transaction>().is_err());
 }
 
 /// Returns a signed spend whose legacy input is final, so only the sequence number of its PQ
@@ -1048,10 +1090,7 @@ fn a_coinbase_transaction_has_no_pq_inputs() {
     assert_eq!(
         check_common_consensus_rules(&coinbase, NU8, NetworkUpgrade::Nu8, &network()),
         Err(TransactionError::V7Rule(
-            V7ConsensusError::CoinbaseTransparentInputs {
-                tx_in_count: 0,
-                pq_in_count: 1,
-            }
+            V7ConsensusError::CoinbaseTransparentInputs { tx_in_count: 1 }
         )),
     );
 }
@@ -1498,7 +1537,9 @@ async fn duplicate_outpoints_across_and_within_legacy_and_pq_fail_before_state_l
         );
         assert_eq!(
             parts.data().check_v7_consensus_rules(),
-            Err(V7ConsensusError::DuplicatePrevout),
+            Err(V7ConsensusError::DuplicateTransparentPrevout {
+                prevout: bundle::OutPoint::new(outpoint.hash.0, outpoint.index),
+            }),
         );
     }
 }

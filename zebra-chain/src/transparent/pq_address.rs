@@ -78,6 +78,7 @@
 
 // TODO(zcash/zips#1518): Link the ZIP once it has a number, and drop "draft".
 
+use crate::transparent::{PqFormat, PqScheme};
 use bech32::{
     primitives::decode::{
         CharError, CheckedHrpstring, CheckedHrpstringError, UncheckedHrpstringError,
@@ -88,7 +89,6 @@ use zcash_address::{
     constants::{mainnet, regtest, testnet},
     unified::{Bech32mZip316, ParseError, Typecode},
 };
-use crate::transparent::{PqFormat, PqScheme};
 
 use crate::{
     parameters::NetworkKind,

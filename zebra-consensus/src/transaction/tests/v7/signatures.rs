@@ -332,7 +332,7 @@ fn tamperings(transaction: &BuiltTransaction) -> Vec<Tampering> {
     for (index, input) in transaction
         .transparent_bundle()
         .iter()
-        .flat_map(|bundle| bundle.vin.iter().enumerate())
+        .flat_map(|bundle| bundle.vin().iter().enumerate())
     {
         // The unlock script of a P2PKH input pushes a DER signature with a hash type byte
         // after it, then the public key. Its first byte is the length of the first push.
@@ -696,7 +696,7 @@ fn inner_calls(
     let lock_script = transparent::Script::new(&lock_script().0 .0);
     let spent_output = transparent::Output::new(SPENT_VALUE.try_into().unwrap(), lock_script);
     let spent_outputs = vec![spent_output; transaction.inputs().len()];
-    let cached = zebra_script::CachedFfiTransaction::new(
+    let cached = zebra_script::CachedFfiTransaction::new_legacy(
         transaction.clone(),
         Arc::new(spent_outputs),
         zebra_chain::parameters::NetworkUpgrade::Nu8,
@@ -1008,15 +1008,17 @@ async fn v7_lock_time_is_checked() {
                 )
             },
         );
-        let transparent = bundle::Bundle {
-            vin: vec![TxIn::from_parts(
+        let transparent = bundle::Bundle::from_parts(
+            vec![TxIn::from_parts(
                 OutPoint::new([1; 32], 0),
                 Script::default(),
                 sequence,
             )],
-            vout: vec![TxOut::new(zatoshis(SPENT_VALUE - 1_000), lock_script())],
-            authorization: bundle::Authorized,
-        };
+            vec![TxOut::new(zatoshis(SPENT_VALUE - 1_000), lock_script())],
+            Vec::new(),
+            Vec::new(),
+            bundle::Authorized,
+        );
         let data = TransactionData::<Authorized>::from_parts_with_value_pool_deltas(
             TxVersion::V7,
             zcash_protocol::consensus::BranchId::Nu8,

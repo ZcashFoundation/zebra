@@ -982,6 +982,8 @@ pub fn transaction_to_fake_v5(
             let transparent_bundle = Some(zcash_transparent::bundle::Bundle::from_parts(
                 vin,
                 vout,
+                Vec::new(),
+                Vec::new(),
                 zcash_transparent::bundle::Authorized,
             ));
 

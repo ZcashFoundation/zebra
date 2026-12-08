@@ -232,7 +232,7 @@ impl Transaction {
         let bundle = self.0.transparent_bundle();
         match bundle {
             Some(b) => b
-                .vin
+                .vin()
                 .iter()
                 .map(|txin| {
                     compat::txin_to_input(txin)
@@ -247,7 +247,7 @@ impl Transaction {
     pub fn outputs(&self) -> Vec<transparent::Output> {
         let bundle = self.0.transparent_bundle();
         match bundle {
-            Some(b) => b.vout.iter().map(compat::txout_to_output).collect(),
+            Some(b) => b.vout().iter().map(compat::txout_to_output).collect(),
             None => Vec::new(),
         }
     }
@@ -302,7 +302,7 @@ impl Transaction {
     pub fn has_transparent_outputs(&self) -> bool {
         self.0
             .transparent_bundle()
-            .is_some_and(|bundle| !bundle.vout.is_empty() || !bundle.pq_outputs().is_empty())
+            .is_some_and(|bundle| !bundle.vout().is_empty() || !bundle.pq_outputs().is_empty())
     }
 
     /// Returns `true` if this transaction has transparent inputs or outputs.
@@ -338,7 +338,7 @@ impl Transaction {
                 .and_then(|bundle| block::Height::try_from(bundle.block_height()).ok());
         }
 
-        let first = self.0.transparent_bundle()?.vin.first()?;
+        let first = self.0.transparent_bundle()?.vin().first()?;
 
         match compat::txin_to_input(first)
             .expect("parsing checks the height of every null-prevout input")
@@ -371,7 +371,7 @@ impl Transaction {
         !self.is_coinbase()
             && self.transparent_bundle().is_none_or(|bundle| {
                 bundle
-                    .vin
+                    .vin()
                     .iter()
                     .map(|txin| txin.prevout())
                     .chain(bundle.pq_inputs().iter().map(|txin| txin.prevout()))
@@ -1191,7 +1191,7 @@ fn deserialize_and_check<R: std::io::Read>(
     // validating either, so we validate explicitly here to preserve Zebra's
     // parse-time checks.
     if let Some(bundle) = inner.transparent_bundle() {
-        for txin in &bundle.vin {
+        for txin in bundle.vin() {
             if *txin.prevout() == zcash_transparent::bundle::OutPoint::NULL {
                 let script_bytes = &txin.script_sig().0 .0;
                 // The genesis coinbase predates BIP-34: its 77-byte script has no height
@@ -1442,11 +1442,9 @@ impl Transaction {
         let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
             inputs.iter().map(compat::input_to_txin).collect(),
             outputs.iter().map(compat::output_to_txout).collect(),
-            zcash_transparent::bundle::Authorized,
-        )
-        .with_pq(
             pq_inputs.iter().map(Into::into).collect(),
             pq_outputs.into_iter().map(Into::into).collect(),
+            zcash_transparent::bundle::Authorized,
         );
         let tx_data = zp_tx::TransactionData::from_parts_with_value_pool_deltas(
             zp_tx::TxVersion::V7,
@@ -1483,6 +1481,8 @@ impl Transaction {
             Some(zcash_transparent::bundle::Bundle::from_parts(
                 vin,
                 vout,
+                Vec::new(),
+                Vec::new(),
                 zcash_transparent::bundle::Authorized,
             ))
         };
@@ -1576,11 +1576,15 @@ impl Transaction {
         let vin: Vec<_> = inputs.iter().map(compat::input_to_txin).collect();
         let vout: Vec<_> = outputs.iter().map(compat::output_to_txout).collect();
 
-        (!vin.is_empty() || !vout.is_empty()).then_some(zcash_transparent::bundle::Bundle::from_parts(
+        (!vin.is_empty() || !vout.is_empty()).then_some(
+            zcash_transparent::bundle::Bundle::from_parts(
                 vin,
                 vout,
+                Vec::new(),
+                Vec::new(),
                 zcash_transparent::bundle::Authorized,
-            ))
+            ),
+        )
     }
 
     /// Rebuild this transaction with new transparent inputs.
@@ -1599,14 +1603,21 @@ impl Transaction {
         let (vout, pq_vin, pq_vout) = self
             .0
             .transparent_bundle()
-            .map(|b| (b.vout.clone(), b.pq_inputs().to_vec(), b.pq_outputs().to_vec()))
+            .map(|b| {
+                (
+                    b.vout().to_vec(),
+                    b.pq_inputs().to_vec(),
+                    b.pq_outputs().to_vec(),
+                )
+            })
             .unwrap_or_default();
         let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
             vin,
             vout,
+            pq_vin,
+            pq_vout,
             zcash_transparent::bundle::Authorized,
-        )
-        .with_pq(pq_vin, pq_vout);
+        );
         self.rebuild_with_transparent(
             (!transparent_bundle.is_empty()).then_some(transparent_bundle),
         )
@@ -1619,7 +1630,13 @@ impl Transaction {
         let (vin, pq_vin, pq_vout) = self
             .0
             .transparent_bundle()
-            .map(|b| (b.vin.clone(), b.pq_inputs().to_vec(), b.pq_outputs().to_vec()))
+            .map(|b| {
+                (
+                    b.vin().to_vec(),
+                    b.pq_inputs().to_vec(),
+                    b.pq_outputs().to_vec(),
+                )
+            })
             .unwrap_or_default();
         let vout: Vec<_> = outputs
             .iter()
@@ -1628,9 +1645,10 @@ impl Transaction {
         let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
             vin,
             vout,
+            pq_vin,
+            pq_vout,
             zcash_transparent::bundle::Authorized,
-        )
-        .with_pq(pq_vin, pq_vout);
+        );
         self.rebuild_with_transparent(
             (!transparent_bundle.is_empty()).then_some(transparent_bundle),
         )

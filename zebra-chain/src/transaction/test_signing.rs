@@ -288,6 +288,8 @@ impl Transaction {
             Some(Bundle::from_parts(
                 Vec::new(),
                 vec![output],
+                Vec::new(),
+                Vec::new(),
                 zcash_transparent::bundle::Authorized,
             )),
             None,

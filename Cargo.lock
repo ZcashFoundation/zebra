@@ -1377,7 +1377,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1491,7 +1491,7 @@ checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 [[package]]
 name = "equihash"
 version = "0.3.1"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -1512,7 +1512,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1528,7 +1528,7 @@ dependencies = [
 [[package]]
 name = "f4jumble"
 version = "0.1.2"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "blake2b_simd",
 ]
@@ -2577,7 +2577,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2798,7 +2798,7 @@ version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a1886916523694cd6ea3d175f03a1e5010699a2a4cc13696d83d7bea1d80638"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3175,7 +3175,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4655,7 +4655,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4714,7 +4714,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5496,7 +5496,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6663,7 +6663,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -7126,7 +7126,7 @@ dependencies = [
 [[package]]
 name = "zcash_address"
 version = "0.14.1"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "bech32",
  "bs58",
@@ -7139,7 +7139,7 @@ dependencies = [
 [[package]]
 name = "zcash_encoding"
 version = "0.5.1"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "corez",
  "hex",
@@ -7149,7 +7149,7 @@ dependencies = [
 [[package]]
 name = "zcash_history"
 version = "0.6.0"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -7160,7 +7160,7 @@ dependencies = [
 [[package]]
 name = "zcash_keys"
 version = "0.17.0"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "bech32",
  "bip32",
@@ -7203,7 +7203,7 @@ dependencies = [
 [[package]]
 name = "zcash_primitives"
 version = "0.31.1"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -7231,7 +7231,7 @@ dependencies = [
 [[package]]
 name = "zcash_proofs"
 version = "0.31.0"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "bellman",
  "blake2b_simd",
@@ -7253,7 +7253,7 @@ dependencies = [
 [[package]]
 name = "zcash_protocol"
 version = "0.11.0"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "corez",
  "document-features",
@@ -7290,7 +7290,7 @@ dependencies = [
 [[package]]
 name = "zcash_transparent"
 version = "0.12.0"
-source = "git+https://github.com/zcash/librustzcash?rev=3f9309d539cd25300f61bba69d02df8ab82f40b9#3f9309d539cd25300f61bba69d02df8ab82f40b9"
+source = "git+https://github.com/zcash/librustzcash?rev=b27644e884a8cae6774d8b0df92f75cf3a0e12fa#b27644e884a8cae6774d8b0df92f75cf3a0e12fa"
 dependencies = [
  "bip32",
  "corez",

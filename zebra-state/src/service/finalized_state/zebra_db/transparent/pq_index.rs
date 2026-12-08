@@ -472,7 +472,7 @@ impl DiskWriteBatch {
                 // Then credit the keys of the PQ outputs, which follow the legacy outputs.
                 let legacy_output_count = transaction
                     .transparent_bundle()
-                    .map_or(0, |bundle| bundle.vout.len());
+                    .map_or(0, |bundle| bundle.vout().len());
                 for (pq_index, output) in transaction.pq_outputs().iter().enumerate() {
                     let new_output_location = OutputLocation::from_usize(
                         height,

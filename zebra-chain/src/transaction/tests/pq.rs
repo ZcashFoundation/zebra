@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-use proptest::prelude::*;
 use crate::transparent::{PqFormat, PqScheme, PQ_COMMITMENT_LEN};
+use proptest::prelude::*;
 
 use crate::{
     block::Height,

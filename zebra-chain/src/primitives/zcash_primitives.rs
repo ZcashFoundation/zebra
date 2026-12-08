@@ -246,7 +246,7 @@ pub(crate) fn check_v7_signature_positions(
 ) -> Result<(), Error> {
     let counts = [
         data.transparent_bundle()
-            .map_or(0, |bundle| bundle.vin.len()),
+            .map_or(0, |bundle| bundle.vin().len()),
         data.transparent_bundle()
             .map_or(0, |bundle| bundle.pq_inputs().len()),
         data.sapling_bundle()
@@ -268,32 +268,6 @@ pub(crate) fn check_v7_signature_positions(
     }
 
     Ok(())
-}
-
-/// The prefix of the signing context of a post-quantum (PQ) output: the network name and the
-/// output's format and scheme bytes follow it.
-const PQ_SIGNING_CONTEXT_PREFIX: &[u8] = b"ZCASH/PQ/OUT/";
-
-/// Returns the message that a signature of a post-quantum (PQ) input signs: the length of the
-/// signing context of the spent coin, that context, then the input's V7 signature hash.
-///
-/// The signing context is `ZCASH/PQ/OUT/`, the network name, and the format and scheme bytes of
-/// the spent coin, so a signature for one network or lock kind is not valid for another.
-fn pq_signed_message(network: NetworkKind, lock: transparent::PqLock, digest: SigHash) -> Vec<u8> {
-    let name: &[u8] = match network {
-        NetworkKind::Mainnet => b"main",
-        NetworkKind::Testnet => b"test",
-        NetworkKind::Regtest => b"regtest",
-    };
-    let context_len = PQ_SIGNING_CONTEXT_PREFIX.len() + name.len() + 2;
-
-    let mut message = Vec::with_capacity(1 + context_len + digest.0.len());
-    message.push(u8::try_from(context_len).expect("the signing context is under 255 bytes"));
-    message.extend_from_slice(PQ_SIGNING_CONTEXT_PREFIX);
-    message.extend_from_slice(name);
-    message.extend_from_slice(&[lock.format.to_u8(), lock.scheme.to_u8()]);
-    message.extend_from_slice(&digest.0);
-    message
 }
 
 /// Precomputed data used for sighash or txid computation.
@@ -520,9 +494,8 @@ impl PrecomputedTxData {
             return None;
         }
 
-        let input = zp_tx::sighash::SignableInput::V7(
-            zp_tx::sighash::V7SignatureContext::Pq { index },
-        );
+        let input =
+            zp_tx::sighash::SignableInput::V7(zp_tx::sighash::V7SignatureContext::Pq { index });
         let sighash = self
             .sighash_data
             .signature_hash(&input)
@@ -540,18 +513,13 @@ impl PrecomputedTxData {
             return None;
         }
 
-        let digest = self.v7_pq_input_sighash(index)?;
-        let lock = self
+        // librustzcash frames the digest with the network and the format and scheme of the
+        // spent coin that precomputation bound to this input's outpoint.
+        let message = self
             .sighash_data
-            .tx()
-            .transparent_bundle()?
-            .authorization
-            .pq_inputs
-            .get(index)?
-            .1
-            .lock;
-
-        Some(pq_signed_message(network, lock, digest))
+            .pq_signing_message(network.into(), index)
+            .expect("the transaction is V7 and has this PQ input");
+        Some(message.as_ref().to_vec())
     }
 
     /// Returns `true` if the transaction is V7 and has a PQ input `index`.
@@ -808,7 +776,7 @@ pub(crate) fn sighash_inner(
             )
             .map_err(|_| SighashError::BundleInputCountMismatch {
                 input_index,
-                bundle_vin_len: bundle.vin.len(),
+                bundle_vin_len: bundle.vin().len(),
                 all_prev_outputs_len,
             })?;
             // A V7 transaction gets the ZIP 248 hash of the input, which ignores the script code

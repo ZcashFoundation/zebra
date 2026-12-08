@@ -1584,9 +1584,9 @@ fn verify_transparent_inputs_and_outputs(
         Ok(AsyncChecks::new())
     } else {
         // feed all of the inputs to the script verifier
-        let (legacy_count, pq_count) = tx
-            .transparent_bundle()
-            .map_or((0, 0), |bundle| (bundle.vin.len(), bundle.pq_inputs().len()));
+        let (legacy_count, pq_count) = tx.transparent_bundle().map_or((0, 0), |bundle| {
+            (bundle.vin().len(), bundle.pq_inputs().len())
+        });
 
         let legacy_inputs =
             (0..legacy_count).map(|input_index| (script::InputKind::Legacy, input_index));

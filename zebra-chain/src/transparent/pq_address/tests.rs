@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_in_result)]
 
+use crate::transparent::{PqFormat, PqScheme};
 use bech32::{
     primitives::{decode::CheckedHrpstring, iter::Fe32IterExt},
     Fe32, Hrp,
@@ -10,7 +11,6 @@ use proptest::prelude::*;
 use serde_json::Value;
 use zcash_address::unified::{self, Bech32mZip316, Container, Encoding, ParseError, Typecode};
 use zcash_protocol::consensus::NetworkType;
-use crate::transparent::{PqFormat, PqScheme};
 
 use super::{
     encode, encode_lock, has_lookup_prefix, hrp_padding, parse, PqLookupError, MAX_LENGTH,

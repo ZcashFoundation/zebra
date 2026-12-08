@@ -1,9 +1,9 @@
 //! ZIP-317 tests.
 
+use crate::transparent::{PqFormat, PqScheme};
 use proptest::{collection::vec, prelude::*};
 use zcash_primitives::transaction::fees::{transparent::InputSize, zip317::FeeRule, FeeRule as _};
 use zcash_protocol::consensus::{BlockHeight, MainNetwork};
-use crate::transparent::{PqFormat, PqScheme};
 
 use super::{conventional_actions, mempool_checks, Amount, Error, GRACE_ACTIONS, MARGINAL_FEE};
 use crate::{

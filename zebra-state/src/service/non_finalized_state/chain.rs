@@ -1865,7 +1865,7 @@ impl Chain {
         // outputs follow the legacy outputs.
         let output_count = block.block.transactions[location.index.as_usize()]
             .transparent_bundle()
-            .map_or(0, |bundle| bundle.vout.len() + bundle.pq_outputs().len());
+            .map_or(0, |bundle| bundle.vout().len() + bundle.pq_outputs().len());
         if usize::try_from(outpoint.index).ok()? >= output_count {
             return None;
         }

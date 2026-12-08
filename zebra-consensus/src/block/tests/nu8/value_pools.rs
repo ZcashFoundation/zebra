@@ -141,7 +141,7 @@ impl Wallet {
         for (index, output) in transaction
             .transparent_bundle()
             .iter()
-            .flat_map(|bundle| bundle.vout.iter().enumerate())
+            .flat_map(|bundle| bundle.vout().iter().enumerate())
         {
             if *output.script_pubkey() == script {
                 let outpoint = OutPoint::new(transaction.hash().0, index.try_into().unwrap());

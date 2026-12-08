@@ -30,7 +30,7 @@ pub struct PqFormat(u8);
 
 impl PqFormat {
     /// Format 0: a SHA-256 commitment to the spending script.
-    pub const ZERO: PqFormat = PqFormat(0);
+    pub const ZERO: PqFormat = PqFormat(pq::SHA256_FORMAT);
 
     /// Returns the format with this byte.
     pub const fn from_u8(value: u8) -> Self {
@@ -49,7 +49,7 @@ pub struct PqScheme(u8);
 
 impl PqScheme {
     /// Scheme 1: Bonsai signatures.
-    pub const BONSAI: PqScheme = PqScheme(1);
+    pub const BONSAI: PqScheme = PqScheme(pq::Scheme::BONSAI.to_byte());
 
     /// Returns the scheme with this byte.
     pub const fn from_u8(value: u8) -> Self {
@@ -104,13 +104,15 @@ impl PqLock {
             commitment: *commitment,
         };
 
-        lock.protocol().is_some().then_some(lock)
+        lock.is_defined().then_some(lock)
     }
 
-    /// Returns the library protocol of this lock, or `None` if consensus rules do not define
-    /// its format and scheme pair.
-    pub fn protocol(&self) -> Option<pq::Protocol> {
-        pq::Protocol::from_encoding(self.format.to_u8(), self.scheme.to_u8()).ok()
+    /// Returns `true` if consensus rules define this lock's format and scheme pair.
+    ///
+    /// Format 0 with the Bonsai scheme is the only pair, defined from NU8. This mirrors
+    /// `librustzcash`'s private V7 output check, which rejects a transaction with any other pair.
+    pub fn is_defined(&self) -> bool {
+        self.format == PqFormat::ZERO && self.scheme == PqScheme::BONSAI
     }
 }
 
@@ -154,8 +156,8 @@ impl From<&PqTxOut<Zatoshis>> for PqOutput {
             value: Amount::try_from(u64::from(output.value()))
                 .expect("a `Zatoshis` value is always a valid non-negative `Amount`"),
             lock: PqLock {
-                format: PqFormat::from_u8(output.protocol().format()),
-                scheme: PqScheme::from_u8(output.protocol().scheme()),
+                format: PqFormat::ZERO,
+                scheme: PqScheme::from_u8(output.scheme().to_byte()),
                 commitment: *output.commitment().as_bytes(),
             },
         }
@@ -167,10 +169,15 @@ impl From<PqOutput> for PqTxOut<Zatoshis> {
         PqTxOut::new(
             Zatoshis::from_nonnegative_i64(output.value.into())
                 .expect("an `Amount<NonNegative>` is always a valid `Zatoshis` value"),
-            output.lock.protocol().expect(
-                "a `PqOutput` comes from a parsed transaction or from the state, \
-                 and both only hold defined format and scheme pairs",
-            ),
+            {
+                assert_eq!(
+                    output.lock.format,
+                    PqFormat::ZERO,
+                    "a `PqOutput` comes from a parsed transaction or from the state, \
+                     and transactions only encode format 0 outputs",
+                );
+                pq::Scheme::from_byte(output.lock.scheme.to_u8())
+            },
             pq::Commitment::from_bytes(output.lock.commitment),
         )
     }

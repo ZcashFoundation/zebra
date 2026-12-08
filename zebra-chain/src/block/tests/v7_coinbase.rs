@@ -95,6 +95,8 @@ fn v7_with_null_input(coinbase_height: Option<u32>) -> Arc<Transaction> {
         Some(bundle::Bundle::from_parts(
             vec![TxIn::from_parts(OutPoint::NULL, height_one, u32::MAX)],
             vec![TxOut::new(Zatoshis::ZERO, Script::default())],
+            Vec::new(),
+            Vec::new(),
             bundle::Authorized,
         )),
         None,
@@ -697,7 +699,7 @@ fn block_with_the_smallest_v7_coinbase_parses() {
         .zcash_serialize_to_vec()
         .expect("the coinbase serializes")
         .len() as u64;
-    assert_eq!(size, 51);
+    assert_eq!(size, 53);
     assert_eq!(size, MIN_TX_SIZE);
     assert!(size < MIN_TRANSPARENT_TX_SIZE);
 
@@ -710,8 +712,8 @@ fn block_with_the_smallest_v7_coinbase_parses() {
     assert_eq!(parsed, *block);
 
     // The V7 rules count an amount that ZIP 233 removes from circulation in place of an output.
-    // Such a transaction is larger: its two value pool deltas take 20 bytes, where the output of
-    // the smallest coinbase takes 14.
+    // Such a transaction is larger: its two value pool deltas take 20 bytes, where the transparent
+    // bundle of the smallest coinbase takes 16.
     let with_zip233_amount = v7_coinbase_without_output(1);
     assert_eq!(with_zip233_amount.check_v7_consensus_rules(), Ok(()));
     let mut bytes = Vec::new();
@@ -720,7 +722,7 @@ fn block_with_the_smallest_v7_coinbase_parses() {
         .expect("the transaction has a valid format")
         .write(&mut bytes)
         .expect("writing to a vector does not fail");
-    assert_eq!(bytes.len() as u64, MIN_TX_SIZE + 6);
+    assert_eq!(bytes.len() as u64, MIN_TX_SIZE + 4);
 
     // With no amount, the transaction still parses, but it is too small for a block. It is not
     // a valid coinbase: a coinbase needs an output.
@@ -741,7 +743,7 @@ fn block_with_the_smallest_v7_coinbase_parses() {
         .expect("the transaction has a valid format")
         .write(&mut bytes)
         .expect("writing to a vector does not fail");
-    assert_eq!(bytes.len() as u64, MIN_TX_SIZE - 14);
+    assert_eq!(bytes.len() as u64, MIN_TX_SIZE - 16);
     Transaction::zcash_deserialize(&bytes[..]).expect("the transaction parses alone");
     too_small.extend(bytes);
     assert!(matches!(

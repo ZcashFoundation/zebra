@@ -1286,8 +1286,8 @@ fn every_v7_sighash(
 #[test]
 #[ignore = "librustzcash#3465 builds a v7 transaction only from balanced value pool deltas; this unbalanced shielded fixture needs porting"]
 fn every_signer_commits_to_each_spent_pq_coin() {
-    use zcash_primitives::transaction::{Authorized, TransactionData};
     use crate::transparent::{PqFormat, PqScheme};
+    use zcash_primitives::transaction::{Authorized, TransactionData};
 
     use crate::transaction::arbitrary::fake_bundle_for_branch;
 
@@ -1305,7 +1305,7 @@ fn every_signer_commits_to_each_spent_pq_coin() {
     let transparent_bundle = v5
         .iter()
         .filter_map(|tx| tx.transparent_bundle())
-        .find(|bundle| !bundle.vin.is_empty())
+        .find(|bundle| !bundle.vin().is_empty())
         .cloned()
         .expect("a ZIP 244 test transaction has a transparent input");
     let pq_inputs = [(2, 5, 0xffff_fffe, &[0x51][..]), (3, 1, 0, &[0xaa, 0xbb])]
@@ -1443,22 +1443,20 @@ fn v7_sighash_positions_fit_in_two_bytes() {
         zcash_transparent::bundle::Bundle::from_parts(
             Vec::new(),
             Vec::<zcash_transparent::bundle::TxOut<zcash_protocol::value::Zatoshis>>::new(),
-            zcash_transparent::bundle::Authorized,
-        )
-        .with_pq(
             vec![
-            (&transparent::PqInput {
-                outpoint: transparent::OutPoint {
-                    hash: Hash([1; 32]),
-                    index: 0,
-                },
-                sequence: u32::MAX,
-                unlock_script: Script::new(&[0; 2]),
-            })
-                .into();
-            inputs
+                (&transparent::PqInput {
+                    outpoint: transparent::OutPoint {
+                        hash: Hash([1; 32]),
+                        index: 0,
+                    },
+                    sequence: u32::MAX,
+                    unlock_script: Script::new(&[0; 2]),
+                })
+                    .into();
+                inputs
             ],
             Vec::new(),
+            zcash_transparent::bundle::Authorized,
         )
     };
     let sapling = |spends: usize| {
@@ -1498,10 +1496,14 @@ fn v7_sighash_positions_fit_in_two_bytes() {
     };
 
     for count in [MAX_POSITIONS, MAX_POSITIONS + 1] {
-        for kind in 0..4 {
+        for kind in 0..5 {
             let data = crate::block::tests::vectors::v7_transaction(
                 &[],
-                (kind == 0).then(|| transparent(count)).flatten(),
+                match kind {
+                    0 => transparent(count),
+                    4 => Some(pq(count)),
+                    _ => None,
+                },
                 (kind == 1).then(|| sapling(count)).flatten(),
                 (kind == 2)
                     .then(|| actions(::orchard::ValuePool::Orchard, count))

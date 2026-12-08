@@ -748,8 +748,8 @@ pub const MIN_TRANSPARENT_TX_V5_SIZE: u64 = MIN_TRANSPARENT_TX_SIZE + 4 + 4;
 /// It is a V7 coinbase transaction ([ZIP 248]), which has no input and no lock time. In a block
 /// with no subsidy and no fees it has a 16 byte header, no value pool deltas (a 1 byte count),
 /// two effecting bundles (a 1 byte count), and no authorizing bundles (a 1 byte count). The
-/// effecting bundles each have a 3 byte header. The transparent one has two 1 byte counts and an
-/// output. The coinbase one has 15 bytes: the height, the subsidy, and the counts of its
+/// effecting bundles each have a 3 byte header. The transparent one has four 1 byte counts, for
+/// its legacy and post-quantum inputs and outputs, and an output. The coinbase one has 15 bytes: the height, the subsidy, and the counts of its
 /// lockbox deposits, its miner data and its miner signals.
 ///
 /// No other V7 transaction that follows the V7 rules is smaller. A coinbase transaction needs
@@ -762,7 +762,8 @@ pub const MIN_TRANSPARENT_TX_V5_SIZE: u64 = MIN_TRANSPARENT_TX_SIZE + 4 + 4;
 ///
 /// [ZIP 233]: https://zips.z.cash/zip-0233
 /// [ZIP 248]: https://zips.z.cash/zip-0248
-pub const MIN_TX_SIZE: u64 = 16 + 1 + 1 + (3 + 1 + 1 + MIN_TRANSPARENT_OUTPUT_SIZE) + (3 + 15) + 1;
+pub const MIN_TX_SIZE: u64 =
+    16 + 1 + 1 + (3 + 1 + 1 + 1 + 1 + MIN_TRANSPARENT_OUTPUT_SIZE) + (3 + 15) + 1;
 
 /// No valid Zcash message contains more transactions than can fit in a single block
 ///

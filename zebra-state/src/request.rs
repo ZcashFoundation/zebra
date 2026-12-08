@@ -663,8 +663,8 @@ impl SemanticallyVerifiedBlock {
         for transaction in transactions {
             bytes += size_of_val(transaction.as_ref());
             if let Some(bundle) = transaction.transparent_bundle() {
-                bytes += size_of_val(bundle.vin.as_slice())
-                    + size_of_val(bundle.vout.as_slice())
+                bytes += size_of_val(bundle.vin())
+                    + size_of_val(bundle.vout())
                     + size_of_val(bundle.pq_inputs())
                     + size_of_val(bundle.pq_outputs());
             }

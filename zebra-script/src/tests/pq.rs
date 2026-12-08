@@ -18,7 +18,7 @@ use zcash_script::{
 };
 use zcash_transparent::{
     address::Script,
-    bundle::{self, OutPoint, PqFormat, PqScheme, TxIn, TxOut},
+    bundle::{self, OutPoint, TxIn, TxOut},
 };
 use zebra_chain::{
     block::Height,
@@ -58,8 +58,8 @@ fn pq_coin(value: u64, commitment: u8) -> transparent::PqOutput {
     transparent::PqOutput::new(
         value.try_into().expect("a small valid amount"),
         transparent::PqLock {
-            format: PqFormat::ZERO,
-            scheme: PqScheme::BONSAI,
+            format: transparent::PqFormat::ZERO,
+            scheme: transparent::PqScheme::BONSAI,
             commitment: [commitment; 32],
         },
     )
@@ -81,19 +81,29 @@ fn pq_spend(unlock_script: &[u8], pq_coins: &[transparent::PqOutput]) -> Transac
             unlock_script: transparent::Script::new(&[]),
         })
         .collect();
-    let bundle = bundle::Bundle {
-        vin: vec![TxIn::from_parts(
+    let bundle = bundle::Bundle::from_parts(
+        vec![TxIn::from_parts(
             OutPoint::new([1; 32], 0),
             Script(script::Code(unlock_script.to_vec())),
             u32::MAX,
         )],
-        vout: vec![TxOut::new(
+        vec![TxOut::new(
             Zatoshis::const_from_u64(OUTPUT_VALUE),
             Script(script::Code(vec![0x00])),
         )],
-        pq_vin: pq_inputs.iter().map(Into::into).collect(),
-        pq_vout: Vec::new(),
-        authorization: bundle::Authorized,
+        pq_inputs.iter().map(Into::into).collect(),
+        Vec::new(),
+        bundle::Authorized,
+    );
+    // The legacy input spends `SPENT_VALUE`, and PQ input `i` spends `pq_coins[i]`.
+    let prevout_value = |outpoint: &OutPoint| {
+        if *outpoint == OutPoint::new([1; 32], 0) {
+            return Some(Zatoshis::const_from_u64(SPENT_VALUE));
+        }
+        (2..)
+            .zip(pq_coins)
+            .find(|(byte, _coin)| *outpoint == OutPoint::new([*byte; 32], 0))
+            .map(|(_byte, coin)| Zatoshis::const_from_u64(u64::from(coin.value())))
     };
 
     // A V7 transaction states the value that leaves the transparent pool, which is its fee.
@@ -104,6 +114,8 @@ fn pq_spend(unlock_script: &[u8], pq_coins: &[transparent::PqOutput]) -> Transac
         0,
         10.into(),
         fee.into(),
+        prevout_value,
+        Zatoshis::ZERO,
         Some(bundle),
         None,
         None,
@@ -320,8 +332,8 @@ fn bonsai_coin(commitment: [u8; 32]) -> transparent::PqOutput {
     transparent::PqOutput::new(
         10_000.try_into().expect("a small valid amount"),
         transparent::PqLock {
-            format: PqFormat::ZERO,
-            scheme: PqScheme::BONSAI,
+            format: transparent::PqFormat::ZERO,
+            scheme: transparent::PqScheme::BONSAI,
             commitment,
         },
     )

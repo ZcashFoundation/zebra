@@ -3,8 +3,8 @@
 //! A PQ coin is locked to the SHA-256 commitment of a script, its body. A PQ input spends the
 //! coin with an unlock script that pushes the arguments of the body, then the body itself.
 
-use sha2::{Digest as _, Sha256};
 use crate::transparent::{PqFormat, PqScheme};
+use sha2::{Digest as _, Sha256};
 
 use crate::{parameters::NetworkKind, transaction::SigHasher, transparent};
 

@@ -206,17 +206,19 @@ fn transparent_bundle(inputs: &[bundle::OutPoint], outputs: &[u64]) -> Option<Tr
     // Zebra only parses a null prevout whose script starts with a block height.
     let height_one = Script(script::Code(vec![0x51, 0x00]));
 
-    Some(bundle::Bundle {
-        vin: inputs
+    Some(bundle::Bundle::from_parts(
+        inputs
             .iter()
             .map(|outpoint| TxIn::from_parts(outpoint.clone(), height_one.clone(), u32::MAX))
             .collect(),
-        vout: outputs
+        outputs
             .iter()
             .map(|value| TxOut::new(Zatoshis::const_from_u64(*value), Script::default()))
             .collect(),
-        authorization: bundle::Authorized,
-    })
+        Vec::new(),
+        Vec::new(),
+        bundle::Authorized,
+    ))
 }
 
 /// Returns an Orchard or Ironwood bundle with two actions, a zeroed proof and zeroed signatures.

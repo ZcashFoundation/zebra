@@ -1,5 +1,5 @@
-use proptest::{collection::vec, prelude::*};
 use crate::transparent::{PqFormat, PqScheme, PQ_COMMITMENT_LEN};
+use proptest::{collection::vec, prelude::*};
 
 use crate::{
     amount::{Amount, NonNegative},

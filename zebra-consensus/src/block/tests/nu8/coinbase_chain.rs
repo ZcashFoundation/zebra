@@ -162,7 +162,7 @@ fn spend(
     shield: bool,
 ) -> Arc<Transaction> {
     let (keys, public_key) = secret_key();
-    let output = coinbase.transparent_bundle().unwrap().vout[0].clone();
+    let output = coinbase.transparent_bundle().unwrap().vout()[0].clone();
     let fee = Zatoshis::from_nonnegative_i64(fee).unwrap();
     let value = (output.value() - fee).unwrap();
 
