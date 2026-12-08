@@ -560,6 +560,9 @@ pub enum ValueBalanceError {
     /// NSM amount error {0}
     Nsm(amount::Error),
 
+    /// FDLDF amount error {0}
+    Fdldf(amount::Error),
+
     /// total amount error {0}
     Total(amount::Error),
 
@@ -577,6 +580,7 @@ impl fmt::Display for ValueBalanceError {
             Deferred(e) => format!("deferred amount err: {e}"),
             Ironwood(e) => format!("ironwood amount err: {e}"),
             Nsm(e) => format!("NSM amount err: {e}"),
+            Fdldf(e) => format!("FDLDF amount err: {e}"),
             Total(e) => format!("total amount err: {e}"),
             Unparsable => "value balance is unparsable".to_string(),
         })
