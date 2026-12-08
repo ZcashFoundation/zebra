@@ -926,14 +926,14 @@ pub struct PqOutput {
     scheme: u8,
     /// The commitment to the script that may spend the output, as hex.
     #[serde(with = "arrayhex")]
-    commitment: [u8; zcash_transparent::bundle::PQ_COMMITMENT_LEN],
+    commitment: [u8; zebra_chain::transparent::PQ_COMMITMENT_LEN],
 }
 
 impl PqOutput {
     fn from_output(output: &zebra_chain::transparent::PqOutput, n: u32) -> Self {
         let lock = &output.lock;
-        let parameter_set = if lock.format == zcash_transparent::bundle::PqFormat::ZERO
-            && lock.scheme == zcash_transparent::bundle::PqScheme::BONSAI
+        let parameter_set = if lock.format == zebra_chain::transparent::PqFormat::ZERO
+            && lock.scheme == zebra_chain::transparent::PqScheme::BONSAI
         {
             "bonsai"
         } else {

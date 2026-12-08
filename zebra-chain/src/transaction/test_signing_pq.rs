@@ -4,7 +4,7 @@
 //! coin with an unlock script that pushes the arguments of the body, then the body itself.
 
 use sha2::{Digest as _, Sha256};
-use zcash_transparent::bundle::{PqFormat, PqScheme};
+use crate::transparent::{PqFormat, PqScheme};
 
 use crate::{parameters::NetworkKind, transaction::SigHasher, transparent};
 

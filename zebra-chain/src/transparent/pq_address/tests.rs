@@ -10,7 +10,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use zcash_address::unified::{self, Bech32mZip316, Container, Encoding, ParseError, Typecode};
 use zcash_protocol::consensus::NetworkType;
-use zcash_transparent::bundle::{PqFormat, PqScheme};
+use crate::transparent::{PqFormat, PqScheme};
 
 use super::{
     encode, encode_lock, has_lookup_prefix, hrp_padding, parse, PqLookupError, MAX_LENGTH,

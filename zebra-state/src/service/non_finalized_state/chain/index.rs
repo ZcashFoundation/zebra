@@ -100,7 +100,7 @@ impl BlockTransparentTransfers {
             // PQ output `j` follows the legacy outputs, at output index `vout.len() + j`.
             let output_count = transaction
                 .transparent_bundle()
-                .map_or(0, |bundle| bundle.vout.len() + bundle.pq_vout.len());
+                .map_or(0, |bundle| bundle.vout.len() + bundle.pq_outputs().len());
             for output_index in 0..output_count {
                 let outpoint = transparent::OutPoint {
                     hash: *hash,

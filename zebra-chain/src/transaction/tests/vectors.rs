@@ -1286,7 +1286,7 @@ fn every_v7_sighash(
 #[test]
 fn every_signer_commits_to_each_spent_pq_coin() {
     use zcash_primitives::transaction::{Authorized, TransactionData};
-    use zcash_transparent::bundle::{PqFormat, PqScheme};
+    use crate::transparent::{PqFormat, PqScheme};
 
     use crate::transaction::arbitrary::fake_bundle_for_branch;
 

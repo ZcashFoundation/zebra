@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use proptest::prelude::*;
-use zcash_transparent::bundle::{PqFormat, PqScheme, PQ_COMMITMENT_LEN};
+use crate::transparent::{PqFormat, PqScheme, PQ_COMMITMENT_LEN};
 
 use crate::{
     block::Height,

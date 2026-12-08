@@ -88,7 +88,7 @@ use zcash_address::{
     constants::{mainnet, regtest, testnet},
     unified::{Bech32mZip316, ParseError, Typecode},
 };
-use zcash_transparent::bundle::{PqFormat, PqScheme};
+use crate::transparent::{PqFormat, PqScheme};
 
 use crate::{
     parameters::NetworkKind,

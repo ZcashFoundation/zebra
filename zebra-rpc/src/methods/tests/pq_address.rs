@@ -9,7 +9,7 @@ use std::{
 use chrono::Utc;
 use hex::ToHex;
 use tower::buffer::Buffer;
-use zcash_transparent::bundle::{PqFormat, PqScheme};
+use zebra_chain::transparent::{PqFormat, PqScheme};
 
 use zebra_chain::{
     amount::Amount,

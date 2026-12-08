@@ -2,7 +2,7 @@
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
-use zcash_transparent::bundle::{PqFormat, PqScheme, PQ_COMMITMENT_LEN};
+use zebra_chain::transparent::{PqFormat, PqScheme, PQ_COMMITMENT_LEN};
 use zebra_chain::{
     block::Height,
     transaction::LockTime,
