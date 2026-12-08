@@ -41,6 +41,19 @@ proptest! {
         });
     }
 
+    /// Converting to a nonnegative balance rejects a negative FDLDF amount.
+    #[test]
+    fn fdldf_constraint_conversion_rejects_negative(zatoshis in -MAX_MONEY..0) {
+        let _guard = zebra_test::init();
+
+        let mut pools = ValueBalance::<NegativeAllowed>::zero();
+        pools.set_fdldf_amount(Amount::try_from(zatoshis)?);
+
+        let constrained = pools.constrain::<NonNegative>();
+
+        prop_assert!(matches!(constrained, Err(ValueBalanceError::Fdldf(_))));
+    }
+
     #[test]
     fn value_blance_add(
         value_balance1 in any::<ValueBalance<NegativeAllowed>>(),
