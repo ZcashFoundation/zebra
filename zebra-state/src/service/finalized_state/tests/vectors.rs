@@ -254,8 +254,23 @@ async fn v28_cache_is_reused_with_legacy_value_pools() {
     );
 
     // Disabling cleanup is not a rollback backup: startup moves the v28 directory to v29.
+    // Open the cache as a v29 node does, because the running code reuses only v29 caches.
     config.delete_old_database = false;
-    let mut state = FinalizedState::new(&config, &network).unwrap();
+    let mut state = FinalizedState {
+        db: ZebraDb::new(
+            &config,
+            STATE_DATABASE_KIND,
+            &Version::new(29, 0, 0),
+            &network,
+            false,
+            STATE_COLUMN_FAMILIES_IN_CODE
+                .iter()
+                .map(ToString::to_string),
+            false,
+        )
+        .unwrap(),
+        debug_stop_at_height: None,
+    };
     timeout(Duration::from_secs(30), async {
         while !state.db.finished_format_upgrades() {
             state.db.check_for_panics();

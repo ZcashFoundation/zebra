@@ -663,7 +663,10 @@ impl SemanticallyVerifiedBlock {
         for transaction in transactions {
             bytes += size_of_val(transaction.as_ref());
             if let Some(bundle) = transaction.transparent_bundle() {
-                bytes += size_of_val(bundle.vin.as_slice()) + size_of_val(bundle.vout.as_slice());
+                bytes += size_of_val(bundle.vin.as_slice())
+                    + size_of_val(bundle.vout.as_slice())
+                    + size_of_val(bundle.pq_vin.as_slice())
+                    + size_of_val(bundle.pq_vout.as_slice());
             }
         }
 
@@ -1373,8 +1376,9 @@ pub enum ReadRequest {
     /// [`block::Height`] using `.into()`.
     BlockHeader(HashOrHeight),
 
-    /// Looks up the transparent outputs spent by the non-coinbase inputs of a
-    /// block, using a block hash or height, in the current best chain.
+    /// Looks up the transparent outputs spent by the non-coinbase legacy and
+    /// post-quantum inputs of a block, using a block hash or height, in the current
+    /// best chain.
     ///
     /// Returns
     ///

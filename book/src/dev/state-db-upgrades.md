@@ -148,6 +148,21 @@ For most state upgrades, we want to modify the database format of the existing d
 Major version changes create a new cache and require a full resync unless a registered
 upgrade supports reusing the previous major version.
 
+The post-quantum (PQ) coin format is v30. It stores the kind of each transparent coin in
+`utxo_by_out_loc`. A legacy row keeps its v29 bytes. A PQ row is the coin's value with the top
+bit set, then its format, scheme and commitment. A legacy value is at most `MAX_MONEY`, so it
+never sets that bit. The registered upgrade reuses v29 state without resyncing or rewriting
+existing records: when no v30 database exists, the writer moves the v29 network directory into
+`state/v30`, under the same conditions as the v28 to v29 move below. The writer reuses only the
+previous major version, so a v30 writer resyncs a v28 cache. Run a v29 writer on a v28 cache
+before upgrading to v30.
+
+Before upgrading, stop Zebra and direct database readers and retain a v29 backup outside the
+active cache for rollback. After the move, a v29 writer finds no v29 database and resyncs from
+genesis. A v29 reader can't open a v30 database, and it panics if it reads a PQ row from a
+renamed copy. PQ rows only exist after NU8 activates. Direct database readers must be upgraded
+with the writer, as described below for v29.
+
 The NU7/NSM format is v29. Its registered upgrade automatically reuses compatible v28
 state without resyncing or rewriting existing records. When no v29 database exists,
 the writer moves the v28 network directory into `state/v29`, provided the old state
@@ -352,7 +367,7 @@ We use the following rocksdb column families:
 | _Transparent_                      |                        |                               |         |
 | `balance_by_transparent_addr`      | `transparent::Address` | `AddressBalanceLocation`      | Update  |
 | `tx_loc_by_transparent_addr_loc`   | `AddressTransaction`   | `()`                          | Create  |
-| `utxo_by_out_loc`                  | `OutputLocation`       | `transparent::Output`         | Delete  |
+| `utxo_by_out_loc`                  | `OutputLocation`       | `StoredCoin`                  | Delete  |
 | `utxo_loc_by_transparent_addr_loc` | `AddressUnspentOutput` | `()`                          | Delete  |
 | `tx_loc_by_spent_out_loc`          | `OutputLocation`       | `TransactionLocation`         | Create  |
 | _Sprout_                           |                        |                               |         |
@@ -416,7 +431,10 @@ Block and Transaction Data:
 - `OutputLocation`: `TransactionLocation \|\| OutputIndex`
 - `AddressLocation`: the first `OutputLocation` used by a `transparent::Address`.
   Always has the same value for each address, even if the first output is spent.
-- `Utxo`: `Output`, derives extra fields from the `OutputLocation` key
+- `Utxo`: a `StoredCoin`, derives extra fields from the `OutputLocation` key
+- `StoredCoin`: a legacy coin is its `Output`. A post-quantum coin is its value with the top bit
+  set (64 bits, little-endian), then its format, scheme and commitment (34 bytes). A legacy value
+  never sets the top bit.
 - `AddressUnspentOutput`: `AddressLocation \|\| OutputLocation`,
   used instead of a `BTreeSet<OutputLocation>` value, to improve database performance
 - `AddressTransaction`: `AddressLocation \|\| TransactionLocation`
@@ -458,7 +476,7 @@ graph TD;
     AddressLocation -.->|"tx_loc_by_transparent_addr_loc<br/>(AddressTransaction[13])"| TransactionLocation;
     TransactionLocation ==> Height;
     TransactionLocation ==> TransactionIndex;
-    OutputLocation -->|utxo_by_out_loc| Output;
+    OutputLocation -->|utxo_by_out_loc| StoredCoin;
     OutputLocation ==> TransactionLocation;
     OutputLocation ==> OutputIndex;
     AddressLocation -.->|"utxo_loc_by_transparent_addr_loc<br/>(AddressUnspentOutput[16])"| OutputLocation;
@@ -613,7 +631,7 @@ So they should not be used for consensus-critical checks.
   rather than `OutPoint`. `OutPoint`s can be looked up using `tx_loc_by_hash`,
   and reconstructed using `hash_by_tx_loc`.
 
-- The `Utxo` type can be constructed from the `OutputLocation` and `Output` data,
+- The `Utxo` type can be constructed from the `OutputLocation` and `StoredCoin` data,
   `height: OutputLocation.height`, and
   `is_coinbase: OutputLocation.transaction_index == 0`
   (coinbase transactions are always the first transaction in a block).

@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'Changed database format to v30.0.0, which stores the kind of each transparent coin. Older v29 state is moved into `state/v30`, without resyncing. Zebra resyncs v28 state, so upgrade v28 state with a v29 release first. Retain a v29 backup before upgrading for rollback: a v29 release resyncs after the move.'
+time: 2026-12-08T03:00:00.000000001Z

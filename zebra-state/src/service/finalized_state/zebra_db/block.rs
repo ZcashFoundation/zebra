@@ -623,14 +623,14 @@ impl ZebraDb {
             })
             .collect();
 
-        // Get a list of the spent UTXOs, before we delete any from the database
+        // Get a list of the spent UTXOs, before we delete any from the database.
+        // Legacy and post-quantum inputs spend from the one UTXO set.
         let spent_utxos: Vec<(transparent::OutPoint, OutputLocation, transparent::Utxo)> =
             finalized
                 .block
                 .transactions
                 .iter()
-                .flat_map(|tx| tx.inputs().into_iter())
-                .flat_map(|input| input.outpoint())
+                .flat_map(|tx| tx.spent_outpoints())
                 .map(|outpoint| {
                     (
                         outpoint,

@@ -120,7 +120,14 @@ fn format_upgrades(
             "add NSM value balance",
             Version::new(29, 0, 0),
         )),
-    ] as [Box<dyn DiskFormatUpgrade>; 7])
+        // Legacy UTXO rows keep their bytes, and only new post-quantum coins use the flagged
+        // layout, so existing rows need no rewrite. The major version stops v29 readers from
+        // opening a database that can hold post-quantum coins.
+        Box::new(no_migration::NoMigration::new(
+            "add post-quantum transparent coins",
+            Version::new(30, 0, 0),
+        )),
+    ] as [Box<dyn DiskFormatUpgrade>; 8])
         .into_iter()
         .filter(move |upgrade| {
             upgrade.version().cmp_precedence(&min_version()) == Ordering::Greater
