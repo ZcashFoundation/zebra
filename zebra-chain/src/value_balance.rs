@@ -721,7 +721,7 @@ where
             deferred: self.deferred.neg(),
             ironwood: self.ironwood.neg(),
             nsm: self.nsm.neg(),
-            fdldf: Amount::zero(),
+            fdldf: self.fdldf.neg(),
         }
     }
 }
