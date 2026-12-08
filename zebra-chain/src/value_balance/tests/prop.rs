@@ -83,9 +83,19 @@ proptest! {
         let deferred = value_balance1.deferred + value_balance2.deferred;
         let ironwood = value_balance1.ironwood + value_balance2.ironwood;
         let nsm = value_balance1.nsm + value_balance2.nsm;
+        let fdldf = value_balance1.fdldf + value_balance2.fdldf;
 
-        match (transparent, sprout, sapling, orchard, deferred, ironwood, nsm) {
-            (Ok(transparent), Ok(sprout), Ok(sapling), Ok(orchard), Ok(deferred), Ok(ironwood), Ok(nsm)) => prop_assert_eq!(
+        match (transparent, sprout, sapling, orchard, deferred, ironwood, nsm, fdldf) {
+            (
+                Ok(transparent),
+                Ok(sprout),
+                Ok(sapling),
+                Ok(orchard),
+                Ok(deferred),
+                Ok(ironwood),
+                Ok(nsm),
+                Ok(fdldf),
+            ) => prop_assert_eq!(
                 value_balance1 + value_balance2,
                 Ok(ValueBalance {
                     transparent,
@@ -95,7 +105,7 @@ proptest! {
                     deferred,
                     ironwood,
                     nsm,
-                    fdldf: Amount::zero(),
+                    fdldf,
                 })
             ),
             _ => prop_assert!(
@@ -107,7 +117,8 @@ proptest! {
                         | ValueBalanceError::Orchard(_)
                         | ValueBalanceError::Deferred(_)
                         | ValueBalanceError::Ironwood(_)
-                        | ValueBalanceError::Nsm(_))
+                        | ValueBalanceError::Nsm(_)
+                        | ValueBalanceError::Fdldf(_))
                 )
             ),
         }
