@@ -306,6 +306,10 @@ tonic-prost = { workspace = true }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
 
+# Regtest tests build V7 transactions that pay a fee from their transparent value pool
+zcash_primitives = { workspace = true }
+zcash_protocol = { workspace = true }
+
 zebra-chain = { path = "../zebra-chain", features = ["proptest-impl", "json-conversion"] }
 zebra-consensus = { path = "../zebra-consensus", features = ["proptest-impl"] }
 zebra-network = { path = "../zebra-network", features = ["proptest-impl"] }

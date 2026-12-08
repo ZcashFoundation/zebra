@@ -7769,6 +7769,8 @@ dependencies = [
  "tracing-subscriber",
  "tracing-test",
  "vergen-git2",
+ "zcash_primitives",
+ "zcash_protocol",
  "zcash_script",
  "zebra-chain",
  "zebra-consensus",
