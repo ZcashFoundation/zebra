@@ -62,9 +62,6 @@ pub struct NonFinalizedState {
     /// callers should migrate to `chain_iter().next()`.
     chain_set: BTreeSet<Arc<Chain>>,
 
-    /// Monotonically increasing tip preference, never written to the database or backup.
-    precious_rank: u64,
-
     /// Blocks that have been invalidated in, and removed from, the non finalized
     /// state.
     invalidated_blocks: IndexMap<Height, Arc<Vec<ContextuallyVerifiedBlock>>>,
@@ -133,7 +130,6 @@ impl Clone for NonFinalizedState {
     fn clone(&self) -> Self {
         Self {
             chain_set: self.chain_set.clone(),
-            precious_rank: self.precious_rank,
             network: self.network.clone(),
             max_index_entries: self.max_index_entries,
             // Only the write task reports evicted blocks.
@@ -156,7 +152,6 @@ impl NonFinalizedState {
     pub fn new(network: &Network) -> NonFinalizedState {
         NonFinalizedState {
             chain_set: Default::default(),
-            precious_rank: 0,
             network: network.clone(),
             max_index_entries: Some(if network.is_a_test_network() {
                 MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS
@@ -306,7 +301,6 @@ impl NonFinalizedState {
                 .zip(other.chain_set.iter())
                 .all(|(self_chain, other_chain)| self_chain.eq_internal_state(other_chain))
             && self.network == other.network
-            && self.precious_rank == other.precious_rank
     }
 
     /// Returns an iterator over the non-finalized chains, with the best chain first.
@@ -432,7 +426,7 @@ impl NonFinalizedState {
     /// Finalize the lowest height block in the non-finalized portion of the best
     /// chain and update all side-chains to match.
     pub fn finalize(&mut self) -> FinalizableBlock {
-        // Chain::cmp uses work, precious rank, receipt time, and tip hash.
+        // Chain::cmp uses work, the precious preference, receipt time, and tip hash.
         // None of these fields has interior mutability.
         // (And when the tip block is dropped for a chain, the chain is also dropped.)
         #[allow(clippy::mutable_key_type)]
@@ -543,9 +537,9 @@ impl NonFinalizedState {
     // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
     /// Prefer this tip over other equal-work tips until it is extended or invalidated.
     ///
-    /// Known non-tip blocks, the best tip, and tips with less work than the best tip are accepted
-    /// unchanged, so the state changes only when the best tip does. Later calls take precedence;
-    /// neither the preference nor its counter is persisted.
+    /// Known non-tip blocks, invalidated blocks, the best tip, and tips with less work than the
+    /// best tip are accepted unchanged, so the state changes only when the best tip does. The
+    /// latest call replaces the earlier preference, which is not persisted.
     pub fn precious_block(
         &mut self,
         block_hash: Hash,
@@ -553,7 +547,12 @@ impl NonFinalizedState {
     ) -> Result<block::Hash, PreciousError> {
         let Some(mut chain) = self.find_chain(|chain| chain.non_finalized_tip_hash() == block_hash)
         else {
-            if self.any_chain_contains(&block_hash) || finalized_state.contains_hash(block_hash) {
+            // An invalidated block is still known: it stays out of the chain set until it is
+            // reconsidered, so there is no tip to prefer.
+            if self.is_invalidated(&block_hash)
+                || self.any_chain_contains(&block_hash)
+                || finalized_state.contains_hash(block_hash)
+            {
                 return Ok(block_hash);
             }
             return Err(PreciousError::MissingBlock(block_hash));
@@ -568,12 +567,16 @@ impl NonFinalizedState {
             return Ok(block_hash);
         }
 
-        self.precious_rank = self
-            .precious_rank
-            .checked_add(1)
-            .expect("u64 cannot be exhausted by preciousblock calls in a node's lifetime");
+        // The last call wins, so drop the earlier preference: one left on another chain would
+        // come back once this chain's preference is cleared by an extension or a rollback.
+        if let Some(mut superseded) = self.find_chain(|chain| chain.is_precious) {
+            self.chain_set.remove(&superseded);
+            Arc::make_mut(&mut superseded).is_precious = false;
+            self.chain_set.insert(superseded);
+        }
+
         self.chain_set.remove(&chain);
-        Arc::make_mut(&mut chain).precious_rank = Some(self.precious_rank);
+        Arc::make_mut(&mut chain).is_precious = true;
         self.chain_set.insert(chain);
         self.update_metrics_for_chains();
         self.update_metrics_bars();
@@ -774,11 +777,7 @@ impl NonFinalizedState {
         finalized_state: &ZebraDb,
     ) -> Result<Option<Arc<ContextuallyVerifiedBlock>>, ValidateContextError> {
         // Blocks are invalidated by their solved hashes, which proposals don't have.
-        if self
-            .invalidated_blocks
-            .values()
-            .any(|blocks| blocks.iter().any(|block| block.hash == contextual.hash))
-        {
+        if self.is_invalidated(&contextual.hash) {
             return Err(ValidateContextError::BlockPreviouslyInvalidated {
                 block_hash: contextual.hash,
             });
@@ -920,11 +919,7 @@ impl NonFinalizedState {
         prepared: SemanticallyVerifiedBlock,
         finalized_state: &ZebraDb,
     ) -> Result<Arc<Chain>, ValidateContextError> {
-        if self
-            .invalidated_blocks
-            .values()
-            .any(|blocks| blocks.iter().any(|block| block.hash == prepared.hash))
-        {
+        if self.is_invalidated(&prepared.hash) {
             return Err(ValidateContextError::BlockPreviouslyInvalidated {
                 block_hash: prepared.hash,
             });
@@ -1101,6 +1096,14 @@ impl NonFinalizedState {
             }
         }
         entries
+    }
+
+    /// Returns `true` if `hash` is in the blocks removed by [`Self::invalidate_block`] that can
+    /// still be reconsidered.
+    fn is_invalidated(&self, hash: &block::Hash) -> bool {
+        self.invalidated_blocks
+            .values()
+            .any(|blocks| blocks.iter().any(|block| block.hash == *hash))
     }
 
     /// Returns `true` if `hash` is contained in the non-finalized portion of any

@@ -1197,7 +1197,8 @@ pub enum Request {
     // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
     /// Prefers the given block over equal-work chain tips in the non-finalized state.
     ///
-    /// Finalized blocks, known non-tip blocks, the best tip, and lower-work tips succeed without
+    /// Finalized blocks, known non-tip blocks, invalidated blocks, the best tip, and lower-work
+    /// tips succeed without
     /// changing state. The latest call wins; the preference lasts until the preferred tip is
     /// extended or invalidated, or the node restarts.
     ///
