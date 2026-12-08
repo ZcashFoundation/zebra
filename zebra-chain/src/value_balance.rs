@@ -455,14 +455,14 @@ impl ValueBalance<NonNegative> {
     /// From byte array.
     ///
     /// Accepts 32-byte (pre-`deferred`), 40-byte (pre-`ironwood`), 48-byte (pre-`nsm`),
-    /// and 56-byte records; missing trailing pools default to zero.
+    /// 56-byte (pre-FDLDF), and 64-byte records; missing trailing pools default to zero.
     #[allow(clippy::unwrap_in_result)]
     pub fn from_bytes(bytes: &[u8]) -> Result<ValueBalance<NonNegative>, ValueBalanceError> {
         let bytes_length = bytes.len();
 
         // Return an error early if bytes don't have the right length instead of panicking later.
         // Each pool is 8 bytes, and records start at the 32-byte pre-`deferred` width.
-        if !(32..=SERIALIZED_SIZE).contains(&bytes_length) || !bytes_length.is_multiple_of(8) {
+        if !(32..=64).contains(&bytes_length) || !bytes_length.is_multiple_of(8) {
             return Err(Unparsable);
         }
 
@@ -515,13 +515,24 @@ impl ValueBalance<NonNegative> {
         };
 
         let nsm = match bytes_length {
-            56 => Amount::from_bytes(
+            56 | 64 => Amount::from_bytes(
                 bytes[48..56]
                     .try_into()
                     .expect("NSM amount should be parsable"),
             )
             .map_err(Nsm)?,
             _ => Amount::zero(),
+        };
+
+        let fdldf = if bytes_length == 64 {
+            Amount::from_bytes(
+                bytes[56..64]
+                    .try_into()
+                    .expect("FDLDF occupies eight bytes"),
+            )
+            .map_err(Fdldf)?
+        } else {
+            Amount::zero()
         };
 
         Ok(ValueBalance {
@@ -532,7 +543,7 @@ impl ValueBalance<NonNegative> {
             deferred,
             ironwood,
             nsm,
-            fdldf: Amount::zero(),
+            fdldf,
         })
     }
 }
