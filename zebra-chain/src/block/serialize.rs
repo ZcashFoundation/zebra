@@ -21,7 +21,7 @@ use crate::{
         CompactSizeMessage, ReadZcashExt, SerializationError, TrustedPreallocate, ZcashDeserialize,
         ZcashDeserializeInto, ZcashSerialize,
     },
-    transaction::{Transaction, MIN_TRANSPARENT_TX_SIZE},
+    transaction::{Transaction, MIN_TX_SIZE},
     work::{difficulty::CompactDifficulty, equihash},
 };
 
@@ -178,7 +178,7 @@ impl ZcashDeserialize for Block {
 }
 
 /// Deserializes a block's transactions, rejecting them once they average fewer than
-/// [`MIN_TRANSPARENT_TX_SIZE`] bytes, so a small message can't parse into many transactions.
+/// [`MIN_TX_SIZE`] bytes, so a small message can't parse into many transactions.
 fn zcash_deserialize_block_transactions<R: io::Read>(
     reader: &mut io::Take<R>,
 ) -> Result<Vec<Arc<Transaction>>, SerializationError> {
@@ -205,7 +205,7 @@ fn zcash_deserialize_block_transactions<R: io::Read>(
 /// Returns an error if the first `parsed` transactions of a block, which take up `bytes` bytes,
 /// average fewer bytes than the smallest valid transaction.
 fn check_transactions_size(parsed: u64, bytes: u64) -> Result<(), SerializationError> {
-    if bytes < parsed * MIN_TRANSPARENT_TX_SIZE {
+    if bytes < parsed * MIN_TX_SIZE {
         return Err(SerializationError::Parse(
             "block transactions are smaller than the smallest valid transaction",
         ));

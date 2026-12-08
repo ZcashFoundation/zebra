@@ -877,10 +877,6 @@ fn check_common_consensus_rules(
     network_upgrade: NetworkUpgrade,
     network: &Network,
 ) -> Result<(), TransactionError> {
-    // Zebra has no rules for a V7 coinbase transaction yet, so it rejects every one. This check
-    // comes first, so that none of the rules below needs an answer for one.
-    check::v7_coinbase_is_not_supported(tx)?;
-
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
 
     if tx.is_coinbase() {

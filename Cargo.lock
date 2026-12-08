@@ -2455,6 +2455,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3b0c166f7f34e02988f84a7bed22be9707b1569acc6aeb3afaf34152d0e0400"
 dependencies = [
  "either",
+ "proptest",
+ "rand 0.10.2",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -4787,6 +4790,7 @@ dependencies = [
  "jubjub",
  "lazy_static",
  "memuse",
+ "proptest",
  "rand 0.10.2",
  "rand_core 0.10.1",
  "redjubjub",
@@ -7391,6 +7395,7 @@ dependencies = [
  "serde",
  "sinsemilla",
  "spandoc",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tower 0.4.13",

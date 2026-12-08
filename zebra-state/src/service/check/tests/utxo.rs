@@ -1062,3 +1062,137 @@ fn transaction_v4_with_transparent_data(
 
     transaction
 }
+
+/// The transparent outputs of a V7 coinbase transaction ([ZIP 248]) are coinbase outputs, created
+/// at the height that its coinbase bundle states. So they can only be spent after 100 blocks,
+/// and where coinbase outputs have to be shielded, only by a transaction with no transparent
+/// outputs. The outputs of the block's other transactions have neither rule.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+#[test]
+fn v7_coinbase_outputs_have_the_coinbase_spend_rules() {
+    use transparent::CoinbaseSpendRestriction::{CheckCoinbaseMaturity, DisallowCoinbaseSpend};
+    use zebra_chain::{
+        block::genesis::regtest_genesis_block,
+        parameters::{
+            test_networks, testnet::ConfiguredActivationHeights, Network, NetworkUpgrade,
+        },
+        transaction::{TransparentSigningKey, V7Coinbase},
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let created_height = Height(10);
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu8: Some(created_height.0),
+        ..Default::default()
+    });
+    let amount = |zatoshis: u64| Amount::try_from(zatoshis).expect("valid amount");
+
+    let coinbase = Transaction::v7_coinbase(
+        &network,
+        &V7Coinbase {
+            height: created_height,
+            block_subsidy: amount(1_000),
+            transparent_outputs: vec![(
+                TransparentSigningKey::random().address(network.kind()),
+                amount(1_000),
+            )],
+            ..Default::default()
+        },
+    )
+    .expect("the coinbase is valid");
+    assert!(coinbase.is_coinbase());
+    assert!(coinbase.inputs().is_empty());
+
+    // A transaction with a transparent output, which is not a coinbase transaction.
+    let spend = Transaction::test_v5(
+        NetworkUpgrade::Nu8,
+        vec![transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint::from_usize(transaction::Hash([1; 32]), 0),
+            unlock_script: transparent::Script::new(&[]),
+            sequence: u32::MAX,
+        }],
+        vec![transparent::Output::new(
+            amount(1),
+            transparent::Script::new(&[0x51]),
+        )],
+        LockTime::unlocked(),
+        Height(0),
+    );
+    // Mainnet only lets a transaction with no transparent outputs spend a coinbase output.
+    let unshielded = spend.coinbase_spend_restriction(&Network::Mainnet, Height(1_000));
+    assert_eq!(unshielded, DisallowCoinbaseSpend);
+
+    let block = Arc::new(Block {
+        header: regtest_genesis_block().header.clone(),
+        transactions: vec![Arc::new(coinbase), Arc::new(spend)],
+    });
+    // The state reads the block's height and makes its new outputs here.
+    let block = SemanticallyVerifiedBlock::from(block);
+    assert_eq!(block.height, created_height);
+    assert_eq!(block.new_outputs.len(), 2);
+
+    let [coinbase_outpoint, later_outpoint] = [0, 1].map(|index| transparent::OutPoint {
+        hash: block.transaction_hashes[index],
+        index: 0,
+    });
+    let min_spend_height = Height(created_height.0 + MIN_TRANSPARENT_COINBASE_MATURITY);
+    let last_immature_height = Height(min_spend_height.0 - 1);
+    let maturity = |spend_height| CheckCoinbaseMaturity { spend_height };
+
+    for (name, outpoint, from_coinbase, spend_restriction, expected) in [
+        (
+            "an immature spend of a coinbase output",
+            coinbase_outpoint,
+            true,
+            maturity(last_immature_height),
+            Err(ImmatureTransparentCoinbaseSpend {
+                outpoint: coinbase_outpoint,
+                spend_height: last_immature_height,
+                min_spend_height,
+                created_height,
+            }),
+        ),
+        (
+            "a mature spend of a coinbase output",
+            coinbase_outpoint,
+            true,
+            maturity(min_spend_height),
+            Ok(()),
+        ),
+        (
+            "a spend of a coinbase output with transparent outputs",
+            coinbase_outpoint,
+            true,
+            unshielded,
+            Err(UnshieldedTransparentCoinbaseSpend {
+                outpoint: coinbase_outpoint,
+            }),
+        ),
+        (
+            "a spend of a later transaction's output in the next block",
+            later_outpoint,
+            false,
+            maturity(Height(created_height.0 + 1)),
+            Ok(()),
+        ),
+        (
+            "a spend of a later transaction's output with transparent outputs",
+            later_outpoint,
+            false,
+            unshielded,
+            Ok(()),
+        ),
+    ] {
+        let utxo = &block.new_outputs[&outpoint].utxo;
+        assert_eq!(utxo.from_coinbase, from_coinbase, "{name}");
+        assert_eq!(utxo.height, created_height, "{name}");
+
+        assert_eq!(
+            check::utxo::transparent_coinbase_spend(outpoint, spend_restriction, utxo),
+            expected,
+            "{name}"
+        );
+    }
+}

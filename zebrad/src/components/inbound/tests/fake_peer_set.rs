@@ -2188,6 +2188,42 @@ async fn compact_reconstruction_screening_and_authentication() -> Result<(), Box
     .await?
     .is_err());
 
+    // The coinbase bundle of a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248))
+    // can state a height above the largest one that Zebra supports. That block has no height,
+    // and it is refused before the check that needs one.
+    {
+        let nu8_network = Network::new_regtest(
+            zebra_chain::parameters::testnet::ConfiguredActivationHeights {
+                nu8: Some(10),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let above_max_height = Height(Height::MAX.0 + 1);
+        let coinbase = Transaction::smallest_v7_coinbase(&nu8_network, above_max_height)?;
+        assert!(coinbase.is_coinbase());
+
+        let mut no_height = (*block).clone();
+        no_height.transactions = vec![Arc::new(coinbase)];
+        Arc::make_mut(&mut no_height.header).merkle_root =
+            no_height.transactions.iter().map(|tx| tx.hash()).collect();
+        assert_eq!(no_height.coinbase_height(), None);
+
+        let error = timeout(
+            Duration::from_secs(5),
+            inbound
+                .ready()
+                .await?
+                .call(Request::CheckCompactBlock(Arc::new(no_height))),
+        )
+        .await?
+        .expect_err("a block without a height is refused");
+        assert!(
+            error.to_string().contains("missing block height"),
+            "{error}"
+        );
+    }
+
     // Header screening fails fast while the compact checks are busy, but the later checks of a
     // block that the block downloader admitted wait for a permit.
     let busy = inbound
@@ -2253,6 +2289,77 @@ fn compact_header_screening_checks_proof_of_work_and_shape() {
     assert!(super::super::screen_compact_header(&compact, &network).is_ok());
     compact.prefilled[0].0 = 1;
     assert!(super::super::screen_compact_header(&compact, &network).is_err());
+}
+
+/// Compact header screening reads the height of a V7 coinbase transaction ([ZIP 248]) from its
+/// coinbase bundle. A coinbase bundle that states a height above the largest one that Zebra
+/// supports gives the announcement no height.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+#[test]
+fn compact_header_screening_reads_the_height_of_a_v7_coinbase() {
+    use zebra_chain::{
+        amount::Amount,
+        block::{genesis::regtest_genesis_block, Height},
+        parameters::testnet::ConfiguredActivationHeights,
+        transaction::{Transaction, TransparentSigningKey, V7Coinbase},
+    };
+
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu8: Some(10),
+            ..Default::default()
+        }
+        .into(),
+    );
+    // Regtest checks no proof of work, so the genesis block's header is valid at any height.
+    let compact_with = |coinbase: Transaction| {
+        let block = Block {
+            header: regtest_genesis_block().header.clone(),
+            transactions: vec![Arc::new(coinbase)],
+        };
+        zebra_network::compact::CompactBlock::from_block(&block, 0).unwrap()
+    };
+
+    let subsidy = Amount::try_from(1_000).unwrap();
+    let built = Transaction::v7_coinbase(
+        &network,
+        &V7Coinbase {
+            height: Height(10),
+            block_subsidy: subsidy,
+            transparent_outputs: vec![(
+                TransparentSigningKey::random().address(network.kind()),
+                subsidy,
+            )],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let smallest = |height| Transaction::smallest_v7_coinbase(&network, height).unwrap();
+    let above_max_height = Height(Height::MAX.0 + 1);
+
+    for (name, coinbase, expected) in [
+        ("a built V7 coinbase", built, Ok(Height(10))),
+        (
+            "the smallest V7 coinbase",
+            smallest(Height(11)),
+            Ok(Height(11)),
+        ),
+        (
+            "a V7 coinbase above the largest supported height",
+            smallest(above_max_height),
+            Err("compact coinbase has no height".to_string()),
+        ),
+    ] {
+        assert!(coinbase.inputs().is_empty(), "{name}");
+
+        assert_eq!(
+            super::super::screen_compact_header(&compact_with(coinbase), &network)
+                .map_err(|error| error.to_string()),
+            expected,
+            "{name}"
+        );
+    }
 }
 
 /// Until its setup is done, the inbound service fails the compact relay requests of a

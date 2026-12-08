@@ -6,6 +6,9 @@ use zebra_chain::{
     value_balance::ValueBalance,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Update metrics before committing a block.
 ///
 /// The metrics are updated after contextually validating a block,
@@ -15,7 +18,8 @@ pub(crate) fn block_precommit_metrics(block: &Block, hash: block::Hash, height: 
     let transparent_prevout_count = block
         .transactions
         .iter()
-        // A coinbase input has no outpoint.
+        // The input of a coinbase transaction is not a previous output, and a V7 coinbase
+        // transaction has no input, so only inputs with an outpoint are counted.
         .flat_map(|t| t.spent_outpoints())
         .count();
     let transparent_newout_count = block

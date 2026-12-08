@@ -64,14 +64,19 @@ fn verification_errors_have_high_misbehavior_score() {
 
 /// A V7 transaction that breaks a ZIP 248 rule, or that states a transparent delta which its
 /// spent outputs don't match, is invalid for every node, so the peer that sent it is banned.
-/// A V7 coinbase transaction is only rejected because Zebra has no rules for it yet, and
-/// `zcash_primitives` accepts a ZIP 233 amount, so their errors are not scored.
+/// So is a block whose V7 coinbase transaction states a subsidy, lockbox deposits or fees that
+/// are not the block's.
+/// `zcash_primitives` accepts a ZIP 233 amount, so its error is not scored.
 #[test]
 fn v7_errors_have_their_misbehavior_scores() {
+    use zebra_chain::parameters::subsidy::SubsidyError;
+
     for (error, score) in [
         (TransactionError::V7ConsensusRule(String::new()), 100),
         (TransactionError::SpentValueDeltaMismatch, 100),
-        (TransactionError::V7CoinbaseNotSupported, 0),
+        (SubsidyError::CoinbaseSubsidyMismatch.into(), 100),
+        (SubsidyError::CoinbaseLockboxDepositsMismatch.into(), 100),
+        (SubsidyError::CoinbaseFeesMismatch.into(), 100),
         (TransactionError::V7Zip233NotActive, 0),
     ] {
         assert_eq!(error.mempool_misbehavior_score(), score, "{error:?}");

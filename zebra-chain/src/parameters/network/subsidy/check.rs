@@ -1,6 +1,7 @@
 //! Block subsidy, funding stream, and miner fee consensus checks.
 
 use mset::MultiSet;
+use zcash_primitives::transaction::zip248::{BundleType, CoinbaseBundle};
 
 use crate::{
     amount::{
@@ -47,6 +48,9 @@ impl From<AmountError> for CoinbaseTransactionError {
 /// Returns `Ok()` with the deferred pool balance change of the coinbase transaction if the block
 /// subsidy in `block` is valid for `network`
 ///
+/// For a V7 coinbase transaction, this also checks the block subsidy and the lockbox deposits
+/// that its coinbase bundle states.
+///
 /// [3.9]: https://zips.z.cash/protocol/protocol.pdf#subsidyconcepts
 pub fn subsidy_is_valid(
     block: &Block,
@@ -54,6 +58,21 @@ pub fn subsidy_is_valid(
     expected_block_subsidy: Amount<NonNegative>,
 ) -> Result<DeferredPoolBalanceChange, CoinbaseTransactionError> {
     let height = block.coinbase_height().ok_or(SubsidyError::NoCoinbase)?;
+
+    // A V7 coinbase transaction states the subsidy and the lockbox deposits. They are checked
+    // first, because they must be right at every height, also where the subsidy is zero.
+    if let Some(coinbase) = block
+        .transactions
+        .first()
+        .and_then(|coinbase| coinbase.coinbase_bundle())
+    {
+        stated_subsidy_and_lockbox_deposits_are_valid(
+            coinbase,
+            height,
+            net,
+            expected_block_subsidy,
+        )?;
+    }
 
     // A zero subsidy removes proportional payouts, but not fixed lockbox disbursements.
     if expected_block_subsidy.is_zero()
@@ -202,7 +221,73 @@ pub fn subsidy_is_valid(
     }
 }
 
+/// Returns the identifier of the lockbox that `receiver` is, in the [ZIP 248] registry.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+fn lockbox_id(receiver: FundingStreamReceiver) -> Option<u64> {
+    // TODO: add the second lockbox with its funding stream (#12717).
+    (receiver == FundingStreamReceiver::Deferred).then_some(0)
+}
+
+/// Returns `Ok(())` if `coinbase`, the coinbase bundle of a V7 coinbase transaction, states the
+/// block subsidy and the lockbox deposits of the block at `height`.
+///
+/// # Consensus
+///
+/// > The `blockSubsidy` field of the coinbase bundle's effecting data MUST equal the block
+/// > subsidy for that block
+///
+/// > In the `mLockboxDeposits` field of the coinbase bundle's effecting data:
+/// >
+/// > * every entry MUST have a `lockboxId` that is assigned in the Lockbox Identifier Registry;
+/// > * every entry MUST have `value` equal to LockboxDeposit(lockboxId, height) for the height
+/// >   of the block containing the transaction; and
+/// > * for every assigned lockbox identifier id for which LockboxDeposit(id, height) is nonzero,
+/// >   an entry with `lockboxId` equal to id MUST be present.
+///
+/// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
+///
+/// `LockboxDeposit` is the total value of the funding streams to that lockbox. It is not reduced
+/// by the lockbox disbursements of the block, so no V7 coinbase is valid in a block that has any.
+/// A coinbase bundle has no zero deposit and no repeated lockbox, and lists its deposits in
+/// ascending order of identifier, so only one list of deposits is valid at each height.
+///
+/// The other checks would not catch a wrong value here: `zcash_primitives` checks that the
+/// outputs pay the stated subsidy less the stated deposits, and [`miner_fees_are_valid`] checks
+/// that they pay the real subsidy less the real deposits. A subsidy and a deposit that are both
+/// one zatoshi too high pass both.
+fn stated_subsidy_and_lockbox_deposits_are_valid(
+    coinbase: &CoinbaseBundle,
+    height: Height,
+    net: &Network,
+    expected_block_subsidy: Amount<NonNegative>,
+) -> Result<(), CoinbaseTransactionError> {
+    if u64::from(coinbase.block_subsidy()) != u64::from(expected_block_subsidy) {
+        Err(SubsidyError::CoinbaseSubsidyMismatch)?;
+    }
+
+    let mut expected_deposits: Vec<(u64, u64)> =
+        funding_stream_values(height, net, expected_block_subsidy)?
+            .into_iter()
+            .filter_map(|(receiver, value)| Some((lockbox_id(receiver)?, u64::from(value))))
+            .filter(|(_lockbox_id, value)| *value != 0)
+            .collect();
+    expected_deposits.sort_unstable();
+
+    let stated_deposits = coinbase
+        .lockbox_deposits()
+        .iter()
+        .map(|(lockbox_id, value)| (lockbox_id.to_u64(), u64::from(*value)));
+    if !stated_deposits.eq(expected_deposits) {
+        Err(SubsidyError::CoinbaseLockboxDepositsMismatch)?;
+    }
+
+    Ok(())
+}
+
 /// Returns `Ok(())` if the miner fees consensus rule is valid.
+///
+/// For a V7 coinbase transaction, this also checks the fees that it states.
 ///
 /// [7.1.2]: https://zips.z.cash/protocol/protocol.pdf#txnconsensus
 pub fn miner_fees_are_valid(
@@ -213,6 +298,29 @@ pub fn miner_fees_are_valid(
     expected_deferred_pool_balance_change: DeferredPoolBalanceChange,
     network: &Network,
 ) -> Result<(), CoinbaseTransactionError> {
+    // # Consensus
+    //
+    // > The fees collected by the coinbase transaction MUST equal the sum of the fees paid by
+    // > all other transactions in the block, regardless of their transaction formats. [...] For
+    // > a v7 coinbase transaction, its fee bundle value MUST equal this sum.
+    //
+    // <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
+    //
+    // A V7 coinbase transaction states the fees before the part that ZIP 235 removes from
+    // circulation, and a missing fee entry states no fees. The balance check below would not
+    // catch every wrong total: that part is rounded down, so totals of 4 and 5 zatoshis both
+    // leave the miner 2.
+    if coinbase_tx.coinbase_bundle().is_some() {
+        let stated_fees = coinbase_tx
+            .value_pool_deltas()
+            .value_delta(BundleType::FEE)
+            .map_or(0, i64::from);
+
+        if stated_fees != block_miner_fees.zatoshis() {
+            Err(SubsidyError::CoinbaseFeesMismatch)?;
+        }
+    }
+
     let transparent_value_balance = coinbase_tx
         .outputs()
         .iter()

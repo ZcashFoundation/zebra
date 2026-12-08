@@ -497,6 +497,21 @@ pub enum SubsidyError {
     #[error("miner fees are invalid")]
     InvalidMinerFees,
 
+    #[error("the block subsidy that the coinbase bundle states is not the block's subsidy")]
+    CoinbaseSubsidyMismatch,
+
+    #[error(
+        "the lockbox deposits that the coinbase bundle states are not the deposits of the \
+         block's funding streams"
+    )]
+    CoinbaseLockboxDepositsMismatch,
+
+    #[error(
+        "the fees that the coinbase transaction states are not the fees of the block's other \
+         transactions"
+    )]
+    CoinbaseFeesMismatch,
+
     #[error("addition of amounts overflowed")]
     Overflow,
 

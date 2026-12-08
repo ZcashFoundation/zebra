@@ -726,10 +726,10 @@ pub(crate) const MIN_TRANSPARENT_INPUT_SIZE: u64 = 32 + 4 + 4 + 1;
 /// A Transparent output has an 8 byte value and script which takes a min of 1 byte.
 pub(crate) const MIN_TRANSPARENT_OUTPUT_SIZE: u64 = 8 + 1;
 
-/// All txs must have at least one input, a 4 byte locktime, and at least one output.
+/// Before V7, all txs must have at least one input, a 4 byte locktime, and at least one output.
 ///
 /// Shielded transfers are much larger than transparent transfers,
-/// so this is the minimum transaction size.
+/// so this is the minimum transaction size before V7. See [`MIN_TX_SIZE`] for every version.
 pub const MIN_TRANSPARENT_TX_SIZE: u64 =
     MIN_TRANSPARENT_INPUT_SIZE + 4 + MIN_TRANSPARENT_OUTPUT_SIZE;
 
@@ -743,14 +743,34 @@ pub const MIN_TRANSPARENT_TX_V4_SIZE: u64 = MIN_TRANSPARENT_TX_SIZE + 4;
 /// v5 transactions also have an expiry height and a consensus branch ID.
 pub const MIN_TRANSPARENT_TX_V5_SIZE: u64 = MIN_TRANSPARENT_TX_SIZE + 4 + 4;
 
+/// The size of the smallest transaction that can be valid in a block.
+///
+/// It is a V7 coinbase transaction ([ZIP 248]), which has no input and no lock time. In a block
+/// with no subsidy and no fees it has a 16 byte header, no value pool deltas (a 1 byte count),
+/// two effecting bundles (a 1 byte count), and no authorizing bundles (a 1 byte count). The
+/// effecting bundles each have a 3 byte header. The transparent one has two 1 byte counts and an
+/// output. The coinbase one has 15 bytes: the height, the subsidy, and the counts of its
+/// lockbox deposits, its miner data and its miner signals.
+///
+/// No other V7 transaction that follows the V7 rules is smaller. A coinbase transaction needs
+/// an output, and a shielded output is much larger than a transparent one. The rules also count
+/// an amount that [ZIP 233] removes from circulation in place of an output, but that ZIP is not
+/// deployed, so Zebra rejects it. A coinbase transaction with that amount and no
+/// output would need two value pool deltas of 10 bytes each, which makes it 57 bytes. A
+/// transaction with no coinbase bundle spends a transparent output or a shielded note, and is
+/// larger than [`MIN_TRANSPARENT_TX_SIZE`].
+///
+/// [ZIP 233]: https://zips.z.cash/zip-0233
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+pub const MIN_TX_SIZE: u64 = 16 + 1 + 1 + (3 + 1 + 1 + MIN_TRANSPARENT_OUTPUT_SIZE) + (3 + 15) + 1;
+
 /// No valid Zcash message contains more transactions than can fit in a single block
 ///
 /// `tx` messages contain a single transaction, and `block` messages are limited to the maximum
 /// block size.
 impl TrustedPreallocate for Transaction {
     fn max_allocation() -> u64 {
-        // A transparent transaction is the smallest transaction variant
-        MAX_BLOCK_BYTES / MIN_TRANSPARENT_TX_SIZE
+        MAX_BLOCK_BYTES / MIN_TX_SIZE
     }
 }
 

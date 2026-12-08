@@ -1,4 +1,5 @@
-//! Tests for [`Transaction::signed_transparent`] and `Transaction::signed_transparent_v7`.
+//! Tests for [`Transaction::signed_transparent`], `Transaction::signed_transparent_v7` and
+//! `Transaction::v7_coinbase`.
 //!
 //! Signature validity is not checked here before V7: the regtest integration test in `zebrad`
 //! sends those transactions through consensus verification, which is the only oracle that
@@ -243,4 +244,285 @@ fn signed_transparent_v7_signs_the_zip_248_sighash() {
                 .expect("the second push is a public key"),
         )
         .expect("the input is signed over its ZIP 248 sighash");
+}
+
+/// Returns a Regtest network with NU8 active from height 1, and an amount of `zatoshis`.
+fn nu8_network_and_amount() -> (Network, fn(u64) -> Amount<crate::amount::NonNegative>) {
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu8: Some(1),
+            ..Default::default()
+        }
+        .into(),
+    );
+
+    (network, |zatoshis| {
+        Amount::try_from(zatoshis).expect("valid amount")
+    })
+}
+
+/// `Transaction::v7_coinbase` builds V7 coinbase transactions that state what they are given,
+/// pass the V7 rules of `zcash_primitives`, and have Ironwood outputs that the all-zero outgoing
+/// viewing key decrypts.
+///
+/// The row with an Ironwood output builds a real proof.
+#[test]
+fn v7_coinbase_states_its_fields_and_follows_the_v7_rules() {
+    use zcash_primitives::transaction::zip248::BundleType;
+
+    use crate::{
+        primitives::zcash_note_encryption::decrypts_successfully, transaction::V7Coinbase,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let (network, amount) = nu8_network_and_amount();
+    let height = Height(10);
+    let miner = TransparentSigningKey::random().address(NetworkKind::Regtest);
+    let stream = TransparentSigningKey::random().address(NetworkKind::Regtest);
+    let shielded = ::orchard::keys::FullViewingKey::from(
+        &::orchard::keys::SpendingKey::from_bytes([7; 32]).expect("valid spending key"),
+    )
+    .address_at(0u32, ::orchard::keys::Scope::External);
+
+    // The payout is the subsidy, less the deposits, plus the fees, less the 60% of the fees
+    // that ZIP 235 removes from circulation, rounded down.
+    for (name, coinbase, payout) in [
+        (
+            "no deposits and no fees",
+            V7Coinbase {
+                height,
+                block_subsidy: amount(1_000),
+                transparent_outputs: vec![(miner, amount(1_000))],
+                ..Default::default()
+            },
+            1_000,
+        ),
+        (
+            "two deposits, miner data, fees, and two transparent outputs",
+            V7Coinbase {
+                height,
+                block_subsidy: amount(1_000),
+                lockbox_deposits: vec![(0, amount(120)), (1, amount(80))],
+                miner_data: vec![1, 2, 3],
+                transaction_fees: amount(9),
+                transparent_outputs: vec![(miner, amount(704)), (stream, amount(100))],
+                ..Default::default()
+            },
+            // 1,000 - 200 + 9 - 5
+            804,
+        ),
+        (
+            "no subsidy",
+            V7Coinbase {
+                height,
+                transaction_fees: amount(10),
+                transparent_outputs: vec![(miner, amount(4))],
+                ..Default::default()
+            },
+            4,
+        ),
+        (
+            "an Ironwood output and a transparent output",
+            V7Coinbase {
+                height,
+                block_subsidy: amount(1_000),
+                lockbox_deposits: vec![(0, amount(120))],
+                transparent_outputs: vec![(stream, amount(100))],
+                ironwood_outputs: vec![(shielded, amount(780))],
+                ..Default::default()
+            },
+            880,
+        ),
+    ] {
+        assert_eq!(coinbase.payout().expect(name), amount(payout), "{name}");
+
+        let tx = Transaction::v7_coinbase(&network, &coinbase).expect(name);
+
+        assert_eq!(tx.version(), 7, "{name}");
+        assert_eq!(tx.network_upgrade(), Some(NetworkUpgrade::Nu8), "{name}");
+        assert!(tx.is_coinbase(), "{name}");
+        assert!(tx.inputs().is_empty(), "{name}");
+        assert_eq!(tx.expiry_height(), Some(height), "{name}");
+        assert_eq!(tx.coinbase_height(), Some(height), "{name}");
+        tx.check_v7_consensus_rules().expect(name);
+
+        let bundle = tx.coinbase_bundle().expect(name);
+        assert_eq!(
+            u64::from(bundle.block_subsidy()),
+            u64::from(coinbase.block_subsidy),
+            "{name}"
+        );
+        assert_eq!(
+            bundle
+                .lockbox_deposits()
+                .iter()
+                .map(|(id, value)| (id.to_u64(), amount(u64::from(*value))))
+                .collect::<Vec<_>>(),
+            coinbase.lockbox_deposits,
+            "{name}"
+        );
+        assert_eq!(bundle.coinbase_data(), coinbase.miner_data, "{name}");
+        assert!(bundle.miner_signals().is_none(), "{name}");
+        assert_eq!(
+            tx.value_pool_deltas()
+                .value_delta(BundleType::FEE)
+                .map_or(0, i64::from),
+            coinbase.transaction_fees.zatoshis(),
+            "{name}"
+        );
+
+        assert_eq!(
+            tx.outputs()
+                .iter()
+                .map(|output| (output.lock_script.clone(), output.value))
+                .collect::<Vec<_>>(),
+            coinbase
+                .transparent_outputs
+                .iter()
+                .map(|(address, value)| (address.script(), *value))
+                .collect::<Vec<_>>(),
+            "{name}"
+        );
+        assert_eq!(
+            tx.ironwood_bundle()
+                .map_or(0, |bundle| -i64::from(*bundle.value_balance())),
+            coinbase
+                .ironwood_outputs
+                .iter()
+                .map(|(_, value)| value.zatoshis())
+                .sum::<i64>(),
+            "{name}"
+        );
+        assert!(tx.sapling_bundle().is_none(), "{name}");
+        assert!(tx.orchard_bundle().is_none(), "{name}");
+        assert!(decrypts_successfully(&tx, &network, height), "{name}");
+
+        let round_trip: Transaction = tx
+            .zcash_serialize_to_vec()
+            .expect("serializes")
+            .zcash_deserialize_into()
+            .expect("deserializes");
+        assert_eq!(round_trip, tx, "{name}");
+    }
+}
+
+/// `Transaction::v7_coinbase` returns the error of `zcash_primitives` for a coinbase transaction
+/// that it does not build.
+#[test]
+fn v7_coinbase_reports_what_zcash_primitives_does_not_build() {
+    use crate::transaction::V7Coinbase;
+
+    let _init_guard = zebra_test::init();
+
+    let (network, amount) = nu8_network_and_amount();
+    let miner = TransparentSigningKey::random().address(NetworkKind::Regtest);
+    let valid = V7Coinbase {
+        height: Height(10),
+        block_subsidy: amount(1_000),
+        lockbox_deposits: vec![(0, amount(120)), (1, amount(80))],
+        transparent_outputs: vec![(miner, amount(800))],
+        ..Default::default()
+    };
+    Transaction::v7_coinbase(&network, &valid).expect("the unchanged coinbase builds");
+
+    let bundle_fields = "outside the ranges that ZIP 248 allows";
+    for (name, coinbase, expected) in [
+        (
+            "the outputs pay one zatoshi too much",
+            V7Coinbase {
+                transparent_outputs: vec![(miner, amount(801))],
+                ..valid.clone()
+            },
+            "InsufficientFunds",
+        ),
+        (
+            "the outputs pay one zatoshi too little",
+            V7Coinbase {
+                transparent_outputs: vec![(miner, amount(799))],
+                ..valid.clone()
+            },
+            "ChangeRequired",
+        ),
+        (
+            "no output",
+            V7Coinbase {
+                block_subsidy: amount(200),
+                transparent_outputs: vec![],
+                ..valid.clone()
+            },
+            "MissingOutputSideCondition",
+        ),
+        (
+            "an unassigned lockbox identifier",
+            V7Coinbase {
+                lockbox_deposits: vec![(0, amount(120)), (2, amount(80))],
+                ..valid.clone()
+            },
+            "UnregisteredLockboxId",
+        ),
+        (
+            "lockbox deposits in descending order",
+            V7Coinbase {
+                lockbox_deposits: vec![(1, amount(80)), (0, amount(120))],
+                ..valid.clone()
+            },
+            bundle_fields,
+        ),
+        (
+            "a zero lockbox deposit",
+            V7Coinbase {
+                lockbox_deposits: vec![(0, amount(200)), (1, amount(0))],
+                ..valid.clone()
+            },
+            bundle_fields,
+        ),
+        (
+            "lockbox deposits above the subsidy",
+            V7Coinbase {
+                block_subsidy: amount(199),
+                ..valid.clone()
+            },
+            bundle_fields,
+        ),
+        (
+            "a zero height",
+            V7Coinbase {
+                height: Height(0),
+                ..valid.clone()
+            },
+            bundle_fields,
+        ),
+        (
+            "95 bytes of miner data",
+            V7Coinbase {
+                miner_data: vec![0; 95],
+                ..valid.clone()
+            },
+            bundle_fields,
+        ),
+        (
+            "a height before NU8",
+            V7Coinbase {
+                height: Height(10),
+                ..valid.clone()
+            },
+            "TargetIncompatible",
+        ),
+    ] {
+        // Only the last row needs a network where NU8 is not active at the coinbase's height.
+        let network = if expected == "TargetIncompatible" {
+            Network::new_regtest(Default::default())
+        } else {
+            network.clone()
+        };
+        let error = Transaction::v7_coinbase(&network, &coinbase)
+            .expect_err(name)
+            .to_string();
+
+        assert!(
+            error.contains(expected),
+            "{name}: unexpected error: {error}"
+        );
+    }
 }

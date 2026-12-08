@@ -6,7 +6,7 @@ use zcash_primitives::transaction::zip248::BundleType;
 
 use crate::{
     block::Block,
-    parameters::{Network, NetworkUpgrade},
+    parameters::NetworkUpgrade,
     serialization::{SerializationError, ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
     transaction::{HashType, SigHash, SigHasher, Transaction},
     transparent, Error,
@@ -239,11 +239,10 @@ fn v7_coinbase_in_a_block() {
         assert_eq!(parsed.transactions[0].hash().0, test.txid);
         assert_eq!(parsed.auth_data_root(), block.auth_data_root());
 
-        // Zebra doesn't read the height of a V7 coinbase yet, which must not panic.
-        assert_eq!(parsed.coinbase_height(), None);
-        assert!(parsed
-            .check_transaction_network_upgrade_consistency(&Network::Mainnet)
-            .is_err());
+        let height = parsed.transactions[0]
+            .coinbase_bundle()
+            .map(|bundle| u32::from(bundle.block_height()));
+        assert_eq!(parsed.coinbase_height().map(|height| height.0), height);
     }
 
     assert!(coinbases > 0);

@@ -95,6 +95,7 @@ proptest = { workspace = true }
 proptest-derive = { workspace = true }
 spandoc = { workspace = true }
 sinsemilla = { workspace = true, features = ["test-dependencies"] }
+tempfile = { workspace = true }
 
 tokio = { workspace = true, features = ["full", "tracing", "test-util"] }
 tower = { workspace = true, features = ["limit"] }

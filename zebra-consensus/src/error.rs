@@ -334,9 +334,6 @@ pub enum TransactionError {
     #[error("V7 transaction has a ZIP 233 amount, which no network upgrade activates yet")]
     V7Zip233NotActive,
 
-    #[error("V7 coinbase transactions are not supported yet")]
-    V7CoinbaseNotSupported,
-
     #[error("unexpected error")]
     Other(String),
 }
