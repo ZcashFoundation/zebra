@@ -535,6 +535,13 @@ impl WriteBlockWorkerTask {
                 // Adapted from zakura-core/zakura#1117
                 // (https://github.com/zakura-core/zakura/pull/1117).
                 NonFinalizedWriteMessage::Precious { hash, rsp_tx } => {
+                    // A caller that timed out has been told the request failed, so applying
+                    // it later would change the best tip behind the caller's back.
+                    if rsp_tx.is_closed() {
+                        tracing::debug!(?hash, "skipping an abandoned precious block request");
+                        continue;
+                    }
+
                     tracing::info!(?hash, "preferring a block in the non-finalized state");
                     let best_tip = non_finalized_state.best_tip();
                     let result = non_finalized_state.precious_block(hash, &finalized_state.db);
