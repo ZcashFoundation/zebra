@@ -20,9 +20,10 @@ There are a few bugs in Zebra that we're still working on fixing:
 
 ## Network Issues
 
-Some of Zebra's tests download Zcash blocks, so they might be unreliable
-depending on your network connection. You can set `SKIP_NETWORK_TESTS=1`
-to skip the network tests.
+Zebra's default tests only need localhost networking. Tests that download Zcash
+blocks or connect to public peers are in the `e2e::` tier, which `cargo nextest run`
+doesn't run by default. If your machine has no IPv6 interfaces, set
+`SKIP_IPV6_TESTS=1` to skip the IPv6 tests.
 
 ## Issues with Tests on macOS
 

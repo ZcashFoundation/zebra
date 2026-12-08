@@ -56,6 +56,8 @@ The mempool has the following configurable parameters:
 
 4. **Max Data Carrier Bytes** (`max_datacarrier_bytes`): Optional maximum size of an `OP_RETURN` output script in bytes. If omitted, defaults to 83 (80-byte payload plus opcode overhead).
 
+5. **Reject Shielded Pools** (`reject_shielded_pools`): A list of the shielded pools (`"sapling"`, `"orchard"`, `"ironwood"`) whose transactions the mempool refuses as non-standard, before verification. Empty by default. See [Rejected shielded pools](../user/mining.md#rejected-shielded-pools).
+
 ## State Management
 
 The mempool maintains an `ActiveState` which can be either:
@@ -103,6 +105,7 @@ Transactions can be rejected for multiple reasons, categorized into:
 1. **Exact Tip Rejections** (`ExactTipRejectionError`):
    - Failures in consensus validation
    - Only applies to exactly matching transactions at the current tip
+   - A transaction refused for its shielded pool (`reject_shielded_pools`) stays rejected after the tip changes
 
 2. **Same Effects Tip Rejections** (`SameEffectsTipRejectionError`):
    - Spending conflicts with other mempool transactions

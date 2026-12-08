@@ -167,7 +167,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -178,7 +178,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1367,7 +1367,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1503,7 +1503,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1889,9 +1889,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.16"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9f37a958b41b3b19ee2707c06439c0e9e547e847223eb791ecb0cb821c65e27"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2566,7 +2566,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2787,7 +2787,7 @@ version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a1886916523694cd6ea3d175f03a1e5010699a2a4cc13696d83d7bea1d80638"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3164,7 +3164,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4645,7 +4645,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4704,7 +4704,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5066,10 +5066,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.0",
  "itoa",
  "memchr",
@@ -5276,7 +5277,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5485,7 +5486,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6652,7 +6653,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7308,7 +7309,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-chain"
-version = "16.1.0"
+version = "17.0.0"
 dependencies = [
  "bech32",
  "bitflags",
@@ -7377,7 +7378,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-consensus"
-version = "20.0.0"
+version = "21.0.0"
 dependencies = [
  "bellman",
  "blake2b_simd",
@@ -7458,7 +7459,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-network"
-version = "17.0.0"
+version = "18.0.0"
 dependencies = [
  "bitflags",
  "byteorder",
@@ -7497,7 +7498,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-node-services"
-version = "15.0.0"
+version = "16.0.0"
 dependencies = [
  "jsonrpsee-types",
  "reqwest 0.12.28",
@@ -7510,7 +7511,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-rpc"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7577,7 +7578,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-script"
-version = "16.0.0"
+version = "17.0.0"
 dependencies = [
  "hex",
  "lazy_static",
@@ -7594,7 +7595,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-state"
-version = "18.0.0"
+version = "19.0.0"
 dependencies = [
  "bincode",
  "chrono",
@@ -7641,7 +7642,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-test"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "color-eyre",
  "futures",
@@ -7669,7 +7670,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-utils"
-version = "11.0.1"
+version = "11.0.2"
 dependencies = [
  "clap",
  "color-eyre",
@@ -7689,7 +7690,7 @@ dependencies = [
 
 [[package]]
 name = "zebrad"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "abscissa_core",
  "bytes",

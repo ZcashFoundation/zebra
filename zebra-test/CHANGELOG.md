@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [6.1.0] - 2026-12-07
+
+### Deprecated
+
+- Deprecated `net::zebra_skip_network_tests`. Zebra's default tests only use localhost, so no test calls it any more.
+
 ## [6.0.0] - 2026-11-16
 
 ### Breaking Changes

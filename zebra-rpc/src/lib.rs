@@ -18,6 +18,8 @@ pub mod sync;
 mod tests;
 
 pub use methods::types::{
-    get_block_template::{fetch_chain_info, proposal::proposal_block_from_template, MinerParams},
+    get_block_template::{
+        fetch_chain_info, proposal::proposal_block_from_template, MinerParams, ShieldedPool,
+    },
     submit_block::SubmitBlockChannel,
 };

@@ -13,9 +13,7 @@ use zebra_test::{command::NO_MATCHES_REGEX_ITER, prelude::*};
 use zebrad::config::ZebradConfig;
 
 use super::{
-    config::{
-        default_test_config, os_assigned_rpc_port_config, require_live_peers, use_live_peers,
-    },
+    config::{default_test_config, os_assigned_rpc_port_config, use_live_peers},
     failure_messages::{
         LIGHTWALLETD_EMPTY_ZEBRA_STATE_IGNORE_MESSAGES, LIGHTWALLETD_FAILURE_MESSAGES,
         PROCESS_FAILURE_MESSAGES, ZEBRA_FAILURE_MESSAGES,
@@ -231,7 +229,6 @@ impl TestType {
         }
 
         if use_internet_connection {
-            require_live_peers()?;
             use_live_peers(&mut config);
         } else {
             // Avoid reusing cached peers from disk when we're supposed to be a disconnected instance

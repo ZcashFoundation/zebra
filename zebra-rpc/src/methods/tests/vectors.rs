@@ -3320,6 +3320,7 @@ async fn rpc_nsm_subsidy_and_same_height_templates_follow_parent_reserve() {
                     vec![(0, transaction)],
                     None,
                 )
+                .unwrap()
             };
             // Three and four zatoshis have the same miner share. Returning to three exercises
             // a cached response without confusing the gross fee with the coinbase payout.
@@ -4331,6 +4332,7 @@ async fn getblocktemplate_long_poll_expires_once() {
                 vec![],
                 None,
             )
+            .unwrap()
         };
         let template = make_template(&chain_info);
         if cached {
@@ -6340,6 +6342,7 @@ fn template_extending(net: &Network, tip_height: Height, tip_hash: Hash) -> Bloc
         vec![],
         None,
     )
+    .unwrap()
 }
 
 /// A contended address book must not prevent other RPC runtime tasks from progressing.
@@ -6550,4 +6553,88 @@ async fn rpc_getblock_reports_nonzero_nsm_changes() {
             assert_eq!(nsm_json["monitored"], serde_json::json!(true));
         }
     }
+}
+
+/// An `RpcImpl` built with rejected shielded pools pays the first miner address receiver outside
+/// them in its block templates, and returns an error when there is none, as for an Orchard-only
+/// address before NU6.3. `generatetoaddress` does the same for the address it is given. The node
+/// still accepts a block whose coinbase pays one of those pools.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_shielded_pools_change_block_templates_not_block_validity() {
+    use ShieldedPool::{Orchard, Sapling};
+
+    let _init_guard = zebra_test::init();
+    let network = test_networks::with_activations(testnet::ConfiguredActivationHeights {
+        nu5: Some(1),
+        ..Default::default()
+    });
+    let unified = mining::default_miner_address(network.kind(), &mining::MinerAddressType::Unified);
+    let genesis = zebra_chain::block::genesis::regtest_genesis_block();
+    let genesis_hash = genesis.hash();
+    let (state, read_state, tip, _) = zebra_state::populated_state([genesis], &network).await;
+    let (block_verifier_router, _, _, _) =
+        zebra_consensus::router::init_test(Default::default(), &network, state.clone()).await;
+    let mined_blocks = crate::SubmitBlockChannel::new();
+    let mempool = tower::service_fn(move |_: mempool::Request| async move {
+        Ok::<_, BoxError>(mempool::Response::FullTransactions {
+            transactions: vec![],
+            transaction_dependencies: Default::default(),
+            last_seen_tip_hash: genesis_hash,
+        })
+    });
+    let rpc_with = |config: mining::Config, pools| {
+        RpcImpl::new_with_options(
+            network.clone(),
+            config,
+            false,
+            "0.0.1",
+            "RPC test",
+            mempool,
+            state.clone(),
+            read_state.clone(),
+            block_verifier_router.clone(),
+            MockSyncStatus::default(),
+            tip.clone(),
+            MockAddressBookPeers::default(),
+            tokio::sync::watch::channel(None).1,
+            Some(mined_blocks.sender()),
+            pools,
+        )
+        .0
+    };
+    let rpc = |address: &str, pools| {
+        let miner_address = Some(address.parse().unwrap());
+        rpc_with(
+            mining::Config {
+                miner_address,
+                ..Default::default()
+            },
+            pools,
+        )
+    };
+
+    let template = rpc(unified, vec![Orchard]).get_block_template(None).await;
+    let template = template.unwrap().try_into_template().unwrap();
+    let block = proposal_block_from_template(&template, None, &network).unwrap();
+    assert!(block.transactions[0].has_sapling_shielded_data());
+    let orchard = "uregtest1pszqlgxaf5w8mu2yd9uygg8cswp0ec4f7eejqnqc35tztw4tk0sxnt3pym2f3s2872cy2ruuc5n8y9cen5q6ngzlmzu8ztrjesv8zm9j";
+    let result = rpc(orchard, vec![Orchard]).get_block_template(None).await;
+    assert!(matches!(result, Err(error) if error.message().contains("construct coinbase tx")));
+
+    // `generatetoaddress` pays its own address under the same pools, also on a node that has no
+    // miner address.
+    for rpc in [
+        rpc(unified, vec![Orchard]),
+        rpc_with(mining::Config::default(), vec![Orchard]),
+    ] {
+        let result = rpc.generate_to_address(1, orchard.to_string()).await;
+        let named = "rejected shielded pools (orchard)";
+        assert!(
+            matches!(&result, Err(error) if error.message().contains(named)),
+            "{result:?}"
+        );
+    }
+    let bytes = HexData(block.zcash_serialize_to_vec().unwrap());
+    let response = rpc(unified, vec![Sapling]).submit_block(bytes, None).await;
+    assert_eq!(response, Ok(SubmitBlockResponse::Accepted));
 }

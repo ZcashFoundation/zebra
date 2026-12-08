@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Added
-body: Added `Network::local_initial_peers_only`, `Network::broadcast_to_all_peers`, `Network::always_close_to_tip`, and `Network::sync_restart_delay`, with matching `testnet::Parameters` getters, which describe the peer and sync policies that Regtest previously applied through `is_regtest()` checks.
-time: 2026-12-02T14:00:22.328073932Z

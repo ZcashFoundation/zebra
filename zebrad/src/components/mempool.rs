@@ -490,7 +490,8 @@ impl Mempool {
                 self.config
                     .max_datacarrier_bytes
                     .unwrap_or(config::DEFAULT_MAX_DATACARRIER_BYTES),
-            ),
+            )
+            .with_reject_shielded_pools(self.config.reject_shielded_pools.clone()),
         );
         self.active_state = ActiveState::Enabled {
             storage: storage::Storage::new(&self.config),
