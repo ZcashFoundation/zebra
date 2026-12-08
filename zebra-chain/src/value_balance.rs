@@ -601,7 +601,7 @@ where
             deferred: (self.deferred + rhs.deferred).map_err(Deferred)?,
             ironwood: (self.ironwood + rhs.ironwood).map_err(Ironwood)?,
             nsm: (self.nsm + rhs.nsm).map_err(Nsm)?,
-            fdldf: Amount::zero(),
+            fdldf: (self.fdldf + rhs.fdldf).map_err(Fdldf)?,
         })
     }
 }
