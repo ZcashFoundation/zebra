@@ -23,6 +23,7 @@ impl Arbitrary for ValueBalance<NegativeAllowed> {
                     deferred,
                     ironwood,
                     nsm,
+                    fdldf: Amount::zero(),
                 },
             )
             .boxed()
@@ -53,6 +54,7 @@ impl Arbitrary for ValueBalance<NonNegative> {
                     deferred,
                     ironwood,
                     nsm,
+                    fdldf: Amount::zero(),
                 },
             )
             .boxed()

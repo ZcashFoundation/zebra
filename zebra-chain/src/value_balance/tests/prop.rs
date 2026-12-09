@@ -31,6 +31,7 @@ proptest! {
                     deferred,
                     ironwood,
                     nsm,
+                    fdldf: Amount::zero(),
                 })
             ),
             _ => prop_assert!(
@@ -73,6 +74,7 @@ proptest! {
                     deferred,
                     ironwood,
                     nsm,
+                    fdldf: Amount::zero(),
                 })
             ),
             _ => prop_assert!(matches!(
@@ -116,6 +118,7 @@ proptest! {
                     deferred,
                     ironwood,
                     nsm,
+                    fdldf: Amount::zero(),
                 })
             ),
             _ => prop_assert!(matches!(

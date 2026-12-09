@@ -32,11 +32,15 @@ pub struct ValueBalance<C> {
     orchard: Amount<C>,
     deferred: Amount<C>,
     ironwood: Amount<C>,
+
     /// The NSM value balance, `NSMValueBalance`: value removed from circulation and not yet
     /// reissued through block subsidies.
     ///
     /// It is not in circulation and is excluded from the issued supply (see [`Self::total`]).
     nsm: Amount<C>,
+
+    /// Future Dev and Legal Defense Fund Lockbox balance.
+    fdldf: Amount<C>,
 }
 
 impl<C> ValueBalance<C>
@@ -168,6 +172,16 @@ where
         self
     }
 
+    /// Returns zero until FDLDF pool accounting is introduced.
+    pub fn fdldf_amount(&self) -> Amount<C> {
+        Amount::zero()
+    }
+
+    /// Accepts the FDLDF amount pending storage support.
+    pub fn set_fdldf_amount(&mut self, _amount: Amount<C>) -> &Self {
+        self
+    }
+
     /// Creates a [`ValueBalance`] where all the pools are zero.
     pub fn zero() -> Self {
         let zero = Amount::zero();
@@ -179,6 +193,7 @@ where
             deferred: zero,
             ironwood: zero,
             nsm: zero,
+            fdldf: zero,
         }
     }
 
@@ -216,6 +231,7 @@ where
             deferred: self.deferred.constrain().map_err(Deferred)?,
             ironwood: self.ironwood.constrain().map_err(Ironwood)?,
             nsm: self.nsm.constrain().map_err(Nsm)?,
+            fdldf: Amount::zero(),
         })
     }
 }
@@ -514,6 +530,7 @@ impl ValueBalance<NonNegative> {
             deferred,
             ironwood,
             nsm,
+            fdldf: Amount::zero(),
         })
     }
 }
@@ -579,6 +596,7 @@ where
             deferred: (self.deferred + rhs.deferred).map_err(Deferred)?,
             ironwood: (self.ironwood + rhs.ironwood).map_err(Ironwood)?,
             nsm: (self.nsm + rhs.nsm).map_err(Nsm)?,
+            fdldf: Amount::zero(),
         })
     }
 }
@@ -630,6 +648,7 @@ where
             deferred: (self.deferred - rhs.deferred).map_err(Deferred)?,
             ironwood: (self.ironwood - rhs.ironwood).map_err(Ironwood)?,
             nsm: (self.nsm - rhs.nsm).map_err(Nsm)?,
+            fdldf: Amount::zero(),
         })
     }
 }
@@ -701,6 +720,7 @@ where
             deferred: self.deferred.neg(),
             ironwood: self.ironwood.neg(),
             nsm: self.nsm.neg(),
+            fdldf: Amount::zero(),
         }
     }
 }
