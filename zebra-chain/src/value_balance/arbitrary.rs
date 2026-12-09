@@ -45,9 +45,10 @@ impl Arbitrary for ValueBalance<NonNegative> {
             any::<Amount<NonNegative>>(),
             any::<Amount<NonNegative>>(),
             any::<Amount<NonNegative>>(),
+            any::<Amount<NonNegative>>(),
         )
             .prop_map(
-                |(transparent, sprout, sapling, orchard, deferred, ironwood, nsm)| Self {
+                |(transparent, sprout, sapling, orchard, deferred, ironwood, nsm, fdldf)| Self {
                     transparent,
                     sprout,
                     sapling,
@@ -55,7 +56,7 @@ impl Arbitrary for ValueBalance<NonNegative> {
                     deferred,
                     ironwood,
                     nsm,
-                    fdldf: Amount::zero(),
+                    fdldf,
                 },
             )
             .boxed()
