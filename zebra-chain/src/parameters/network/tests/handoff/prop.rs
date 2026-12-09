@@ -5,11 +5,18 @@ use proptest::prelude::*;
 use super::{check_handoff, HandoffCase};
 use crate::{
     block::Height,
-    parameters::subsidy::{
-        funding_stream_address, funding_stream_values,
-        FundingStreamReceiver::{
-            Deferred, Ecc, FutureDevAndLegalDefenseFund, MajorGrants, ZcashFoundation,
+    parameters::{
+        subsidy::{
+            funding_stream_address, funding_stream_values,
+            FundingStreamReceiver::{
+                Deferred, Ecc, FutureDevAndLegalDefenseFund, MajorGrants, ZcashFoundation,
+            },
+            FundingStreams,
         },
+        testnet::{
+            ConfiguredActivationHeights, ConfiguredFundingStreamRecipient, RegtestParameters,
+        },
+        Network,
     },
 };
 
@@ -107,4 +114,53 @@ proptest! {
             );
         }
     }
+
+    /// A configured Regtest ZCG stream continues through NU8 until its declared expiry.
+    #[test]
+    fn regtest_preserves_configured_zcg_stream(
+        nu7 in 2_u32..=1_000,
+        funding_stream_start_offset in 1_u32..=32,
+        nu8_activation_offset in 1_u32..=8,
+        (funding_stream_end_offset, query_offset) in (1_u32..=8)
+            .prop_flat_map(|funding_stream_end_offset| {
+                (Just(funding_stream_end_offset), 0..funding_stream_end_offset)
+            }),
+    ) {
+        let _guard = zebra_test::init();
+
+        let (network, original, nu8_activation) = regtest_zcg_schedule(
+            nu7, funding_stream_start_offset, nu8_activation_offset, funding_stream_end_offset,
+        );
+        let query_height = Height(nu8_activation.0 + query_offset);
+
+        prop_assert_eq!(network.funding_streams(query_height), Some(&original));
+        let parameters = network.parameters().unwrap();
+        prop_assert_eq!(parameters.funding_streams().as_slice(), &[original]);
+    }
+}
+
+/// Builds a Regtest network with a single ZCG stream that spans NU8.
+fn regtest_zcg_schedule(
+    nu7: u32,
+    funding_stream_start_offset: u32,
+    nu8_activation_offset: u32,
+    funding_stream_end_offset: u32,
+) -> (Network, FundingStreams, Height) {
+    let start = Height(nu7 + funding_stream_start_offset);
+    let nu8_activation = Height(start.0 + nu8_activation_offset);
+    let end = Height(nu8_activation.0 + funding_stream_end_offset);
+    let zcg = ConfiguredFundingStreamRecipient::new_for(MajorGrants);
+    let original = FundingStreams::new(start..end, [zcg.into_recipient()].into());
+
+    let network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu7: Some(nu7),
+            nu8: Some(nu8_activation.0),
+            ..Default::default()
+        },
+        funding_streams: Some(vec![(&original).into()]),
+        ..Default::default()
+    });
+
+    (network, original, nu8_activation)
 }
