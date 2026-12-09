@@ -137,6 +137,26 @@ proptest! {
         let parameters = network.parameters().unwrap();
         prop_assert_eq!(parameters.funding_streams().as_slice(), &[original]);
     }
+
+    /// A configured Regtest ZCG stream is absent at its exclusive end height.
+    #[test]
+    fn regtest_configured_zcg_stream_expires(
+        nu7 in 2_u32..=1_000,
+        funding_stream_start_offset in 1_u32..=32,
+        nu8_activation_offset in 1_u32..=8,
+        funding_stream_end_offset in 1_u32..=8,
+    ) {
+        let _guard = zebra_test::init();
+
+        let (network, original, _) = regtest_zcg_schedule(
+            nu7, funding_stream_start_offset, nu8_activation_offset, funding_stream_end_offset,
+        );
+        let end = original.height_range().end;
+
+        prop_assert!(network.funding_streams(end).is_none());
+        let parameters = network.parameters().unwrap();
+        prop_assert_eq!(parameters.funding_streams().as_slice(), &[original]);
+    }
 }
 
 /// Builds a Regtest network with a single ZCG stream that spans NU8.
