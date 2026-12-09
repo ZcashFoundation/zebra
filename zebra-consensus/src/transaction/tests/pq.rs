@@ -43,8 +43,8 @@ use zebra_state as zs;
 use crate::{
     error::TransactionError,
     transaction::{
-        check, check_common_consensus_rules, BlockRequest, BlockResponse, BlockTxVerifier,
-        MempoolRequest, MempoolResponse, MempoolTxVerifier,
+        check, check_common_consensus_rules, sighasher_error, BlockRequest, BlockResponse,
+        BlockTxVerifier, MempoolRequest, MempoolResponse, MempoolTxVerifier,
     },
     BoxError,
 };
@@ -931,6 +931,31 @@ async fn a_transparent_delta_above_the_legacy_and_pq_coins_spent_is_rejected() {
     assert_eq!(
         verify_block(&spend, NU8).await,
         Err(TransactionError::SpentValueDeltaMismatch),
+    );
+}
+
+/// Only a branch ID error from the signature hasher makes a transaction unsupported by its
+/// network upgrade. Other errors, such as too many inputs for a V7 signature hash to encode,
+/// are script errors.
+#[test]
+fn only_a_branch_id_error_makes_the_sighasher_refuse_the_upgrade() {
+    use zebra_chain::Error::{Conversion, InvalidConsensusBranchId};
+    use zebra_script::Error::TxInvalid;
+
+    let nu = NetworkUpgrade::Nu8;
+    assert_eq!(
+        sighasher_error(TxInvalid(InvalidConsensusBranchId), 7, nu),
+        TransactionError::UnsupportedByNetworkUpgrade(7, nu),
+    );
+
+    let position_limit = TxInvalid(Conversion("too many inputs".to_string()));
+    assert_eq!(
+        sighasher_error(position_limit.clone(), 7, nu),
+        TransactionError::Script(position_limit),
+    );
+    assert_eq!(
+        sighasher_error(zebra_script::Error::PqCoinsMissing, 7, nu),
+        TransactionError::Script(zebra_script::Error::PqCoinsMissing),
     );
 }
 

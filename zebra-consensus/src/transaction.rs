@@ -337,7 +337,7 @@ where
                     &network,
                     nu,
                 )
-                .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?,
+                .map_err(|error| sighasher_error(error, tx.version(), nu))?,
             );
 
             tracing::trace!(?tx_id, "got state UTXOs");
@@ -609,7 +609,7 @@ where
                     &network,
                     nu,
                 )
-                .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?,
+                .map_err(|error| sighasher_error(error, tx.version(), nu))?,
             );
 
             tracing::trace!(?tx_id, "got state UTXOs");
@@ -881,6 +881,25 @@ where
         tracing::trace!(?utxo, "got UTXO");
 
         Ok(utxo)
+    }
+}
+
+/// Returns the verification error for an `error` from building the signature hasher of a
+/// `version` transaction under `nu`.
+///
+/// Only a consensus branch ID error means that `nu` doesn't support the transaction. Other
+/// errors, such as a V7 transaction with more inputs than a signature hash can encode, are
+/// script verification errors.
+fn sighasher_error(
+    error: zebra_script::Error,
+    version: u32,
+    nu: NetworkUpgrade,
+) -> TransactionError {
+    match error {
+        zebra_script::Error::TxInvalid(zebra_chain::Error::InvalidConsensusBranchId) => {
+            TransactionError::UnsupportedByNetworkUpgrade(version, nu)
+        }
+        error => TransactionError::Script(error),
     }
 }
 
