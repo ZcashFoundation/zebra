@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: 'Added `valuePoolDeltas` and `coinbase` to the V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) in `getrawtransaction` and verbose `getblock`. A V7 coinbase transaction has an empty `vin`, and its `coinbase` object has the block height, block subsidy, lockbox deposits and miner data.'
+time: 2026-12-08T15:00:00.000000000Z

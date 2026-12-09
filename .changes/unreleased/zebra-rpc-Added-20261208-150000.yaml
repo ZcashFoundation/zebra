@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Added
+body: 'Added `value_pool_deltas` and `coinbase` to `client::TransactionObject` for V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)), with the types `client::ValuePoolDelta`, `CoinbaseObject`, `LockboxDeposit`, `MinerPoll` and `MinerSignal`. `TransactionObject::new` leaves them empty.'
+time: 2026-12-08T15:00:00.000000000Z
