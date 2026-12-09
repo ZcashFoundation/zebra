@@ -21,7 +21,7 @@ use ValueBalanceError::*;
 /// The number of bytes in a serialized [`ValueBalance`]: eight bytes per chain value pool.
 ///
 /// Legacy records without trailing pools stay parsable, see [`ValueBalance::from_bytes`].
-pub const SERIALIZED_SIZE: usize = 56;
+pub const SERIALIZED_SIZE: usize = 64;
 
 /// A balance in each chain value pool or transaction value pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -434,8 +434,7 @@ impl ValueBalance<NonNegative> {
     /// To byte array.
     ///
     /// Each new pool is appended after the previous ones, so records written by earlier Zebra
-    /// versions (32 bytes without `deferred`, 40 bytes with it, or 48 bytes with `ironwood`)
-    /// remain parsable by [`Self::from_bytes`].
+    /// versions (32, 40, 48, or 56 bytes) remain parsable by [`Self::from_bytes`].
     pub fn to_bytes(self) -> [u8; SERIALIZED_SIZE] {
         let mut bytes = [0; SERIALIZED_SIZE];
         for (destination, amount) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
@@ -446,6 +445,7 @@ impl ValueBalance<NonNegative> {
             self.deferred,
             self.ironwood,
             self.nsm,
+            self.fdldf,
         ]) {
             *destination = amount.to_bytes();
         }
@@ -462,7 +462,7 @@ impl ValueBalance<NonNegative> {
 
         // Return an error early if bytes don't have the right length instead of panicking later.
         // Each pool is 8 bytes, and records start at the 32-byte pre-`deferred` width.
-        if !(32..=64).contains(&bytes_length) || !bytes_length.is_multiple_of(8) {
+        if !(32..=SERIALIZED_SIZE).contains(&bytes_length) || !bytes_length.is_multiple_of(8) {
             return Err(Unparsable);
         }
 
