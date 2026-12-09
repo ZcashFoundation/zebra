@@ -938,9 +938,13 @@ fn check_structure_and_network_rules(
     // after the branch ID check, so a V7 transaction made for a later network upgrade gets the
     // branch ID error, which doesn't count against the peer that sent it.
     if tx.tx_version() == TxVersion::V7 {
-        tx.check_v7_consensus_rules()
-            .map_err(|error| TransactionError::V7ConsensusRule(error.to_string()))?;
-        check::v7_has_no_zip233_amount(tx)?;
+        tx.check_v7_consensus_rules().map_err(|error| match error {
+            zcash_primitives::transaction::V7ConsensusError::Zip233DeltaPositive { .. } => {
+                TransactionError::V7NsmAddsValue
+            }
+            other => TransactionError::V7ConsensusRule(other.to_string()),
+        })?;
+        check::v7_zip233_nsm_delta(tx, network_upgrade)?;
     }
 
     // Soft fork: temporarily require transactions to not contain Orchard actions.

@@ -331,7 +331,11 @@ pub enum TransactionError {
     )]
     SpentValueDeltaMismatch,
 
-    #[error("V7 transaction has a ZIP 233 amount, which no network upgrade activates yet")]
+    /// A V7 transaction's ZIP 233 NSM value pool delta is positive, which would mint value.
+    #[error("V7 transaction's ZIP 233 NSM value pool delta MUST NOT add value")]
+    V7NsmAddsValue,
+
+    #[error("V7 transaction has a ZIP 233 NSM delta, which is not active before NU8")]
     V7Zip233NotActive,
 
     #[error("unexpected error")]
@@ -480,6 +484,7 @@ impl TransactionError {
             | LockedUntilAfterBlockHeight(_)
             | LockedUntilAfterBlockTime(_)
             | V7ConsensusRule(_)
+            | V7NsmAddsValue
             | SpentValueDeltaMismatch => 100,
 
             // Standardness (policy) rejections must not be punished: non-standard

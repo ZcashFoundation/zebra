@@ -139,10 +139,23 @@ pub fn lock_time_has_passed(
 /// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
 ///
 /// Only a V7 transaction can have a coinbase bundle, so this needs no version test.
+///
+/// From NU8, removing value from circulation ([ZIP 233]) also counts as an output:
+///
+/// > [NU6.3 onward] If effectiveVersion ≥ 6, at least one of these output-side conditions MUST be
+/// > satisfied:
+/// > - `zip233_amount > 0`, as defined in ZIP 233.
+///
+/// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
+///
+/// Only a V7 transaction with a negative NSM delta has a nonzero `zip233_amount`, so this also
+/// needs no version test.
+///
+/// [ZIP 233]: https://zips.z.cash/zip-0233
 pub fn has_inputs_and_outputs(tx: &Transaction) -> Result<(), TransactionError> {
     if !tx.has_transparent_or_shielded_inputs() && tx.coinbase_bundle().is_none() {
         Err(TransactionError::NoInputs)
-    } else if !tx.has_transparent_or_shielded_outputs() {
+    } else if !tx.has_transparent_or_shielded_outputs() && tx.zip233_amount().is_zero() {
         Err(TransactionError::NoOutputs)
     } else {
         Ok(())
@@ -332,7 +345,7 @@ pub fn coinbase_sapling_outputs_empty(
     Ok(())
 }
 
-/// Rejects a V7 transaction that removes value from circulation ([ZIP 233]).
+/// Checks the [ZIP 233] NSM value pool delta of a V7 transaction.
 ///
 /// # Consensus
 ///
@@ -341,17 +354,33 @@ pub fn coinbase_sapling_outputs_empty(
 ///
 /// <https://zips.z.cash/zip-0248#bundle-availability>
 ///
-/// No network upgrade activates the ZIP 233 bundle yet, but `zcash_primitives` accepts it, so a
-/// peer that only uses its rules can honestly relay one. The error is not scored.
+/// > The value of `mValuePoolDeltas[NSMBundleId]`, if present, MUST be nonpositive.
+///
+/// <https://zips.z.cash/zip-0233#changes-to-the-zcash-protocol-specification>
+///
+/// ZIP 233 activates at NU8 alongside V7 transactions. Before NU8, any NSM delta is rejected with
+/// [`TransactionError::V7Zip233NotActive`]. From NU8 onward, a negative delta removes value from
+/// circulation and is accepted, while a positive delta would mint value and is rejected with
+/// [`TransactionError::V7NsmAddsValue`].
 ///
 /// [ZIP 233]: https://zips.z.cash/zip-0233
-pub(crate) fn v7_has_no_zip233_amount(tx: &Transaction) -> Result<(), TransactionError> {
-    if tx
+pub(crate) fn v7_zip233_nsm_delta(
+    tx: &Transaction,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
+    let Some(nsm_delta) = tx
         .value_pool_deltas()
         .value_delta(BundleType::ZIP233_NSM)
-        .is_some()
-    {
+    else {
+        return Ok(());
+    };
+
+    if network_upgrade < NetworkUpgrade::Nu8 {
         return Err(TransactionError::V7Zip233NotActive);
+    }
+
+    if i64::from(nsm_delta) > 0 {
+        return Err(TransactionError::V7NsmAddsValue);
     }
 
     Ok(())
