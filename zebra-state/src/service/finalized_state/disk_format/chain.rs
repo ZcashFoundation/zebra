@@ -162,14 +162,18 @@ impl FromDisk for HistoryTreeParts {
 }
 
 impl IntoDisk for BlockInfo {
-    type Bytes = [u8; SERIALIZED_SIZE + 4];
+    type Bytes = [u8; 60];
 
     fn as_bytes(&self) -> Self::Bytes {
-        let mut bytes = [0; SERIALIZED_SIZE + 4];
+        assert!(
+            self.value_pools().fdldf_amount().is_zero(),
+            "legacy block info can only represent zero FDLDF"
+        );
+        let mut bytes = [0; 60];
         let value_pools = self.value_pools().to_bytes();
         bytes[..48].copy_from_slice(&value_pools[..48]);
         bytes[48..52].copy_from_slice(&self.size().to_le_bytes());
-        bytes[52..].copy_from_slice(&value_pools[48..]);
+        bytes[52..].copy_from_slice(&value_pools[48..56]);
         bytes
     }
 }
