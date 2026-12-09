@@ -64,27 +64,21 @@ impl FundingStreamReceiver {
     /// [`zcashd`]: https://github.com/zcash/zcash/blob/3f09cfa00a3c90336580a127e0096d99e25a38d6/src/consensus/funding.cpp#L13-L32
     /// [ZIP-1015]: https://zips.z.cash/zip-1015
     pub fn info(&self, is_post_nu6: bool) -> (&'static str, &'static str) {
-        if is_post_nu6 {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Zcash Community Grants NU6",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                LOCKBOX_SPECIFICATION,
-            )
+        let specification = if is_post_nu6 {
+            LOCKBOX_SPECIFICATION
         } else {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Major Grants",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                FUNDING_STREAM_SPECIFICATION,
-            )
-        }
+            FUNDING_STREAM_SPECIFICATION
+        };
+
+        let name = match self {
+            Self::Ecc => "Electric Coin Company",
+            Self::ZcashFoundation => "Zcash Foundation",
+            Self::MajorGrants if is_post_nu6 => "Zcash Community Grants NU6",
+            Self::MajorGrants => "Major Grants",
+            Self::Deferred => "Lockbox NU6",
+        };
+
+        (name, specification)
     }
 
     /// Whether funding streams for this receiver pay to a transparent address.
