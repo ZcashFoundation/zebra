@@ -1352,12 +1352,12 @@ impl ReadStateService {
 
     /// Serves non-blocking read requests inline without spawning a blocking task.
     ///
-    /// Returns the request back if it must be served by a blocking task.
-    fn try_call_inline(&self, req: ReadRequest) -> Result<ReadResponse, ReadRequest> {
+    /// Returns `None` if the request must be served by a blocking task.
+    fn try_call_inline(&self, req: &ReadRequest) -> Option<ReadResponse> {
         match req {
             // Used by the `getblockchaininfo` RPC.
             // Reading the cached atomic size is lock-free and never blocks.
-            ReadRequest::UsageInfo => Ok(ReadResponse::UsageInfo(self.db.cached_size())),
+            ReadRequest::UsageInfo => Some(ReadResponse::UsageInfo(self.db.cached_size())),
             // Used by `getblockchaininfo`, `getinfo`, and `getdifficulty` RPCs.
             // Compute inline from the in-memory best chain when it holds the full averaging window.
             ReadRequest::BestChainNextDifficulty => self
@@ -1365,17 +1365,16 @@ impl ReadStateService {
                 .and_then(|chain| {
                     read::difficulty::next_difficulty_from_chain(&chain, &self.network)
                 })
-                .map(|difficulty| ReadResponse::BestChainNextDifficulty(Some(difficulty)))
-                .ok_or(req),
+                .map(|difficulty| ReadResponse::BestChainNextDifficulty(Some(difficulty))),
             // The non-finalized blocks listener is used to notify the state service
             // about new blocks that have been added to the non-finalized state.
-            ReadRequest::NonFinalizedBlocksListener { known_chain_tips } => Ok(
+            ReadRequest::NonFinalizedBlocksListener { known_chain_tips } => Some(
                 ReadResponse::NonFinalizedBlocksListener(NonFinalizedBlocksListener::spawn(
                     self.non_finalized_state_receiver.clone(),
-                    known_chain_tips,
+                    known_chain_tips.clone(),
                 )),
             ),
-            req => Err(req),
+            _ => None,
         }
     }
 
@@ -1815,10 +1814,9 @@ impl Service<ReadRequest> for ReadStateService {
     #[instrument(name = "read_state", level = "debug", skip(self, req))]
     fn call(&mut self, req: ReadRequest) -> Self::Future {
         req.count_metric();
-        let req = match self.try_call_inline(req) {
-            Ok(response) => return std::future::ready(Ok(response)).boxed(),
-            Err(req) => req,
-        };
+        if let Some(response) = self.try_call_inline(&req) {
+            return std::future::ready(Ok(response)).boxed();
+        }
 
         let timer = CodeTimer::start_desc(req.variant_name());
         let span = Span::current();
