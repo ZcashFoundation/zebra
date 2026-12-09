@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::{
     block::Height,
     parameters::{
+        subsidy::{funding_stream_address, FundingStreamReceiver},
         testnet::{ConfiguredFundingStreams, Parameters, RegtestParameters},
         Network, NetworkKind,
     },
@@ -50,6 +51,29 @@ proptest! {
 
         prop_assert!(network.funding_streams(Height(end)).is_none());
     }
+
+    /// Every active block credits the lockbox without a transparent payout address.
+    #[test]
+    fn fdldf_address_lookup(
+        (config, height) in stream_parameters().prop_flat_map(|(start, count, numerator)| {
+            let end = start + count;
+            (
+                Just(lockbox_config(start, count, numerator)),
+                prop_oneof![Just(start), Just(end - 1), start..end],
+            )
+        })
+    ) {
+        let _guard = zebra_test::init();
+
+        let network = Parameters::build().with_funding_streams(vec![config]).to_network()?;
+        let height = Height(height);
+        let receiver = FundingStreamReceiver::FutureDevAndLegalDefenseFund;
+
+        prop_assert!(network.funding_streams(height).unwrap().recipient(receiver).is_some());
+
+        prop_assert_eq!(funding_stream_address(height, &network, receiver), None);
+    }
+
 }
 
 /// Generates a nonempty range and any valid single-recipient share.
