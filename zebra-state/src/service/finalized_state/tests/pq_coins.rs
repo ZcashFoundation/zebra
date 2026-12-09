@@ -26,7 +26,8 @@ use crate::{
         read,
     },
     tests::setup::{legacy_input, pq_input, pq_output, v7_transaction},
-    CheckpointVerifiedBlock, Config, SemanticallyVerifiedBlock, ValidateContextError,
+    CheckpointVerifiedBlock, CommitBlockError, Config, SemanticallyVerifiedBlock,
+    ValidateContextError,
 };
 
 pub(super) fn amount(zatoshis: i64) -> Amount<NonNegative> {
@@ -225,6 +226,65 @@ fn finalized_pq_coins_are_stored_and_spent_by_kind() {
         spent_by(3)[&outpoint(&chain.creator, 0)],
         transparent::Utxo::new_pq(pq_output(9_000, 2), Height(3), false)
     );
+}
+
+/// The finalized write path refuses a spend of the wrong coin kind, as the contextual checks do,
+/// so a checkpointed block can't spend a coin with an input of the other kind.
+#[test]
+fn finalized_writes_refuse_spends_of_the_wrong_coin_kind() {
+    let _init_guard = zebra_test::init();
+
+    let chain = pq_chain();
+    let legacy_coin = outpoint(&chain.mixed, 0);
+    let pq_coin = outpoint(&chain.mixed, 1);
+
+    for (spend, pq_input_spends, legacy_input_spends) in [
+        // A legacy input names the PQ coin.
+        (pq_coin, Vec::new(), vec![legacy_input(pq_coin)]),
+        // A PQ input names the legacy coin.
+        (legacy_coin, vec![self::pq_input(legacy_coin)], Vec::new()),
+    ] {
+        let mut state =
+            FinalizedState::new(&Config::ephemeral(), &Network::Mainnet).expect("state opens");
+        for block in &chain.blocks[..3] {
+            commit(&mut state, block);
+        }
+
+        let pq_input = !pq_input_spends.is_empty();
+        let mismatched = Arc::new(v7_transaction(
+            legacy_input_spends,
+            vec![Output::new(amount(1_000), address().script())],
+            pq_input_spends,
+            Vec::new(),
+        ));
+        let block = child_block(
+            &chain.blocks[2],
+            vec![coinbase_tx(Height(3), 1), mismatched],
+        );
+
+        let error = state
+            .commit_finalized_direct(
+                CheckpointVerifiedBlock::from(block).into(),
+                None,
+                "PQ coin tests",
+            )
+            .expect_err("a spend of the wrong coin kind is refused");
+        assert!(
+            matches!(
+                error.inner(),
+                CommitBlockError::ValidateContextError(error)
+                    if **error == ValidateContextError::TransparentSpendKindMismatch {
+                        outpoint: spend,
+                        pq_input,
+                    }
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            state.db.utxo(&spend).is_some(),
+            "the refused block leaves the coin unspent"
+        );
+    }
 }
 
 /// Rebuilding the spender index finds spends by PQ inputs, including in transactions with no
