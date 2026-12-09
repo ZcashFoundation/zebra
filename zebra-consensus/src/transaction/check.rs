@@ -345,47 +345,6 @@ pub fn coinbase_sapling_outputs_empty(
     Ok(())
 }
 
-/// Checks the [ZIP 233] NSM value pool delta of a V7 transaction.
-///
-/// # Consensus
-///
-/// > a full validator MUST verify that the pair is registered for v7 and activated for the
-/// > consensus epoch of the block containing the transaction.
-///
-/// <https://zips.z.cash/zip-0248#bundle-availability>
-///
-/// > The value of `mValuePoolDeltas[NSMBundleId]`, if present, MUST be nonpositive.
-///
-/// <https://zips.z.cash/zip-0233#changes-to-the-zcash-protocol-specification>
-///
-/// ZIP 233 activates at NU8 alongside V7 transactions. Before NU8, any NSM delta is rejected with
-/// [`TransactionError::V7Zip233NotActive`]. From NU8 onward, a negative delta removes value from
-/// circulation and is accepted, while a positive delta would mint value and is rejected with
-/// [`TransactionError::V7NsmAddsValue`].
-///
-/// [ZIP 233]: https://zips.z.cash/zip-0233
-pub(crate) fn v7_zip233_nsm_delta(
-    tx: &Transaction,
-    network_upgrade: NetworkUpgrade,
-) -> Result<(), TransactionError> {
-    let Some(nsm_delta) = tx
-        .value_pool_deltas()
-        .value_delta(BundleType::ZIP233_NSM)
-    else {
-        return Ok(());
-    };
-
-    if network_upgrade < NetworkUpgrade::Nu8 {
-        return Err(TransactionError::V7Zip233NotActive);
-    }
-
-    if i64::from(nsm_delta) > 0 {
-        return Err(TransactionError::V7NsmAddsValue);
-    }
-
-    Ok(())
-}
-
 /// Checks that the transparent value pool delta that a V7 transaction states is the value that
 /// it really moves: the total value of `spent_outputs`, the outputs that its transparent inputs
 /// spend, minus the total value of its transparent outputs. A missing delta is zero.

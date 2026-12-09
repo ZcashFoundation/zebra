@@ -335,9 +335,6 @@ pub enum TransactionError {
     #[error("V7 transaction's ZIP 233 NSM value pool delta MUST NOT add value")]
     V7NsmAddsValue,
 
-    #[error("V7 transaction has a ZIP 233 NSM delta, which is not active before NU8")]
-    V7Zip233NotActive,
-
     #[error("unexpected error")]
     Other(String),
 }

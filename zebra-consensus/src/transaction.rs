@@ -934,9 +934,10 @@ fn check_structure_and_network_rules(
     check::sapling_value_balance_non_negative(tx, network_upgrade)?;
     check::coinbase_sapling_outputs_empty(tx, network_upgrade)?;
 
-    // The ZIP 248 rules that need no chain state, checked by `zcash_primitives`. This call comes
-    // after the branch ID check, so a V7 transaction made for a later network upgrade gets the
-    // branch ID error, which doesn't count against the peer that sent it.
+    // The ZIP 248 and ZIP 233 rules that need no chain state, checked by `zcash_primitives`.
+    // This call comes after `check::consensus_branch_id`, so a V7 transaction (which must carry
+    // a post-NU8 branch ID) verified before NU8 is rejected by the branch ID / version gates.
+    // From NU8 onward, ZIP 233 is active and a positive NSM delta maps to `V7NsmAddsValue`.
     if tx.tx_version() == TxVersion::V7 {
         tx.check_v7_consensus_rules().map_err(|error| match error {
             zcash_primitives::transaction::V7ConsensusError::Zip233DeltaPositive { .. } => {
@@ -944,7 +945,6 @@ fn check_structure_and_network_rules(
             }
             other => TransactionError::V7ConsensusRule(other.to_string()),
         })?;
-        check::v7_zip233_nsm_delta(tx, network_upgrade)?;
     }
 
     // Soft fork: temporarily require transactions to not contain Orchard actions.

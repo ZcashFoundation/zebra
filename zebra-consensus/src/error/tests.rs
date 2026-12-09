@@ -66,7 +66,6 @@ fn verification_errors_have_high_misbehavior_score() {
 /// transparent delta which its spent outputs don't match, is invalid for every node, so the peer
 /// that sent it is banned. So is a block whose V7 coinbase transaction states a subsidy, lockbox
 /// deposits or fees that are not the block's.
-/// An inactive-bundle ZIP 233 error before NU8 is not scored.
 #[test]
 fn v7_errors_have_their_misbehavior_scores() {
     use zebra_chain::parameters::subsidy::SubsidyError;
@@ -78,7 +77,6 @@ fn v7_errors_have_their_misbehavior_scores() {
         (SubsidyError::CoinbaseSubsidyMismatch.into(), 100),
         (SubsidyError::CoinbaseLockboxDepositsMismatch.into(), 100),
         (SubsidyError::CoinbaseFeesMismatch.into(), 100),
-        (TransactionError::V7Zip233NotActive, 0),
     ] {
         assert_eq!(error.mempool_misbehavior_score(), score, "{error:?}");
     }

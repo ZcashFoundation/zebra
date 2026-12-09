@@ -1374,8 +1374,8 @@ async fn v7_coinbase_follows_the_coinbase_rules() {
 
 /// From NU8, both verifiers accept a signed V7 transaction that removes value from circulation
 /// (ZIP 233), including one whose removal is its only output. Without the NSM delta, a
-/// transaction with no outputs is rejected with `NoOutputs`. Before NU8, the activation gate
-/// rejects any NSM delta.
+/// transaction with no outputs is rejected with `NoOutputs`. Before NU8, the V7 consensus branch
+/// ID check rejects the transaction.
 #[tokio::test]
 async fn v7_zip233_nsm_removal_rules_and_activation() {
     const SPENT_VALUE: u64 = 1_000_000;
@@ -1427,21 +1427,14 @@ async fn v7_zip233_nsm_removal_rules_and_activation() {
         [Ok(()), Ok(())]
     );
 
-    // Activation boundary: rejected before NU8.
+    // Activation boundary: rejected before NU8 by the consensus branch ID check (a V7
+    // transaction carries the NU8 branch ID).
     assert_eq!(
         verdicts(&with_change, NU7_HEIGHT, known).await,
         [
             Err(TransactionError::WrongConsensusBranchId),
             Err(TransactionError::WrongConsensusBranchId),
         ]
-    );
-    assert_eq!(
-        check::v7_zip233_nsm_delta(&with_change, NetworkUpgrade::Nu7),
-        Err(TransactionError::V7Zip233NotActive)
-    );
-    assert_eq!(
-        check::v7_zip233_nsm_delta(&with_change, NetworkUpgrade::Nu8),
-        Ok(())
     );
 
     // 2. Removal-only output: zero transparent or shielded outputs, entire input minus fee
@@ -1487,24 +1480,5 @@ async fn v7_zip233_nsm_removal_rules_and_activation() {
             Err(TransactionError::NoOutputs),
             Err(TransactionError::NoOutputs),
         ]
-    );
-
-    // Direct check of positive NSM delta rejection.
-    let (positive_nsm, _) = V7Parts {
-        deltas: vec![
-            delta(BundleType::TRANSPARENT, 1_000),
-            delta(BundleType::FEE, -1_600),
-            delta(BundleType::ZIP233_NSM, 600),
-        ],
-        ..valid_spend()
-    }
-    .build();
-    assert_eq!(
-        check::v7_zip233_nsm_delta(&positive_nsm, NetworkUpgrade::Nu8),
-        Err(TransactionError::V7NsmAddsValue)
-    );
-    assert_eq!(
-        check::v7_zip233_nsm_delta(&positive_nsm, NetworkUpgrade::Nu7),
-        Err(TransactionError::V7Zip233NotActive)
     );
 }
