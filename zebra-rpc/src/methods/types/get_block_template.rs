@@ -537,38 +537,6 @@ impl ShieldedPool {
     }
 }
 
-/// Refuses a Unified Address that Zebra can't pay as the miner address: one that carries an
-/// expiry, or one with no receiver that a coinbase transaction can pay.
-///
-/// A Revision 0 address always holds a shielded receiver. A Revision 2 `tu` address can hold
-/// only receivers that Zebra doesn't pay, such as the post-quantum (PQ) receiver of a lookup
-/// string. `zcash_address` reads a PQ receiver as an unknown receiver, and a coinbase
-/// transaction can't pay one. A lookup string names a key for the address index, not a payment
-/// address.
-fn check_unified_miner_address(addr: &Address) -> Result<(), MinerParamsError> {
-    let Address::Unified(addr) = addr else {
-        return Ok(());
-    };
-
-    // Zebra can't enforce an address's expiry against the blocks it mines, so it refuses the
-    // address rather than pay it after it lapses.
-    if addr.expiry_height().is_some() || addr.expiry_time().is_some() {
-        return Err(zcash_address::ConversionError::from(
-            "Unified miner address must not carry an expiry",
-        )
-        .into());
-    }
-
-    if addr.orchard().is_none() && addr.sapling().is_none() && addr.transparent().is_none() {
-        return Err(zcash_address::ConversionError::from(
-            "Unified miner address has no receiver the node can pay",
-        )
-        .into());
-    }
-
-    Ok(())
-}
-
 /// Builds the coinbase data for a block Zebra constructs: the [`ZEBRA_COINBASE_MARKER`],
 /// followed by the [`ZEBRA_COINBASE_SEPARATOR`] and `extra` when `extra` is non-empty.
 fn coinbase_data(extra: &[u8]) -> Vec<u8> {
@@ -590,7 +558,6 @@ impl MinerParams {
             .miner_address
             .map(|addr| Address::try_from_zcash_address(net, addr))
             .ok_or(MinerParamsError::MissingAddr)??;
-        check_unified_miner_address(&addr)?;
 
         // Always tag the coinbase with the Zebra marker, even without configured
         // `extra_coinbase_data`, so every block Zebra builds is identifiable. The type of
@@ -908,21 +875,10 @@ where
         rejected_pools: Vec<ShieldedPool>,
     ) -> Self {
         Self {
-            miner_params: MinerParams::new(net, conf)
-                .inspect_err(|error| {
-                    if !matches!(error, MinerParamsError::MissingAddr) {
-                        tracing::warn!(
-                            %error,
-                            "refused the configured mining.miner_address: \
-                             getblocktemplate is unavailable"
-                        );
-                    }
-                })
-                .ok()
-                .map(|mut miner_params| {
-                    miner_params.rejected_pools = rejected_pools.clone();
-                    miner_params
-                }),
+            miner_params: MinerParams::new(net, conf).ok().map(|mut miner_params| {
+                miner_params.rejected_pools = rejected_pools.clone();
+                miner_params
+            }),
             rejected_pools,
             block_verifier_router,
             sync_status,
