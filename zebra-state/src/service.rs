@@ -1851,13 +1851,12 @@ impl Service<ReadRequest> for ReadStateService {
 
             // Used by `getblockchaininfo`, `getinfo`, and `getdifficulty` RPCs when the in-memory
             // non-finalized best chain doesn't cover the full difficulty averaging window.
-            ReadRequest::BestChainNextDifficulty => Ok(ReadResponse::BestChainNextDifficulty(
-                read::difficulty::next_difficulty(
-                    state.latest_best_chain(),
-                    &state.db,
-                    &state.network,
-                )?,
-            )),
+            ReadRequest::BestChainNextDifficulty => read::difficulty::next_difficulty(
+                state.latest_best_chain(),
+                &state.db,
+                &state.network,
+            )
+            .map(ReadResponse::BestChainNextDifficulty),
 
             // Used by the StateService.
             ReadRequest::Tip => Ok(ReadResponse::Tip(read::tip(
