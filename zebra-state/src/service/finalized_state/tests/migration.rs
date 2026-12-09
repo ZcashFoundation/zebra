@@ -336,11 +336,11 @@ fn remove_ironwood_column_families(v27_path: &Path, network: &Network) {
     );
 }
 
-/// Upgrading a v27 state cache through v28 to v29 must match a fresh v29 state across all column
-/// families (except legacy v27 `block_info` record widths for pre-upgrade heights, which must
-/// decode identically), and reopening the upgraded v29 cache must be idempotent.
+/// Upgrading a v27 state cache through v28 and v29 to v30 must match a fresh v30 state across all
+/// column families (except legacy v27 `block_info` record widths for pre-upgrade heights, which
+/// must decode identically), and reopening the upgraded v30 cache must be idempotent.
 #[test]
-fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
+fn v27_cache_upgrades_through_v28_to_match_fresh_v30_state() {
     let _init_guard = zebra_test::init();
 
     for network in [Network::Mainnet, Network::new_default_testnet()] {
@@ -349,7 +349,7 @@ fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
             cache_dir: fresh_cache.path().to_path_buf(),
             ..Config::default()
         };
-        let mut fresh = build_fresh_v29_state(&fresh_config, &network);
+        let mut fresh = build_fresh_v30_state(&fresh_config, &network);
 
         let upgrade_cache = tempfile::tempdir().expect("tempdir creation should succeed");
         let upgrade_config = Config {
@@ -357,8 +357,8 @@ fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
             delete_old_database: false,
             ..Config::default()
         };
-        let v29_version = state_database_format_version_in_code();
-        let build = v29_version.build.clone();
+        let v30_version = state_database_format_version_in_code();
+        let build = v30_version.build.clone();
         let v27_version = Version {
             major: 27,
             minor: 0,
@@ -373,26 +373,33 @@ fn v27_cache_upgrades_through_v28_to_match_fresh_v29_state() {
             pre: Prerelease::EMPTY,
             build,
         };
+
+        let v29_version = Version {
+            major: 29,
+            ..v30_version.clone()
+        };
+
         let v27_path = build_v27_fixture(&upgrade_config, &network, &v27_version);
         let v28_path = upgrade_v27_to_v28(&upgrade_config, &network, &v27_path, &v28_version);
-        let upgraded = upgrade_v28_to_v29(&upgrade_config, &network, &v28_path, &v29_version);
+        let v29_path = upgrade_v28_to_v29(&upgrade_config, &network, &v28_path, &v29_version);
+        let upgraded = upgrade_v29_to_v30(&upgrade_config, &network, &v29_path, &v30_version);
 
         assert_migrated_column_families_match(&upgraded.db, &fresh.db, &network);
         assert_migrated_state_matches(&upgraded.db, &fresh.db, &network);
-        assert_v29_reopen_is_idempotent(upgraded, &upgrade_config, &network, v29_version);
+        assert_v30_reopen_is_idempotent(upgraded, &upgrade_config, &network, v30_version);
         fresh.db.shutdown(true);
     }
 }
 
-fn build_fresh_v29_state(config: &Config, network: &Network) -> FinalizedState {
+fn build_fresh_v30_state(config: &Config, network: &Network) -> FinalizedState {
     let mut fresh =
-        FinalizedState::new(config, network).expect("opening fresh v29 state should succeed");
+        FinalizedState::new(config, network).expect("opening fresh v30 state should succeed");
     wait_for_format_change_exit(&mut fresh.db);
 
     for height in 0..=2 {
         let block = load_block(network, height);
         fresh
-            .commit_finalized_direct(block.into(), None, "fresh v29 reference")
+            .commit_finalized_direct(block.into(), None, "fresh v30 reference")
             .expect("committing reference block should succeed");
     }
     fresh
@@ -446,38 +453,59 @@ fn upgrade_v27_to_v28(
     v28_path
 }
 
+/// Opens the v28 cache at v29 and returns its path after shutdown.
 fn upgrade_v28_to_v29(
     config: &Config,
     network: &Network,
     v28_path: &Path,
     v29_version: &Version,
-) -> FinalizedState {
+) -> PathBuf {
     let v29_path = config.db_path(STATE_DATABASE_KIND, 29, network);
+    let mut v29 = state_at_version(config, network, v29_version);
+
+    assert!(!v28_path.exists());
+    assert!(v29_path.exists());
+    assert_eq!(
+        v29.db.format_version_on_disk().unwrap(),
+        Some(v29_version.clone())
+    );
+
+    v29.db.shutdown(true);
+    v29_path
+}
+
+fn upgrade_v29_to_v30(
+    config: &Config,
+    network: &Network,
+    v29_path: &Path,
+    v30_version: &Version,
+) -> FinalizedState {
+    let v30_path = config.db_path(STATE_DATABASE_KIND, 30, network);
     let mut upgraded = FinalizedState::new(config, network)
-        .expect("opening v29 state to upgrade from v28 should succeed");
+        .expect("opening v30 state to upgrade from v29 should succeed");
     wait_for_format_change_exit(&mut upgraded.db);
 
     assert!(
-        !v28_path.exists(),
-        "v28 cache directory must be moved to v29 ({network})"
+        !v29_path.exists(),
+        "v29 cache directory must be moved to v30 ({network})"
     );
     assert!(
-        v29_path.exists(),
-        "v29 cache directory must exist after v28 -> v29 upgrade ({network})"
+        v30_path.exists(),
+        "v30 cache directory must exist after v29 -> v30 upgrade ({network})"
     );
     assert_eq!(
         upgraded
             .db
             .format_version_on_disk()
-            .expect("reading v29 version file should succeed"),
-        Some(v29_version.clone()),
-        "full disk version must match v29_version after v28 -> v29 upgrade ({network})"
+            .expect("reading v30 version file should succeed"),
+        Some(v30_version.clone()),
+        "full disk version must match v30_version after v29 -> v30 upgrade ({network})"
     );
 
     let block_2 = load_block(network, 2);
     upgraded
-        .commit_finalized_direct(block_2.into(), None, "post-upgrade v29 block")
-        .expect("committing block 2 on upgraded v29 state should succeed");
+        .commit_finalized_direct(block_2.into(), None, "post-upgrade v30 block")
+        .expect("committing block 2 on upgraded v30 state should succeed");
     upgraded
 }
 
@@ -490,7 +518,7 @@ fn assert_migrated_column_families_match(upgraded: &ZebraDb, fresh: &ZebraDb, ne
     fresh_cfs.sort();
     assert_eq!(
         upgraded_cfs, fresh_cfs,
-        "upgraded and fresh v29 databases must have identical column family lists ({network})"
+        "upgraded and fresh v30 databases must have identical column family lists ({network})"
     );
 
     for &cf_name in STATE_COLUMN_FAMILIES_IN_CODE {
@@ -501,7 +529,7 @@ fn assert_migrated_column_families_match(upgraded: &ZebraDb, fresh: &ZebraDb, ne
             let fresh_cf = dump_column_family(fresh, cf_name);
             assert_eq!(
                 upgraded_cf, fresh_cf,
-                "column family `{cf_name}` must match byte-for-byte between upgraded and fresh v29 ({network})"
+                "column family `{cf_name}` must match byte-for-byte between upgraded and fresh v30 ({network})"
             );
         }
     }
@@ -528,7 +556,7 @@ fn assert_migrated_block_info_matches(upgraded: &ZebraDb, fresh: &ZebraDb, netwo
         assert_eq!(
             fresh_cf[&key].raw_bytes().len(),
             60,
-            "fresh v29 block_info at height {height} should be 60 bytes ({network})"
+            "fresh v30 block_info at height {height} should be 60 bytes ({network})"
         );
         assert_eq!(
             upgraded.block_info(h.into()),
@@ -568,35 +596,35 @@ fn assert_migrated_state_matches(upgraded: &ZebraDb, fresh: &ZebraDb, network: &
     );
     assert!(
         upgraded.contains_ironwood_anchor(&upgraded_ironwood_root),
-        "upgraded v29 db must contain the Ironwood tip anchor ({network})"
+        "upgraded v30 db must contain the Ironwood tip anchor ({network})"
     );
 }
 
-fn assert_v29_reopen_is_idempotent(
+fn assert_v30_reopen_is_idempotent(
     mut upgraded: FinalizedState,
     config: &Config,
     network: &Network,
-    v29_version: Version,
+    v30_version: Version,
 ) {
     let dump_before_reopen = dump_all_column_families(&upgraded.db);
     upgraded.db.shutdown(true);
     drop(upgraded);
 
     let mut reopened =
-        FinalizedState::new(config, network).expect("reopening upgraded v29 state should succeed");
+        FinalizedState::new(config, network).expect("reopening upgraded v30 state should succeed");
     wait_for_format_change_exit(&mut reopened.db);
     assert_eq!(
         reopened
             .db
             .format_version_on_disk()
-            .expect("reading reopened v29 version file should succeed"),
-        Some(v29_version),
-        "full disk version must remain v29_version after reopen ({network})"
+            .expect("reading reopened v30 version file should succeed"),
+        Some(v30_version),
+        "full disk version must remain v30_version after reopen ({network})"
     );
     assert_eq!(
         dump_all_column_families(&reopened.db),
         dump_before_reopen,
-        "reopening upgraded v29 state must be idempotent across all CFs ({network})"
+        "reopening upgraded v30 state must be idempotent across all CFs ({network})"
     );
 
     reopened.db.shutdown(true);
