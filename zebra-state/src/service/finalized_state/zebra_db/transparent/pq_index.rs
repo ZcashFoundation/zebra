@@ -63,7 +63,7 @@ use std::{
 };
 
 use zebra_chain::{
-    amount::{Amount, NonNegative},
+    amount::{self, Amount, NonNegative},
     block::Height,
     transaction::{self, Transaction},
     transparent,
@@ -81,7 +81,7 @@ use crate::service::finalized_state::{
     zebra_db::ZebraDb,
 };
 
-use super::{sum_balances, truncate_to_limit};
+use super::{truncate_to_limit, try_sum_balances};
 
 /// The name of the [balance](AddressBalanceLocation) by PQ lookup key column family.
 pub const BALANCE_BY_PQ_KEY: &str = "balance_by_pq_key";
@@ -230,7 +230,21 @@ impl ZebraDb {
         &self,
         keys: &HashSet<transparent::PqLock>,
     ) -> (Amount<NonNegative>, u64) {
-        sum_balances(keys.iter().filter_map(|key| self.pq_key_balance(key)))
+        self.try_partial_finalized_pq_balance(keys).expect(
+            "unexpected amount overflow: value balances are valid, so partial sum should be valid",
+        )
+    }
+
+    /// Returns the total balance and received balance of the PQ coins locked to `keys` in the
+    /// finalized chain, or an error if the balances add up to more than `MAX_MONEY`.
+    ///
+    /// The total can only exceed `MAX_MONEY` if a block commit changed some of the balances
+    /// during the read, so callers should check the finalized tip and retry.
+    pub(crate) fn try_partial_finalized_pq_balance(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+    ) -> amount::Result<(Amount<NonNegative>, u64)> {
+        try_sum_balances(keys.iter().filter_map(|key| self.pq_key_balance(key)))
     }
 
     /// Returns the unspent PQ outputs locked to `keys` in the finalized chain

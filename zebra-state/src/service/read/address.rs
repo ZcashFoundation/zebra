@@ -9,7 +9,7 @@ use std::{
 };
 
 use zebra_chain::{
-    amount::{Amount, NegativeAllowed, NonNegative},
+    amount::{self, Amount, NegativeAllowed, NonNegative},
     block::Height,
     transaction, transparent,
 };
@@ -34,8 +34,10 @@ pub(crate) trait IndexKeys {
     /// Returns the number of keys.
     fn key_count(&self) -> usize;
 
-    /// Returns the total balance and received balance of the keys in the finalized state.
-    fn finalized_balance(&self, db: &ZebraDb) -> (Amount<NonNegative>, u64);
+    /// Returns the total balance and received balance of the keys in the finalized state, or an
+    /// error if a block commit during the read made the balances add up to more than
+    /// `MAX_MONEY`.
+    fn finalized_balance(&self, db: &ZebraDb) -> amount::Result<(Amount<NonNegative>, u64)>;
 
     /// Returns the balance change and received total of the keys in the blocks of `chain` at
     /// `min_height` and above.
@@ -95,8 +97,8 @@ impl IndexKeys for HashSet<transparent::Address> {
         self.len()
     }
 
-    fn finalized_balance(&self, db: &ZebraDb) -> (Amount<NonNegative>, u64) {
-        db.partial_finalized_transparent_balance(self)
+    fn finalized_balance(&self, db: &ZebraDb) -> amount::Result<(Amount<NonNegative>, u64)> {
+        db.try_partial_finalized_transparent_balance(self)
     }
 
     fn chain_balance_change(

@@ -114,10 +114,12 @@ fn finalized_transparent_balance<K: IndexKeys>(
 
     let finalized_tip = db.tip();
 
+    // Correctness: Some balances might be from before the block, and some after. Their total
+    // can then exceed `MAX_MONEY`, so check the tip before the total.
     if original_finalized_tip != finalized_tip {
-        // Correctness: Some balances might be from before the block, and some after
         return Err("unable to get balance: state was committing a block".into());
     }
+    let finalized_balance = finalized_balance?;
 
     Ok((finalized_balance, finalized_tip))
 }

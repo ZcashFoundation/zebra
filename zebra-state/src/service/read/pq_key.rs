@@ -11,7 +11,7 @@ use std::{
 };
 
 use zebra_chain::{
-    amount::{Amount, NegativeAllowed, NonNegative},
+    amount::{self, Amount, NegativeAllowed, NonNegative},
     block::Height,
     transaction, transparent,
 };
@@ -34,8 +34,8 @@ impl IndexKeys for HashSet<transparent::PqLock> {
         self.len()
     }
 
-    fn finalized_balance(&self, db: &ZebraDb) -> (Amount<NonNegative>, u64) {
-        db.partial_finalized_pq_balance(self)
+    fn finalized_balance(&self, db: &ZebraDb) -> amount::Result<(Amount<NonNegative>, u64)> {
+        db.try_partial_finalized_pq_balance(self)
     }
 
     fn chain_balance_change(

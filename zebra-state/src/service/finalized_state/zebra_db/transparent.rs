@@ -375,7 +375,22 @@ impl ZebraDb {
         &self,
         addresses: &HashSet<transparent::Address>,
     ) -> (Amount<NonNegative>, u64) {
-        sum_balances(
+        self.try_partial_finalized_transparent_balance(addresses)
+            .expect(
+            "unexpected amount overflow: value balances are valid, so partial sum should be valid",
+        )
+    }
+
+    /// Returns the total transparent balance and received balance for `addresses` in the
+    /// finalized chain, or an error if the balances add up to more than `MAX_MONEY`.
+    ///
+    /// The total can only exceed `MAX_MONEY` if a block commit changed some of the balances
+    /// during the read, so callers should check the finalized tip and retry.
+    pub(crate) fn try_partial_finalized_transparent_balance(
+        &self,
+        addresses: &HashSet<transparent::Address>,
+    ) -> amount::Result<(Amount<NonNegative>, u64)> {
+        try_sum_balances(
             addresses
                 .iter()
                 .filter_map(|address| self.address_balance(address)),
@@ -464,23 +479,20 @@ impl ZebraDb {
     }
 }
 
-/// Returns the total of finalized `balances` and received totals.
+/// Returns the total of finalized `balances` and received totals, or an error if the balances
+/// add up to more than `MAX_MONEY`.
 ///
 /// The received total saturates at `u64::MAX`, because coins sent back to the same address or
 /// key count again each time.
-fn sum_balances(
+fn try_sum_balances(
     balances: impl IntoIterator<Item = (Amount<NonNegative>, u64)>,
-) -> (Amount<NonNegative>, u64) {
-    let balance: amount::Result<(Amount<NonNegative>, u64)> = balances.into_iter().try_fold(
+) -> amount::Result<(Amount<NonNegative>, u64)> {
+    balances.into_iter().try_fold(
         (Amount::zero(), 0),
         |(a_balance, a_received): (Amount<NonNegative>, u64), (b_balance, b_received)| {
             let received = a_received.saturating_add(b_received);
             Ok(((a_balance + b_balance)?, received))
         },
-    );
-
-    balance.expect(
-        "unexpected amount overflow: value balances are valid, so partial sum should be valid",
     )
 }
 

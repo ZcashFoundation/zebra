@@ -14,7 +14,7 @@ use std::{
 };
 
 use zebra_chain::{
-    amount::{Amount, DeferredPoolBalanceChange, NonNegative, COIN},
+    amount::{Amount, DeferredPoolBalanceChange, NonNegative, COIN, MAX_MONEY},
     block::{self, Block, Height},
     parallel::tree::NoteCommitmentTrees,
     parameters::{testnet::ConfiguredActivationHeights, Network},
@@ -28,7 +28,10 @@ use crate::{
     service::{
         check,
         finalized_state::{
-            disk_format::{transparent::AddressUnspentOutput, RawBytes},
+            disk_format::{
+                transparent::{AddressBalanceLocation, AddressUnspentOutput},
+                IntoDisk, RawBytes,
+            },
             zebra_db::transparent::BALANCE_BY_PQ_KEY,
             FinalizedState, ReadDisk, ZebraDb,
         },
@@ -316,6 +319,31 @@ fn assert_index_at_height_3(db: &ZebraDb, chain: &TestChain) {
     let unused = pq_lock(0xd);
     assert_eq!(utxos(&unused), BTreeMap::new());
     assert_eq!(db.pq_key_balance(&unused), None);
+}
+
+/// A finalized balance read whose keys' balances add up to more than `MAX_MONEY` returns an
+/// error instead of panicking. A read that a block commit interrupts can see such a total, and
+/// the reader then retries or returns the error.
+#[test]
+fn finalized_balance_overflow_is_an_error() {
+    let _init_guard = zebra_test::init();
+    let state = finalized_with(&[genesis()]);
+    let balance_by_pq_key = state.db.cf_handle(BALANCE_BY_PQ_KEY).unwrap();
+
+    let keys: HashSet<_> = [pq_lock(0xa), pq_lock(0xb)].into();
+    for (index, key) in keys.iter().enumerate() {
+        let mut balance = AddressBalanceLocation::new(location(0, 0, index));
+        balance
+            .receive_value(Amount::try_from(MAX_MONEY).expect("valid amount"))
+            .expect("a single balance is in range");
+        state
+            .db
+            .put_cf(&balance_by_pq_key, key.as_bytes(), balance.as_bytes())
+            .expect("the test row is written");
+    }
+
+    read::pq_key_balance(|| None, &state.db, keys)
+        .expect_err("a total above MAX_MONEY is an error");
 }
 
 /// The block write credits each key for its PQ outputs, debits it for its spent PQ coins, and
