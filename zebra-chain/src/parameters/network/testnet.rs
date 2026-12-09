@@ -349,8 +349,7 @@ fn check_funding_stream_address_period(
     );
 
     for (&receiver, recipient) in funding_streams.recipients() {
-        if receiver == FundingStreamReceiver::Deferred {
-            // The `Deferred` receiver doesn't need any addresses.
+        if !receiver.requires_address() {
             continue;
         }
 
@@ -394,7 +393,7 @@ fn check_funding_streams(funding_streams: &[FundingStreams]) -> Result<(), Param
         }
 
         for (&receiver, recipient) in streams.recipients() {
-            if receiver == FundingStreamReceiver::Deferred {
+            if !receiver.requires_address() {
                 continue;
             }
             if let Some(&address) = recipient

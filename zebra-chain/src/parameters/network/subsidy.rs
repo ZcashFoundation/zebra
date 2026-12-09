@@ -87,6 +87,11 @@ impl FundingStreamReceiver {
         }
     }
 
+    /// Whether funding streams for this receiver pay to a transparent address.
+    pub(super) fn requires_address(self) -> bool {
+        !self.is_deferred()
+    }
+
     /// Returns true if this [`FundingStreamReceiver`] is [`FundingStreamReceiver::Deferred`].
     pub fn is_deferred(&self) -> bool {
         matches!(self, Self::Deferred)
