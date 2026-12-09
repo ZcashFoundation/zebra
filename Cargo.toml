@@ -444,10 +444,9 @@ result_large_err = "allow"
 # When the supporting crates are released, remove these and raise the version requirements
 # above.
 [patch.crates-io]
-# The post-quantum script evaluator (ZcashFoundation/zcash_script#324, branch
-# `pq-324-update`), on the `SigHashAllOnly` interpreter flag (#323). Remove this when
-# zcash_script 0.7 is released and librustzcash uses it.
-zcash_script = { git = "https://github.com/ZcashFoundation/zcash_script", rev = "fc93472adf05e429fd00a3a283be66d53b224256" }
+# DO-NOT-MERGE / local: point at local zcash_script `pq-bare-signatures` branch
+# (bare PQ signatures tracking zakura-core/common#865 / valargroup/zips#59).
+zcash_script = { path = "/home/ryqford/dev/zcash/.nu8-branches/zcash_script-pq-bare-sigs/zcash_script" }
 equihash = { git = "https://github.com/zcash/librustzcash", rev = "b27644e884a8cae6774d8b0df92f75cf3a0e12fa" }
 f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "b27644e884a8cae6774d8b0df92f75cf3a0e12fa" }
 zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "b27644e884a8cae6774d8b0df92f75cf3a0e12fa" }
