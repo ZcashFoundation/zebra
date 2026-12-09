@@ -1,15 +1,23 @@
 //! Properties for the Future Dev and Legal Defense Fund funding stream.
 
+use std::collections::HashMap;
+
 use proptest::prelude::*;
 use serde_json::json;
 
+use crate::parameters::subsidy::FundingStreamReceiver::{
+    Deferred, Ecc, FutureDevAndLegalDefenseFund, MajorGrants, ZcashFoundation,
+};
 use crate::{
     block::Height,
     parameters::{
-        subsidy::{funding_stream_address, FundingStreamReceiver},
+        subsidy::{
+            funding_stream_address, FundingStreamReceiver, FundingStreamRecipient, FundingStreams,
+        },
         testnet::{ConfiguredFundingStreams, Parameters, RegtestParameters},
         Network, NetworkKind,
     },
+    transparent::Address,
 };
 
 proptest! {
@@ -74,6 +82,51 @@ proptest! {
         prop_assert_eq!(funding_stream_address(height, &network, receiver), None);
     }
 
+    /// Extending addresses preserves absent receivers and both lockboxes.
+    #[test]
+    fn fdldf_address_extension(
+        addresses in prop::array::uniform3(prop::collection::vec(any::<Address>(), 0..=8)),
+        target_extra_addresses in 0_usize..=16,
+    ) {
+        let _guard = zebra_test::init();
+
+        let stream_addresses = [Ecc, ZcashFoundation, MajorGrants]
+            .into_iter()
+            .zip(&addresses);
+        let target_length = addresses.iter().map(Vec::len).max().unwrap() + target_extra_addresses;
+
+        let mut recipients = stream_addresses
+            .clone()
+            .filter(|(_, original)| !original.is_empty())
+            .map(|(receiver, original)| (receiver, FundingStreamRecipient::new(1, original)))
+            .collect::<HashMap<_, _>>();
+        for receiver in [Deferred, FutureDevAndLegalDefenseFund] {
+            recipients.insert(receiver, FundingStreamRecipient::new::<[&str; 0], _>(1, []));
+        }
+        let mut streams = FundingStreams::new(Height(1)..Height(2), recipients);
+
+        streams.extend_recipient_addresses(target_length);
+
+        for (receiver, original) in stream_addresses {
+            let recipient = streams.recipient(receiver);
+
+            if original.is_empty() {
+                prop_assert!(recipient.is_none());
+            } else {
+                let extended = recipient.unwrap().addresses();
+
+                prop_assert_eq!(extended.len(), target_length);
+
+                for (index, address) in extended.iter().enumerate() {
+                    prop_assert_eq!(address, &original[index % original.len()]);
+                }
+            }
+        }
+
+        for receiver in [Deferred, FutureDevAndLegalDefenseFund] {
+            prop_assert!(streams.recipient(receiver).unwrap().addresses().is_empty());
+        }
+    }
 }
 
 /// Generates a nonempty range and any valid single-recipient share.
