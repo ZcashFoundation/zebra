@@ -1121,3 +1121,192 @@ fn nu8_block_fees_and_value_pool_change_count_v7_transactions() {
         [transparent, 0, 0, 0, shielded, 0, burned],
     );
 }
+
+/// From NU8, blocks may include V7 transactions and V7 coinbase transactions that remove value
+/// from circulation (ZIP 233), including removal-only transactions and coinbases with no
+/// transparent outputs. Removed value reduces the issued supply (`pool_change.total()`) and
+/// increases the NSM value balance (`pool_change.nsm_amount()`) by the exact total removed, while
+/// keeping transaction fee accounting unchanged. Before NU8, a block carrying a V7 removal is
+/// rejected.
+#[tokio::test(flavor = "multi_thread")]
+async fn nu8_zip233_nsm_removals_and_activation_boundary() {
+    const TX_REMOVAL: u64 = 50_000;
+    const REMOVAL_ONLY: u64 = SIGNED_VALUE - SIGNED_FEE;
+    const COINBASE_REMOVAL: u64 = 25_000;
+    const FEES: u64 = SIGNED_FEE * 2;
+    const BURNED_FEES: u64 = FEES * 6 / 10;
+
+    let _init_guard = zebra_test::init();
+    let network = lockbox_network();
+    let after_nu8 = (NU8_HEIGHT + 1).expect("height is valid");
+    assert!(!nsm_reissuance_is_active(NU8_HEIGHT, &network));
+    assert!(!nsm_reissuance_is_active(after_nu8, &network));
+
+    let key = TransparentSigningKey::random();
+    let address = key.address(network.kind());
+    let spent_output = transparent::Output::new(SIGNED_VALUE.try_into().unwrap(), address.script());
+    let utxos: Utxos = [
+        (outpoint(10), utxo(spent_output.clone())),
+        (outpoint(11), utxo(spent_output.clone())),
+    ]
+    .into();
+
+    let tx_with_removal = Arc::new(
+        Transaction::signed_transparent_v7_with_zip233(
+            &network,
+            NU8_HEIGHT,
+            &key,
+            &[(outpoint(10), spent_output.clone())],
+            &[],
+            amount(TX_REMOVAL),
+        )
+        .expect("signed V7 removal with change builds"),
+    );
+    let tx_removal_only = Arc::new(
+        Transaction::signed_transparent_v7_with_zip233(
+            &network,
+            NU8_HEIGHT,
+            &key,
+            &[(outpoint(11), spent_output.clone())],
+            &[],
+            amount(REMOVAL_ONLY),
+        )
+        .expect("signed V7 removal-only transaction builds"),
+    );
+    assert!(tx_removal_only.outputs().is_empty());
+    assert_eq!(stated_fee(&tx_with_removal), Some(SIGNED_FEE));
+    assert_eq!(stated_fee(&tx_removal_only), Some(SIGNED_FEE));
+
+    // Activation boundary: before NU8, a block carrying a V7 ZIP 233 removal is rejected.
+    let before_nu8_block = block_at(
+        &network,
+        NU7_HEIGHT,
+        SIGNED_FEE - SIGNED_FEE * 6 / 10,
+        vec![tx_with_removal.clone()],
+    );
+    assert_eq!(
+        verify(&network, &before_nu8_block, &utxos).await,
+        Verdict::Block(BlockError::WrongTransactionConsensusBranchId),
+    );
+
+    // At NU8 and after NU8, blocks with both non-coinbase (including removal-only) and coinbase
+    // ZIP 233 removals are accepted by semantic verification and subsidy checks.
+    let removing_block_at = |height: Height| {
+        let subsidy = u64::from(block_subsidy(height, &network).unwrap());
+        let deferred = subsidy * 12 / 100;
+        let mut cb_spec = Stated {
+            height,
+            subsidy,
+            deposits: vec![(0, deferred)],
+            fees: FEES,
+        }
+        .coinbase();
+        let payout = u64::from(cb_spec.payout().unwrap());
+        cb_spec.transparent_outputs = vec![(address, amount(payout - COINBASE_REMOVAL))];
+        let coinbase = Arc::new(
+            cb_spec
+                .build_transparent_with_zip233(&network, amount(COINBASE_REMOVAL))
+                .expect("V7 coinbase with ZIP 233 removal builds"),
+        );
+        block_with(
+            &network,
+            vec![coinbase, tx_with_removal.clone(), tx_removal_only.clone()],
+        )
+    };
+
+    for height in [NU8_HEIGHT, after_nu8] {
+        let block = removing_block_at(height);
+        assert_eq!(subsidy_checks(&network, &block, FEES), Ok(()), "{height:?}");
+        assert_eq!(
+            verify(&network, &block, &utxos).await,
+            Verdict::Accepted,
+            "{height:?}"
+        );
+    }
+
+    // A V7 coinbase that removes its entire payout with no transparent outputs is also accepted.
+    let subsidy = u64::from(block_subsidy(NU8_HEIGHT, &network).unwrap());
+    let deferred = subsidy * 12 / 100;
+    let cb_full_spec = Stated {
+        height: NU8_HEIGHT,
+        subsidy,
+        deposits: vec![(0, deferred)],
+        fees: 0,
+    }
+    .coinbase();
+    let full_payout = cb_full_spec.payout().unwrap();
+    let cb_full_removal = Arc::new(
+        cb_full_spec
+            .build_transparent_with_zip233(&network, full_payout)
+            .expect("removal-only V7 coinbase builds"),
+    );
+    assert!(cb_full_removal.outputs().is_empty());
+    let full_removal_block = block_with(&network, vec![cb_full_removal]);
+    assert_eq!(subsidy_checks(&network, &full_removal_block, 0), Ok(()));
+    assert_eq!(
+        verify(&network, &full_removal_block, &Utxos::new()).await,
+        Verdict::Accepted,
+    );
+
+    // Compare issued supply and NSM value balance against a plain block with the same fees and
+    // no ZIP 233 removals.
+    let plain_tx_1 = Arc::new(
+        Transaction::signed_transparent_v7(
+            &network,
+            NU8_HEIGHT,
+            &key,
+            &[(outpoint(10), spent_output.clone())],
+            &[],
+        )
+        .unwrap(),
+    );
+    let plain_tx_2 = Arc::new(
+        Transaction::signed_transparent_v7(
+            &network,
+            NU8_HEIGHT,
+            &key,
+            &[(outpoint(11), spent_output)],
+            &[],
+        )
+        .unwrap(),
+    );
+    let plain_cb = Stated {
+        height: NU8_HEIGHT,
+        subsidy,
+        deposits: vec![(0, deferred)],
+        fees: FEES,
+    }
+    .built(&network);
+    let plain_block = block_with(&network, vec![plain_cb, plain_tx_1, plain_tx_2]);
+    assert_eq!(verify(&network, &plain_block, &utxos).await, Verdict::Accepted);
+
+    let lockbox_change = DeferredPoolBalanceChange::new(amount(deferred).constrain().unwrap());
+    let (plain_change, plain_fees) = plain_block
+        .chain_value_pool_change_and_fees(&utxos, lockbox_change, &network, ValueBalance::zero())
+        .unwrap();
+    let removing_block = removing_block_at(NU8_HEIGHT);
+    let (removing_change, removing_fees) = removing_block
+        .chain_value_pool_change_and_fees(&utxos, lockbox_change, &network, ValueBalance::zero())
+        .unwrap();
+
+    assert_eq!(plain_fees, Some(amount(FEES)));
+    assert_eq!(removing_fees, Some(amount(FEES)));
+
+    let total_removed = i64::try_from(TX_REMOVAL + REMOVAL_ONLY + COINBASE_REMOVAL).unwrap();
+    assert_eq!(
+        removing_change.total().unwrap().zatoshis(),
+        plain_change.total().unwrap().zatoshis() - total_removed,
+    );
+    assert_eq!(
+        removing_change.nsm_amount().zatoshis(),
+        plain_change.nsm_amount().zatoshis() + total_removed,
+    );
+    assert_eq!(
+        removing_change.nsm_amount().zatoshis(),
+        i64::try_from(BURNED_FEES).unwrap() + total_removed,
+    );
+    assert_eq!(
+        removing_change.total().unwrap().zatoshis() + removing_change.nsm_amount().zatoshis(),
+        i64::try_from(subsidy).unwrap(),
+    );
+}

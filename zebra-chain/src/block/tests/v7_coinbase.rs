@@ -679,8 +679,9 @@ fn v7_coinbase_pays_a_funding_stream_to_an_address_with_an_output() {
 /// which is less than the smallest transaction of an earlier version. A block that only has
 /// that transaction parses.
 ///
-/// A coinbase transaction with no output breaks the rules, with or without a ZIP 233 amount.
-/// Without one it parses alone, but a block that only has it is too small to parse.
+/// A coinbase transaction with no output and no ZIP 233 removal breaks the rules. It parses
+/// alone, but a block that only has it is too small to parse. With a nonzero ZIP 233 removal,
+/// the removal satisfies the output-side condition and the transaction is larger than `MIN_TX_SIZE`.
 #[test]
 fn block_with_the_smallest_v7_coinbase_parses() {
     let _init_guard = zebra_test::init();
@@ -791,4 +792,118 @@ fn v7_coinbase_without_output(zip233_amount: u64) -> TransactionData<Authorized>
         Default::default(),
     )
     .expect("the transaction has no retained bundles")
+}
+
+/// ZIP 233 counts the value a V7 coinbase transaction removes from circulation as part of its
+/// total output value, so a coinbase that pays out less by that amount (or removes its entire
+/// payout with no transparent outputs) still claims the whole subsidy and fees.
+#[test]
+fn v7_coinbase_may_remove_value_from_circulation() {
+    let _init_guard = zebra_test::init();
+    let network = lockbox_network(5, None);
+    let subsidy = block_subsidy(NU8_HEIGHT, &network).expect("the height is valid");
+    let subsidy_u64 = u64::from(subsidy);
+    let deferred = subsidy_u64 * 12 / 100;
+    let fees: u64 = 10_000;
+    let address = TransparentSigningKey::random().address(network.kind());
+
+    let mut coinbase_spec = V7Coinbase {
+        height: NU8_HEIGHT,
+        block_subsidy: subsidy,
+        lockbox_deposits: vec![(0, amount(deferred))],
+        transaction_fees: amount(fees),
+        ..Default::default()
+    };
+    let payout = u64::from(coinbase_spec.payout().expect("payout is valid"));
+
+    // Partial removal: outputs pay `payout - removed`, and ZIP 233 removes `removed`.
+    let removed: u64 = 1_000;
+    coinbase_spec.transparent_outputs = vec![(address, amount(payout - removed))];
+    let partial = coinbase_spec
+        .build_transparent_with_zip233(&network, amount(removed))
+        .expect("partial removal coinbase builds");
+    assert_eq!(partial.check_v7_consensus_rules(), Ok(()));
+    assert_eq!(partial.zip233_amount(), amount(removed));
+    assert_eq!(
+        partial.nsm_value_balance().nsm_amount().zatoshis(),
+        -(removed as i64)
+    );
+    assert!(subsidy_checks(&network, &block_with(vec![Arc::new(partial)]), subsidy, fees).is_ok());
+
+    // Full removal: no transparent outputs at all; ZIP 233 removes the entire payout.
+    coinbase_spec.transparent_outputs = Vec::new();
+    let full = coinbase_spec
+        .build_transparent_with_zip233(&network, amount(payout))
+        .expect("full removal coinbase builds");
+    assert_eq!(full.check_v7_consensus_rules(), Ok(()));
+    assert!(full.outputs().is_empty());
+    assert_eq!(full.zip233_amount(), amount(payout));
+    assert!(subsidy_checks(&network, &block_with(vec![Arc::new(full)]), subsidy, fees).is_ok());
+
+    // Mismatched removal: if the coinbase removes 1 zatoshi less without paying it out (even if
+    // its deltas sum to zero via a skewed coinbase delta), `miner_fees_are_valid` rejects it.
+    let deltas = ValuePoolDeltas::from_entries([
+        (
+            BundleId::new(BundleType::TRANSPARENT, BundleVariant::DEFAULT),
+            zcash_protocol::value::ZatBalance::from_i64(-((payout - removed) as i64)).unwrap(),
+        ),
+        (
+            BundleId::new(BundleType::COINBASE, BundleVariant::DEFAULT),
+            zcash_protocol::value::ZatBalance::from_i64(
+                (subsidy_u64 - deferred - fees * 6 / 10 - 1) as i64,
+            )
+            .unwrap(),
+        ),
+        (
+            BundleId::new(BundleType::FEE, BundleVariant::DEFAULT),
+            zcash_protocol::value::ZatBalance::from_i64(fees as i64).unwrap(),
+        ),
+        (
+            BundleId::new(BundleType::ZIP233_NSM, BundleVariant::DEFAULT),
+            zcash_protocol::value::ZatBalance::from_i64(-((removed - 1) as i64)).unwrap(),
+        ),
+    ])
+    .unwrap();
+    let cb_bundle = CoinbaseBundle::from_parts(
+        NU8_HEIGHT.0.into(),
+        Zatoshis::from_u64(subsidy_u64).unwrap(),
+        vec![(
+            zcash_primitives::transaction::zip248::LockboxId::new(0).unwrap(),
+            Zatoshis::from_u64(deferred).unwrap(),
+        )],
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    let t_bundle = zcash_transparent::bundle::Bundle {
+        vin: Vec::new(),
+        vout: vec![zcash_transparent::bundle::TxOut::new(
+            Zatoshis::from_u64(payout - removed).unwrap(),
+            zcash_transparent::address::TransparentAddress::try_from(address)
+                .unwrap()
+                .script()
+                .into(),
+        )],
+        authorization: zcash_transparent::bundle::Authorized,
+    };
+    let bad_data = TransactionData::<Authorized>::from_parts_with_value_pool_deltas(
+        TxVersion::V7,
+        BranchId::Nu8,
+        0,
+        NU8_HEIGHT.0.into(),
+        deltas,
+        Some(t_bundle),
+        None,
+        None,
+        None,
+        None,
+        Some(cb_bundle),
+        Default::default(),
+    )
+    .unwrap();
+    let bad_tx = Transaction(bad_data.freeze().unwrap());
+    assert_eq!(
+        subsidy_checks(&network, &block_with(vec![Arc::new(bad_tx)]), subsidy, fees),
+        Err(SubsidyError::InvalidMinerFees)
+    );
 }
