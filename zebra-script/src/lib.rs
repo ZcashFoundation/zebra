@@ -367,11 +367,12 @@ impl CachedFfiTransaction {
     /// [`SigHasher::pq_signed_message`], for the kind of network given to [`Self::new`].
     ///
     /// Returns [`Error::PqCommitmentMismatch`] if the body does not match the coin,
-    /// [`Error::ScriptInvalid`] if the body ends false, [`Error::SighashTypeNotAll`] if a
-    /// non-empty signature does not end with `SIGHASH_ALL`, and [`Error::Pq`] for every other
-    /// script failure.
+    /// [`Error::ScriptInvalid`] if the body ends false, and [`Error::Pq`] for every other script
+    /// failure, including a non-empty signature that isn't exactly one Bonsai signature long. A
+    /// PQ signature has no hash type byte ([ZIP 273]).
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
+    /// [ZIP 273]: https://zips.z.cash/zip-0273
     pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
         let input = self.pq_vin().get(pq_input_index).ok_or(Error::TxIndex)?;
         let (_outpoint, coin) = self
@@ -385,8 +386,8 @@ impl CachedFfiTransaction {
             .pq_signed_message(self.network, pq_input_index)
             .ok_or(Error::TxIndex)?;
 
-        // A PQ signature has no hash type other than `SIGHASH_ALL`, and its message holds the
-        // digest, so the lock time checks never ask for a digest.
+        // A PQ signature has no hash type, and its message holds the digest, so the lock time
+        // checks never ask for a digest.
         let no_sighash = |_: &script::Code, _: &zcash_script::signature::HashType| None;
         let checker = PqSignatureChecker {
             message: &message,
@@ -399,10 +400,6 @@ impl CachedFfiTransaction {
         match pq::eval_script(&spend, BONSAI_SIZES, &checker) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::ScriptInvalid),
-            Err(pq::Error::Script(script::Error::Interpreter(
-                _,
-                interpreter::Error::SigHashNotAll,
-            ))) => Err(Error::SighashTypeNotAll),
             Err(error) => Err(Error::Pq(error)),
         }
     }
@@ -548,8 +545,8 @@ const BONSAI_SIZES: pq::SchemeSizes = pq::SchemeSizes {
 };
 
 // The PQ evaluator bounds each argument at the largest one that a defined scheme needs: a
-// signature and its hash type byte. A scheme with larger signatures must raise that bound.
-const _: () = assert!(pq::MAX_ARGUMENT_BYTES == zpq_blake2_160::SIGNATURE_BYTES + 1);
+// signature, which has no hash type byte. A scheme with larger signatures must raise that bound.
+const _: () = assert!(pq::MAX_ARGUMENT_BYTES == zpq_blake2_160::SIGNATURE_BYTES);
 
 /// Returns the spend of a coin locked by `lock` that `unlock_script` makes, if the body that it
 /// reveals matches the commitment of the lock.
@@ -602,11 +599,7 @@ impl pq::SignatureChecker for PqSignatureChecker<'_> {
         _script_code: &script::Code,
     ) -> Result<bool, interpreter::Error> {
         // The evaluator decides an empty signature itself, and has checked the sizes of this
-        // key and signature, and that the signature ends with its `SIGHASH_ALL` byte.
-        let (_hash_type, signature) = signature
-            .split_last()
-            .ok_or(interpreter::Error::PqSignatureSize)?;
-
+        // key and signature. A PQ signature has no hash type byte.
         Ok(zpq_blake2_160::verify(public_key, self.message, signature))
     }
 

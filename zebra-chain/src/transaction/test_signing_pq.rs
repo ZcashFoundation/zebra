@@ -12,9 +12,6 @@ use crate::{
 /// The opcode that checks one PQ signature and pushes whether it is valid.
 const OP_CHECKPQSIG: u8 = 0xba;
 
-/// The hash type byte that ends every non-empty PQ signature.
-const SIGHASH_ALL: u8 = 0x01;
-
 /// A Bonsai key that owns PQ coins, for tests.
 pub struct PqSigningKey(zpq_blake2_160::SigningKey);
 
@@ -70,16 +67,16 @@ impl PqSigningKey {
         }
     }
 
-    /// Returns the signature of `message`, followed by the `SIGHASH_ALL` byte: the argument
-    /// that a PQ script checks.
+    /// Returns the signature of `message`: the argument that a PQ script checks. A PQ
+    /// signature has no hash type byte ([ZIP 273]).
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        let mut signature = self.0.sign(message).to_vec();
-        signature.push(SIGHASH_ALL);
-        signature
+        self.0.sign(message).to_vec()
     }
 
     /// Returns the signature of PQ input `index` of the transaction that `sighasher` hashes, on
-    /// a network of `network` kind, followed by the `SIGHASH_ALL` byte.
+    /// a network of `network` kind.
     ///
     /// # Panics
     ///
