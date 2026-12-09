@@ -22,6 +22,27 @@ proptest! {
         prop_assert_eq!(pools, ValueBalance { fdldf: amount, ..before });
     }
 
+    /// The persisted pool record has eight consecutive little-endian amounts.
+    #[test]
+    fn fdldf_pool_record_layout(fields in any::<[Amount<NonNegative>; 8]>()) {
+        let _guard = zebra_test::init();
+
+        let [transparent, sprout, sapling, orchard, deferred, ironwood, nsm, fdldf] = fields;
+        let pools = ValueBalance {
+            transparent,
+            sprout,
+            sapling,
+            orchard,
+            deferred,
+            ironwood,
+            nsm,
+            fdldf,
+        };
+        let expected = fields.map(|amount| amount.zatoshis().to_le_bytes()).concat();
+
+        prop_assert_eq!(ValueBalance::from_bytes(&expected)?, pools);
+    }
+
     /// Negating a balance reverses every pool amount independently.
     #[test]
     fn value_balance_negation(pools in any::<ValueBalance<NegativeAllowed>>()) {
