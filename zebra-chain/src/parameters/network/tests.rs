@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_in_result)]
 
+mod fdldf;
 mod prop;
 mod vectors;
 

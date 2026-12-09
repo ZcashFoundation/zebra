@@ -1,0 +1,78 @@
+//! Properties for the Future Dev and Legal Defense Fund funding stream.
+
+use proptest::prelude::*;
+use serde_json::json;
+
+use crate::{
+    block::Height,
+    parameters::{
+        testnet::{ConfiguredFundingStreams, Parameters, RegtestParameters},
+        Network, NetworkKind,
+    },
+};
+
+proptest! {
+    /// Both custom network configurations preserve an explicitly addressless recipient.
+    #[test]
+    fn configured_fdldf(
+        network_kind in prop_oneof![Just(NetworkKind::Regtest), Just(NetworkKind::Testnet)],
+        (start_height, block_count, numerator) in stream_parameters(),
+    ) {
+        let _guard = zebra_test::init();
+
+        let config = lockbox_config(start_height, block_count, numerator);
+
+        let network = match network_kind {
+            NetworkKind::Regtest => Network::new_regtest(RegtestParameters {
+                funding_streams: Some(vec![config]),
+                ..Default::default()
+            }),
+            NetworkKind::Testnet => Parameters::build()
+                .with_funding_streams(vec![config])
+                .to_network()?,
+            NetworkKind::Mainnet => {
+                unreachable!("the strategy generates only configurable networks")
+            }
+        };
+
+        let end = start_height + block_count;
+        for height in [start_height, end - 1] {
+            let streams = network.funding_streams(Height(height)).unwrap();
+
+            prop_assert_eq!(streams.recipients().len(), 1);
+
+            let (receiver, recipient) = streams.recipients().iter().next().unwrap();
+
+            prop_assert_eq!(serde_json::to_value(receiver)?, "FutureDevAndLegalDefenseFund");
+            prop_assert_eq!(recipient.numerator(), numerator);
+            prop_assert!(recipient.addresses().is_empty());
+        }
+
+        prop_assert!(network.funding_streams(Height(end)).is_none());
+    }
+}
+
+/// Generates a nonempty range and any valid single-recipient share.
+fn stream_parameters() -> impl Strategy<Value = (u32, u32, u64)> {
+    (
+        0..=Height::MAX_AS_U32 - 1_024,
+        1_u32..=1_024,
+        prop_oneof![Just(8), 0_u64..=100],
+    )
+}
+
+/// Exercises the receiver spelling accepted in network configuration.
+fn lockbox_config(start_height: u32, block_count: u32, numerator: u64) -> ConfiguredFundingStreams {
+    serde_json::from_value(json!({
+        "height_range": {
+            "start": start_height,
+            "end": start_height + block_count
+        },
+        "recipients": [{
+            "receiver": "FutureDevAndLegalDefenseFund",
+            "numerator": numerator,
+            "addresses": []
+        }]
+    }))
+    .expect("valid lockbox funding stream configuration")
+}
