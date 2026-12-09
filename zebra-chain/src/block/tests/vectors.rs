@@ -95,14 +95,21 @@ pub(super) fn assert_parallel_decode_matches_serial(bytes: &[u8]) {
 fn parallel_decode_applies_the_transaction_size_check() {
     let _init_guard = zebra_test::init();
 
+    let minimum = usize::try_from(crate::transaction::MIN_TX_SIZE).expect("fits in usize");
     let large = v1_transaction_with_output_script(200);
-    let below_minimum = v1_transaction_with_output_script(34);
+    // A V1 transaction with no input and one output is 19 bytes and its output script.
+    let below_minimum =
+        v1_transaction_with_output_script(u8::try_from(minimum - 20).expect("fits in u8"));
+    assert_eq!(below_minimum.len(), minimum - 1);
     let header_len = block_with_repeated_transaction(&large, 0).len() - 1;
 
-    // Each large transaction leaves room for 165 undersized ones before the average drops
-    // below the minimum, so these blocks are rejected at transactions 1, 167 and 1,661.
+    // Each undersized transaction is one byte short. So each large transaction leaves room for
+    // as many of them as it has bytes above the minimum, before the average drops below the
+    // minimum. With the 54 byte minimum, that is 165, and these blocks are rejected at
+    // transactions 1, 167 and 1,661.
+    let room = large.len() - minimum;
     for large_count in [0, 1, 10] {
-        let rejected = 165 * large_count + 1;
+        let rejected = room * large_count + 1;
         let small_count = rejected + 100;
 
         let mut block = block_with_repeated_transaction(&large, 0);
@@ -1983,30 +1990,33 @@ fn assert_too_small(block: &[u8]) {
     }
 }
 
-/// The size check accepts transactions that average exactly [`MIN_TRANSPARENT_TX_SIZE`] bytes,
-/// and rejects them one byte below.
+/// The size check accepts transactions that average exactly [`MIN_TX_SIZE`] bytes, and rejects
+/// them one byte below.
 #[test]
 fn block_transaction_size_check_boundary() {
-    use crate::{serialization::TrustedPreallocate, transaction::MIN_TRANSPARENT_TX_SIZE};
+    use crate::{serialization::TrustedPreallocate, transaction::MIN_TX_SIZE};
 
     let _init_guard = zebra_test::init();
 
-    let at_minimum = v1_transaction_with_output_script(35);
-    let below_minimum = v1_transaction_with_output_script(34);
-    assert_eq!(at_minimum.len() as u64, MIN_TRANSPARENT_TX_SIZE);
-    assert_eq!(below_minimum.len() as u64, MIN_TRANSPARENT_TX_SIZE - 1);
+    // A V1 transaction with no input and one output is 19 bytes and its output script.
+    let script_len = u8::try_from(MIN_TX_SIZE - 19).expect("fits in u8");
+    let at_minimum = v1_transaction_with_output_script(script_len);
+    let below_minimum = v1_transaction_with_output_script(script_len - 1);
+    assert_eq!(at_minimum.len() as u64, MIN_TX_SIZE);
+    assert_eq!(below_minimum.len() as u64, MIN_TX_SIZE - 1);
 
     let block = block_with_repeated_transaction(&at_minimum, 1000);
     let block = Block::zcash_deserialize(&block[..]).expect("minimum-sized transactions parse");
     assert_eq!(block.transactions.len(), 1000);
     assert_too_small(&block_with_repeated_transaction(&below_minimum, 1000));
 
-    // The check is on the running average: 60 then 48 bytes averages exactly the minimum.
+    // The check is on the running average: 6 bytes more and then 6 bytes less than the minimum
+    // average exactly the minimum.
     let mut mixed = block_with_repeated_transaction(&at_minimum, 0);
     mixed.pop();
     mixed.push(2);
-    mixed.extend_from_slice(&v1_transaction_with_output_script(41));
-    mixed.extend_from_slice(&v1_transaction_with_output_script(29));
+    mixed.extend_from_slice(&v1_transaction_with_output_script(script_len + 6));
+    mixed.extend_from_slice(&v1_transaction_with_output_script(script_len - 6));
     let block = Block::zcash_deserialize(&mixed[..]).expect("average at the minimum parses");
     assert_eq!(block.transactions.len(), 2);
 

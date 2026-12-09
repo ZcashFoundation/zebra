@@ -36,11 +36,13 @@ pub use lock_time::LockTime;
 pub use memo::Memo;
 pub use serialize::{
     SerializedTransaction, MIN_TRANSPARENT_TX_SIZE, MIN_TRANSPARENT_TX_V4_SIZE,
-    MIN_TRANSPARENT_TX_V5_SIZE,
+    MIN_TRANSPARENT_TX_V5_SIZE, MIN_TX_SIZE,
 };
 pub use sighash::{HashType, SigHash, SigHasher};
 #[cfg(any(test, feature = "proptest-impl"))]
 pub use test_signing::TransparentSigningKey;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub use test_signing::V7Coinbase;
 pub use unmined::{
     zip317, UnminedTx, UnminedTxId, VerifiedUnminedTx, MEMPOOL_TRANSACTION_COST_THRESHOLD,
 };
@@ -262,9 +264,27 @@ impl Transaction {
 
     /// Returns the block height that this transaction states as a coinbase transaction, if any.
     ///
-    /// This reads the first input, and does not check that the transaction is a valid coinbase
-    /// transaction. It converts only that input, because `inputs()` converts and copies them all.
+    /// Before V7, the height is in the script of the first input, which has a null prevout. A V7
+    /// coinbase transaction has no input, and states its height in its coinbase bundle:
+    ///
+    /// > A v7 coinbase transaction has no coinbase script. Its block height and miner-chosen data
+    /// > are encoded in the coinbase bundle.
+    ///
+    /// <https://zips.z.cash/zip-0248#coinbase-identification-and-metadata>
+    ///
+    /// A V7 transaction is only a coinbase transaction if it has a coinbase bundle, so this
+    /// never reads the height of a V7 transaction from an input. It returns `None` for a height
+    /// above [`block::Height::MAX`], which a coinbase bundle can state.
+    ///
+    /// This does not check that the transaction is a valid coinbase transaction. It converts only
+    /// the first input, because `inputs()` converts and copies them all.
     pub fn coinbase_height(&self) -> Option<block::Height> {
+        if self.tx_version() == TxVersion::V7 {
+            return self
+                .coinbase_bundle()
+                .and_then(|bundle| block::Height::try_from(bundle.block_height()).ok());
+        }
+
         let first = self.0.transparent_bundle()?.vin().first()?;
 
         match compat::txin_to_input(first)

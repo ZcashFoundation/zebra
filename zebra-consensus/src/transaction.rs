@@ -880,10 +880,6 @@ fn check_common_consensus_rules(
     // This comes first because the other checks don't see post-quantum inputs and outputs, so they
     // could reject a valid transaction with an error that bans the peer that sent it.
     check::no_pq_transparent_data(tx)?;
-    // Zebra has no rules for a V7 coinbase transaction yet, so it rejects every one. This check
-    // comes before the rules below, so that none of them needs an answer for one.
-    check::v7_coinbase_is_not_supported(tx)?;
-
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
 
     if tx.is_coinbase() {

@@ -1,0 +1,132 @@
+//! Tests for the finalized block metrics.
+
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
+
+use zebra_chain::{
+    block::{genesis::regtest_genesis_block, Block, Height},
+    parameters::NetworkUpgrade,
+    transaction::{self, LockTime, Transaction},
+    transparent,
+};
+
+use super::block_precommit_metrics;
+
+/// A recorder that only keeps the count of spent transparent outputs.
+struct PrevoutRecorder(Arc<AtomicU64>);
+
+impl Recorder for PrevoutRecorder {
+    fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+    fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+    fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+    fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+        if key.name() == "state.finalized.cumulative.transparent_prevouts" {
+            Counter::from_arc(self.0.clone())
+        } else {
+            Counter::noop()
+        }
+    }
+
+    fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+        Gauge::noop()
+    }
+
+    fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+        Histogram::noop()
+    }
+}
+
+/// Returns a V5 transaction that spends `count` previous outputs.
+fn v5_spend(count: u8) -> Arc<Transaction> {
+    let inputs = (0..count)
+        .map(|index| transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint::from_usize(transaction::Hash([index; 32]), 0),
+            unlock_script: transparent::Script::new(&[]),
+            sequence: u32::MAX,
+        })
+        .collect();
+
+    Arc::new(Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        inputs,
+        Vec::new(),
+        LockTime::unlocked(),
+        Height(0),
+    ))
+}
+
+/// Returns a V5 coinbase transaction, whose only input states its height.
+fn v5_coinbase(height: Height) -> Arc<Transaction> {
+    Arc::new(Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        vec![transparent::Input::Coinbase {
+            height,
+            data: vec![0],
+            sequence: u32::MAX,
+        }],
+        Vec::new(),
+        LockTime::unlocked(),
+        height,
+    ))
+}
+
+/// Returns a V7 coinbase transaction ([ZIP 248]), which has no input.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+fn v7_coinbase(height: Height) -> Arc<Transaction> {
+    use zebra_chain::parameters::{test_networks, testnet::ConfiguredActivationHeights};
+
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu8: Some(height.0),
+        ..Default::default()
+    });
+    let coinbase = Transaction::smallest_v7_coinbase(&network, height)
+        .expect("the smallest coinbase is valid");
+    assert!(coinbase.is_coinbase());
+    assert!(coinbase.inputs().is_empty());
+
+    Arc::new(coinbase)
+}
+
+/// The count of spent transparent outputs leaves out the input of a coinbase transaction before
+/// V7. A V7 coinbase transaction has no input to leave out, so a block that spends nothing
+/// counts as zero.
+#[test]
+fn transparent_prevouts_leave_out_the_coinbase_input() {
+    let _init_guard = zebra_test::init();
+    let height = Height(10);
+
+    for (name, transactions, expected) in [
+        ("a V5 coinbase", vec![v5_coinbase(height)], 0),
+        (
+            "a V5 coinbase and two spent outputs",
+            vec![v5_coinbase(height), v5_spend(2)],
+            2,
+        ),
+        ("a V7 coinbase", vec![v7_coinbase(height)], 0),
+        (
+            "a V7 coinbase and two spent outputs",
+            vec![v7_coinbase(height), v5_spend(2)],
+            2,
+        ),
+    ] {
+        let block = Block {
+            header: regtest_genesis_block().header.clone(),
+            transactions,
+        };
+        let prevouts = Arc::new(AtomicU64::new(0));
+
+        metrics::with_local_recorder(&PrevoutRecorder(prevouts.clone()), || {
+            block_precommit_metrics(&block, block.hash(), height)
+        });
+
+        assert_eq!(prevouts.load(Ordering::Relaxed), expected, "{name}");
+    }
+}

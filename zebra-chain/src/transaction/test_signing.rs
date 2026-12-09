@@ -1,8 +1,10 @@
-//! Signing transparent-only transactions in tests.
+//! Signing transparent-only transactions and building V7 coinbase transactions in tests.
 //!
 //! Regtest tests use this to put real, signed, spendable transactions into block templates and
 //! blocks.
 
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use sapling_crypto::prover::mock::{MockOutputProver, MockSpendProver};
 use secp256k1::{PublicKey, SecretKey};
 use zcash_primitives::transaction::{
     builder::default_tx_expiry_delta,
@@ -14,10 +16,16 @@ use zcash_primitives::transaction::{
     sighash::{PrecomputedSighashData, SignableInput},
     Authorization, Authorized, TransactionData, TxVersion, Unauthorized,
 };
+use zcash_primitives::transaction::{
+    builder::{BuildConfig, Builder, V7CoinbaseConfig},
+    zip248::{CoinbaseBundle, LockboxId, ValuePoolDeltas},
+};
+use zcash_protocol::memo::MemoBytes;
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId},
     value::Zatoshis,
 };
+use zcash_transparent::bundle::{Bundle, TxOut};
 use zcash_transparent::{
     address::TransparentAddress,
     builder::{TransparentBuilder, TransparentSigningSet},
@@ -63,7 +71,201 @@ impl TransparentSigningKey {
     }
 }
 
+/// What a V7 coinbase transaction ([ZIP 248]) states and pays, for [`Transaction::v7_coinbase`].
+///
+/// The stated values are not checked against the block rules of a network, so a test can state
+/// a wrong subsidy, deposit or fee total. But `zcash_primitives` only builds a coinbase
+/// transaction whose outputs pay exactly [`V7Coinbase::payout`].
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+#[derive(Clone, Debug, Default)]
+pub struct V7Coinbase {
+    /// The block height that the coinbase bundle states, which is also the expiry height.
+    pub height: Height,
+
+    /// The block subsidy that the coinbase bundle states.
+    pub block_subsidy: Amount<NonNegative>,
+
+    /// The lockbox deposits that the coinbase bundle states, as a lockbox identifier and a
+    /// value, in ascending order of identifier.
+    pub lockbox_deposits: Vec<(u64, Amount<NonNegative>)>,
+
+    /// The miner's data in the coinbase bundle.
+    pub miner_data: Vec<u8>,
+
+    /// The total fees of the other transactions in the block, which the fee entry of the value
+    /// pool deltas states.
+    pub transaction_fees: Amount<NonNegative>,
+
+    /// The transparent outputs, in order.
+    pub transparent_outputs: Vec<(transparent::Address, Amount<NonNegative>)>,
+
+    /// The Ironwood outputs, in order.
+    pub ironwood_outputs: Vec<(::orchard::Address, Amount<NonNegative>)>,
+
+    /// The Sapling outputs, in order, which get a mock proof. [ZIP 219] forbids them from NU8,
+    /// so only a coinbase transaction that a test expects to be rejected has any.
+    ///
+    /// [ZIP 219]: https://zips.z.cash/zip-0219
+    pub sapling_outputs: Vec<(sapling_crypto::PaymentAddress, Amount<NonNegative>)>,
+
+    /// The outgoing viewing key that the shielded outputs are encrypted to. [ZIP 213] requires
+    /// the all-zero key, which is the default.
+    ///
+    /// [ZIP 213]: https://zips.z.cash/zip-0213
+    pub outgoing_viewing_key: [u8; 32],
+}
+
+impl V7Coinbase {
+    /// Returns the coinbase bundle and the fees that `zcash_primitives` builds the transaction
+    /// from.
+    fn config(&self) -> Result<V7CoinbaseConfig, BoxError> {
+        let lockbox_deposits = self
+            .lockbox_deposits
+            .iter()
+            .map(|(id, value)| {
+                Ok((
+                    LockboxId::new(*id).ok_or("invalid lockbox ID")?,
+                    zats(*value)?,
+                ))
+            })
+            .collect::<Result<_, BoxError>>()?;
+        let bundle = CoinbaseBundle::from_parts(
+            compat::height_to_block_height(self.height),
+            zats(self.block_subsidy)?,
+            lockbox_deposits,
+            self.miner_data.clone(),
+            None,
+        )
+        .ok_or("the coinbase bundle fields are outside the ranges that ZIP 248 allows")?;
+
+        Ok(V7CoinbaseConfig::new(bundle, zats(self.transaction_fees)?))
+    }
+
+    /// Returns the total value that the outputs have to pay: the stated subsidy less the stated
+    /// lockbox deposits, plus the stated fees less the part of them that [ZIP 235] removes from
+    /// circulation.
+    ///
+    /// [ZIP 235]: https://zips.z.cash/zip-0235
+    pub fn payout(&self) -> Result<Amount<NonNegative>, BoxError> {
+        let config = self.config()?;
+        let fees = config.transaction_fees();
+        let payout = (config.bundle().value_pool_delta(fees) + fees)
+            .ok_or("the payout is outside the range of valid amounts")?;
+
+        Ok(Amount::try_from(i64::from(payout))?)
+    }
+}
+
+/// Converts a Zebra amount to the amount type of `zcash_protocol`.
+fn zats(amount: Amount<NonNegative>) -> Result<Zatoshis, BoxError> {
+    Ok(Zatoshis::from_u64(u64::from(amount))?)
+}
+
 impl Transaction {
+    /// Builds the V7 coinbase transaction ([ZIP 248]) that `coinbase` describes, with
+    /// `zcash_primitives`. NU8 must be active at its height on `network`.
+    ///
+    /// The transaction follows the V7 rules that need no chain state. It has no miner signals.
+    /// An Ironwood output has a real proof and real signatures, and takes a few seconds to
+    /// build. A Sapling output has a mock proof, which no verifier accepts.
+    ///
+    /// Returns an error for a coinbase transaction that `zcash_primitives` does not build: one
+    /// whose outputs do not pay exactly [`V7Coinbase::payout`], that has no output, or that
+    /// states an unassigned lockbox identifier, a zero or unordered lockbox deposit, deposits
+    /// above the subsidy, a zero height, or more than 94 bytes of miner data.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn v7_coinbase(network: &Network, coinbase: &V7Coinbase) -> Result<Self, BoxError> {
+        let mut builder = Builder::new(
+            network,
+            compat::height_to_block_height(coinbase.height),
+            BuildConfig::V7Coinbase(coinbase.config()?),
+        );
+
+        for (address, value) in &coinbase.transparent_outputs {
+            builder.add_transparent_output(&(*address).try_into()?, zats(*value)?)?;
+        }
+        for (address, value) in &coinbase.ironwood_outputs {
+            builder
+                .add_ironwood_output::<std::convert::Infallible>(
+                    Some(coinbase.outgoing_viewing_key.into()),
+                    *address,
+                    zats(*value)?,
+                    MemoBytes::empty(),
+                )
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        for (address, value) in &coinbase.sapling_outputs {
+            builder
+                .add_sapling_output::<std::convert::Infallible>(
+                    Some(sapling_crypto::keys::OutgoingViewingKey(
+                        coinbase.outgoing_viewing_key,
+                    )),
+                    *address,
+                    zats(*value)?,
+                    MemoBytes::empty(),
+                )
+                .map_err(|error| format!("{error:?}"))?;
+        }
+
+        // A coinbase transaction has no Sapling spends, so only a Sapling output uses a mock
+        // prover. The fee rule is unused: the coinbase configuration states the fees.
+        let build_result = builder
+            .build(
+                &TransparentSigningSet::new(),
+                &[],
+                &[],
+                UnwrapErr(SysRng),
+                &MockSpendProver,
+                &MockOutputProver,
+                &FeeRule::standard(),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+
+        Ok(Self(build_result.transaction().clone()))
+    }
+
+    /// Returns the smallest V7 coinbase transaction ([ZIP 248]) that follows the V7 rules which
+    /// need no chain state, for a block at `height` that has no subsidy and no fees. NU8 must
+    /// be active at `height` on `network`.
+    ///
+    /// It has no value pool deltas, no miner data, and one transparent output with no value
+    /// and an empty script: a coinbase transaction needs an output. `zcash_primitives` only
+    /// builds outputs that pay an address, so this transaction is made from its parts.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn smallest_v7_coinbase(network: &Network, height: Height) -> Result<Self, BoxError> {
+        let height = compat::height_to_block_height(height);
+        let output = TxOut::new(Zatoshis::ZERO, Default::default());
+        let coinbase =
+            CoinbaseBundle::from_parts(height, Zatoshis::ZERO, Vec::new(), Vec::new(), None)
+                .ok_or("a coinbase bundle has a height above zero")?;
+
+        let data = TransactionData::<Authorized>::from_parts_with_value_pool_deltas(
+            TxVersion::V7,
+            BranchId::for_height(network, height),
+            0,
+            height,
+            ValuePoolDeltas::empty(),
+            Some(Bundle::from_legacy_parts(
+                Vec::new(),
+                vec![output],
+                zcash_transparent::bundle::Authorized,
+            )),
+            None,
+            None,
+            None,
+            None,
+            Some(coinbase),
+            Default::default(),
+        )?;
+        data.check_v7_consensus_rules()
+            .map_err(|error| format!("{error:?}"))?;
+
+        Ok(Self(data.freeze()?))
+    }
+
     /// Builds and signs a transparent-only transaction that spends `inputs`, which must all be
     /// P2PKH outputs owned by `key`, to `outputs`.
     ///

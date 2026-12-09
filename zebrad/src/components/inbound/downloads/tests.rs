@@ -927,6 +927,8 @@ fn only_scored_failures_after_the_early_relay_checks_are_later_validation_failur
         },
         subsidy(SubsidyError::InvalidMinerFees),
         subsidy(SubsidyError::Overflow),
+        // The fees that a V7 coinbase transaction states are checked with the miner fees.
+        subsidy(SubsidyError::CoinbaseFeesMismatch),
     ];
     for error in later_failures {
         assert_ne!(error.misbehavior_score(), 0, "{error:?}");
@@ -958,6 +960,10 @@ fn only_scored_failures_after_the_early_relay_checks_are_later_validation_failur
             source: BlockError::Transaction(TransactionError::CoinbasePosition),
         },
         subsidy(SubsidyError::FundingStreamNotFound),
+        // The subsidy and the deposits that a V7 coinbase transaction states are checked with
+        // the funding streams.
+        subsidy(SubsidyError::CoinbaseSubsidyMismatch),
+        subsidy(SubsidyError::CoinbaseLockboxDepositsMismatch),
         VerifyBlockError::Subsidy(SubsidyError::NoCoinbase),
         auth_commitment_mismatch,
     ];

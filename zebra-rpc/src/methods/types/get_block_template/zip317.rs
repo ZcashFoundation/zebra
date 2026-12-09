@@ -16,8 +16,7 @@ use zebra_chain::{
     parameters::{Network, NetworkUpgrade},
     serialization::{CompactSizeMessage, ZcashDeserializeInto, ZcashSerialize},
     transaction::{
-        self, zip317::BLOCK_UNPAID_ACTION_LIMIT, Transaction, VerifiedUnminedTx,
-        MIN_TRANSPARENT_TX_SIZE,
+        self, zip317::BLOCK_UNPAID_ACTION_LIMIT, Transaction, VerifiedUnminedTx, MIN_TX_SIZE,
     },
 };
 use zebra_consensus::{error::TransactionError, ShieldedActionCounts, MAX_BLOCK_SIGOPS};
@@ -179,10 +178,10 @@ pub fn select_mempool_transactions(
 /// Returns the maximum possible serialized size of a block's transaction count, in bytes.
 ///
 /// The transaction count is a CompactSize whose width grows with the count. A serialized
-/// transaction takes at least [`MIN_TRANSPARENT_TX_SIZE`] bytes, so a block can never contain
-/// more than `MAX_BLOCK_BYTES / MIN_TRANSPARENT_TX_SIZE` transactions, which bounds the width.
+/// transaction takes at least [`MIN_TX_SIZE`] bytes, so a block can never contain
+/// more than `MAX_BLOCK_BYTES / MIN_TX_SIZE` transactions, which bounds the width.
 fn max_transaction_count_size() -> usize {
-    let max_transaction_count: usize = (MAX_BLOCK_BYTES / MIN_TRANSPARENT_TX_SIZE)
+    let max_transaction_count: usize = (MAX_BLOCK_BYTES / MIN_TX_SIZE)
         .try_into()
         .expect("fits in memory");
 

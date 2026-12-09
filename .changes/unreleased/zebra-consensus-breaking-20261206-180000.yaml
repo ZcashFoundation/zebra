@@ -1,4 +1,4 @@
 project: zebra-consensus
 kind: breaking
-body: Added the `V7ConsensusRule`, `SpentValueDeltaMismatch`, `PqTransparentUnsupported`, `V7Zip233NotActive` and `V7CoinbaseNotSupported` variants to `error::TransactionError`, which is not `#[non_exhaustive]`, so exhaustive matches on it need arms for them.
+body: Added the `V7ConsensusRule`, `SpentValueDeltaMismatch`, `PqTransparentUnsupported` and `V7Zip233NotActive` variants to `error::TransactionError`, which is not `#[non_exhaustive]`, so exhaustive matches on it need arms for them.
 time: 2026-12-06T18:00:00.000000000Z
