@@ -126,7 +126,7 @@ impl CachedFfiTransaction {
     fn vin(&self) -> &[zp_transparent::TxIn<zp_transparent::Authorized>] {
         self.transaction
             .transparent_bundle()
-            .map(|bundle| bundle.vin.as_slice())
+            .map(|bundle| bundle.vin())
             .unwrap_or_default()
     }
 
@@ -138,7 +138,7 @@ impl CachedFfiTransaction {
     fn vout_len(&self) -> usize {
         self.transaction
             .transparent_bundle()
-            .map_or(0, |bundle| bundle.vout.len())
+            .map_or(0, |bundle| bundle.vout().len())
     }
 
     /// Returns the outputs from previous transactions that match each input in the transaction
@@ -391,10 +391,10 @@ impl Sigops for zcash_primitives::transaction::Transaction {
                 // prefix + extra data) in the synthesized input's script_sig, so it is included
                 // as-is for sigop counting.
                 bundle
-                    .vin
+                    .vin()
                     .iter()
                     .map(|i| i.script_sig().0 .0.clone())
-                    .chain(bundle.vout.iter().map(|o| o.script_pubkey().0 .0.clone()))
+                    .chain(bundle.vout().iter().map(|o| o.script_pubkey().0 .0.clone()))
             })
             .collect()
     }

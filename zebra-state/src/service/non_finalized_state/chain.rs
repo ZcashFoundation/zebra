@@ -1864,7 +1864,7 @@ impl Chain {
         // `new_outputs` can also contain unrelated outputs, which are ignored.
         let output_count = block.block.transactions[location.index.as_usize()]
             .transparent_bundle()
-            .map_or(0, |bundle| bundle.vout.len());
+            .map_or(0, |bundle| bundle.vout().len());
         if usize::try_from(outpoint.index).ok()? >= output_count {
             return None;
         }

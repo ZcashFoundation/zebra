@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: breaking
+body: Updated `zcash_transparent` to 0.12.0, whose `builder::Error` converts to `error::TransactionError`.
+time: 2026-12-06T06:55:00.000000000Z

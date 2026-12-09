@@ -7,7 +7,7 @@ use serde_with::{serde_as, DisplayFromStr};
 
 use strum_macros::EnumIter;
 use zcash_address::ZcashAddress;
-use zcash_transparent::coinbase::{MAX_COINBASE_HEIGHT_LEN, MAX_COINBASE_SCRIPT_LEN};
+use zcash_primitives::transaction::coinbase::{MAX_COINBASE_HEIGHT_LEN, MAX_COINBASE_SCRIPT_LEN};
 use zebra_chain::parameters::NetworkKind;
 
 /// The maximum length of the optional, arbitrary data in the script sig field of a coinbase tx.

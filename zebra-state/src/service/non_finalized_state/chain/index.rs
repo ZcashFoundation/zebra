@@ -65,7 +65,7 @@ impl BlockTransparentTransfers {
             let tx_location = TransactionLocation::from_usize(block.height, index);
             let output_count = transaction
                 .transparent_bundle()
-                .map_or(0, |bundle| bundle.vout.len());
+                .map_or(0, |bundle| bundle.vout().len());
             for output_index in 0..output_count {
                 let outpoint = transparent::OutPoint {
                     hash: *hash,

@@ -62,7 +62,7 @@ fn all_upgrades_and_wrong_commitments_with_fake_activation_heights() -> Result<(
         .with_slow_start_interval(zebra_chain::block::Height::MIN)
         .with_activation_heights(ConfiguredActivationHeights {
             // These are dummy values. The particular values don't matter much,
-            // as long as the nu7 one is smaller than the chains being generated
+            // as long as the last one is smaller than the chains being generated
             // (MAX_PARTIAL_CHAIN_BLOCKS) to make sure all upgrades are exercised
             // in the test below. (The test will fail if that does not happen.)
             before_overwinter: Some(1),
@@ -77,9 +77,7 @@ fn all_upgrades_and_wrong_commitments_with_fake_activation_heights() -> Result<(
             nu6_2: Some(47),
             nu6_3: Some(48),
             nu7: Some(50),
-            // TODO(NU8): activate NU8 here once `zcash_protocol` supports its branch id; until
-            // then, transactions with the NU8 branch id can't be built.
-            nu8: None,
+            nu8: Some(52),
         })
         .expect("failed to set activation heights")
         .with_nsm_reissuance_height(Height(50))
