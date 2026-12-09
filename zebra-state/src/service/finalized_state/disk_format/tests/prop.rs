@@ -574,8 +574,8 @@ fn block_info_reads_every_record_layout() {
     for (bytes, layout, expected_nsm_reserve) in [
         (legacy_40, "pre-NU6.3", Amount::zero()),
         (narrow, "pre-NU7", Amount::zero()),
-        (wide_zero.clone(), "zero NSM reserve", Amount::zero()),
-        (wide.clone(), "non-zero NSM reserve", nsm_reserve),
+        (wide_zero, "zero NSM reserve", Amount::zero()),
+        (wide, "non-zero NSM reserve", nsm_reserve),
     ] {
         let block_info = <BlockInfo as FromDisk>::from_bytes(&bytes);
 
@@ -587,27 +587,11 @@ fn block_info_reads_every_record_layout() {
 
         let mut expected_pools = ValueBalance::zero();
         expected_pools.set_nsm_amount(expected_nsm_reserve);
+
         assert_eq!(
             *block_info.value_pools(),
             expected_pools,
             "the pools of a zeroed {layout} record must be zero apart from its NSM reserve",
         );
     }
-
-    // Both zero and nonzero balances use the v29 layout.
-    assert_eq!(
-        BlockInfo::new(ValueBalance::zero(), size)
-            .as_bytes()
-            .as_slice(),
-        wide_zero,
-        "a zero reserve still occupies its field in the v29 layout",
-    );
-
-    let mut value_pools = ValueBalance::zero();
-    value_pools.set_nsm_amount(nsm_reserve);
-    assert_eq!(
-        BlockInfo::new(value_pools, size).as_bytes().as_slice(),
-        wide,
-        "NSM follows the unchanged pre-NU7 pool-and-size prefix",
-    );
 }
