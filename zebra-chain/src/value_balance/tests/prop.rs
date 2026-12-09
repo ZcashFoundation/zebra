@@ -90,6 +90,24 @@ proptest! {
         prop_assert!(matches!(decoded, Err(ValueBalanceError::Unparsable)));
     }
 
+    /// A valid-width record identifies FDLDF when its final amount is out of range.
+    #[test]
+    fn fdldf_invalid_record_amount(zatoshis in prop_oneof![
+        Just(-1_i64),
+        Just(MAX_MONEY + 1),
+        i64::MIN..0,
+        (MAX_MONEY + 1)..=i64::MAX,
+    ]) {
+        let _guard = zebra_test::init();
+
+        let mut bytes = [0; 64];
+        bytes[56..].copy_from_slice(&zatoshis.to_le_bytes());
+
+        let decoded = ValueBalance::from_bytes(&bytes);
+
+        prop_assert!(matches!(decoded, Err(ValueBalanceError::Fdldf(_))));
+    }
+
     /// Negating a balance reverses every pool amount independently.
     #[test]
     fn value_balance_negation(pools in any::<ValueBalance<NegativeAllowed>>()) {
