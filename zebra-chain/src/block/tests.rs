@@ -10,4 +10,4 @@ mod preallocate;
 #[cfg(test)]
 mod prop;
 #[cfg(test)]
-mod vectors;
+pub(crate) mod vectors;

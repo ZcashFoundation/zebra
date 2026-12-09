@@ -425,6 +425,10 @@ result_large_err = "allow"
 # (zcash/librustzcash#2271) and its post-quantum transparent lists (zcash/librustzcash#3465).
 # When the supporting crates are released, remove these and raise the version requirements above.
 [patch.crates-io]
+# zcash_script `master`, for the `SigHashAllOnly` interpreter flag (ZcashFoundation/zcash_script#323).
+# It also has ZcashFoundation/zcash_script#316, which rejects script builders' unusable outputs.
+# Remove this when zcash_script 0.7 is released and librustzcash uses it.
+zcash_script = { git = "https://github.com/ZcashFoundation/zcash_script", rev = "a8bcc1bccb24f17dce3757b09db3bfcf8809b620" }
 equihash = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
 f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
 zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }

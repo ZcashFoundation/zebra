@@ -8,8 +8,8 @@ use crate::{
     block::Block,
     parameters::{Network, NetworkUpgrade},
     serialization::{SerializationError, ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
-    transaction::Transaction,
-    Error,
+    transaction::{HashType, SigHash, SigHasher, Transaction},
+    transparent, Error,
 };
 
 #[allow(dead_code)]
@@ -19,7 +19,7 @@ mod invalid;
 #[rustfmt::skip]
 mod tx;
 
-/// Checks the bytes and identifiers of each valid v7 vector.
+/// Checks the bytes, identifiers and every signature hash of each valid v7 vector.
 #[test]
 fn zip248_valid_vectors() {
     let _init_guard = zebra_test::init();
@@ -51,6 +51,64 @@ fn zip248_valid_vectors() {
         );
         let rules = tx.check_v7_consensus_rules();
         check(&format!("rules: {rules:?}"), rules.is_ok());
+
+        let spent: Vec<_> = test
+            .amounts
+            .iter()
+            .zip(test.script_pubkeys)
+            .map(|(amount, script)| transparent::Output {
+                value: (*amount).try_into().expect("valid amount"),
+                lock_script: transparent::Script::new(script),
+            })
+            .collect();
+        let hasher = SigHasher::new(&tx, NetworkUpgrade::Nu8, Arc::new(spent));
+        // Every signature hash commits to the spent post-quantum coins, which Zebra doesn't pass.
+        if !test.pq_spent_coins.is_empty() {
+            check("no sighasher for PQ inputs", hasher.is_err());
+            continue;
+        }
+        let hasher = match hasher {
+            Ok(hasher) => hasher,
+            Err(error) => {
+                check(&format!("sighasher: {error:?}"), false);
+                continue;
+            }
+        };
+
+        for (index, expected) in test.transparent_sighashes.iter().enumerate() {
+            let script_code = test.script_pubkeys[index].to_vec();
+            let sighash = hasher.sighash(HashType::ALL, Some((index, script_code)));
+            check("transparent sighash", sighash.0 == *expected);
+        }
+
+        let mut shielded = |pool: &str,
+                            actual: Option<(Vec<SigHash>, SigHash)>,
+                            spends: &[[u8; 32]],
+                            binding: Option<[u8; 32]>| {
+            let actual = actual.map(|(spends, binding)| {
+                (spends.iter().map(|s| s.0).collect::<Vec<_>>(), binding.0)
+            });
+            let expected = binding.map(|binding| (spends.to_vec(), binding));
+            check(&format!("{pool} sighashes"), actual == expected);
+        };
+        shielded(
+            "sapling",
+            hasher.v7_sapling_sighashes(),
+            test.sapling_spend_sighashes,
+            test.sapling_binding_sighash,
+        );
+        shielded(
+            "orchard",
+            hasher.v7_orchard_sighashes(),
+            test.orchard_spend_sighashes,
+            test.orchard_binding_sighash,
+        );
+        shielded(
+            "ironwood",
+            hasher.v7_ironwood_sighashes(),
+            test.ironwood_spend_sighashes,
+            test.ironwood_binding_sighash,
+        );
     }
 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -197,15 +255,16 @@ fn v7_coinbase_in_a_block() {
     assert!(coinbases > 0);
 }
 
-/// Zebra has no V7 signature hashes yet.
+/// Each shielded signature of a V7 transaction has its own sighash, so asking for a shared one is
+/// an error.
 #[test]
-fn v7_sighasher_is_an_error() {
+fn v7_has_no_shared_sighash() {
     let _init_guard = zebra_test::init();
 
     let tx: Transaction = tx::TEST_VECTORS[0].tx.zcash_deserialize_into().unwrap();
     assert!(matches!(
-        tx.sighasher(NetworkUpgrade::Nu8, Arc::new(vec![])),
-        Err(Error::Conversion(error)) if error == "v7 signature hashes are not supported yet"
+        tx.sighash(NetworkUpgrade::Nu8, HashType::ALL, Arc::new(vec![]), None),
+        Err(Error::Conversion(error)) if error == "a V7 transaction has no shared shielded sighash"
     ));
 }
 
@@ -311,6 +370,11 @@ fn malformed_pq_data_does_not_panic() {
             let _ = tx.check_v7_consensus_rules();
             let _ = (tx.to_string(), format!("{tx:?}"), tx.lock_time());
             let _ = (tx.has_pq_transparent_data(), tx.inputs(), tx.outputs());
+            let has_inputs = tx.transparent_bundle().is_some_and(|b| b.has_inputs());
+            assert_eq!(
+                SigHasher::new(&tx, NetworkUpgrade::Nu8, Arc::new(vec![])).is_err(),
+                has_inputs
+            );
             let _ = UnminedTx::from(Arc::new(tx));
             parsed += 1;
         }

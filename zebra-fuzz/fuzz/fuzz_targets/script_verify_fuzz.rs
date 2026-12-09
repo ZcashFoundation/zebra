@@ -127,6 +127,7 @@ const NU_CHOICES: &[NetworkUpgrade] = &[
     NetworkUpgrade::Canopy,
     NetworkUpgrade::Nu5,
     NetworkUpgrade::Nu6,
+    NetworkUpgrade::Nu8,
 ];
 
 /// Minimum fuzz input length: 1-byte tx + 1 lock_script byte +
@@ -289,7 +290,7 @@ fn drive_is_valid(
     // This is the **primary** surface. Inside `is_valid`:
     //   - We read the lock_script from the mock prev_output.
     //   - We construct `zcash_script::interpreter::Flags::P2SH |
-    //     CHECKLOCKTIMEVERIFY`.
+    //     CHECKLOCKTIMEVERIFY`, and `SigHashAllOnly` for a V7 transaction.
     //   - We unwrap the input's `unlock_script` (rejects Coinbase ⇒
     //     returns Error::TxCoinbase, so coinbase txs are pre-filtered
     //     above).
