@@ -555,8 +555,8 @@ fn assert_migrated_block_info_matches(upgraded: &ZebraDb, fresh: &ZebraDb, netwo
         );
         assert_eq!(
             fresh_cf[&key].raw_bytes().len(),
-            60,
-            "fresh v30 block_info at height {height} should be 60 bytes ({network})"
+            68,
+            "fresh v30 block_info at height {height} should be 68 bytes ({network})"
         );
         assert_eq!(
             upgraded.block_info(h.into()),
