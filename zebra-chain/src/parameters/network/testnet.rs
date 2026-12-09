@@ -111,6 +111,11 @@ impl ConfiguredFundingStreamRecipient {
                         .to_vec(),
                 ),
             },
+            FutureDevAndLegalDefenseFund => Self {
+                receiver,
+                numerator: 8,
+                addresses: None,
+            },
             Deferred => Self {
                 receiver,
                 numerator: 0,

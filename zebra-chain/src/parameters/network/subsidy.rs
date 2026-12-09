@@ -34,9 +34,9 @@ pub use check::{
 
 use constants::{
     BLOSSOM_POW_TARGET_SPACING_RATIO, FUNDING_STREAM_RECEIVER_DENOMINATOR,
-    FUNDING_STREAM_SPECIFICATION, LOCKBOX_SPECIFICATION, MAX_BLOCK_SUBSIDY,
-    NU7_POW_TARGET_SPACING_RATIO, POST_BLOSSOM_HALVING_INTERVAL, POST_NU7_HALVING_INTERVAL,
-    PRE_BLOSSOM_HALVING_INTERVAL,
+    FUNDING_STREAM_SPECIFICATION, FUTURE_DEV_AND_LEGAL_DEFENSE_FUND_SPECIFICATION,
+    LOCKBOX_SPECIFICATION, MAX_BLOCK_SUBSIDY, NU7_POW_TARGET_SPACING_RATIO,
+    POST_BLOSSOM_HALVING_INTERVAL, POST_NU7_HALVING_INTERVAL, PRE_BLOSSOM_HALVING_INTERVAL,
 };
 
 /// The funding stream receiver categories.
@@ -54,6 +54,9 @@ pub enum FundingStreamReceiver {
 
     /// The deferred pool contribution, see [ZIP-1015](https://zips.z.cash/zip-1015) for more details.
     Deferred,
+
+    /// The Future Dev and Legal Defense Fund Lockbox (`FDLDF_POOL`).
+    FutureDevAndLegalDefenseFund,
 }
 
 impl FundingStreamReceiver {
@@ -64,10 +67,10 @@ impl FundingStreamReceiver {
     /// [`zcashd`]: https://github.com/zcash/zcash/blob/3f09cfa00a3c90336580a127e0096d99e25a38d6/src/consensus/funding.cpp#L13-L32
     /// [ZIP-1015]: https://zips.z.cash/zip-1015
     pub fn info(&self, is_post_nu6: bool) -> (&'static str, &'static str) {
-        let specification = if is_post_nu6 {
-            LOCKBOX_SPECIFICATION
-        } else {
-            FUNDING_STREAM_SPECIFICATION
+        let specification = match self {
+            Self::FutureDevAndLegalDefenseFund => FUTURE_DEV_AND_LEGAL_DEFENSE_FUND_SPECIFICATION,
+            _ if is_post_nu6 => LOCKBOX_SPECIFICATION,
+            _ => FUNDING_STREAM_SPECIFICATION,
         };
 
         let name = match self {
@@ -76,6 +79,7 @@ impl FundingStreamReceiver {
             Self::MajorGrants if is_post_nu6 => "Zcash Community Grants NU6",
             Self::MajorGrants => "Major Grants",
             Self::Deferred => "Lockbox NU6",
+            Self::FutureDevAndLegalDefenseFund => "Future Dev and Legal Defense Fund",
         };
 
         (name, specification)
