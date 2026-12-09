@@ -339,19 +339,24 @@ pub fn miner_fees_are_valid(
     // # Consensus
     //
     // > - define the total output value of its coinbase transaction to be the total value in zatoshi of its transparent
-    // >   outputs, minus vbalanceSapling, minus vbalanceOrchard, minus vbalanceIronwood, plus totalDeferredOutput(height);
+    // >   outputs, minus vbalanceSapling, minus vbalanceOrchard, minus vbalanceIronwood, plus totalDeferredOutput(height),
+    // >   plus zip233_amount;
     // > – define the total input value of its coinbase transaction to be the value in zatoshi of the block subsidy,
     // >   plus the transaction fees paid by transactions in the block.
     //
     // https://zips.z.cash/protocol/protocol.pdf#txnconsensus
+    // https://zips.z.cash/zip-0233#changes-to-the-zcash-protocol-specification
     //
     // The expected lockbox funding stream output of the coinbase transaction is also subtracted
     // from the block subsidy value plus the transaction fees paid by transactions in this block.
+    // ZIP 233's amount is the negated NSM delta, zero before v7.
+    let zip233_amount = -coinbase_tx.nsm_value_balance().nsm_amount();
     let total_output_value = (transparent_value_balance
         - sapling_value_balance
         - orchard_value_balance
         - ironwood_value_balance
-        + expected_deferred_pool_balance_change.value())
+        + expected_deferred_pool_balance_change.value()
+        + zip233_amount)
     .map_err(|_| SubsidyError::Overflow)?;
 
     // # Consensus

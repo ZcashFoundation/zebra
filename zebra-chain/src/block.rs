@@ -350,15 +350,25 @@ impl Block {
         }
 
         if let Some(height) = height {
-            chain_value_pool_change.set_nsm_amount(
-                subsidy::nsm_value_balance_change(
-                    height,
-                    network,
-                    previous_value_pools,
-                    transaction_fees,
-                )
-                .map_err(ValueBalanceError::Nsm)?,
-            );
+            // `tx_pool_sum.neg().nsm_amount()` is `NSMFields(height)`: the total value removed
+            // from circulation by ZIP 233 NSM deltas across all transactions in this block
+            // (including the coinbase transaction). ZIP 233 activates at NU8.
+            let zip233_removed =
+                if NetworkUpgrade::current(network, height) >= NetworkUpgrade::Nu8 {
+                    chain_value_pool_change.nsm_amount()
+                } else {
+                    Amount::zero()
+                };
+            let nsm_change = subsidy::nsm_value_balance_change(
+                height,
+                network,
+                previous_value_pools,
+                transaction_fees,
+            )
+            .map_err(ValueBalanceError::Nsm)?;
+
+            chain_value_pool_change
+                .set_nsm_amount((nsm_change + zip233_removed).map_err(ValueBalanceError::Nsm)?);
         }
 
         Ok((
