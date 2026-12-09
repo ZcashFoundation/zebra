@@ -162,18 +162,12 @@ impl FromDisk for HistoryTreeParts {
 }
 
 impl IntoDisk for BlockInfo {
-    type Bytes = [u8; 60];
+    type Bytes = [u8; SERIALIZED_SIZE + 4];
 
     fn as_bytes(&self) -> Self::Bytes {
-        assert!(
-            self.value_pools().fdldf_amount().is_zero(),
-            "legacy block info can only represent zero FDLDF"
-        );
-        let mut bytes = [0; 60];
-        let value_pools = self.value_pools().to_bytes();
-        bytes[..48].copy_from_slice(&value_pools[..48]);
-        bytes[48..52].copy_from_slice(&self.size().to_le_bytes());
-        bytes[52..].copy_from_slice(&value_pools[48..56]);
+        let mut bytes = [0; SERIALIZED_SIZE + 4];
+        bytes[..4].copy_from_slice(&self.size().to_le_bytes());
+        bytes[4..].copy_from_slice(&self.value_pools().to_bytes());
         bytes
     }
 }
@@ -182,7 +176,7 @@ impl FromDisk for BlockInfo {
     fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
         let bytes = bytes.as_ref();
 
-        // Preserve the v28 pool-and-size prefix; append NSM after the block size.
+        // v30 stores the size before the complete pool record.
         // Legacy layouts leave newer pools zero; ignore forward-compatible trailing bytes.
         match bytes.len() {
             68.. => {
@@ -202,8 +196,7 @@ impl FromDisk for BlockInfo {
                 value_pools.set_nsm_amount(nsm);
                 BlockInfo::new(value_pools, size)
             }
-            // v28.0 records (exactly 52 bytes; the `60..` arm above already took every wide
-            // record): 48-byte pool + 4-byte size.
+            // v28: 48-byte pool + 4-byte size.
             52.. => {
                 let value_pools = ValueBalance::<NonNegative>::from_bytes(&bytes[0..48])
                     .expect("must work for 48 bytes");
