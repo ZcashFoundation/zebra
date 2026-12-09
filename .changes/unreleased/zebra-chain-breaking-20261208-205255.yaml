@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Added the FDLDF lockbox to `ValueBalance` and issued supply. Its canonical byte array is now 64 bytes and pool-specific errors include `ValueBalanceError::Fdldf`.
+time: 2026-12-08T20:52:55.292425026Z
