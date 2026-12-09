@@ -148,14 +148,13 @@ impl FundingStreams {
         self.recipients.get(&receiver)
     }
 
-    /// Accepts a target number of addresses that all recipients of this funding stream
-    /// except the [`FundingStreamReceiver::Deferred`] receiver should have.
+    /// Sets the address count for receivers with transparent payouts.
     ///
     /// Extends the addresses for all funding stream recipients by repeating their
     /// existing addresses until reaching the provided target number of addresses.
     pub fn extend_recipient_addresses(&mut self, target_len: usize) {
         for (receiver, recipient) in &mut self.recipients {
-            if receiver.is_deferred() {
+            if !receiver.requires_address() {
                 continue;
             }
 
