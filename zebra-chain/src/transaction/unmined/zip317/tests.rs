@@ -97,13 +97,13 @@ fn zip317_counts_pq_inputs_and_outputs() {
 
 /// The size of each PQ input is `36 + 4 + 2 + CompactSizeLen(L) + L` bytes, where `L` is the
 /// length of its input script, across the length prefix boundaries at 253 and 65,536 bytes. A
-/// single-key Bonsai spend has a 7,859-byte script, which counts 53 actions.
+/// single-key Bonsai spend has a 7,858-byte script, which counts 53 actions.
 #[test]
 fn zip317_pq_input_and_output_size_vectors() {
     for (script_len, input_bytes, actions) in [
         (252, 295, 2),
         (253, 298, 2),
-        (7_859, 7_904, 53),
+        (7_858, 7_903, 53),
         (7_905, 7_950, 53),
         (7_906, 7_951, 54),
         (65_535, 65_580, 438),
@@ -124,8 +124,8 @@ fn zip317_pq_input_and_output_size_vectors() {
 
     // Beside one single-key input of 53 actions, 42 PQ outputs are 1,764 bytes, which is 52
     // actions, and 43 PQ outputs are 1,806 bytes, which is 54 actions.
-    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_859, 42)), 53);
-    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_859, 43)), 54);
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 42)), 53);
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 43)), 54);
 }
 
 proptest! {

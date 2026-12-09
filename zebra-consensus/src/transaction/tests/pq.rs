@@ -1366,8 +1366,7 @@ fn with_signature_bit_flipped(
         0x4d => (3, usize::from(u16::from_le_bytes([bytes[1], bytes[2]]))),
         length => (1, usize::from(length)),
     };
-    // The last byte of the push is the hash type, not part of the signature.
-    bytes[header + offset(length - 1)] ^= 1;
+    bytes[header + offset(length)] ^= 1;
     transparent::Script::new(&bytes)
 }
 
@@ -1390,9 +1389,9 @@ async fn every_legacy_and_pq_signature_is_checked() {
             let transparent::Input::PrevOut { unlock_script, .. } = input else {
                 unreachable!("the spend has previous outputs");
             };
-            // The last byte of a DER signature ends `s`, so flipping a bit in it keeps the
-            // encoding.
-            *unlock_script = with_signature_bit_flipped(unlock_script, |length| length - 1);
+            // The last byte of a DER signature ends `s` (before the trailing hash type byte), so
+            // flipping a bit in it keeps the encoding.
+            *unlock_script = with_signature_bit_flipped(unlock_script, |length| length - 2);
         } else {
             let input = &mut parts.pq_inputs[corrupted - legacy_count];
             input.unlock_script =
@@ -1458,8 +1457,7 @@ async fn the_mempool_counts_pq_checks_towards_the_sigop_limit_before_verifying_t
 
     const COIN: u64 = 100_000_000;
     let body = body_with_checks(15);
-    let mut signature = vec![0; pq::MAX_ARGUMENT_BYTES - 1];
-    signature.push(0x01);
+    let signature = vec![0; pq::MAX_ARGUMENT_BYTES];
 
     let mut pq_input = pq_input(PQ_OUTPOINT);
     pq_input.unlock_script = pq_unlock_script(&vec![&signature[..]; 15], &body);

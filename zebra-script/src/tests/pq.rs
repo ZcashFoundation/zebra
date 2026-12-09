@@ -383,24 +383,15 @@ fn pq_message(
     .expect("the transaction has a PQ input")
 }
 
-/// Returns the signature of `key` for the PQ input of an unlocked [`pq_only_spend`] of a coin
-/// locked to `commitment`, on a network of `network` kind, ending with `hash_type`.
-fn sign_for(
-    key: &PqSigningKey,
-    commitment: [u8; 32],
-    network: NetworkKind,
-    hash_type: u8,
-) -> Vec<u8> {
-    let mut signature = key.sign(&pq_message(
+/// Returns the bare signature of `key` for the PQ input of an unlocked [`pq_only_spend`] of a
+/// coin locked to `commitment`, on a network of `network` kind.
+fn sign_for(key: &PqSigningKey, commitment: [u8; 32], network: NetworkKind) -> Vec<u8> {
+    key.sign(&pq_message(
         commitment,
         LockTime::unlocked(),
         u32::MAX,
         network,
-    ));
-    *signature
-        .last_mut()
-        .expect("a signature ends with its hash type") = hash_type;
-    signature
+    ))
 }
 
 /// Returns the unlock script that pushes `arguments`, then `body`.
@@ -459,11 +450,11 @@ fn is_over_budget(result: &Result<(), Error>) -> bool {
     )
 }
 
-/// The signature checking opcodes accept a valid Regtest signature. A non-empty bad signature
-/// aborts the spend under each of them: another key, a flipped bit, a short signature, another
-/// hash type, or another network. An empty signature declines to sign, and a key of another
-/// length aborts even then. The body must match the commitment exactly, and
-/// `OP_CHECKPQSIGADD` reads and writes minimal numbers.
+/// The signature checking opcodes accept a valid bare Regtest signature. A non-empty bad
+/// signature aborts the spend under each of them: another key, a flipped bit, a short signature,
+/// the former 7,813-byte suffixed encoding, or another network. An empty signature declines to
+/// sign, and a key of another length aborts even then. The body must match the commitment
+/// exactly, and `OP_CHECKPQSIGADD` reads and writes minimal numbers.
 #[test]
 fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
     let _init_guard = zebra_test::init();
@@ -484,9 +475,7 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
         ("OP_CHECKPQSIGADD", &add_body),
     ] {
         let commitment = sha256(body);
-        let sign = |key: &PqSigningKey, network: NetworkKind, hash_type: u8| {
-            sign_for(key, commitment, network, hash_type)
-        };
+        let sign = |key: &PqSigningKey, network: NetworkKind| sign_for(key, commitment, network);
         let eval_signature = |signature: Vec<u8>| {
             eval_raw(
                 &input_script(&[signature], body),
@@ -496,44 +485,40 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
             )
         };
 
-        let good = sign(&KEY1, NetworkKind::Regtest, SIGHASH_ALL);
+        let good = sign(&KEY1, NetworkKind::Regtest);
+        assert_eq!(good.len(), zpq_blake2_160::SIGNATURE_BYTES);
         assert_eq!(eval_signature(good.clone()), Ok(()), "{opcode}");
 
-        let mut flipped = good;
+        let mut flipped = good.clone();
         flipped[100] ^= 0x01;
+        let mut last_byte_flipped = good.clone();
+        *last_byte_flipped
+            .last_mut()
+            .expect("a signature is non-empty") ^= 0x01;
         for (name, signature) in [
-            (
-                "another key",
-                sign(&KEY2, NetworkKind::Regtest, SIGHASH_ALL),
-            ),
+            ("another key", sign(&KEY2, NetworkKind::Regtest)),
             ("a flipped bit", flipped),
+            ("a flipped last byte", last_byte_flipped),
             (
                 "a short signature",
-                [
-                    vec![1; zpq_blake2_160::SIGNATURE_BYTES - 1],
-                    vec![SIGHASH_ALL],
-                ]
-                .concat(),
+                good[..zpq_blake2_160::SIGNATURE_BYTES - 1].to_vec(),
             ),
-            ("hash type 0x00", sign(&KEY1, NetworkKind::Regtest, 0x00)),
-            ("hash type 0xff", sign(&KEY1, NetworkKind::Regtest, 0xff)),
-            (
-                "a Mainnet signature",
-                sign(&KEY1, NetworkKind::Mainnet, SIGHASH_ALL),
-            ),
-            (
-                "a Testnet signature",
-                sign(&KEY1, NetworkKind::Testnet, SIGHASH_ALL),
-            ),
+            ("a Mainnet signature", sign(&KEY1, NetworkKind::Mainnet)),
+            ("a Testnet signature", sign(&KEY1, NetworkKind::Testnet)),
         ] {
             let result = eval_signature(signature);
             assert!(is_pq_error(&result), "{opcode} accepts {name}: {result:?}");
         }
-        for hash_type in [0x02, 0x81] {
+        // The former 7,813-byte encoding (signature + trailing hash-type byte) exceeds
+        // MAX_ARGUMENT_BYTES (7,812) and is rejected under all three PQ checking opcodes.
+        for suffix in [SIGHASH_ALL, 0x00, 0x02, 0x81, 0xff] {
+            let mut suffixed = good.clone();
+            suffixed.push(suffix);
+            assert_eq!(suffixed.len(), zpq_blake2_160::SIGNATURE_BYTES + 1);
             assert_eq!(
-                eval_signature(sign(&KEY1, NetworkKind::Regtest, hash_type)),
-                Err(Error::SighashTypeNotAll),
-                "{opcode} with hash type {hash_type:#04x}",
+                eval_signature(suffixed),
+                Err(Error::Pq(pq::Error::PushSize)),
+                "{opcode} with trailing {suffix:#04x}",
             );
         }
     }
@@ -570,12 +555,7 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
     // The commitment is the SHA-256 hash of the body alone.
     let commitment = sha256(&checksig_body);
     let unlock_script = input_script(
-        &[sign_for(
-            &KEY1,
-            commitment,
-            NetworkKind::Regtest,
-            SIGHASH_ALL,
-        )],
+        &[sign_for(&KEY1, commitment, NetworkKind::Regtest)],
         &checksig_body,
     );
     let mut flipped = commitment;
@@ -611,7 +591,7 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
         (&[0xff, 0xff, 0xff, 0x7f], &[0x00, 0x00, 0x00, 0x80, 0x00]),
     ] {
         let body = adds_to(sum);
-        let signature = sign_for(&KEY1, sha256(&body), NetworkKind::Regtest, SIGHASH_ALL);
+        let signature = sign_for(&KEY1, sha256(&body), NetworkKind::Regtest);
         assert_eq!(
             eval(&[signature, count.to_vec()], &body),
             Ok(()),
@@ -668,7 +648,7 @@ fn pq_script_limits_and_opcode_conformance_through_is_valid_pq() {
     );
     assert!(is_pq_error(&truncated), "{truncated:?}");
 
-    // An argument takes up to a signature and its hash type byte.
+    // An argument takes up to a bare signature (7,812 bytes); 7,813 is rejected.
     assert_eq!(eval(&[vec![9; MAX_ARGUMENT_BYTES - 1]], &drop_body), Ok(()));
     assert_eq!(eval(&[vec![9; MAX_ARGUMENT_BYTES]], &drop_body), Ok(()));
     assert!(is_pq_error(&eval(
@@ -838,7 +818,7 @@ fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
     ]
     .concat();
     let commitment = sha256(&copies_signature);
-    let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest, SIGHASH_ALL);
+    let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
     let unpadded = input_script(&[vec![], signature.clone()], &copies_signature).len();
     for (len, valid) in [(15_623, false), (15_624, true)] {
         // The padding push takes 3 bytes more than the empty one.
@@ -859,7 +839,7 @@ fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
         }
         body.push(OP_1);
         let commitment = sha256(&body);
-        let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest, SIGHASH_ALL);
+        let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
         let unlock_script = input_script(&vec![signature; checks], &body);
         let result = eval_raw(&unlock_script, commitment, LockTime::unlocked(), u32::MAX);
         if checks <= MAX_INPUT_CHECKS {
@@ -878,7 +858,7 @@ fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
     }
     threshold.extend([OP_2, OP_NUMEQUAL]);
     let commitment = sha256(&threshold);
-    let signatures = keys.map(|key| sign_for(key, commitment, NetworkKind::Regtest, SIGHASH_ALL));
+    let signatures = keys.map(|key| sign_for(key, commitment, NetworkKind::Regtest));
     for signers in 0u8..8 {
         // The first key checks the top argument, so the arguments are in reverse key order.
         let arguments: Vec<_> = (0..3)
@@ -971,7 +951,7 @@ fn a_threshold_pq_spend_counts_one_check_per_key() {
     assert_eq!(pq_input_sigop_count(&input, &bonsai_coin([0; 32])), 0);
 }
 
-/// A body that copies its one signature runs two checks, but its input script is 7,903 bytes
+/// A body that copies its one signature runs two checks, but its input script is 7,902 bytes
 /// long, which pays for one check of 7,812 bytes. The spend counts one check, and fails.
 #[test]
 fn a_copied_signature_pays_for_one_check() {
@@ -987,9 +967,9 @@ fn a_copied_signature_pays_for_one_check() {
     ]
     .concat();
     let commitment = sha256(&body);
-    let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest, SIGHASH_ALL);
+    let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
     let unlock_script = input_script(&[signature], &body);
-    assert_eq!(unlock_script.len(), 7_903);
+    assert_eq!(unlock_script.len(), 7_902);
 
     let cached = CachedFfiTransaction::new(
         Arc::new(pq_only_spend(
@@ -1022,7 +1002,7 @@ fn a_threshold_is_charged_for_its_signatures_not_its_keys() {
     }
     body.extend([OP_2, OP_NUMEQUAL]);
     let commitment = sha256(&body);
-    let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest, SIGHASH_ALL);
+    let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
     // Nineteen empty arguments, then the signatures that the first two checks take.
     let mut arguments = vec![Vec::new(); 19];
     arguments.extend([signature.clone(), signature]);

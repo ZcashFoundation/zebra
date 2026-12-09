@@ -917,8 +917,8 @@ pub const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1650;
 
 /// The maximum size in bytes of the input script of a standard post-quantum (PQ) input: 163 KiB.
 ///
-/// Twenty signature pushes and the largest pushed body take 166,323 bytes. Rounding up to the
-/// next KiB leaves 589 bytes for other arguments, such as the empty signature slot of a 20-of-21
+/// Twenty signature pushes and the largest pushed body take 166,303 bytes. Rounding up to the
+/// next KiB leaves 609 bytes for other arguments, such as the empty signature slot of a 20-of-21
 /// threshold spend. Consensus allows 174,080 bytes, so this limit can rise without a network
 /// upgrade.
 ///
