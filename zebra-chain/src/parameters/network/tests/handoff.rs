@@ -2,7 +2,7 @@
 
 mod prop;
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use proptest::prelude::*;
 
@@ -13,7 +13,7 @@ use crate::{
     parameters::{
         constants::activation_heights::testnet,
         subsidy::{
-            funding_stream_address_period,
+            funding_stream_address, funding_stream_address_period, funding_stream_values,
             FundingStreamReceiver::{
                 Deferred, Ecc, FutureDevAndLegalDefenseFund, MajorGrants, ZcashFoundation,
             },
@@ -27,6 +27,31 @@ use crate::{
     tests::partition_total,
     transparent::Address,
 };
+
+/// Checks schedule membership as well as amounts, including zero-valued shares.
+fn check_handoff(
+    network: &Network,
+    height: Height,
+    subsidy: Amount<NonNegative>,
+    expected: &HashMap<FundingStreamReceiver, i64>,
+) {
+    let streams = network.funding_streams(height).unwrap();
+
+    assert!(streams.recipient(MajorGrants).is_none());
+    assert!(streams.recipient(FutureDevAndLegalDefenseFund).is_some());
+
+    let actual = funding_stream_values(height, network, subsidy)
+        .unwrap()
+        .into_iter()
+        .map(|(receiver, value)| (receiver, value.zatoshis()))
+        .collect::<HashMap<_, _>>();
+
+    assert_eq!(&actual, expected);
+    assert_eq!(
+        funding_stream_address(height, network, FutureDevAndLegalDefenseFund),
+        None
+    );
+}
 
 /// A custom funding schedule with NU8 strictly inside its height range.
 #[derive(Clone, Debug)]
