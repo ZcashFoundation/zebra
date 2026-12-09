@@ -115,6 +115,26 @@ proptest! {
         }
     }
 
+    /// A replacement stream inherits its source stream's exclusive expiry.
+    #[test]
+    fn nu8_stream_expires(
+        (height, case) in any::<HandoffCase>().prop_flat_map(|case| {
+            let heights = prop_oneof![
+                Just(case.funding_stream_end),
+                case.funding_stream_end..=Height::MAX_AS_U32,
+            ];
+
+            (heights.prop_map(Height), Just(case))
+        })
+    ) {
+        let _guard = zebra_test::init();
+
+        let network = case.handoff_network();
+
+        prop_assert!(network.funding_streams(height).is_none());
+        prop_assert!(funding_stream_values(height, &network, case.subsidy)?.is_empty());
+    }
+
     /// A configured Regtest ZCG stream continues through NU8 until its declared expiry.
     #[test]
     fn regtest_preserves_configured_zcg_stream(
