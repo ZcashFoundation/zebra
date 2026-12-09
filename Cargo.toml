@@ -444,9 +444,11 @@ result_large_err = "allow"
 # When the supporting crates are released, remove these and raise the version requirements
 # above.
 [patch.crates-io]
-# DO-NOT-MERGE / local: point at local zcash_script `pq-bare-signatures` branch
-# (bare PQ signatures tracking zakura-core/common#865 / valargroup/zips#59).
-zcash_script = { path = "/home/ryqford/dev/zcash/.nu8-branches/zcash_script-pq-bare-sigs/zcash_script" }
+# The post-quantum script evaluator (ZcashFoundation/zcash_script#324, branch
+# `sellout:post-quantum`) plus bare PQ signatures (valargroup/zips#59), from
+# zcashlabs/zcash_script branch `pq-bare-signatures`. Remove this when zcash_script
+# 0.7 is released and librustzcash uses it.
+zcash_script = { git = "https://github.com/zcashlabs/zcash_script", rev = "6a501f54260b3745264785e8511187d33ebef61b" }
 equihash = { git = "https://github.com/zcash/librustzcash", rev = "b27644e884a8cae6774d8b0df92f75cf3a0e12fa" }
 f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "b27644e884a8cae6774d8b0df92f75cf3a0e12fa" }
 zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "b27644e884a8cae6774d8b0df92f75cf3a0e12fa" }
