@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Added
+body: Added `transaction::check::v7_transparent_delta_matches_spent_values` for the [ZIP 248](https://zips.z.cash/zip-0248) rule that the transparent value pool delta of a V7 transaction is the total value of the outputs it spends minus the total value of its outputs. Transactions of earlier versions always pass.
+time: 2026-12-06T18:00:00.000000000Z

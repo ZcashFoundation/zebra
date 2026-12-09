@@ -314,8 +314,8 @@ pub(crate) fn transaction_data_from_parts(
         )
     } else {
         debug_assert!(
-            ironwood_bundle.is_none(),
-            "only v6 transactions can carry an Ironwood bundle",
+            version != zp_tx::TxVersion::V7 && ironwood_bundle.is_none(),
+            "only v6 and v7 transactions have an Ironwood bundle, and these parts can't make a v7",
         );
 
         zp_tx::TransactionData::from_parts(

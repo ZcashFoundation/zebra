@@ -133,12 +133,16 @@ fn adjusted_mempool_misbehavior_score(
             _ => false,
         } && is_in_branch_id_grace_period(transaction_upgrade, verification_height, network);
 
-    // A branch ID for an upgrade that activates above our tip is valid on a chain that is ahead
-    // of ours, for example while this node is still syncing, so a peer can honestly relay it.
+    // A branch ID for an upgrade after ours is valid on a chain that is ahead of ours, for example
+    // while this node is still syncing, or where another node sets a height that this release
+    // doesn't have yet, so a peer can honestly relay it.
     let is_future_branch_id = matches!(error, TransactionError::WrongConsensusBranchId)
-        && transaction_upgrade
-            .and_then(|transaction_upgrade| transaction_upgrade.activation_height(network))
-            .is_some_and(|activation_height| activation_height > verification_height);
+        && transaction_upgrade.is_some_and(|transaction_upgrade| {
+            transaction_upgrade.activation_height(network).map_or(
+                transaction_upgrade > NetworkUpgrade::current(network, verification_height),
+                |activation_height| activation_height > verification_height,
+            )
+        });
 
     // Lock times are checked against our own tip, so a peer whose tip is ahead can honestly
     // relay a transaction we reject.

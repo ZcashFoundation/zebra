@@ -320,6 +320,27 @@ pub enum TransactionError {
     #[error("Ironwood proof has a non-canonical size")]
     IronwoodProofSize,
 
+    /// A V7 transaction breaks one of the ZIP 248 rules that `zcash_primitives` checks.
+    /// Holds that library's message.
+    #[error("V7 transaction breaks a ZIP 248 consensus rule: {0}")]
+    V7ConsensusRule(String),
+
+    #[error(
+        "V7 transaction's transparent value pool delta MUST be the total value of its \
+         transparent inputs minus the total value of its transparent outputs"
+    )]
+    SpentValueDeltaMismatch,
+
+    /// A V7 transaction has post-quantum transparent inputs or outputs, which Zebra can't verify.
+    #[error("post-quantum transparent inputs and outputs are not supported yet")]
+    PqTransparentUnsupported,
+
+    #[error("V7 transaction has a ZIP 233 amount, which no network upgrade activates yet")]
+    V7Zip233NotActive,
+
+    #[error("V7 coinbase transactions are not supported yet")]
+    V7CoinbaseNotSupported,
+
     #[error("unexpected error")]
     Other(String),
 }
@@ -464,7 +485,9 @@ impl TransactionError {
             | WrongConsensusBranchId
             | MissingConsensusBranchId
             | LockedUntilAfterBlockHeight(_)
-            | LockedUntilAfterBlockTime(_) => 100,
+            | LockedUntilAfterBlockTime(_)
+            | V7ConsensusRule(_)
+            | SpentValueDeltaMismatch => 100,
 
             // Standardness (policy) rejections must not be punished: non-standard
             // transactions are consensus-valid, and zcashd relays a reject message
