@@ -327,7 +327,7 @@ async fn v28_cache_is_reused_with_legacy_value_pools() {
     // Continuing the existing chain writes the wider layout, even while NSM is zero.
     for (column, key, width) in [
         (CHAIN_VALUE_POOLS, [].as_slice(), 64),
-        (BLOCK_INFO, Height(2).as_bytes().as_slice(), 60),
+        (BLOCK_INFO, Height(2).as_bytes().as_slice(), 68),
     ] {
         let cf = state.db.cf_handle(column).unwrap();
         let raw = state.db.get_pinned_cf(&cf, key).unwrap().unwrap();
