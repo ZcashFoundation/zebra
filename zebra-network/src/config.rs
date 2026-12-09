@@ -976,10 +976,12 @@ where
         initial_nsm_value_balance,
     } = params;
 
-    // This is a Regtest-only consensus knob, so reject it rather than silently ignoring it.
-    if should_allow_unshielded_coinbase_spends.is_some() {
+    // Public Testnet never allows this, so only a configured Testnet with its own magic may set it.
+    if should_allow_unshielded_coinbase_spends.is_some()
+        && network_magic.map(Magic).unwrap_or(magics::TESTNET) == magics::TESTNET
+    {
         return Err(de::Error::custom(
-            "should_allow_unshielded_coinbase_spends is only supported on Regtest",
+            "should_allow_unshielded_coinbase_spends requires Regtest or a configured network_magic",
         ));
     }
 
@@ -1028,6 +1030,11 @@ where
 
     if let Some(disable_pow) = disable_pow {
         params_builder = params_builder.with_disable_pow(disable_pow);
+    }
+
+    if let Some(should_allow_unshielded_coinbase_spends) = should_allow_unshielded_coinbase_spends {
+        params_builder =
+            params_builder.with_unshielded_coinbase_spends(should_allow_unshielded_coinbase_spends);
     }
 
     // Retain default Testnet activation heights unless there's an empty [testnet_parameters.activation_heights] section.
