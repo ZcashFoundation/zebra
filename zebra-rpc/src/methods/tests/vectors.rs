@@ -7608,11 +7608,16 @@ async fn rpc_getblockchaininfo_on_read_only_secondary() {
         .get_blockchain_info()
         .await
         .expect("getblockchaininfo succeeds on read-only secondary");
-    assert_eq!(info.blocks, Height(10));
-    assert_eq!(info.best_block_hash, expected_tip_hash);
     assert!(info.size_on_disk > 0, "flushed SST size must be non-zero");
-    assert_eq!(info.size_on_disk, secondary_db.size());
-    assert_eq!(info.difficulty, 1.0);
+    assert_eq!(
+        (
+            info.blocks,
+            info.best_block_hash,
+            info.size_on_disk,
+            info.difficulty
+        ),
+        (Height(10), expected_tip_hash, secondary_db.size(), 1.0),
+    );
 
     let difficulty = rpc
         .get_difficulty()
