@@ -229,6 +229,35 @@ fn roundtrip_stored_coin() {
     );
 }
 
+/// A stored PQ coin whose format and scheme pair consensus rules do not define reads back with
+/// its lock, instead of panicking the reader.
+#[test]
+fn stored_coin_with_an_undefined_lock_reads_back() {
+    let _init_guard = zebra_test::init();
+
+    for (format, scheme) in [(0, 2), (1, 1), (0xff, 0xff)] {
+        let lock = transparent::PqLock {
+            format: transparent::PqFormat::from_u8(format),
+            scheme: transparent::PqScheme::from_u8(scheme),
+            commitment: [7; transparent::PQ_COMMITMENT_LEN],
+        };
+        assert!(!lock.is_defined());
+
+        let coin = StoredCoin {
+            output: transparent::Output::new(
+                Amount::try_from(1_000).expect("valid amount"),
+                transparent::Script::new(&transparent::PQ_COIN_LEGACY_SCRIPT),
+            ),
+            pq_lock: Some(lock),
+        };
+
+        let read = StoredCoin::from_bytes(coin.as_bytes());
+        assert_eq!(read.pq_lock, Some(lock));
+        assert_eq!(read.output, coin.output);
+        assert_eq!(transparent::PqLock::from_bytes(lock.as_bytes()), lock);
+    }
+}
+
 #[test]
 fn roundtrip_address_unspent_output() {
     let _init_guard = zebra_test::init();

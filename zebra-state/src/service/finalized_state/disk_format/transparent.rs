@@ -685,8 +685,23 @@ impl FromDisk for transparent::PqLock {
             .try_into()
             .expect("stored PQ lookup keys are 34 bytes");
 
-        transparent::PqLock::from_lookup_key(lookup_key)
-            .expect("stored PQ lookup keys have a defined format and scheme")
+        stored_pq_lock(lookup_key)
+    }
+}
+
+/// Returns the lock that a stored lookup key names, whether or not consensus rules define its
+/// format and scheme pair.
+///
+/// A checkpointed block skips the rule that refuses an undefined pair, and a later network
+/// upgrade can define another pair. Reading such a coin must not panic: spending it fails the
+/// spend check instead.
+fn stored_pq_lock(lookup_key: &[u8; transparent::PQ_LOOKUP_KEY_BYTES]) -> transparent::PqLock {
+    let [format, scheme, commitment @ ..] = lookup_key;
+
+    transparent::PqLock {
+        format: transparent::PqFormat::from_u8(*format),
+        scheme: transparent::PqScheme::from_u8(*scheme),
+        commitment: *commitment,
     }
 }
 
@@ -955,8 +970,7 @@ impl FromDisk for StoredCoin {
         let lookup_key = lookup_key
             .try_into()
             .expect("a stored PQ coin has a 34-byte lookup key");
-        let lock = transparent::PqLock::from_lookup_key(lookup_key)
-            .expect("stored PQ coins have a defined format and scheme");
+        let lock = stored_pq_lock(lookup_key);
         let value = Amount::try_from(value & !PQ_COIN_FLAG).expect("stored values are valid");
 
         Self {
