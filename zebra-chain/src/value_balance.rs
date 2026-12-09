@@ -251,24 +251,17 @@ impl ValueBalance<NegativeAllowed> {
         //
         // From NU8 onward, a V7 transaction's ZIP 233 NSM delta is nonpositive (`-zip233_amount`):
         // value removed from circulation leaves the transparent transaction value pool and is not
-        // available as a miner fee. It is zero before V7.
+        // available as a miner fee. It is zero before V7, preserving the existing checked `Amount`
+        // prefix-sum behavior for pre-V7 transactions.
         //
-        // Sum in `i128` so valid cancelling deltas do not fail on intermediate overflow; this
-        // errors if the remaining value in the transaction value pool is negative or exceeds
-        // `MAX_MONEY`.
-        let total: i128 = [
-            self.transparent,
-            self.sprout,
-            self.sapling,
-            self.orchard,
-            self.ironwood,
-            self.nsm,
-        ]
-        .into_iter()
-        .map(|amount| i128::from(amount.zatoshis()))
-        .sum();
-
-        Amount::try_from(total)
+        // This will error if the remaining value in the transaction value pool is negative.
+        (self.transparent
+            + self.sprout
+            + self.sapling
+            + self.orchard
+            + self.ironwood
+            + self.nsm)?
+            .constrain::<NonNegative>()
     }
 }
 
