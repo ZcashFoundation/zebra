@@ -73,6 +73,23 @@ proptest! {
         prop_assert_eq!(decoded.as_slice(), expected_balances.as_slice());
     }
 
+    /// Unsupported record widths fail independently of the bytes they contain.
+    #[test]
+    fn fdldf_invalid_record_widths(bytes in prop_oneof![
+        vec(any::<u8>(), 0..32),
+        vec(any::<u8>(), 33..40),
+        vec(any::<u8>(), 41..48),
+        vec(any::<u8>(), 49..56),
+        vec(any::<u8>(), 57..64),
+        vec(any::<u8>(), 65..=128),
+    ]) {
+        let _guard = zebra_test::init();
+
+        let decoded = ValueBalance::from_bytes(&bytes);
+
+        prop_assert!(matches!(decoded, Err(ValueBalanceError::Unparsable)));
+    }
+
     /// Negating a balance reverses every pool amount independently.
     #[test]
     fn value_balance_negation(pools in any::<ValueBalance<NegativeAllowed>>()) {
