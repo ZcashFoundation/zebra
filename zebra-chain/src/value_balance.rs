@@ -172,13 +172,14 @@ where
         self
     }
 
-    /// Returns zero until FDLDF pool accounting is introduced.
+    /// Returns the Future Dev and Legal Defense Fund Lockbox amount.
     pub fn fdldf_amount(&self) -> Amount<C> {
-        Amount::zero()
+        self.fdldf
     }
 
-    /// Accepts the FDLDF amount pending storage support.
-    pub fn set_fdldf_amount(&mut self, _amount: Amount<C>) -> &Self {
+    /// Sets the Future Dev and Legal Defense Fund Lockbox amount independently of the other pools.
+    pub fn set_fdldf_amount(&mut self, amount: Amount<C>) -> &Self {
+        self.fdldf = amount;
         self
     }
 
