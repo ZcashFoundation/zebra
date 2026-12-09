@@ -1488,6 +1488,8 @@ impl Transaction {
 
     /// Rebuild this transaction with new transparent inputs.
     ///
+    /// Keeps the post-quantum inputs and outputs.
+    ///
     /// Drops the transparent bundle if it ends up with no inputs and no outputs, because
     /// librustzcash hashes an empty bundle differently from an absent one, and the
     /// serialized transaction always parses as absent. This keeps the v5 and v6 txid
@@ -1497,42 +1499,58 @@ impl Transaction {
             .iter()
             .map(crate::transaction::compat::input_to_txin)
             .collect();
-        let vout = self
+        let (vout, pq_inputs, pq_outputs) = self
             .0
             .transparent_bundle()
-            .map(|b| b.vout().to_vec())
+            .map(|b| {
+                (
+                    b.vout().to_vec(),
+                    b.pq_inputs().to_vec(),
+                    b.pq_outputs().to_vec(),
+                )
+            })
             .unwrap_or_default();
-        let transparent_bundle = (!vin.is_empty() || !vout.is_empty()).then_some(
-            zcash_transparent::bundle::Bundle::from_legacy_parts(
-                vin,
-                vout,
-                zcash_transparent::bundle::Authorized,
-            ),
+        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+            vin,
+            vout,
+            pq_inputs,
+            pq_outputs,
+            zcash_transparent::bundle::Authorized,
         );
-        self.rebuild_with_transparent(transparent_bundle)
+        self.rebuild_with_transparent(
+            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
+        )
     }
 
     /// Rebuild this transaction with new transparent outputs.
+    ///
+    /// Keeps the post-quantum inputs and outputs.
     pub fn with_transparent_outputs(self, outputs: Vec<transparent::Output>) -> Self {
-        let vin = self
+        let (vin, pq_inputs, pq_outputs) = self
             .0
             .transparent_bundle()
-            .map(|b| b.vin().to_vec())
+            .map(|b| {
+                (
+                    b.vin().to_vec(),
+                    b.pq_inputs().to_vec(),
+                    b.pq_outputs().to_vec(),
+                )
+            })
             .unwrap_or_default();
         let vout: Vec<_> = outputs
             .iter()
             .map(crate::transaction::compat::output_to_txout)
             .collect();
-        let transparent_bundle = if vin.is_empty() && vout.is_empty() {
-            None
-        } else {
-            Some(zcash_transparent::bundle::Bundle::from_legacy_parts(
-                vin,
-                vout,
-                zcash_transparent::bundle::Authorized,
-            ))
-        };
-        self.rebuild_with_transparent(transparent_bundle)
+        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+            vin,
+            vout,
+            pq_inputs,
+            pq_outputs,
+            zcash_transparent::bundle::Authorized,
+        );
+        self.rebuild_with_transparent(
+            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
+        )
     }
 
     fn rebuild_with_transparent(

@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: '`Transaction::with_transparent_inputs` and `Transaction::with_transparent_outputs` keep the post-quantum inputs and outputs of a V7 transaction.'
+time: 2026-12-08T01:00:00.000000000Z
