@@ -33,11 +33,14 @@ use crate::{
 /// Returns the transaction IDs that sent or received funds from the supplied [`transparent::Address`]es,
 /// within `query_height_range`, in chain order, at most `max_entries` of them.
 ///
-/// If the addresses do not exist in the non-finalized `chain` or finalized `db`,
-/// or the `query_height_range` is totally outside both the `chain` and `db` range,
+/// Each attempt takes a new snapshot of the best non-finalized chain from `latest_chain`, so a
+/// retry sees the chain that replaced a fork finalization dropped.
+///
+/// If the addresses do not exist in the non-finalized chain or finalized `db`,
+/// or the `query_height_range` is totally outside both the chain and `db` range,
 /// returns an empty list.
 pub fn transparent_tx_ids<C>(
-    chain: Option<C>,
+    mut latest_chain: impl FnMut() -> Option<C>,
     db: &ZebraDb,
     addresses: HashSet<transparent::Address>,
     query_height_range: RangeInclusive<Height>,
@@ -49,14 +52,25 @@ where
     let mut tx_id_error = None;
 
     // Retry the finalized tx ID query if it was interrupted by a finalizing block,
-    // and the non-finalized chain doesn't overlap the changed heights.
+    // and the non-finalized chain doesn't overlap the changed heights, or if finalization
+    // dropped the fork of the attempt's chain snapshot.
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
+        // Take the snapshot before reading the finalized state, so the finalized tip the read
+        // sees is at or above the snapshot's.
+        let chain = latest_chain();
+
         let (finalized_tx_ids, finalized_tip_range, finalized_tip) =
             finalized_transparent_tx_ids(db, &addresses, query_height_range.clone(), max_entries);
-        // Ignore the chain if finalization committed a different fork after the query took it.
-        let chain = chain_extending_finalized_tip(chain.as_ref(), finalized_tip);
+
+        let chain = match chain_extending_finalized_tip(chain, finalized_tip) {
+            Ok(chain) => chain,
+            Err(error) => {
+                tx_id_error = Some(Err(error));
+                continue;
+            }
+        };
 
         // Apply the non-finalized tx ID changes.
         let chain_tx_id_changes = chain_transparent_tx_id_changes(

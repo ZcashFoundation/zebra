@@ -2088,7 +2088,7 @@ impl Service<ReadRequest> for ReadStateService {
             // For the get_address_balance RPC.
             ReadRequest::AddressBalance(addresses) => {
                 let (balance, received) =
-                    read::transparent_balance(state.latest_best_chain(), &state.db, addresses)?;
+                    read::transparent_balance(|| state.latest_best_chain(), &state.db, addresses)?;
                 Ok(ReadResponse::AddressBalance { balance, received })
             }
 
@@ -2098,7 +2098,7 @@ impl Service<ReadRequest> for ReadStateService {
                 height_range,
                 max_entries,
             } => read::transparent_tx_ids(
-                state.latest_best_chain(),
+                || state.latest_best_chain(),
                 &state.db,
                 addresses,
                 height_range,
@@ -2113,7 +2113,7 @@ impl Service<ReadRequest> for ReadStateService {
                 max_entries,
             } => read::address_utxos(
                 &state.network,
-                state.latest_best_chain(),
+                || state.latest_best_chain(),
                 &state.db,
                 addresses,
                 height_range,

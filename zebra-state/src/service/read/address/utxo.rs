@@ -110,14 +110,17 @@ impl AddressUtxos {
 /// in `query_height_range`, in chain order, at most `max_entries` of them; and the transaction
 /// IDs for the transactions containing those UTXOs.
 ///
-/// If the addresses do not exist in the non-finalized `chain` or finalized `db`,
+/// Each attempt takes a new snapshot of the best non-finalized chain from `latest_chain`, so a
+/// retry sees the chain that replaced a fork finalization dropped.
+///
+/// If the addresses do not exist in the non-finalized chain or finalized `db`,
 /// returns an empty list.
 ///
 /// Both limits are applied to the index scan, so the work this query does is bounded by what
 /// the caller asks for, rather than by the size of the addresses' UTXO sets.
 pub fn address_utxos<C>(
     network: &Network,
-    chain: Option<C>,
+    mut latest_chain: impl FnMut() -> Option<C>,
     db: &ZebraDb,
     addresses: HashSet<transparent::Address>,
     query_height_range: RangeInclusive<Height>,
@@ -129,33 +132,51 @@ where
     let mut utxo_error = None;
     let address_count = addresses.len();
 
-    // The non-finalized chain can spend UTXOs that the finalized query returns, so a limited
-    // finalized query has to over-fetch by that many entries, or a full page of results can
-    // arrive short and look like the end of the address' UTXOs.
-    let finalized_limit = max_entries.map(|max_entries| {
-        let chain_spent_count = chain
-            .as_ref()
-            .map(|chain| {
-                chain
-                    .as_ref()
-                    .partial_transparent_spent_utxo_count(&addresses)
-            })
-            .unwrap_or(0);
-
-        finalized_scan_limit(max_entries, chain_spent_count)
-    });
-
     // Retry the finalized UTXO query if it was interrupted by a finalizing block,
-    // and the non-finalized chain doesn't overlap the changed heights.
+    // and the non-finalized chain doesn't overlap the changed heights, or if finalization
+    // dropped the fork of the attempt's chain snapshot.
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
     for attempt in 0..=FINALIZED_STATE_QUERY_RETRIES {
         debug!(?attempt, ?address_count, "starting address UTXO query");
 
+        // Take the snapshot before reading the finalized state, so the finalized tip the read
+        // sees is at or above the snapshot's.
+        let chain = latest_chain();
+
+        // The non-finalized chain can spend UTXOs that the finalized query returns, so a limited
+        // finalized query has to over-fetch by that many entries, or a full page of results can
+        // arrive short and look like the end of the address' UTXOs.
+        let finalized_limit = max_entries.map(|max_entries| {
+            let chain_spent_count = chain
+                .as_ref()
+                .map(|chain| {
+                    chain
+                        .as_ref()
+                        .partial_transparent_spent_utxo_count(&addresses)
+                })
+                .unwrap_or(0);
+
+            finalized_scan_limit(max_entries, chain_spent_count)
+        });
+
         let (finalized_utxos, finalized_tip_range, finalized_tip) =
             finalized_address_utxos(db, &addresses, query_height_range.clone(), finalized_limit);
-        // Ignore the chain if finalization committed a different fork after the query took it.
-        let chain = chain_extending_finalized_tip(chain.as_ref(), finalized_tip);
+
+        let chain = match chain_extending_finalized_tip(chain, finalized_tip) {
+            Ok(chain) => chain,
+            Err(chain_error) => {
+                debug!(
+                    ?chain_error,
+                    ?address_count,
+                    ?attempt,
+                    "chain address UTXO response"
+                );
+
+                utxo_error = Some(Err(chain_error));
+                continue;
+            }
+        };
 
         debug!(
             finalized_utxo_count = ?finalized_utxos.len(),

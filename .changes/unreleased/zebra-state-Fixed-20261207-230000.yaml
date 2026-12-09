@@ -1,4 +1,4 @@
 project: zebra-state
 kind: Fixed
-body: The address balance, UTXO and transaction ID reads no longer apply a non-finalized fork that finalization dropped during the read.
+body: The address balance, UTXO and transaction ID reads now retry with a new best chain when finalization drops the fork they read, instead of applying the dropped fork's changes.
 time: 2026-12-07T23:00:00.000000000Z
