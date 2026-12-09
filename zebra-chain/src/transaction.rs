@@ -181,7 +181,13 @@ impl Transaction {
             .inputs()
             .iter()
             .map(transparent::Input::sequence)
-            .chain(self.pq_inputs().iter().map(|input| input.sequence))
+            .chain(
+                self.0
+                    .transparent_bundle()
+                    .into_iter()
+                    .flat_map(|bundle| bundle.pq_inputs())
+                    .map(|input| input.sequence()),
+            )
             .any(|seq| seq != u32::MAX);
 
         if has_sequence_number_enabling_lock_time {
@@ -266,6 +272,21 @@ impl Transaction {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Returns the outpoints spent by the post-quantum inputs of a V7 transparent bundle.
+    ///
+    /// Unlike [`Self::pq_inputs`], this doesn't copy the input scripts, which can each be
+    /// 174,080 bytes.
+    pub fn pq_spent_outpoints(&self) -> impl Iterator<Item = transparent::OutPoint> + '_ {
+        self.0
+            .transparent_bundle()
+            .into_iter()
+            .flat_map(|bundle| bundle.pq_inputs())
+            .map(|input| transparent::OutPoint {
+                hash: Hash(*input.prevout().hash()),
+                index: input.prevout().n(),
+            })
     }
 
     /// Get the post-quantum outputs of a V7 transparent bundle, converted to Zebra types.
@@ -395,7 +416,7 @@ impl Transaction {
         self.inputs()
             .into_iter()
             .filter_map(|input| input.outpoint())
-            .chain(self.pq_inputs().into_iter().map(|input| input.outpoint))
+            .chain(self.pq_spent_outpoints())
     }
 
     /// Compute the hash (txid) of this transaction.
@@ -885,9 +906,8 @@ impl Transaction {
             .iter()
             .map(input_value)
             .chain(
-                self.pq_inputs()
-                    .iter()
-                    .map(|input| pq_input_value(&input.outpoint)),
+                self.pq_spent_outpoints()
+                    .map(|outpoint| pq_input_value(&outpoint)),
             )
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(crate::value_balance::ValueBalanceError::Transparent)?

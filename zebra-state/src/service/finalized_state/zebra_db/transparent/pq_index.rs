@@ -406,8 +406,8 @@ impl DiskWriteBatch {
         for (tx_index, transaction) in transactions.iter().enumerate() {
             let spending_tx_location = TransactionLocation::from_usize(height, tx_index);
 
-            for input in transaction.pq_inputs() {
-                let key = spent_pq_coin(spent_utxos_by_outpoint, &input.outpoint).lock;
+            for outpoint in transaction.pq_spent_outpoints() {
+                let key = spent_pq_coin(spent_utxos_by_outpoint, &outpoint).lock;
 
                 self.zs_insert(
                     &tx_loc_by_transparent_addr_loc,
@@ -439,8 +439,8 @@ impl DiskWriteBatch {
     ) {
         for (tx_index, transaction) in transactions.iter().enumerate() {
             // Debit the keys of the spent PQ coins first.
-            for input in transaction.pq_inputs() {
-                let spent = spent_pq_coin(spent_utxos_by_outpoint, &input.outpoint);
+            for outpoint in transaction.pq_spent_outpoints() {
+                let spent = spent_pq_coin(spent_utxos_by_outpoint, &outpoint);
 
                 key_balances
                     .get_mut(&spent.lock)

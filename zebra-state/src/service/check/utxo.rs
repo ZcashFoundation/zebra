@@ -64,9 +64,8 @@ pub fn transparent_spend(
             .map(|outpoint| (outpoint, false))
             .chain(
                 transaction
-                    .pq_inputs()
-                    .into_iter()
-                    .map(|input| (input.outpoint, true)),
+                    .pq_spent_outpoints()
+                    .map(|outpoint| (outpoint, true)),
             );
 
         // The restriction depends only on the transaction, network and height, so compute it
