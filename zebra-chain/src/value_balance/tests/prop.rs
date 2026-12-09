@@ -5,6 +5,23 @@ use proptest::prelude::*;
 use crate::{amount::*, value_balance::*};
 
 proptest! {
+    /// Updating FDLDF preserves every other pool.
+    #[test]
+    fn setting_fdldf_preserves_other_pools(
+        mut pools in any::<ValueBalance<NegativeAllowed>>(),
+        amount in any::<Amount<NegativeAllowed>>(),
+    ) {
+        let _guard = zebra_test::init();
+
+        let before = pools;
+
+        pools.set_fdldf_amount(amount);
+
+        prop_assert_eq!(pools.remaining_transaction_value(), before.remaining_transaction_value());
+        prop_assert_eq!(pools.fdldf_amount(), amount);
+        prop_assert_eq!(pools, ValueBalance { fdldf: amount, ..before });
+    }
+
     #[test]
     fn value_blance_add(
         value_balance1 in any::<ValueBalance<NegativeAllowed>>(),
