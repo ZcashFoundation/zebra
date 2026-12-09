@@ -877,6 +877,9 @@ pub struct PqInput {
     script_sig: PqScriptSig,
     /// The input's sequence number.
     sequence: u32,
+    /// The PQ output being spent, only present at `getblock` verbosity 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prevout: Option<Box<PqPrevout>>,
 }
 
 impl PqInput {
@@ -888,7 +891,61 @@ impl PqInput {
                 hex: input.unlock_script.clone(),
             },
             sequence: input.sequence,
+            prevout: None,
         }
+    }
+}
+
+/// The post-quantum (PQ) output that a PQ input spends.
+///
+/// Only present at `getblock` verbosity 3, like [`Prevout`]. A PQ output has no script, so this
+/// shows its lock as [`PqOutput`] does.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqPrevout {
+    /// Whether the output being spent was created by a coinbase transaction.
+    #[getter(copy)]
+    generated: bool,
+    /// The height of the block that created the output being spent.
+    #[getter(copy)]
+    height: u32,
+    /// The value of the output being spent in ZEC.
+    #[getter(copy)]
+    value: f64,
+    /// The name of the parameter set that the output's format and scheme select, eg `bonsai`,
+    /// or `unknown` when consensus rules define no such set.
+    #[serde(rename = "parameterSet")]
+    parameter_set: String,
+    /// The output's format byte.
+    format: u8,
+    /// The output's scheme byte.
+    scheme: u8,
+    /// The commitment to the script that may spend the output, as hex.
+    #[serde(with = "arrayhex")]
+    commitment: [u8; zebra_chain::transparent::PQ_COMMITMENT_LEN],
+}
+
+impl PqPrevout {
+    fn from_utxo(output: &zebra_chain::transparent::PqOutput, utxo: &Utxo) -> Self {
+        let lock = &output.lock;
+        Self {
+            generated: utxo.from_coinbase,
+            height: utxo.height.0,
+            value: Zec::from(output.value).lossy_zec(),
+            parameter_set: parameter_set_name(lock).to_string(),
+            format: lock.format.to_u8(),
+            scheme: lock.scheme.to_u8(),
+            commitment: lock.commitment,
+        }
+    }
+}
+
+/// Returns the name of the parameter set that `lock`'s format and scheme select, or `unknown`
+/// when consensus rules define no such set.
+fn parameter_set_name(lock: &zebra_chain::transparent::PqLock) -> &'static str {
+    if lock.is_defined() {
+        "bonsai"
+    } else {
+        "unknown"
     }
 }
 
@@ -932,18 +989,11 @@ pub struct PqOutput {
 impl PqOutput {
     fn from_output(output: &zebra_chain::transparent::PqOutput, n: u32) -> Self {
         let lock = &output.lock;
-        let parameter_set = if lock.format == zebra_chain::transparent::PqFormat::ZERO
-            && lock.scheme == zebra_chain::transparent::PqScheme::BONSAI
-        {
-            "bonsai"
-        } else {
-            "unknown"
-        };
         Self {
             value: Zec::from(output.value).lossy_zec(),
             value_zat: output.value.zatoshis(),
             n,
-            parameter_set: parameter_set.to_string(),
+            parameter_set: parameter_set_name(lock).to_string(),
             format: lock.format.to_u8(),
             scheme: lock.scheme.to_u8(),
             commitment: lock.commitment,
@@ -1479,7 +1529,7 @@ impl TransactionObject {
     ///
     /// `spent_utxos` maps each spent outpoint to the output it spends. Coinbase transactions
     /// spend no outputs and have no fee, so they are left unchanged. A `prevout` object is set
-    /// for every input whose spent output is present in `spent_utxos`; the `fee` is only set when
+    /// for every legacy or post-quantum input whose spent output is present in `spent_utxos`; the `fee` is only set when
     /// every spent output is present, because the value balance is otherwise incomplete.
     pub fn add_prevouts(
         &mut self,
@@ -1508,6 +1558,17 @@ impl TransactionObject {
                 Zec::from(utxo.output.value).lossy_zec(),
                 ScriptPubKey::from_output(&utxo.output, network),
             )));
+        }
+
+        // A PQ input spends a PQ coin, which has a lock in place of a script.
+        for (input, outpoint) in self.pq_inputs.iter_mut().zip(tx.pq_spent_outpoints()) {
+            let Some(utxo) = spent_utxos.get(&outpoint) else {
+                continue;
+            };
+            let Some(output) = utxo.pq_output() else {
+                continue;
+            };
+            input.prevout = Some(Box::new(PqPrevout::from_utxo(&output, utxo)));
         }
 
         // The fee needs every spent output to complete the value balance.

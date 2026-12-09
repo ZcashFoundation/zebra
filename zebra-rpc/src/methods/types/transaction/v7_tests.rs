@@ -145,6 +145,50 @@ fn v7_pq_transaction_object() {
     });
 }
 
+/// At `getblock` verbosity 3, a PQ input shows the PQ coin it spends, and the fee counts that
+/// coin, so a client that sums the `prevout` values gets the same fee.
+#[test]
+fn v7_pq_input_prevout_and_fee() {
+    let _init_guard = zebra_test::init();
+    let tx = v7(
+        vec![legacy_input()],
+        vec![output(40_000)],
+        vec![pq_input()],
+        vec![pq_output(20_000, 0xaa)],
+    );
+    let legacy_outpoint = legacy_input().outpoint().expect("a previous output");
+    let spent_utxos = HashMap::from([
+        (
+            legacy_outpoint,
+            transparent::Utxo::new(output(50_000), Height(10), false),
+        ),
+        (
+            pq_input().outpoint,
+            transparent::Utxo::new_pq(pq_output(15_000, 0xdd), Height(20), true),
+        ),
+    ]);
+
+    let mut object = transaction_object(tx.clone());
+    object.add_prevouts(&tx, &spent_utxos, &Network::Mainnet);
+    let json = serde_json::to_value(object).expect("the object serializes");
+
+    assert_eq!(
+        json["pqvin"][0]["prevout"],
+        serde_json::json!({
+            "generated": true,
+            "height": 20,
+            "value": 0.00015,
+            "parameterSet": "bonsai",
+            "format": 0,
+            "scheme": 1,
+            "commitment": "dd".repeat(PQ_COMMITMENT_LEN),
+        })
+    );
+    assert_eq!(json["vin"][0]["prevout"]["value"], 0.0005);
+    // 50,000 + 15,000 spent, less 40,000 + 20,000 created.
+    assert_eq!(json["fee"], 0.00005);
+}
+
 /// A PQ-only transaction has an empty `vout`, and its first PQ output has `n` 0.
 #[test]
 fn v7_pq_only_transaction_object() {
