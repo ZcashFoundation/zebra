@@ -1,6 +1,7 @@
 //! NU8 funding stream schedule tests.
 
 mod prop;
+mod vectors;
 
 use std::{collections::HashMap, ops::Range};
 
