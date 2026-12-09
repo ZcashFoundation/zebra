@@ -1,6 +1,8 @@
 //! Randomised property tests for value balances.
 
-use proptest::prelude::*;
+use std::iter;
+
+use proptest::{collection::vec, prelude::*};
 
 use crate::{amount::*, value_balance::*};
 
@@ -41,6 +43,34 @@ proptest! {
         let expected = fields.map(|amount| amount.zatoshis().to_le_bytes()).concat();
 
         prop_assert_eq!(ValueBalance::from_bytes(&expected)?, pools);
+    }
+
+    /// Legacy records preserve the encoded amounts and zero-fill every missing pool.
+    #[test]
+    fn fdldf_legacy_pool_widths(balances in vec(any::<Amount<NonNegative>>(), 4..=7)) {
+        let _guard = zebra_test::init();
+
+        let bytes: Vec<_> = balances.iter().flat_map(|amount| amount.to_bytes()).collect();
+
+        let pools = ValueBalance::from_bytes(&bytes)?;
+
+        let decoded = [
+            pools.transparent_amount(),
+            pools.sprout_amount(),
+            pools.sapling_amount(),
+            pools.orchard_amount(),
+            pools.deferred_amount(),
+            pools.ironwood_amount(),
+            pools.nsm_amount(),
+            pools.fdldf_amount(),
+        ];
+        let expected_balances: Vec<_> = balances
+            .into_iter()
+            .chain(iter::repeat(Amount::zero()))
+            .take(8)
+            .collect();
+
+        prop_assert_eq!(decoded.as_slice(), expected_balances.as_slice());
     }
 
     /// Negating a balance reverses every pool amount independently.
