@@ -74,20 +74,13 @@ Starting at the configured deployment height, mining templates and
 block's reserve. `getblocksubsidy` rejects a future reissuance height whose parent
 block is not yet in the best chain.
 
-Ordinary builds use database format v29.0.0, including the NSM balance in each
-new value-pool record. The registered upgrade automatically moves compatible v28
-state into `state/v29` when no v29 database exists, without resyncing. Legacy
-48-byte value-pool and 52-byte block-info records remain readable with a zero NSM
-balance; new writes use 56 and 60 bytes.
-
-Before upgrading, stop Zebra and direct database readers and retain a v28 backup
-for rollback. Disabling `state.delete_old_database` does not preserve the
-directory that the upgrade moves. Upgrade direct database readers, including
-Zallet's Zebra backend and Zaino's Zebra read-state backend, together with the
-node: their `zebra-state` dependency must support v29. Start the writer before
-compatible readers. A v28 reader cannot read the wider records written by v29;
-manually renaming or symlinking versioned directories is not a substitute for
-the supported upgrade.
+Database format v30 adds the Future Dev and Legal Defense Fund Lockbox balance.
+Zebra reuses compatible v29 state and reads older records with a zero lockbox
+balance. Stop the writer and readers, keep a v29 backup outside the cache for
+rollback, and upgrade direct database readers along with the node. Start the
+writer first so it can move the network directory to `state/v30`.
+See [Upgrading the State Database](../dev/state-db-upgrades.md#upgrading-the-state-database)
+for the cache upgrade path from earlier versions.
 
 Format reuse does not fix old custom-network accounting: existing state with
 nonzero genesis transparent outputs must still be rebuilt, including experimental

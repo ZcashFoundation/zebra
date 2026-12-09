@@ -148,24 +148,22 @@ For most state upgrades, we want to modify the database format of the existing d
 Major version changes create a new cache and require a full resync unless a registered
 upgrade supports reusing the previous major version.
 
-The NU7/NSM format is v29. Its registered upgrade automatically reuses compatible v28
-state without resyncing or rewriting existing records. When no v29 database exists,
-the writer moves the v28 network directory into `state/v29`, provided the old state
-is inside `state.cache_dir`. Legacy 48-byte `ValueBalance` and 52-byte `BlockInfo`
-records remain readable with a zero NSM balance; new writes use 56 and 60 bytes.
-The NSM balance follows the existing 52-byte `BlockInfo` prefix, leaving the
-block-size offset unchanged.
+Database format v30 adds the Future Dev and Legal Defense Fund Lockbox balance.
+When the v30 database is absent and the v29 state is inside `state.cache_dir`,
+the writer moves the v29 network directory into `state/v30`. Older records
+remain readable with zero in each missing pool. New writes use 64 bytes for the
+tip value pools and 68 bytes for per-height block info (four bytes of block size
+followed by the pools). Existing records need no rewrite or resync.
 
-Before upgrading, stop Zebra and direct database readers and retain a v28 backup
-outside the active cache for rollback. A v28 reader cannot read the wider records
-written by v29. Setting `state.delete_old_database = false` only disables cleanup;
-it does not preserve the directory that the upgrade moves.
+Stop Zebra and direct database readers before upgrading. Keep a v29 backup
+outside the active cache for rollback. Disabling `state.delete_old_database`
+only disables cleanup; the upgrade still moves the directory. Restore the backup
+to use a v29 writer again. To reuse a v28 cache, open it with a v29 writer first,
+let the upgrade finish, then stop that writer before opening it with v30.
 
-Direct database readers must be upgraded with the writer: Zallet's Zebra backend,
-Zaino's Zebra read-state backend, and other consumers opening Zebra's cache need a
-v29-compatible `zebra-state` dependency. Start the writer before compatible readers;
-read-only instances do not perform the upgrade. Manually renaming or symlinking
-versioned directories is not a substitute for the supported upgrade.
+Upgrade direct readers, including Zallet's Zebra backend and Zaino's read-state
+backend, to a v30-compatible `zebra-state`. Start the writer before the readers.
+Only the writer performs the directory upgrade.
 Integration builds and their binary caches must identify the Zebra revision used
 by each direct reader as well as the writer, rather than matching only the
 downstream application's revision.

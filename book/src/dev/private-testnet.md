@@ -30,17 +30,15 @@ below uses `Nu7Private` and `[0, 1, 0, 7]`, giving `nu7private-00010007`. Under
 | `state/vN/testnet` | `state/vN/nu7private-00010007` |
 | `non_finalized_state/testnet` | `non_finalized_state/nu7private-00010007` |
 
-Use the actual database version `N` supported by the test binary. The NU7/NSM
-database uses `v29`. Prepare the public snapshot with a v29-compatible writer
-before forking: its registered upgrade automatically moves compatible v28 state
-into `state/v29` when no v29 database exists, without a public Testnet resync.
-Legacy records remain readable with a zero NSM balance; new writes use the wider
-layout. Stop Zebra again before copying the upgraded snapshot, and keep the
-snapshot and any copied non-finalized blocks below the private activation.
+Use the actual database version `N` supported by the test binary. For v30,
+prepare the public snapshot with a v30-compatible writer before forking.
+The writer automatically moves compatible v29 state into `state/v30` when
+there is no existing v30 database. Stop Zebra before copying the upgraded
+snapshot and keep it and any non-finalized blocks below private activation.
 
-Retain an untouched v28 backup before upgrading if rollback is needed.
-`state.delete_old_database = false` does not preserve the directory that the
-upgrade moves. Manually renaming or symlinking versioned directories is not a
+Keep a v29 backup outside the cache if rollback is needed. Disabling
+`state.delete_old_database` still allows the upgrade to move the directory.
+Manually renaming or symlinking versioned directories is not a
 substitute for the supported upgrade. Upgrade direct database readers, including
 Zallet and Zaino backends, with the writer as described in
 [State Database Upgrades](state-db-upgrades.md#upgrading-the-state-database).
