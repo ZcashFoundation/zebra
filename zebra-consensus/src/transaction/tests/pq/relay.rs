@@ -6,7 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use chrono::Utc;
@@ -227,12 +227,12 @@ async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
     spend.sign(NetworkKind::Regtest);
     let best_chain = HashMap::from([(LEGACY_OUTPOINT, spend.coins()[&LEGACY_OUTPOINT].clone())]);
 
-    let asked = Arc::new(Mutex::new(Vec::new()));
+    // The mempool sends each outpoint it is asked for.
+    let (asked, asked_outpoints) = std::sync::mpsc::channel();
     let mempool = {
-        let asked = asked.clone();
         service_fn(move |request: mempool::Request| {
             if let mempool::Request::AwaitOutput(outpoint) = request {
-                asked.lock().expect("unpoisoned").push(outpoint);
+                asked.send(outpoint).expect("the test holds the receiver");
             }
             async move { Ok::<_, BoxError>(mempool::Response::UnspentOutput(output(1, &[OP_TRUE]))) }
         })
@@ -253,7 +253,7 @@ async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
         TransactionError::PqInputNotInBestChain { pq_input_index: 0 }
     );
     assert_eq!(error.mempool_misbehavior_score(), 0);
-    assert_eq!(*asked.lock().expect("unpoisoned"), Vec::new());
+    assert_eq!(asked_outpoints.try_iter().collect::<Vec<_>>(), Vec::new());
 }
 
 /// A single-key PQ input counts one signature check, verifies, and is standard. An input that

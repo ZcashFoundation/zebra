@@ -5,7 +5,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock},
 };
 
 use chrono::{DateTime, Utc};
@@ -1247,13 +1247,14 @@ fn a_coinbase_transaction_has_no_pq_inputs() {
 async fn a_mempool_pq_input_spends_only_a_best_chain_coin() {
     let _init_guard = zebra_test::init();
 
-    let asked = Arc::new(Mutex::new(Vec::new()));
+    // The mempool sends each outpoint it is asked for.
+    let (asked, asked_outpoints) = std::sync::mpsc::channel();
     let verify = |spend: Spend| {
         let asked = asked.clone();
         let mempool = service_fn(move |request: mempool::Request| {
             let response = match request {
                 mempool::Request::AwaitOutput(outpoint) => {
-                    asked.lock().expect("unpoisoned").push(outpoint);
+                    asked.send(outpoint).expect("the test holds the receiver");
                     mempool::Response::UnspentOutput(output(100_000, &[OP_TRUE]))
                 }
                 _ => mempool::Response::CheckedForVerifiedTransactions,
@@ -1280,12 +1281,15 @@ async fn a_mempool_pq_input_spends_only_a_best_chain_coin() {
         TransactionError::PqInputNotInBestChain { pq_input_index: 0 }
     );
     assert_eq!(error.mempool_misbehavior_score(), 0);
-    assert_eq!(*asked.lock().expect("unpoisoned"), Vec::new());
+    assert_eq!(asked_outpoints.try_iter().collect::<Vec<_>>(), Vec::new());
 
     // The same check of the legacy input asks the mempool for its coin.
     let legacy_only = without_pq_entries(&Spend::signed());
     let _ = verify(legacy_only).await;
-    assert_eq!(*asked.lock().expect("unpoisoned"), vec![LEGACY_OUTPOINT],);
+    assert_eq!(
+        asked_outpoints.try_iter().collect::<Vec<_>>(),
+        vec![LEGACY_OUTPOINT]
+    );
 }
 
 /// Returns a spend whose PQ coin commits to `body`, and whose PQ input pushes `signatures` copies
