@@ -1,0 +1,4 @@
+project: zebra-script
+kind: Added
+body: Added `Error::TxPreOverwinter`, which `CachedFfiTransaction::is_valid()` returns for the inputs of a pre-Overwinter transaction.
+time: 2026-12-08T20:12:49.38061528Z

@@ -141,6 +141,140 @@ fn unavailable_sighash_fails_only_its_signature_check() {
     }
 }
 
+/// Checks that `is_valid` rejects every input of a pre-Overwinter transaction, whatever its scripts
+/// are, and that such a transaction has no context digest.
+///
+/// Zebra can't compute the signature hashes of these transactions, but zcashd can, so this is not
+/// the case that [`unavailable_sighash_fails_only_its_signature_check`] covers. Failing only the
+/// signature check would accept a spend that zcashd rejects, for example a valid signature for
+/// `<pubkey> OP_CHECKSIG OP_NOT`.
+///
+/// The first spend checks a signature. The second one doesn't, and it is rejected as well, so that
+/// the result doesn't depend on which opcodes the scripts run.
+#[test]
+fn pre_overwinter_transactions_are_rejected() {
+    use secp256k1::SecretKey;
+
+    let _init_guard = zebra_test::init();
+
+    let secret_key = SecretKey::from_secret_bytes([0xcd; 32]).expect("valid secret key");
+    let pubkey_bytes = secp256k1::PublicKey::from_secret_key(&secret_key).serialize();
+
+    // <0x21> <pubkey 33 bytes> OP_CHECKSIG (0xac)
+    let checksig_lock_script = [&[0x21][..], &pubkey_bytes, &[0xac]].concat();
+    // <0x09> <DER signature with r = s = 1> <SIGHASH_ALL>, which parses but doesn't verify.
+    let signature_unlock_script = [0x09, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0x01];
+
+    const OP_1: u8 = 0x51;
+
+    let spends: [(&str, &[u8], &[u8]); 2] = [
+        (
+            "a signature check",
+            &signature_unlock_script,
+            &checksig_lock_script,
+        ),
+        ("no signature check", &[], &[OP_1]),
+    ];
+
+    type Build = fn(Vec<transparent::Input>, Vec<Output>, LockTime) -> Transaction;
+    let versions: [(u32, Build); 2] = [(1, Transaction::test_v1), (2, Transaction::test_v2)];
+
+    for (version, build) in versions {
+        for (name, unlock_script, lock_script) in spends {
+            let transaction = build(
+                vec![transparent::Input::PrevOut {
+                    outpoint: transparent::OutPoint {
+                        hash: transaction::Hash([0u8; 32]),
+                        index: 0,
+                    },
+                    unlock_script: transparent::Script::new(unlock_script),
+                    sequence: u32::MAX,
+                }],
+                vec![Output {
+                    value: 1u64.try_into().expect("1 zatoshi is a valid amount"),
+                    lock_script: transparent::Script::new(&[0x00]),
+                }],
+                LockTime::unlocked(),
+            );
+            assert!(!transaction.is_overwintered());
+            assert_eq!(transaction.version(), version);
+
+            let cached = CachedFfiTransaction::new(
+                Arc::new(transaction),
+                previous_outputs(lock_script, 1),
+                NetworkUpgrade::Canopy,
+            )
+            .expect("Canopy has a consensus branch ID, and the input has a spent output");
+
+            assert_eq!(
+                cached.is_valid(0),
+                Err(Error::TxPreOverwinter),
+                "v{version} spend with {name}"
+            );
+            assert_eq!(
+                cached.context_digest(),
+                None,
+                "v{version} spend with {name}"
+            );
+        }
+    }
+}
+
+/// Checks that `is_valid` rejects a pre-Overwinter transaction whose version number is 5 or more.
+///
+/// A transaction without the `fOverwintered` flag is in the pre-Overwinter format whatever its
+/// version number is, so it has no ZIP 244 signature hash either. This transaction was found by
+/// fuzzing: its unlock script pushes a signature and a one-byte public key, then runs
+/// `OP_CHECKSIG`.
+#[test]
+fn pre_overwinter_transaction_with_a_later_version_number_is_rejected() {
+    use zebra_chain::serialization::ZcashDeserializeInto;
+
+    let _init_guard = zebra_test::init();
+
+    let transaction: Transaction = hex::decode(concat!(
+        // nVersion 0x20202020, without the fOverwintered flag
+        "20202020",
+        // One input: the outpoint, then a 71-byte unlock script
+        "01",
+        "2020202020ffff20202020202020202020ffffffff2020202020202020202020",
+        "20202020",
+        "47",
+        // OP_0 five times
+        "0000000000",
+        // A 55-byte push: a DER signature with a 45-byte r and a 3-byte s, and SIGHASH_NONE
+        "37",
+        "3034022d",
+        "202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020",
+        "020320202002",
+        // OP_9, OP_CHECKSIG, and a 32-byte push that the script is too short for
+        "59ac2020202020202020",
+        // nSequence, no outputs, nLockTime, no JoinSplits
+        "20202020",
+        "00",
+        "20202020",
+        "00",
+    ))
+    .expect("valid hex")
+    .zcash_deserialize_into()
+    .expect("a pre-Overwinter transaction can have any version number from 1 up");
+
+    assert!(!transaction.is_overwintered());
+    assert_eq!(transaction.version(), 0x2020_2020);
+
+    // The stored consensus branch ID of a pre-v5 transaction defaults to Canopy when it is
+    // deserialized without context.
+    let cached = CachedFfiTransaction::new(
+        Arc::new(transaction),
+        previous_outputs(&[0x20; 41], 1),
+        NetworkUpgrade::Canopy,
+    )
+    .expect("the network upgrade matches the stored consensus branch ID");
+
+    assert_eq!(cached.is_valid(0), Err(Error::TxPreOverwinter));
+    assert_eq!(cached.context_digest(), None);
+}
+
 /// Checks each `GetOp` rule that zcashd's `CScript::GetSigOpCount(false)` depends on.
 #[test]
 fn legacy_sigop_count_follows_zcashd_get_op() {
