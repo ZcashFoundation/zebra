@@ -235,6 +235,14 @@ impl Transaction {
             .is_some_and(|bundle| !bundle.vout().is_empty())
     }
 
+    /// Returns `true` if this transaction has post-quantum transparent inputs or outputs, which
+    /// [`Self::inputs`], [`Self::outputs`] and the methods based on them leave out.
+    pub fn has_pq_transparent_data(&self) -> bool {
+        self.0
+            .transparent_bundle()
+            .is_some_and(|bundle| bundle.has_pq())
+    }
+
     /// Returns `true` if this transaction has transparent inputs or outputs.
     pub fn has_transparent_inputs_or_outputs(&self) -> bool {
         self.has_transparent_inputs() || self.has_transparent_outputs()
@@ -260,8 +268,10 @@ impl Transaction {
         }
     }
 
-    /// Returns `true` if this transaction has valid inputs for a non-coinbase
-    /// transaction, that is, none of its transparent inputs has a null prevout.
+    /// Returns `true` if this is not a coinbase transaction, and has valid inputs for a
+    /// non-coinbase transaction, that is, none of its transparent inputs has a null prevout.
+    ///
+    /// A V7 coinbase transaction has a coinbase bundle, and no null prevout.
     ///
     /// # Consensus
     ///
@@ -273,12 +283,13 @@ impl Transaction {
     /// this method, for example a transaction with a null-prevout input alongside other
     /// inputs. Such transactions are rejected by the verifier.
     pub fn is_valid_non_coinbase(&self) -> bool {
-        self.transparent_bundle().is_none_or(|bundle| {
-            bundle
-                .vin()
-                .iter()
-                .all(|txin| *txin.prevout() != zcash_transparent::bundle::OutPoint::NULL)
-        })
+        !self.is_coinbase()
+            && self.transparent_bundle().is_none_or(|bundle| {
+                bundle
+                    .vin()
+                    .iter()
+                    .all(|txin| *txin.prevout() != zcash_transparent::bundle::OutPoint::NULL)
+            })
     }
 
     /// Returns the outpoints spent by this transaction's transparent inputs.
@@ -302,8 +313,8 @@ impl Transaction {
             TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => None,
             _ => {
                 let hash = self.0.auth_commitment(&()).expect(
-                    "only the digests of unrecognized bundles can be missing, and the \
-                     transaction versions Zebra parses have none",
+                    "only the digests of unrecognized bundles can be missing, and Zebra \
+                     does not parse or build transactions that have them",
                 );
                 let bytes: &[u8] = hash.as_ref();
                 let digest_bytes: [u8; 32] = bytes.try_into().ok()?;
@@ -917,6 +928,67 @@ impl crate::serialization::ZcashDeserialize for Transaction {
     }
 }
 
+/// Reads the bytes of a V7 transaction ([ZIP 248]) that follow its `header`, and returns all of
+/// its bytes.
+///
+/// A map with more entries than there are registered bundle types can't be valid, and parsing
+/// many unregistered bundles is slow, so such a map is rejected before its entries are read.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+fn read_v7_bytes<R: std::io::Read>(
+    header: [u8; 4],
+    mut reader: R,
+) -> Result<Vec<u8>, crate::serialization::SerializationError> {
+    use std::io::Read as _;
+
+    use crate::serialization::{
+        CompactSizeMessage, SerializationError, ZcashDeserialize as _, ZcashSerialize as _,
+    };
+
+    /// The number of bundle types in the ZIP 248 registry.
+    const BUNDLE_TYPES: usize = 7;
+
+    let mut bytes = header.to_vec();
+
+    // `read_to_end` grows the buffer as bytes arrive, so a claimed length allocates nothing.
+    let copy = |reader: &mut R, bytes: &mut Vec<u8>, len: usize| {
+        let copied = reader.by_ref().take(len as u64).read_to_end(bytes)?;
+        if copied < len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        Ok(())
+    };
+    let copy_compact_size = |reader: &mut R, bytes: &mut Vec<u8>| {
+        let size = CompactSizeMessage::zcash_deserialize(reader)?;
+        size.zcash_serialize(bytes)?;
+        Ok::<usize, SerializationError>(size.into())
+    };
+
+    // nVersionGroupId, nConsensusBranchId, nExpiryHeight
+    copy(&mut reader, &mut bytes, 12)?;
+
+    for is_delta_map in [true, false, false] {
+        let entries = copy_compact_size(&mut reader, &mut bytes)?;
+        if entries > BUNDLE_TYPES {
+            return Err(SerializationError::Parse(
+                "v7 transaction has too many bundles",
+            ));
+        }
+        for _ in 0..entries {
+            copy_compact_size(&mut reader, &mut bytes)?; // bundleType
+            copy_compact_size(&mut reader, &mut bytes)?; // bundleVariant
+            let len = if is_delta_map {
+                8
+            } else {
+                copy_compact_size(&mut reader, &mut bytes)?
+            };
+            copy(&mut reader, &mut bytes, len)?;
+        }
+    }
+
+    Ok(bytes)
+}
+
 /// Parses a transaction and runs the parse-time consensus checks that `zcash_primitives`
 /// does not enforce. Both deserialization impls go through this function, so a transaction
 /// cannot reach a [`Transaction`] value without passing the checks.
@@ -932,17 +1004,13 @@ fn deserialize_and_check<R: std::io::Read>(
     // Limit to MAX_BLOCK_BYTES: a transaction larger than a block is always invalid.
     let mut limited = reader.take(crate::block::MAX_BLOCK_BYTES);
 
-    // `zcash_primitives` parses V7 transactions (ZIP 248), but Zebra can't verify them yet.
-    // Reject them from the header, so that the library never reads their bundles.
     let mut header = [0u8; 4];
     limited.read_exact(&mut header)?;
-    if header == V7_HEADER {
-        return Err(crate::serialization::SerializationError::Parse(
-            "v7 transactions are not supported",
-        ));
-    }
-
-    let inner = zp_tx::Transaction::read((&header[..]).chain(limited), branch_id)?;
+    let inner = if header == V7_HEADER {
+        zp_tx::Transaction::read(&read_v7_bytes(header, limited)?[..], branch_id)?
+    } else {
+        zp_tx::Transaction::read((&header[..]).chain(limited), branch_id)?
+    };
 
     // # Consensus
     //
@@ -971,6 +1039,24 @@ fn deserialize_and_check<R: std::io::Read>(
     {
         return Err(crate::serialization::SerializationError::Parse(
             "v6 transaction must have a NU6.3 or later consensus branch ID",
+        ));
+    }
+
+    // V7 is introduced at NU8, so the same rules exclude earlier branch IDs.
+    if inner.version() == TxVersion::V7
+        && compat::branch_id_to_network_upgrade(inner.consensus_branch_id())
+            .is_none_or(|network_upgrade| network_upgrade < NetworkUpgrade::Nu8)
+    {
+        return Err(crate::serialization::SerializationError::Parse(
+            "v7 transaction must have a NU8 or later consensus branch ID",
+        ));
+    }
+
+    // `zcash_primitives` reads signatures with an unknown sighash version, but can't write them.
+    // They are invalid, and every successfully parsed transaction must be serializable.
+    if !inner.uninterpreted_bundles().is_empty() {
+        return Err(crate::serialization::SerializationError::Parse(
+            "v7 transaction has an unsupported bundle or sighash version",
         ));
     }
 
