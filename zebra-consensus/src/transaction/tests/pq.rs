@@ -934,6 +934,33 @@ async fn a_transparent_delta_above_the_legacy_and_pq_coins_spent_is_rejected() {
     );
 }
 
+/// The coinbase maturity check returns an error for a spent coin that the loaders didn't return,
+/// legacy or PQ, instead of relying on an earlier check to catch it.
+#[test]
+fn the_maturity_check_returns_an_error_for_a_missing_coin() {
+    let _init_guard = zebra_test::init();
+
+    let transaction = Spend::unsigned().parts.build();
+    let mut legacy_only = HashMap::new();
+    legacy_only.insert(
+        LEGACY_OUTPOINT,
+        Utxo::new(output(100_000, &[OP_TRUE]), Height(1), false),
+    );
+
+    for spent_utxos in [HashMap::new(), legacy_only] {
+        assert_eq!(
+            check::tx_transparent_coinbase_spends_maturity(
+                &network(),
+                &transaction,
+                Height(1_000),
+                Arc::new(HashMap::new()),
+                &spent_utxos,
+            ),
+            Err(TransactionError::TransparentInputNotFound),
+        );
+    }
+}
+
 /// A transparent value pool delta needs a transparent bundle with a legacy or PQ input or output.
 /// `zcash_primitives` rejects a transaction without one, so Zebra never reads it.
 #[test]

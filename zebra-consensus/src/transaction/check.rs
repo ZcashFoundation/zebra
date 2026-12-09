@@ -728,11 +728,13 @@ pub fn tx_transparent_coinbase_spends_maturity(
     let spend_restriction = tx.coinbase_spend_restriction(network, height);
 
     for spend in tx.spent_outpoints() {
+        // The spent coin loaders return an error for a missing coin, but don't rely on the order
+        // the checks run in.
         let utxo = block_new_outputs
             .get(&spend)
             .map(|ordered_utxo| ordered_utxo.utxo.clone())
             .or_else(|| spent_utxos.get(&spend).cloned())
-            .expect("load_spent_utxos_fut.await should return an error if a utxo is missing");
+            .ok_or(TransactionError::TransparentInputNotFound)?;
 
         zebra_state::check::transparent_coinbase_spend(spend, spend_restriction, &utxo)?;
     }
