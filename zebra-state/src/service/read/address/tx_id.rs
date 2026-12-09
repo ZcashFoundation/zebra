@@ -16,11 +16,16 @@ use std::{
     ops::RangeInclusive,
 };
 
-use zebra_chain::{block::Height, transaction, transparent};
+use zebra_chain::{
+    block::{self, Height},
+    transaction, transparent,
+};
 
 use crate::{
     service::{
-        finalized_state::ZebraDb, non_finalized_state::Chain, read::FINALIZED_STATE_QUERY_RETRIES,
+        finalized_state::ZebraDb,
+        non_finalized_state::Chain,
+        read::{chain_extending_finalized_tip, FINALIZED_STATE_QUERY_RETRIES},
     },
     BoxError, TransactionLocation,
 };
@@ -28,11 +33,14 @@ use crate::{
 /// Returns the transaction IDs that sent or received funds from the supplied [`transparent::Address`]es,
 /// within `query_height_range`, in chain order, at most `max_entries` of them.
 ///
-/// If the addresses do not exist in the non-finalized `chain` or finalized `db`,
-/// or the `query_height_range` is totally outside both the `chain` and `db` range,
+/// Each attempt takes a new snapshot of the best non-finalized chain from `latest_chain`, so a
+/// retry sees the chain that replaced a fork finalization dropped.
+///
+/// If the addresses do not exist in the non-finalized chain or finalized `db`,
+/// or the `query_height_range` is totally outside both the chain and `db` range,
 /// returns an empty list.
 pub fn transparent_tx_ids<C>(
-    chain: Option<C>,
+    mut latest_chain: impl FnMut() -> Option<C>,
     db: &ZebraDb,
     addresses: HashSet<transparent::Address>,
     query_height_range: RangeInclusive<Height>,
@@ -44,12 +52,25 @@ where
     let mut tx_id_error = None;
 
     // Retry the finalized tx ID query if it was interrupted by a finalizing block,
-    // and the non-finalized chain doesn't overlap the changed heights.
+    // and the non-finalized chain doesn't overlap the changed heights, or if finalization
+    // dropped the fork of the attempt's chain snapshot.
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
-        let (finalized_tx_ids, finalized_tip_range) =
+        // Take the snapshot before reading the finalized state, so the finalized tip the read
+        // sees is at or above the snapshot's.
+        let chain = latest_chain();
+
+        let (finalized_tx_ids, finalized_tip_range, finalized_tip) =
             finalized_transparent_tx_ids(db, &addresses, query_height_range.clone(), max_entries);
+
+        let chain = match chain_extending_finalized_tip(chain, finalized_tip) {
+            Ok(chain) => chain,
+            Err(error) => {
+                tx_id_error = Some(Err(error));
+                continue;
+            }
+        };
 
         // Apply the non-finalized tx ID changes.
         let chain_tx_id_changes = chain_transparent_tx_id_changes(
@@ -77,7 +98,7 @@ where
 }
 
 /// Returns the [`transaction::Hash`]es for `addresses` in the finalized chain `query_height_range`,
-/// and the finalized tip heights the transaction IDs were queried at.
+/// the finalized tip heights the transaction IDs were queried at, and the last finalized tip.
 ///
 /// If the addresses do not exist in the finalized `db`, returns an empty list.
 //
@@ -90,6 +111,7 @@ fn finalized_transparent_tx_ids(
 ) -> (
     BTreeMap<TransactionLocation, transaction::Hash>,
     Option<RangeInclusive<Height>>,
+    Option<(Height, block::Hash)>,
 ) {
     // # Correctness
     //
@@ -101,9 +123,9 @@ fn finalized_transparent_tx_ids(
     let finalized_tx_ids =
         db.partial_finalized_transparent_tx_ids(addresses, query_height_range, limit);
 
-    let end_finalized_tip = db.finalized_tip_height();
+    let end_finalized_tip = db.tip();
 
-    let finalized_tip_range = if let (Some(start_finalized_tip), Some(end_finalized_tip)) =
+    let finalized_tip_range = if let (Some(start_finalized_tip), Some((end_finalized_tip, _))) =
         (start_finalized_tip, end_finalized_tip)
     {
         Some(start_finalized_tip..=end_finalized_tip)
@@ -112,7 +134,7 @@ fn finalized_transparent_tx_ids(
         None
     };
 
-    (finalized_tx_ids, finalized_tip_range)
+    (finalized_tx_ids, finalized_tip_range, end_finalized_tip)
 }
 
 /// Returns the extra transaction IDs for `addresses` in the non-finalized chain `query_height_range`,

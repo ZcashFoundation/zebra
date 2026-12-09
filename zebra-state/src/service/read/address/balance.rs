@@ -15,53 +15,69 @@ use std::{collections::HashSet, sync::Arc};
 
 use zebra_chain::{
     amount::{self, Amount, NegativeAllowed, NonNegative},
-    block::Height,
+    block::{self, Height},
     transparent,
 };
 
 use crate::{
     service::{
-        finalized_state::ZebraDb, non_finalized_state::Chain, read::FINALIZED_STATE_QUERY_RETRIES,
+        finalized_state::ZebraDb,
+        non_finalized_state::Chain,
+        read::{chain_extending_finalized_tip, FINALIZED_STATE_QUERY_RETRIES},
     },
     BoxError,
 };
 
 /// Returns the total transparent balance and received balance for the supplied [`transparent::Address`]es.
 ///
-/// If the addresses do not exist in the non-finalized `chain` or finalized `db`, returns zero.
+/// Each attempt takes a new snapshot of the best non-finalized chain from `latest_chain`, so a
+/// retry sees the chain that replaced a fork finalization dropped.
+///
+/// If the addresses do not exist in the non-finalized chain or finalized `db`, returns zero.
 pub fn transparent_balance(
-    chain: Option<Arc<Chain>>,
+    mut latest_chain: impl FnMut() -> Option<Arc<Chain>>,
     db: &ZebraDb,
     addresses: HashSet<transparent::Address>,
 ) -> Result<(Amount<NonNegative>, u64), BoxError> {
-    let mut balance_result = finalized_transparent_balance(db, &addresses);
+    let mut balance_error = None;
 
-    // Retry the finalized balance query if it was interrupted by a finalizing block
+    // Retry if the finalized balance query was interrupted by a finalizing block, or if
+    // finalization dropped the fork of the attempt's chain snapshot.
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
-    for _ in 0..FINALIZED_STATE_QUERY_RETRIES {
-        if balance_result.is_ok() {
-            break;
+    for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
+        // Take the snapshot before reading the finalized state, so the finalized tip the read
+        // sees is at or above the snapshot's.
+        let chain = latest_chain();
+
+        let attempt =
+            finalized_transparent_balance(db, &addresses).and_then(|(balance, finalized_tip)| {
+                let chain = chain_extending_finalized_tip(chain, finalized_tip)?;
+                Ok((balance, finalized_tip, chain))
+            });
+
+        match attempt {
+            Ok((balance, finalized_tip, chain)) => {
+                let Some(chain) = chain else {
+                    return Ok(balance);
+                };
+
+                // Apply the non-finalized balance changes.
+                let finalized_tip = finalized_tip.map(|(height, _hash)| height);
+                let chain_balance_change =
+                    chain_transparent_balance_change(chain, &addresses, finalized_tip);
+
+                return Ok(apply_balance_change(balance, chain_balance_change)?);
+            }
+            Err(error) => balance_error = Some(error),
         }
-
-        balance_result = finalized_transparent_balance(db, &addresses);
     }
 
-    let (mut balance, finalized_tip) = balance_result?;
-
-    // Apply the non-finalized balance changes
-    if let Some(chain) = chain {
-        let chain_balance_change =
-            chain_transparent_balance_change(chain, &addresses, finalized_tip);
-
-        balance = apply_balance_change(balance, chain_balance_change)?;
-    }
-
-    Ok(balance)
+    Err(balance_error.expect("unexpected missing error: attempts should set error or return"))
 }
 
 /// Returns the total transparent balance for `addresses` in the finalized chain,
-/// and the finalized tip height the balances were queried at.
+/// and the finalized tip the balances were queried at.
 ///
 /// If the addresses do not exist in the finalized `db`, returns zero.
 //
@@ -69,7 +85,7 @@ pub fn transparent_balance(
 fn finalized_transparent_balance(
     db: &ZebraDb,
     addresses: &HashSet<transparent::Address>,
-) -> Result<((Amount<NonNegative>, u64), Option<Height>), BoxError> {
+) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError> {
     // # Correctness
     //
     // The StateService can commit additional blocks while we are querying address balances.
@@ -85,8 +101,6 @@ fn finalized_transparent_balance(
         // Correctness: Some balances might be from before the block, and some after
         return Err("unable to get balance: state was committing a block".into());
     }
-
-    let finalized_tip = finalized_tip.map(|(height, _hash)| height);
 
     Ok((finalized_balance, finalized_tip))
 }
