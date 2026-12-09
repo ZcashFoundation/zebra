@@ -786,6 +786,24 @@ pub trait Rpc {
     #[method(name = "invalidateblock")]
     async fn invalidate_block(&self, block_hash: String) -> Result<()>;
 
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    /// Prefers a non-finalized chain tip over competing tips with equal cumulative work.
+    ///
+    /// Higher-work chains always take precedence. The last call for competing equal-work tips
+    /// wins, and the preference is lost on restart. Finalized blocks and known non-tip blocks
+    /// succeed without changing the preference.
+    ///
+    /// Returns null on success, or the "Block not found" error (code -5) if the block hash is
+    /// unknown.
+    ///
+    /// # Parameters
+    ///
+    /// - `block_hash`: (hex-encoded block hash, required) The block hash to prefer.
+    #[method(name = "preciousblock")]
+    async fn precious_block(&self, block_hash: String) -> Result<()>;
+
     /// Reconsiders a previously invalidated block if it exists in the cache of previously invalidated blocks.
     ///
     /// # Parameters
@@ -3715,6 +3733,36 @@ where
             .await
             .map(|rsp| assert_eq!(rsp, zebra_state::Response::Invalidated(block_hash)))
             .map_misc_error()
+    }
+
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    async fn precious_block(&self, block_hash: String) -> Result<()> {
+        let block_hash = block_hash
+            .parse()
+            .map_error(server::error::LegacyCode::InvalidParameter)?;
+
+        let response = self
+            .state
+            .clone()
+            .oneshot(zebra_state::Request::PreciousBlock(block_hash))
+            .await;
+
+        // Like `bitcoind`'s `preciousblock` and Zebra's `getblock`, an unknown block is an
+        // invalid address or key.
+        let code = if response.as_ref().is_err_and(|error| {
+            matches!(
+                error.downcast_ref(),
+                Some(zebra_state::PreciousError::MissingBlock(_))
+            )
+        }) {
+            server::error::LegacyCode::InvalidAddressOrKey
+        } else {
+            server::error::LegacyCode::Misc
+        };
+
+        response
+            .map(|rsp| assert_eq!(rsp, zebra_state::Response::Precious(block_hash)))
+            .map_error(code)
     }
 
     async fn reconsider_block(&self, block_hash: String) -> Result<Vec<block::Hash>> {

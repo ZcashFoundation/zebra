@@ -688,3 +688,139 @@ async fn write_worker_drops_a_prepared_chain_that_the_best_chain_passed() {
 
     join_write_worker(sender, worker).await;
 }
+
+#[test]
+fn precious_response_follows_tip_and_snapshot_publication() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Wake, Waker},
+    };
+
+    struct AtResponse {
+        tip: LatestChainTip,
+        snapshot: watch::Receiver<NonFinalizedState>,
+        expected: block::Hash,
+        published: AtomicBool,
+    }
+
+    impl Wake for AtResponse {
+        fn wake(self: Arc<Self>) {
+            // Observe the exact send boundary without racing a separate receiver task.
+            self.published.store(
+                self.tip.best_tip_hash() == Some(self.expected)
+                    && self.snapshot.borrow().best_tip().map(|(_, hash)| hash)
+                        == Some(self.expected),
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized, root, first) = populated_state();
+    let second = root
+        .make_fake_child()
+        .set_work(10)
+        .set_block_commitment([1; 32]);
+    let mut prepared = second.clone().prepare();
+    prepared.received_time = Some(std::time::Instant::now());
+    state.commit_block(prepared, &finalized.db).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+    let (mut chain_tip_sender, tip, _) = ChainTipSender::new(None, &Network::Mainnet);
+    let (non_finalized_state_sender, snapshot) = watch::channel(state.clone());
+    update_latest_chain_channels(
+        &state,
+        &finalized.db,
+        &mut chain_tip_sender,
+        &non_finalized_state_sender,
+        None,
+    );
+    let observation = Arc::new(AtResponse {
+        tip: tip.clone(),
+        snapshot,
+        expected: second.hash(),
+        published: AtomicBool::new(false),
+    });
+    let waker = Waker::from(observation.clone());
+    let mut cx = Context::from_waker(&waker);
+    let (rsp_tx, mut rsp_rx) = oneshot::channel();
+    assert!(Pin::new(&mut rsp_rx).poll(&mut cx).is_pending());
+    let (queued, non_finalized_block_write_receiver) = tokio::sync::mpsc::unbounded_channel();
+    queued
+        .send(NonFinalizedWriteMessage::Precious {
+            hash: second.hash(),
+            rsp_tx,
+        })
+        .unwrap();
+    drop(queued);
+    let (invalid_block_reset_sender, _resets) = tokio::sync::mpsc::unbounded_channel();
+    // Bind the worker first: temporaries in a single `.run()` statement, such as the unused
+    // finalized-block sender, would live until `run()` returns and keep its first loop waiting.
+    let worker = WriteBlockWorkerTask {
+        finalized_block_write_receiver: tokio::sync::mpsc::unbounded_channel().1,
+        non_finalized_block_write_receiver,
+        finalized_state: finalized,
+        non_finalized_state: state,
+        invalid_block_reset_sender,
+        non_finalized_rejected_sender: tokio::sync::mpsc::unbounded_channel().0,
+        chain_tip_sender,
+        non_finalized_state_sender,
+        backup_dir_path: None,
+    };
+    worker.run();
+    assert_eq!(rsp_rx.try_recv().unwrap().unwrap(), second.hash());
+    assert!(
+        observation.published.load(Ordering::SeqCst),
+        "the selected tip and read-state snapshot must be published before the response",
+    );
+}
+
+/// A `preciousblock` call that keeps the best tip doesn't publish the state again, and a call
+/// whose caller has stopped waiting isn't applied.
+#[tokio::test]
+async fn precious_call_that_keeps_the_best_tip_does_not_publish() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized, root, first) = populated_state();
+    let second = root
+        .make_fake_child()
+        .set_work(10)
+        .set_block_commitment([1; 32]);
+    let second_hash = second.hash();
+    let mut prepared = second.prepare();
+    prepared.received_time = Some(std::time::Instant::now());
+    state.commit_block(prepared, &finalized.db).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+
+    let (tip_sender, _latest, _change) = ChainTipSender::new(None, &Network::Mainnet);
+    let (state_sender, snapshot) = watch::channel(state.clone());
+    let (sender, _resets, _rejections, worker) =
+        BlockWriteSender::spawn(finalized, state, tip_sender, state_sender, false, None);
+    let tx = sender.non_finalized.as_ref().unwrap();
+
+    // A call that would switch the best tip, from a caller that has timed out.
+    let (rsp_tx, abandoned_rsp_rx) = oneshot::channel();
+    drop(abandoned_rsp_rx);
+    tx.send(NonFinalizedWriteMessage::Precious {
+        hash: second_hash,
+        rsp_tx,
+    })
+    .unwrap();
+
+    // The best tip, then a block the state doesn't have.
+    for hash in [first.hash(), block::Hash([0; 32])] {
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+        tx.send(NonFinalizedWriteMessage::Precious { hash, rsp_tx })
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), rsp_rx)
+            .await
+            .expect("the write task answers")
+            .expect("the write task is running");
+    }
+    assert!(
+        !snapshot.has_changed().unwrap(),
+        "an abandoned call, and a call that keeps the best tip, must not publish the state",
+    );
+
+    join_write_worker(sender, worker).await;
+}

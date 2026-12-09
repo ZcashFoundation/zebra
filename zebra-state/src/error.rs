@@ -309,6 +309,31 @@ pub enum ReconsiderError {
     ReplayFailed(#[source] ValidateContextError),
 }
 
+// Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+// Apache License, Version 2.0, at your option.
+// Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+/// An error describing why a `PreciousBlock` request failed.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum PreciousError {
+    /// The block hash was not found in the finalized or non-finalized state.
+    #[error("Block not found")]
+    MissingBlock(block::Hash),
+
+    /// Sending the precious block request to the block write task failed.
+    #[error("failed to send precious block request to block write task")]
+    SendPreciousRequestFailed,
+
+    /// The precious block request was dropped before processing.
+    #[error("precious block request was unexpectedly dropped")]
+    PreciousRequestDropped,
+
+    /// The block write task did not answer the precious block request in time. The task skips
+    /// the abandoned request, unless it was already processing it when the wait ended.
+    #[error("timed out waiting for the block write task to process the precious block request")]
+    PreciousRequestTimedOut,
+}
+
 /// An error describing why an `AwaitUtxo` request failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]

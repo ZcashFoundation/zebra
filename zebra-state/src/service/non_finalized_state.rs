@@ -24,7 +24,7 @@ use crate::{
         MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS, MAX_NON_FINALIZED_INDEX_ENTRIES,
         MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS, MIN_NON_FINALIZED_BLOCKS_OVER_INDEX_LIMIT,
     },
-    error::ReconsiderError,
+    error::{PreciousError, ReconsiderError},
     request::{ContextuallyVerifiedBlock, FinalizableBlock},
     service::{
         check,
@@ -426,8 +426,8 @@ impl NonFinalizedState {
     /// Finalize the lowest height block in the non-finalized portion of the best
     /// chain and update all side-chains to match.
     pub fn finalize(&mut self) -> FinalizableBlock {
-        // Chain::cmp uses the partial cumulative work, the tip's receipt time, and the
-        // hash of the tip block. None of these fields has interior mutability.
+        // Chain::cmp uses work, the precious preference, receipt time, and tip hash.
+        // None of these fields has interior mutability.
         // (And when the tip block is dropped for a chain, the chain is also dropped.)
         #[allow(clippy::mutable_key_type)]
         let chains = mem::take(&mut self.chain_set);
@@ -530,6 +530,63 @@ impl NonFinalizedState {
         self.update_metrics_for_committed_block(height, hash);
 
         Ok(())
+    }
+
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    /// Prefer this tip over other equal-work tips until it is extended or invalidated.
+    ///
+    /// Known non-tip blocks, invalidated blocks, and tips with less work than the best tip are
+    /// accepted unchanged. A call on the best tip keeps it, and only drops an earlier preference
+    /// for another tip. The latest call replaces the earlier preference, which is not persisted.
+    pub fn precious_block(
+        &mut self,
+        block_hash: Hash,
+        finalized_state: &ZebraDb,
+    ) -> Result<block::Hash, PreciousError> {
+        let Some(mut chain) = self.find_chain(|chain| chain.non_finalized_tip_hash() == block_hash)
+        else {
+            // An invalidated block is still known: it stays out of the chain set until it is
+            // reconsidered, so there is no tip to prefer.
+            if self.is_invalidated(&block_hash)
+                || self.any_chain_contains(&block_hash)
+                || finalized_state.contains_hash(block_hash)
+            {
+                return Ok(block_hash);
+            }
+            return Err(PreciousError::MissingBlock(block_hash));
+        };
+
+        let best_chain = self
+            .best_chain()
+            .expect("the requested tip belongs to a non-empty chain set");
+        let is_best_tip = best_chain.non_finalized_tip_hash() == block_hash;
+        if !is_best_tip && chain.partial_cumulative_work < best_chain.partial_cumulative_work {
+            return Ok(block_hash);
+        }
+
+        // The last call wins, so drop the earlier preference: one left on another chain would
+        // come back once this chain is extended and rolled back to an equal-work tip.
+        if let Some(mut superseded) = self
+            .find_chain(|chain| chain.is_precious && chain.non_finalized_tip_hash() != block_hash)
+        {
+            self.chain_set.remove(&superseded);
+            Arc::make_mut(&mut superseded).is_precious = false;
+            self.chain_set.insert(superseded);
+        }
+
+        // The best tip already wins, so it doesn't need a preference of its own.
+        if is_best_tip {
+            return Ok(block_hash);
+        }
+
+        self.chain_set.remove(&chain);
+        Arc::make_mut(&mut chain).is_precious = true;
+        self.chain_set.insert(chain);
+        self.update_metrics_for_chains();
+        self.update_metrics_bars();
+        Ok(block_hash)
     }
 
     /// Invalidate block with hash `block_hash` and all descendants from the non-finalized state. Insert
@@ -726,11 +783,7 @@ impl NonFinalizedState {
         finalized_state: &ZebraDb,
     ) -> Result<Option<Arc<ContextuallyVerifiedBlock>>, ValidateContextError> {
         // Blocks are invalidated by their solved hashes, which proposals don't have.
-        if self
-            .invalidated_blocks
-            .values()
-            .any(|blocks| blocks.iter().any(|block| block.hash == contextual.hash))
-        {
+        if self.is_invalidated(&contextual.hash) {
             return Err(ValidateContextError::BlockPreviouslyInvalidated {
                 block_hash: contextual.hash,
             });
@@ -872,11 +925,7 @@ impl NonFinalizedState {
         prepared: SemanticallyVerifiedBlock,
         finalized_state: &ZebraDb,
     ) -> Result<Arc<Chain>, ValidateContextError> {
-        if self
-            .invalidated_blocks
-            .values()
-            .any(|blocks| blocks.iter().any(|block| block.hash == prepared.hash))
-        {
+        if self.is_invalidated(&prepared.hash) {
             return Err(ValidateContextError::BlockPreviouslyInvalidated {
                 block_hash: prepared.hash,
             });
@@ -1055,6 +1104,14 @@ impl NonFinalizedState {
         entries
     }
 
+    /// Returns `true` if `hash` is in the blocks removed by [`Self::invalidate_block`] that can
+    /// still be reconsidered.
+    fn is_invalidated(&self, hash: &block::Hash) -> bool {
+        self.invalidated_blocks
+            .values()
+            .any(|blocks| blocks.iter().any(|block| block.hash == *hash))
+    }
+
     /// Returns `true` if `hash` is contained in the non-finalized portion of any
     /// known chain.
     pub fn any_chain_contains(&self, hash: &block::Hash) -> bool {
@@ -1067,7 +1124,7 @@ impl NonFinalizedState {
     /// Returns the first chain satisfying the given predicate.
     ///
     /// If multiple chains satisfy the predicate, returns the chain with the highest difficulty.
-    /// (Using the first-received, then tip block hash tie-breakers.)
+    /// (Using the precious preference, first-received, then tip block hash tie-breakers.)
     pub fn find_chain<P>(&self, mut predicate: P) -> Option<Arc<Chain>>
     where
         P: FnMut(&Chain) -> bool,

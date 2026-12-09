@@ -19,6 +19,7 @@ use zebra_test::prelude::*;
 
 use crate::{
     arbitrary::Prepare,
+    error::PreciousError,
     service::{
         finalized_state::{calculate_deferred_pool_balance_change, FinalizedState},
         non_finalized_state::{Chain, NonFinalizedState, MIN_DURATION_BETWEEN_BACKUP_UPDATES},
@@ -1736,6 +1737,220 @@ fn nsm_subsidy_tracks_the_nsm_value_balance() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Builds a state with two equal-work tips, `first` received before `second`.
+fn precious_test_forks() -> (NonFinalizedState, FinalizedState, [Arc<Block>; 3]) {
+    let network = Network::Mainnet;
+    let root: Arc<Block> = Arc::new(network.test_block(653599, 583999).unwrap());
+    let first = root
+        .make_fake_child()
+        .set_work(10)
+        .set_block_commitment([1; 32]);
+    let second = root
+        .make_fake_child()
+        .set_work(10)
+        .set_block_commitment([2; 32]);
+    let (mut state, finalized_state) = new_invalidate_test_state(&network);
+    state
+        .commit_new_chain(root.clone().prepare(), &finalized_state)
+        .unwrap();
+    let received = std::time::Instant::now();
+    for (block, delay) in [(&first, 0), (&second, 1)] {
+        let mut prepared = block.clone().prepare();
+        prepared.received_time = Some(received + Duration::from_secs(delay));
+        state.commit_block(prepared, &finalized_state).unwrap();
+    }
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+    (state, finalized_state, [root, first, second])
+}
+
+/// `preciousblock` switches between equal-work tips and the latest call wins. A call on the best
+/// tip changes nothing, and a snapshot taken before the calls keeps its best tip.
+#[test]
+fn precious_block_switches_equal_work_tips() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    let snapshot = state.clone();
+
+    state
+        .precious_block(first.hash(), &finalized_state.db)
+        .unwrap();
+    assert!(
+        state.eq_internal_state(&snapshot),
+        "a call on the best tip must not change the state"
+    );
+
+    for tip in [&second, &first, &second] {
+        assert_eq!(
+            state
+                .precious_block(tip.hash(), &finalized_state.db)
+                .unwrap(),
+            tip.hash()
+        );
+        assert_eq!(state.best_tip().unwrap().1, tip.hash());
+        assert_eq!(state.chain_count(), 2);
+    }
+    assert_eq!(snapshot.best_tip().unwrap().1, first.hash());
+
+    let before = state.clone();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    assert!(
+        state.eq_internal_state(&before),
+        "repeating the latest call must not change the state"
+    );
+}
+
+/// A preference loses to a chain with more work, and a call on a tip with less work than the
+/// best tip changes nothing.
+#[test]
+fn precious_block_never_overrides_more_work() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    let child = first.make_fake_child().set_work(10).prepare();
+
+    let mut preferred = state.clone();
+    preferred
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    preferred
+        .commit_block(child.clone(), &finalized_state)
+        .unwrap();
+    assert_eq!(preferred.best_tip().unwrap().1, child.hash);
+
+    state.commit_block(child.clone(), &finalized_state).unwrap();
+    let before = state.clone();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    assert!(
+        state.eq_internal_state(&before),
+        "a lower-work call must not store a preference"
+    );
+}
+
+/// Extending or forking a preferred chain drops its preference.
+#[test]
+fn precious_block_preference_drops_on_push_and_fork() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [root, first, second]) = precious_test_forks();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    let precious = state.best_chain().unwrap();
+    assert!(precious.is_precious);
+    for hash in [root.hash(), second.hash()] {
+        assert!(!precious.fork(hash).unwrap().is_precious);
+    }
+
+    let first_child = first.make_fake_child().set_work(10);
+    let second_child = second.make_fake_child().set_work(10);
+    let received = std::time::Instant::now();
+    for (block, delay) in [(&first_child, 0), (&second_child, 1)] {
+        let mut prepared = block.clone().prepare();
+        prepared.received_time = Some(received + Duration::from_secs(delay));
+        state.commit_block(prepared, &finalized_state).unwrap();
+    }
+    assert!(state.chain_iter().all(|chain| !chain.is_precious));
+    assert_eq!(state.best_tip().unwrap().1, first_child.hash());
+}
+
+/// A later call drops the earlier preference, so it can't come back when the latest preferred
+/// tip is extended and rolled back. A call on the invalidated block then changes nothing.
+#[test]
+fn precious_block_drops_superseded_preferences() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    for tip in [&second, &first] {
+        state
+            .precious_block(tip.hash(), &finalized_state.db)
+            .unwrap();
+    }
+    assert_eq!(
+        state.chain_iter().filter(|chain| chain.is_precious).count(),
+        1,
+        "only the latest preference is kept"
+    );
+
+    let child = first.make_fake_child().set_work(10);
+    state
+        .commit_block(child.clone().prepare(), &finalized_state)
+        .unwrap();
+    state.invalidate_block(child.hash()).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+
+    let before = state.clone();
+    assert_eq!(
+        state
+            .precious_block(child.hash(), &finalized_state.db)
+            .unwrap(),
+        child.hash()
+    );
+    assert!(state.eq_internal_state(&before));
+}
+
+/// A call on the best tip drops an earlier preference for another tip, so that preference can't
+/// win once the best tip is rolled back to an equal-work tip.
+#[test]
+fn precious_block_on_best_tip_drops_earlier_preference() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+
+    let child = first.make_fake_child().set_work(10);
+    state
+        .commit_block(child.clone().prepare(), &finalized_state)
+        .unwrap();
+    assert_eq!(state.best_tip().unwrap().1, child.hash());
+    state
+        .precious_block(child.hash(), &finalized_state.db)
+        .unwrap();
+    assert!(state.chain_iter().all(|chain| !chain.is_precious));
+
+    state.invalidate_block(child.hash()).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+}
+
+/// A call on a known block that isn't a tip, or on a finalized block, changes nothing, and a
+/// call on an unknown block returns `Block not found`.
+#[test]
+fn precious_block_ignores_non_tips_and_rejects_unknown_blocks() {
+    let _init_guard = zebra_test::init();
+    let (mut state, mut finalized_state, [root, _, second]) = precious_test_forks();
+    let genesis: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    finalized_state
+        .commit_finalized_direct(
+            crate::CheckpointVerifiedBlock::from(genesis.clone()).into(),
+            None,
+            "precious finalized no-op test",
+        )
+        .unwrap();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    let before = state.clone();
+
+    for hash in [root.hash(), genesis.hash()] {
+        assert_eq!(
+            state.precious_block(hash, &finalized_state.db).unwrap(),
+            hash
+        );
+        assert!(state.eq_internal_state(&before));
+    }
+
+    let unknown = block::Hash([0; 32]);
+    let error = state
+        .precious_block(unknown, &finalized_state.db)
+        .unwrap_err();
+    assert!(matches!(error, PreciousError::MissingBlock(hash) if hash == unknown));
+    assert_eq!(error.to_string(), "Block not found");
+    assert!(state.eq_internal_state(&before));
 }
 
 /// Regression test for the equal-work tie-break in `Chain::cmp`.

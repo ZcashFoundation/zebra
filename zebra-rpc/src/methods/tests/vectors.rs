@@ -6638,3 +6638,52 @@ async fn rejected_shielded_pools_change_block_templates_not_block_validity() {
     let response = rpc(unified, vec![Sapling]).submit_block(bytes, None).await;
     assert_eq!(response, Ok(SubmitBlockResponse::Accepted));
 }
+
+/// `preciousblock` reports an unknown block with code -5, as `bitcoind` does, and other state
+/// errors with code -1.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_preciousblock_error_codes() {
+    let _init_guard = zebra_test::init();
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _rpc_tx_queue) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(mempool, 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state, 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let hash = block::Hash([1; 32]);
+    for (error, code) in [
+        (zebra_state::PreciousError::MissingBlock(hash), -5),
+        (zebra_state::PreciousError::PreciousRequestDropped, -1),
+    ] {
+        let rpc = rpc.clone();
+        let call = tokio::spawn(async move { rpc.precious_block(hash.to_string()).await });
+
+        state
+            .expect_request(zebra_state::Request::PreciousBlock(hash))
+            .await
+            .respond_error(error.into());
+
+        let error = call
+            .await
+            .expect("preciousblock doesn't panic")
+            .expect_err("the state returned an error");
+        assert_eq!(error.code(), ErrorCode::ServerError(code).code());
+    }
+}

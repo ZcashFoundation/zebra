@@ -44,8 +44,8 @@ use crate::{
         MAX_FIND_BLOCK_HASHES_RESULTS, MAX_FIND_BLOCK_HEADERS_RESULTS, MAX_LEGACY_CHAIN_BLOCKS,
     },
     error::{
-        CommitBlockError, CommitCheckpointVerifiedError, InvalidateError, ReconsiderError,
-        ValidateContextError,
+        CommitBlockError, CommitCheckpointVerifiedError, InvalidateError, PreciousError,
+        ReconsiderError, ValidateContextError,
     },
     request::TimedSpan,
     response::{MiningCandidateChanges, MiningCandidateGuard, NonFinalizedBlocksListener},
@@ -293,6 +293,12 @@ impl MiningCandidate {
 /// doesn't exist. A block that takes longer to verify is mined on once it is committed, as it
 /// would be without early work.
 const MINING_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long a request waits for the block write task to answer it from its non-finalized queue.
+///
+/// The task answers between block commits, which take well under a second each. This bounds the
+/// wait when it is busy with a long queue of blocks.
+const WRITE_TASK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Publishes the early mining work on a block to `candidates`, and withdraws the work when the
 /// verifier's guard is dropped, or after [`MINING_CANDIDATE_TIMEOUT`].
@@ -1264,6 +1270,45 @@ impl StateService {
         rsp_rx
     }
 
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    fn send_precious_block(
+        &self,
+        hash: block::Hash,
+    ) -> oneshot::Receiver<Result<block::Hash, PreciousError>> {
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+
+        // The block write task reads non-finalized requests only after it has committed the
+        // checkpointed blocks, so it wouldn't answer until then. Its non-finalized state stays empty
+        // until then, so the only blocks it has are finalized.
+        let sender = self
+            .block_write_sender
+            .non_finalized
+            .as_ref()
+            .filter(|_| self.block_write_sender.finalized.is_none());
+        let Some(sender) = sender else {
+            let _ = rsp_tx.send(if self.read_service.db.contains_hash(hash) {
+                Ok(hash)
+            } else {
+                Err(PreciousError::MissingBlock(hash))
+            });
+            return rsp_rx;
+        };
+
+        if let Err(tokio::sync::mpsc::error::SendError(error)) =
+            sender.send(NonFinalizedWriteMessage::Precious { hash, rsp_tx })
+        {
+            let NonFinalizedWriteMessage::Precious { rsp_tx, .. } = error else {
+                unreachable!("should return the same Precious message that could not be sent");
+            };
+
+            let _ = rsp_tx.send(Err(PreciousError::SendPreciousRequestFailed));
+        }
+
+        rsp_rx
+    }
+
     /// Assert some assumptions about the semantically verified `block` before it is queued.
     fn assert_block_can_be_validated(&self, block: &SemanticallyVerifiedBlock) {
         // required by `Request::CommitSemanticallyVerifiedBlock` call
@@ -1686,6 +1731,27 @@ impl Service<Request> for StateService {
                 let guard = self.start_mining_candidate(block);
 
                 async move { Ok(Response::MiningCandidate(guard)) }.boxed()
+            }
+
+            // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+            // The expected error type for this request is `PreciousError`.
+            Request::PreciousBlock(block_hash) => {
+                let rsp_rx = tokio::task::block_in_place(move || {
+                    span.in_scope(|| self.send_precious_block(block_hash))
+                });
+
+                let span = Span::current();
+                async move {
+                    tokio::time::timeout(WRITE_TASK_RESPONSE_TIMEOUT, rsp_rx)
+                        .await
+                        .map_err(|_elapsed| PreciousError::PreciousRequestTimedOut)?
+                        .map_err(|_recv_error| PreciousError::PreciousRequestDropped)
+                        .and_then(|result| result)
+                        .map_err(BoxError::from)
+                        .map(Response::Precious)
+                }
+                .instrument(span)
+                .boxed()
             }
 
             // Runs concurrently using the ReadStateService
