@@ -114,8 +114,8 @@ impl Transaction {
 
     /// Compute the sighash for this transaction.
     ///
-    /// `pq_spent_outputs` holds the post-quantum (PQ) coin that each PQ input spends, in PQ input
-    /// order, see [`SigHasher::new`].
+    /// `pq_spent_outputs` holds the outpoint and post-quantum (PQ) coin that each PQ input spends,
+    /// in PQ input order, see [`SigHasher::new`].
     ///
     /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
     /// or if a V5 or later transaction isn't given one previous output for each transparent input
@@ -126,7 +126,7 @@ impl Transaction {
         network_upgrade: NetworkUpgrade,
         hash_type: sighash::HashType,
         all_previous_outputs: std::sync::Arc<Vec<transparent::Output>>,
-        pq_spent_outputs: std::sync::Arc<Vec<transparent::PqOutput>>,
+        pq_spent_outputs: std::sync::Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> Result<sighash::SigHash, Error> {
         if self.tx_version() == TxVersion::V7 && input_index_script_code.is_none() {
@@ -146,8 +146,8 @@ impl Transaction {
 
     /// Returns a [`SigHasher`] for this transaction.
     ///
-    /// `pq_spent_outputs` holds the post-quantum (PQ) coin that each PQ input spends, in PQ input
-    /// order, see [`SigHasher::new`].
+    /// `pq_spent_outputs` holds the outpoint and post-quantum (PQ) coin that each PQ input spends,
+    /// in PQ input order, see [`SigHasher::new`].
     ///
     /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
     /// or if a V5 or later transaction isn't given one previous output for each transparent input
@@ -156,7 +156,7 @@ impl Transaction {
         &self,
         network_upgrade: NetworkUpgrade,
         all_previous_outputs: std::sync::Arc<Vec<transparent::Output>>,
-        pq_spent_outputs: std::sync::Arc<Vec<transparent::PqOutput>>,
+        pq_spent_outputs: std::sync::Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
     ) -> Result<sighash::SigHasher, Error> {
         sighash::SigHasher::new(
             self,

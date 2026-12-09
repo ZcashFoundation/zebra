@@ -1055,7 +1055,7 @@ pub fn mempool_standard_input_scripts(
 /// - An input script above the size limit fails with [`TransactionError::NonStandardInputs`].
 pub fn mempool_standard_pq_inputs(
     tx: &Transaction,
-    pq_spent_outputs: &[transparent::PqOutput],
+    pq_spent_outputs: &[(transparent::OutPoint, transparent::PqOutput)],
 ) -> Result<(), TransactionError> {
     let pq_inputs = tx.pq_inputs();
     if pq_inputs.len() != pq_spent_outputs.len() {
@@ -1067,7 +1067,7 @@ pub fn mempool_standard_pq_inputs(
         )));
     }
 
-    for (input, coin) in pq_inputs.iter().zip(pq_spent_outputs) {
+    for (input, (_outpoint, coin)) in pq_inputs.iter().zip(pq_spent_outputs) {
         // Consensus rule: the input script reveals the body that the coin commits to.
         zebra_script::authenticate_pq_input(input, coin)?;
 

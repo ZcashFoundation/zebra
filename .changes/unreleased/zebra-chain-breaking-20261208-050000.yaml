@@ -1,4 +1,4 @@
 project: zebra-chain
 kind: breaking
-body: '`transaction::SigHasher::new`, `Transaction::sighash` and `Transaction::sighasher` take the post-quantum (PQ) coins that the PQ inputs of a transaction spend, in PQ input order. Every V7 signature hash commits to them ([ZIP 248](https://zips.z.cash/zip-0248)), and these functions return an error for a V7 transaction without one coin for each PQ input. Added `SigHasher::v7_pq_input_sighash`, which returns the signature hash of a PQ input.'
+body: '`transaction::SigHasher::new`, `Transaction::sighash` and `Transaction::sighasher` take the outpoints and post-quantum (PQ) coins that the PQ inputs of a transaction spend, in PQ input order, and return an error if an outpoint is not the one its PQ input names. Every V7 signature hash commits to them ([ZIP 248](https://zips.z.cash/zip-0248)), and these functions return an error for a V7 transaction without one coin for each PQ input. Added `SigHasher::v7_pq_input_sighash`, which returns the signature hash of a PQ input.'
 time: 2026-12-08T05:00:00.000000000Z

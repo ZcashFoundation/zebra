@@ -103,8 +103,9 @@ pub struct CachedFfiTransaction {
     /// being verified.
     all_previous_outputs: Arc<Vec<transparent::Output>>,
 
-    /// The post-quantum (PQ) coins that the PQ inputs of the transaction spend, in PQ input order.
-    pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
+    /// The outpoints and post-quantum (PQ) coins that the PQ inputs of the transaction spend, in
+    /// PQ input order.
+    pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
 
     /// The sighasher context to use to compute sighashes.
     sighasher: SigHasher,
@@ -134,16 +135,18 @@ enum InputKind {
 impl CachedFfiTransaction {
     /// Construct a `CachedFfiTransaction` from a `Transaction`, the outputs from previous
     /// transactions that match each input in the transaction being verified, and the
-    /// post-quantum (PQ) coins that its PQ inputs spend, for verification on `network`.
+    /// outpoints and post-quantum (PQ) coins that its PQ inputs spend, for verification on
+    /// `network`.
     ///
     /// `all_previous_outputs` follows the order of the transparent inputs, and `pq_spent_outputs`
-    /// the order of the PQ inputs. Every V7 signature hash commits to the PQ coins, so the
+    /// the order of the PQ inputs. Returns an error if an outpoint isn't the one its PQ input
+    /// names. Every V7 signature hash commits to the PQ coins, so the
     /// signatures of the transparent inputs depend on them too. The signatures of PQ inputs also
     /// commit to the kind of `network`.
     pub fn new(
         transaction: Arc<zebra_chain::transaction::Transaction>,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
-        pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
+        pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
         network: &Network,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
@@ -327,7 +330,8 @@ impl CachedFfiTransaction {
             output.zcash_serialize(&mut writer)?;
         }
         CompactSizeMessage::try_from(self.pq_spent_outputs.len())?.zcash_serialize(&mut writer)?;
-        for coin in self.pq_spent_outputs.iter() {
+        // The outpoints are the transaction's own: `SigHasher::new` refused any other.
+        for (_outpoint, coin) in self.pq_spent_outputs.iter() {
             writer.write_all(&coin.value.zatoshis().to_le_bytes())?;
             writer.write_all(&coin.lock.lookup_key())?;
         }
@@ -370,7 +374,7 @@ impl CachedFfiTransaction {
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
         let input = self.pq_vin().get(pq_input_index).ok_or(Error::TxIndex)?;
-        let coin = self
+        let (_outpoint, coin) = self
             .pq_spent_outputs
             .get(pq_input_index)
             .filter(|_| self.pq_spent_outputs.len() == self.pq_vin().len())
@@ -631,11 +635,11 @@ fn pq_script_sigop_count(unlock_script: &[u8], lock: &transparent::PqLock) -> u3
 /// Returns the signature checks of all post-quantum (PQ) inputs of `tx`, see
 /// [`pq_input_sigop_count`].
 ///
-/// `pq_spent_outputs` holds the PQ coin that each PQ input spends, in PQ input order. A PQ input
-/// without one counts nothing here, and verification rejects its transaction.
+/// `pq_spent_outputs` holds the outpoint and PQ coin that each PQ input spends, in PQ input
+/// order. A PQ input without one counts nothing here, and verification rejects its transaction.
 pub fn pq_sigop_count(
     tx: &zebra_chain::transaction::Transaction,
-    pq_spent_outputs: &[transparent::PqOutput],
+    pq_spent_outputs: &[(transparent::OutPoint, transparent::PqOutput)],
 ) -> u32 {
     let Some(bundle) = tx.transparent_bundle() else {
         return 0;
@@ -645,7 +649,9 @@ pub fn pq_sigop_count(
         .pq_inputs()
         .iter()
         .zip(pq_spent_outputs)
-        .map(|(input, coin)| pq_script_sigop_count(&input.script_sig().0 .0, &coin.lock))
+        .map(|(input, (_outpoint, coin))| {
+            pq_script_sigop_count(&input.script_sig().0 .0, &coin.lock)
+        })
         .fold(0, u32::saturating_add)
 }
 

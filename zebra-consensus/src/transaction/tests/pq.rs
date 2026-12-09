@@ -409,9 +409,19 @@ impl Spend {
             &self.transaction(),
             NetworkUpgrade::Nu8,
             Arc::new(self.legacy_coins.clone()),
-            Arc::new(self.pq_coins.clone()),
+            Arc::new(self.pq_spent()),
         )
         .expect("the spend is a V7 transaction with its coins")
+    }
+
+    /// Returns the outpoint and coin that each PQ input spends, in PQ input order.
+    pub(crate) fn pq_spent(&self) -> Vec<(OutPoint, transparent::PqOutput)> {
+        self.parts
+            .pq_inputs
+            .iter()
+            .map(|input| input.outpoint)
+            .zip(self.pq_coins.iter().copied())
+            .collect()
     }
 
     /// Returns the transaction.
@@ -457,12 +467,14 @@ impl Spend {
             })
             .collect();
         let pq = transaction
-            .pq_inputs()
-            .iter()
-            .map(|input| {
-                coins[&input.outpoint]
-                    .pq_output()
-                    .expect("PQ inputs spend PQ coins")
+            .pq_spent_outpoints()
+            .map(|outpoint| {
+                (
+                    outpoint,
+                    coins[&outpoint]
+                        .pq_output()
+                        .expect("PQ inputs spend PQ coins"),
+                )
             })
             .collect();
 
@@ -1613,7 +1625,7 @@ async fn the_mempool_counts_pq_checks_towards_the_sigop_limit_before_verifying_t
     let transaction = spend.transaction();
     assert_eq!(transaction.sigops(), 3_986);
     assert_eq!(
-        zebra_script::pq_sigop_count(&transaction, &spend.pq_coins),
+        zebra_script::pq_sigop_count(&transaction, &spend.pq_spent()),
         15
     );
 

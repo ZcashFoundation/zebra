@@ -289,8 +289,9 @@ impl PrecomputedTxData {
     /// For V4 transactions, uses the network upgrade's consensus branch ID for the sighash,
     /// which must match the branch ID used when the transaction was signed.
     ///
-    /// `pq_spent_outputs` holds the post-quantum (PQ) coin that each PQ input of `tx` spends, in
-    /// PQ input order. Every V7 signature hash commits to them.
+    /// `pq_spent_outputs` holds the outpoint and post-quantum (PQ) coin that each PQ input of `tx`
+    /// spends, in PQ input order. Every V7 signature hash commits to the coins, and
+    /// `zcash_primitives` checks each outpoint against its input.
     ///
     /// Returns an error if `nu` doesn't have a valid consensus branch ID, or if a V5 or later
     /// transaction isn't given one previous output for each transparent input and one PQ coin
@@ -299,7 +300,7 @@ impl PrecomputedTxData {
         tx: &Transaction,
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
-        pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
+        pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
     ) -> Result<PrecomputedTxData, Error> {
         let branch_id = nu
             .branch_id()
@@ -327,7 +328,7 @@ impl PrecomputedTxData {
         tx: &crate::transaction::Transaction,
         branch_id: zcash_protocol::consensus::BranchId,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
-        pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
+        pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
     ) -> Result<PrecomputedTxData, Error> {
         let inner = tx.inner();
 
@@ -364,30 +365,22 @@ impl PrecomputedTxData {
         };
 
         // Every V7 signature hash commits to the PQ coins that the transaction spends, so
-        // `zcash_primitives` needs each of them, with the outpoint of the input that spends it.
-        let pq_outpoints: Vec<_> = data_with_branch_id
-            .transparent_bundle()
-            .map(|bundle| {
-                bundle
-                    .pq_inputs()
-                    .iter()
-                    .map(|input| input.prevout().clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if pq_outpoints.len() != pq_spent_outputs.len() {
-            return Err(Error::Conversion(format!(
-                "a transaction with {} post-quantum inputs was given {} spent post-quantum coins",
-                pq_outpoints.len(),
-                pq_spent_outputs.len(),
-            )));
-        }
-        let pq_inputs = pq_outpoints
-            .into_iter()
-            .zip(pq_spent_outputs.iter())
+        // `zcash_primitives` needs each of them, with the outpoint the caller found it at. It
+        // refuses a list whose length or outpoints don't match the PQ inputs, so a caller that
+        // loads coins in the wrong order gets an error instead of a wrong signature hash.
+        let pq_inputs = pq_spent_outputs
+            .iter()
             .map(|(outpoint, coin)| {
                 zcash_transparent::bundle::pq::Output::try_from(*coin)
-                    .map(|coin| (outpoint, coin))
+                    .map(|coin| {
+                        (
+                            zcash_transparent::bundle::OutPoint::new(
+                                outpoint.hash.0,
+                                outpoint.index,
+                            ),
+                            coin,
+                        )
+                    })
                     .map_err(|error| Error::Conversion(error.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;

@@ -410,7 +410,7 @@ where
         (
             HashMap<transparent::OutPoint, transparent::Utxo>,
             Vec<transparent::Output>,
-            Vec<transparent::PqOutput>,
+            Vec<(transparent::OutPoint, transparent::PqOutput)>,
         ),
         TransactionError,
     > {
@@ -434,15 +434,16 @@ where
 
         let spent_outputs: Vec<transparent::Output> = spent_outputs.into_iter().flatten().collect();
 
-        let pq_inputs = tx.pq_inputs();
-        let mut pq_spent_outputs = Vec::with_capacity(pq_inputs.len());
-        for (pq_input_index, input) in pq_inputs.iter().enumerate() {
-            let utxo = Self::block_spent_utxo(input.outpoint, &known_utxos, state.clone()).await?;
+        // Pair each PQ coin with the outpoint it was loaded from, so the signature hasher can
+        // refuse a coin loaded for another input.
+        let mut pq_spent_outputs = Vec::new();
+        for (pq_input_index, outpoint) in tx.pq_spent_outpoints().enumerate() {
+            let utxo = Self::block_spent_utxo(outpoint, &known_utxos, state.clone()).await?;
             let pq_output = utxo
                 .pq_output()
                 .ok_or(TransactionError::PqInputSpendsLegacyCoin { pq_input_index })?;
-            pq_spent_outputs.push(pq_output);
-            spent_utxos.insert(input.outpoint, utxo);
+            pq_spent_outputs.push((outpoint, pq_output));
+            spent_utxos.insert(outpoint, utxo);
         }
 
         Ok((spent_utxos, spent_outputs, pq_spent_outputs))
@@ -771,7 +772,7 @@ where
         (
             HashMap<transparent::OutPoint, transparent::Utxo>,
             Vec<transparent::Output>,
-            Vec<transparent::PqOutput>,
+            Vec<(transparent::OutPoint, transparent::PqOutput)>,
             Vec<transparent::OutPoint>,
         ),
         TransactionError,
@@ -801,17 +802,18 @@ where
             }
         }
 
-        let pq_inputs = tx.pq_inputs();
-        let mut pq_spent_outputs = Vec::with_capacity(pq_inputs.len());
-        for (pq_input_index, input) in pq_inputs.iter().enumerate() {
-            let utxo = Self::best_chain_utxo(input.outpoint, state.clone())
+        // Pair each PQ coin with the outpoint it was loaded from, so the signature hasher can
+        // refuse a coin loaded for another input.
+        let mut pq_spent_outputs = Vec::new();
+        for (pq_input_index, outpoint) in tx.pq_spent_outpoints().enumerate() {
+            let utxo = Self::best_chain_utxo(outpoint, state.clone())
                 .await?
                 .ok_or(TransactionError::PqInputNotInBestChain { pq_input_index })?;
             let pq_output = utxo
                 .pq_output()
                 .ok_or(TransactionError::PqInputSpendsLegacyCoin { pq_input_index })?;
-            pq_spent_outputs.push(pq_output);
-            spent_utxos.insert(input.outpoint, utxo);
+            pq_spent_outputs.push((outpoint, pq_output));
+            spent_utxos.insert(outpoint, utxo);
         }
 
         if let Some(mempool) = mempool {

@@ -395,7 +395,12 @@ async fn fund_and_spend_pq_coin_across_nu8() -> Result<()> {
             &unsigned,
             NetworkUpgrade::Nu8,
             Arc::new(Vec::new()),
-            Arc::new(funding.pq_outputs()),
+            Arc::new(
+                unsigned
+                    .pq_spent_outpoints()
+                    .zip(funding.pq_outputs())
+                    .collect(),
+            ),
         )?;
         let signature = key.sign_pq_input(&sighasher, NetworkKind::Regtest, 0);
         let spend = v7(

@@ -178,7 +178,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
         let transaction = spend.transaction();
         assert_eq!(transaction.sigops(), legacy_sigops);
         assert_eq!(
-            zebra_script::pq_sigop_count(&transaction, &spend.pq_coins),
+            zebra_script::pq_sigop_count(&transaction, &spend.pq_spent()),
             pq_checks
         );
 

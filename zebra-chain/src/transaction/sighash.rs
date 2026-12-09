@@ -84,9 +84,10 @@ impl SigHasher {
     /// Create a new SigHasher for the given transaction.
     ///
     /// `all_previous_outputs` holds the output that each transparent input spends, in input
-    /// order. `pq_spent_outputs` holds the post-quantum (PQ) coin that each PQ input spends, in
-    /// PQ input order. Every V7 signature hash, of a transparent input, a PQ input or a shielded
-    /// signature, commits to the PQ coins ([ZIP 248]).
+    /// order. `pq_spent_outputs` holds the outpoint and post-quantum (PQ) coin that each PQ input
+    /// spends, in PQ input order. Every V7 signature hash, of a transparent input, a PQ input or
+    /// a shielded signature, commits to the PQ coins ([ZIP 248]). Returns an error if an outpoint
+    /// isn't the one its PQ input names, so a coin can't sign for another input.
     ///
     /// Returns an error if `nu` doesn't match the transaction's consensus branch ID or has none,
     /// or if a V5 or later transaction isn't given one previous output for each transparent input
@@ -97,7 +98,7 @@ impl SigHasher {
         trans: &Transaction,
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
-        pq_spent_outputs: Arc<Vec<transparent::PqOutput>>,
+        pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
     ) -> Result<Self, Error> {
         Ok(SigHasher {
             precomputed_tx_data: PrecomputedTxData::new(

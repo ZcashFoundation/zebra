@@ -64,11 +64,15 @@ fn zip248_valid_vectors() {
                 lock_script: transparent::Script::new(script),
             })
             .collect();
-        // Every signature hash commits to the post-quantum (PQ) coins that the transaction spends.
-        let pq_spent: Vec<_> = test
-            .pq_spent_coins
-            .iter()
-            .map(|coin| pq_coin((*coin).try_into().expect("a PQ coin is 42 bytes")))
+        // Every signature hash commits to the post-quantum (PQ) coins that the transaction spends,
+        // with the outpoint of each.
+        let pq_spent: Vec<_> = tx
+            .pq_spent_outpoints()
+            .zip(
+                test.pq_spent_coins
+                    .iter()
+                    .map(|coin| pq_coin((*coin).try_into().expect("a PQ coin is 42 bytes"))),
+            )
             .collect();
         let hasher = match SigHasher::new(
             &tx,
@@ -152,7 +156,10 @@ fn zip248_pq_vectors() {
                 lock_script: transparent::Script::new(script),
             })
             .collect();
-        let pq_spent: Vec<_> = test.pq_spent_outputs.iter().map(pq_coin).collect();
+        let pq_spent: Vec<_> = tx
+            .pq_spent_outpoints()
+            .zip(test.pq_spent_outputs.iter().map(pq_coin))
+            .collect();
         let hasher = SigHasher::new(
             &tx,
             NetworkUpgrade::Nu8,

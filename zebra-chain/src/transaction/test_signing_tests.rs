@@ -531,6 +531,52 @@ fn v7_coinbase_reports_what_zcash_primitives_does_not_build() {
     }
 }
 
+/// The signature hasher refuses a PQ coin paired with an outpoint that its PQ input doesn't
+/// name, or a list with too few coins, so a caller that loads coins in the wrong order gets an
+/// error instead of a wrong signature hash.
+#[test]
+fn the_sighasher_refuses_pq_coins_for_other_outpoints() {
+    use crate::transaction::LockTime;
+
+    let _init_guard = zebra_test::init();
+
+    let lock = transparent::PqLock {
+        format: transparent::PqFormat::ZERO,
+        scheme: transparent::PqScheme::BONSAI,
+        commitment: [3; transparent::PQ_COMMITMENT_LEN],
+    };
+    let coin = transparent::PqOutput::new(Amount::try_from(10_000).expect("valid amount"), lock);
+    let outpoint = |index| transparent::OutPoint {
+        hash: transaction::Hash([1; 32]),
+        index,
+    };
+    let pq_input = |index| transparent::PqInput {
+        outpoint: outpoint(index),
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[]),
+    };
+    let tx = Transaction::test_v7(
+        Vec::new(),
+        Vec::new(),
+        vec![pq_input(0), pq_input(1)],
+        Vec::new(),
+        LockTime::unlocked(),
+        Height(10),
+    );
+    let sighasher = |coins: Vec<(transparent::OutPoint, transparent::PqOutput)>| {
+        tx.sighasher(
+            NetworkUpgrade::Nu8,
+            std::sync::Arc::new(Vec::new()),
+            std::sync::Arc::new(coins),
+        )
+    };
+
+    assert!(sighasher(vec![(outpoint(0), coin), (outpoint(1), coin)]).is_ok());
+    assert!(sighasher(vec![(outpoint(1), coin), (outpoint(0), coin)]).is_err());
+    assert!(sighasher(vec![(outpoint(0), coin), (outpoint(2), coin)]).is_err());
+    assert!(sighasher(vec![(outpoint(0), coin)]).is_err());
+}
+
 /// A [`transaction::PqSigningKey`] owns coins locked to the format 0 commitment to its single-key
 /// body, and signs the message of a PQ input with a Bonsai signature and the `SIGHASH_ALL` byte.
 /// Its unlock scripts use the shortest pushes.
@@ -572,7 +618,7 @@ fn a_pq_signing_key_signs_the_message_of_a_pq_input() {
         .sighasher(
             NetworkUpgrade::Nu8,
             std::sync::Arc::new(Vec::new()),
-            std::sync::Arc::new(vec![coin]),
+            std::sync::Arc::new(tx.pq_spent_outpoints().zip([coin]).collect()),
         )
         .expect("the transaction has the NU8 branch ID and its PQ coin");
     let signature = key.sign_pq_input(&sighasher, NetworkKind::Regtest, 0);

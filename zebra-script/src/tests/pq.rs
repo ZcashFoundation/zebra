@@ -42,6 +42,14 @@ const SPENT_VALUE: u64 = 10_000;
 /// The value of the output that a [`pq_spend`] creates.
 const OUTPUT_VALUE: u64 = 1;
 
+/// Pairs `coins` with the outpoints that the PQ inputs of `tx` spend, in PQ input order.
+fn with_outpoints(
+    tx: &Transaction,
+    coins: &[transparent::PqOutput],
+) -> Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>> {
+    Arc::new(tx.pq_spent_outpoints().zip(coins.iter().copied()).collect())
+}
+
 /// Returns the Regtest network that the PQ tests verify on, with NU8 active from height 1.
 fn regtest() -> Network {
     Network::new_regtest(
@@ -165,11 +173,12 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
 
     // The legacy input signs with `SIGHASH_ALL`, for the PQ coins that the signer sees.
     let sign = |seen_coins: &[transparent::PqOutput]| {
+        let unsigned = pq_spend(&[], seen_coins);
         let sighash = SigHasher::new(
-            &pq_spend(&[], seen_coins),
+            &unsigned,
             NetworkUpgrade::Nu8,
             previous_outputs(&lock_script),
-            Arc::new(seen_coins.to_vec()),
+            with_outpoints(&unsigned, seen_coins),
         )
         .expect("the transaction has the NU8 branch ID, a spent output and its PQ coins")
         .sighash(HashType::ALL, Some((0, lock_script.clone())));
@@ -182,10 +191,11 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
         Arc::new(pq_spend(&push, seen_coins))
     };
     let is_valid = |tx: Arc<Transaction>| {
+        let coins = with_outpoints(&tx, &coins);
         CachedFfiTransaction::new(
             tx,
             previous_outputs(&lock_script),
-            Arc::new(coins.to_vec()),
+            coins,
             &regtest(),
             NetworkUpgrade::Nu8,
         )
@@ -232,10 +242,11 @@ fn the_context_digest_commits_to_the_spent_pq_coins() {
 
     let coins = [pq_coin(4000, 5), pq_coin(1000, 6)];
     let context_digest = |coins: &[transparent::PqOutput]| {
+        let tx = Arc::new(pq_spend(&[], coins));
         CachedFfiTransaction::new(
-            Arc::new(pq_spend(&[], coins)),
+            tx.clone(),
             previous_outputs(&[0x51]),
-            Arc::new(coins.to_vec()),
+            with_outpoints(&tx, coins),
             &regtest(),
             NetworkUpgrade::Nu8,
         )
@@ -262,10 +273,11 @@ fn the_pq_context_digest_commits_to_the_input_kind_and_the_network() {
 
     let coins = [pq_coin(4000, 5)];
     let cached = |network: &Network| {
+        let tx = Arc::new(pq_spend(&[], &coins));
         CachedFfiTransaction::new(
-            Arc::new(pq_spend(&[], &coins)),
+            tx.clone(),
             previous_outputs(&[0x51]),
-            Arc::new(coins.to_vec()),
+            with_outpoints(&tx, &coins),
             network,
             NetworkUpgrade::Nu8,
         )
@@ -390,11 +402,12 @@ fn pq_message(
 ) -> Vec<u8> {
     // The message does not depend on the unlock script, so the input can be signed before it
     // has one.
+    let unsigned = pq_only_spend(&[], lock_time, sequence);
     SigHasher::new(
-        &pq_only_spend(&[], lock_time, sequence),
+        &unsigned,
         NetworkUpgrade::Nu8,
         Arc::new(Vec::new()),
-        Arc::new(vec![bonsai_coin(commitment)]),
+        with_outpoints(&unsigned, &[bonsai_coin(commitment)]),
     )
     .expect("the transaction has the NU8 branch ID and its PQ coin")
     .pq_signed_message(network, 0)
@@ -435,10 +448,11 @@ fn eval_raw(
     lock_time: LockTime,
     sequence: u32,
 ) -> Result<(), Error> {
+    let tx = Arc::new(pq_only_spend(unlock_script, lock_time, sequence));
     CachedFfiTransaction::new(
-        Arc::new(pq_only_spend(unlock_script, lock_time, sequence)),
+        tx.clone(),
         Arc::new(Vec::new()),
-        Arc::new(vec![bonsai_coin(commitment)]),
+        with_outpoints(&tx, &[bonsai_coin(commitment)]),
         &regtest(),
         NetworkUpgrade::Nu8,
     )?
@@ -1044,14 +1058,16 @@ fn a_signature_cannot_be_copied() {
     let unlock_script = input_script(&[signature], &body);
     assert_eq!(unlock_script.len(), 7_903);
 
+    let tx = Arc::new(pq_only_spend(
+        &unlock_script,
+        LockTime::unlocked(),
+        u32::MAX,
+    ));
+    let coins = with_outpoints(&tx, &[bonsai_coin(commitment)]);
     let cached = CachedFfiTransaction::new(
-        Arc::new(pq_only_spend(
-            &unlock_script,
-            LockTime::unlocked(),
-            u32::MAX,
-        )),
+        tx,
         Arc::new(Vec::new()),
-        Arc::new(vec![bonsai_coin(commitment)]),
+        coins,
         &regtest(),
         NetworkUpgrade::Nu8,
     )
@@ -1089,14 +1105,16 @@ fn a_threshold_is_charged_for_its_signatures_not_its_keys() {
     let mut arguments = vec![Vec::new(); 19];
     arguments.extend([signature.clone(), signature]);
 
+    let tx = Arc::new(pq_only_spend(
+        &input_script(&arguments, &body),
+        LockTime::unlocked(),
+        u32::MAX,
+    ));
+    let coins = with_outpoints(&tx, &[bonsai_coin(commitment)]);
     let cached = CachedFfiTransaction::new(
-        Arc::new(pq_only_spend(
-            &input_script(&arguments, &body),
-            LockTime::unlocked(),
-            u32::MAX,
-        )),
+        tx,
         Arc::new(Vec::new()),
-        Arc::new(vec![bonsai_coin(commitment)]),
+        coins,
         &regtest(),
         NetworkUpgrade::Nu8,
     )

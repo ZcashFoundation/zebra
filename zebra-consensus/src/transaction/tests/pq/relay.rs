@@ -269,14 +269,14 @@ fn pq_inputs_count_their_signature_checks_and_are_standard() {
     assert_eq!(cached.p2sh_sigops(), 1);
     assert_eq!(cached.is_valid_pq(0), Ok(()));
     assert_eq!(
-        check::mempool_standard_pq_inputs(&transaction, &spend.pq_coins),
+        check::mempool_standard_pq_inputs(&transaction, &spend.pq_spent()),
         Ok(())
     );
 
     let mut unrevealed = spend.clone();
     unrevealed.parts.pq_inputs[0].unlock_script = pq_unlock_script(&[], &[OP_TRUE; 4]);
     assert_eq!(
-        check::mempool_standard_pq_inputs(&unrevealed.transaction(), &unrevealed.pq_coins),
+        check::mempool_standard_pq_inputs(&unrevealed.transaction(), &unrevealed.pq_spent()),
         Err(TransactionError::Script(
             zebra_script::Error::PqCommitmentMismatch
         )),
@@ -293,7 +293,7 @@ fn a_pq_input_with_twenty_checks_is_standard() {
     let transaction = spend.transaction();
     assert_eq!(spend.cached(transaction.clone()).p2sh_sigops(), 20);
     assert_eq!(
-        check::mempool_standard_pq_inputs(&transaction, &spend.pq_coins),
+        check::mempool_standard_pq_inputs(&transaction, &spend.pq_spent()),
         Ok(())
     );
 }
@@ -313,7 +313,7 @@ async fn the_mempool_accepts_a_twenty_of_twenty_pq_spend() {
     body.extend([0x01, 20, OP_NUMEQUAL]);
     let spend = standard_spend_with_body(&body, |signature| vec![signature; 20]);
     assert_eq!(
-        zebra_script::pq_sigop_count(&spend.transaction(), &spend.pq_coins),
+        zebra_script::pq_sigop_count(&spend.transaction(), &spend.pq_spent()),
         20
     );
 
@@ -337,7 +337,7 @@ async fn the_mempool_bounds_a_pq_input_script_before_verifying_it() {
     ] {
         let spend = padded_to(Spend::signed(), size);
         assert_eq!(
-            check::mempool_standard_pq_inputs(&spend.transaction(), &spend.pq_coins),
+            check::mempool_standard_pq_inputs(&spend.transaction(), &spend.pq_spent()),
             expected,
             "{size} bytes",
         );
@@ -392,7 +392,7 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
     assert_eq!(
         zebra_script::pq_sigop_count(
             &unexecuted_checks.transaction(),
-            &unexecuted_checks.pq_coins
+            &unexecuted_checks.pq_spent()
         ),
         20
     );

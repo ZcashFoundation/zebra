@@ -1239,7 +1239,11 @@ fn every_v7_sighash(
         .sighasher(
             NetworkUpgrade::Nu8,
             Arc::new(previous_outputs.to_vec()),
-            Arc::new(pq_coins.to_vec()),
+            Arc::new(
+                tx.pq_spent_outpoints()
+                    .zip(pq_coins.iter().copied())
+                    .collect(),
+            ),
         )
         .expect("the transaction has the NU8 branch ID, a spent output and a PQ coin per input");
 
