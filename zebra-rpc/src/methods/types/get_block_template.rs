@@ -486,7 +486,7 @@ pub struct MinerParams {
     /// Address for receiving miner subsidy and tx fees.
     addr: Address,
 
-    /// Optional data to include in the coinbase input script.
+    /// Optional data to include in the coinbase input script, or in a V7 coinbase bundle.
     data: Option<PushValue>,
 
     /// Optional shielded memo for the miner's coinbase transaction.
@@ -537,7 +537,7 @@ impl ShieldedPool {
     }
 }
 
-/// Builds the coinbase input data for a block Zebra constructs: the [`ZEBRA_COINBASE_MARKER`],
+/// Builds the coinbase data for a block Zebra constructs: the [`ZEBRA_COINBASE_MARKER`],
 /// followed by the [`ZEBRA_COINBASE_SEPARATOR`] and `extra` when `extra` is non-empty.
 fn coinbase_data(extra: &[u8]) -> Vec<u8> {
     let mut bytes = ZEBRA_COINBASE_MARKER.as_bytes().to_vec();

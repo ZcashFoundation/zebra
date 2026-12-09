@@ -41,12 +41,22 @@ type SelectedMempoolTx = (InBlockTxDependenciesDepth, VerifiedUnminedTx);
 #[cfg(not(test))]
 type SelectedMempoolTx = VerifiedUnminedTx;
 
+/// The most bytes that the fees of a block add to its V7 coinbase transaction ([ZIP 248]).
+///
+/// A V7 transaction has a 10-byte entry for each nonzero value pool delta. The fees add the fee
+/// entry and, if the block subsidy is zero, the entries of the coinbase bundle and of the pool
+/// that pays the miner.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+const V7_COINBASE_FEE_BYTES: usize = 30;
+
 /// Selects mempool transactions for block production according to [ZIP-317],
 /// using a fake coinbase transaction and the mempool.
 ///
 /// The sizing coinbase must have at least the bytes, sigops, and shielded components of the
 /// fee-bearing coinbase. Both use the same subsidy and miner parameters; changing only the
-/// reward amount does not change these costs.
+/// reward amount does not change these costs, except for the [`V7_COINBASE_FEE_BYTES`] that are
+/// reserved separately.
 ///
 /// Returns selected transactions from `mempool_txs`.
 ///
@@ -132,6 +142,13 @@ pub fn select_mempool_transactions(
     if !remaining_shielded.try_add(&coinbase) {
         return Ok(selected_txs);
     }
+    let fee_bytes = match coinbase.coinbase_bundle() {
+        Some(_) => V7_COINBASE_FEE_BYTES,
+        None => 0,
+    };
+    let Some(block_bytes) = block_bytes.checked_sub(fee_bytes) else {
+        return Ok(selected_txs);
+    };
     remaining_block_bytes = block_bytes;
     remaining_block_sigops = block_sigops;
 

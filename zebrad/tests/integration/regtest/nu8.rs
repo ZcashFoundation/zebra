@@ -70,6 +70,7 @@ async fn template_with(
                 .iter()
                 .any(|candidate| candidate.hash() == tx.hash())
             {
+                assert_eq!(block.transactions[0].version(), 7, "the coinbase is V7");
                 return Ok((block, height));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
