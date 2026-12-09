@@ -56,7 +56,7 @@ pub struct Chain {
     inner: ChainInner,
 
     /// In-memory tie-break preference for this tip, cleared when extending or forking the chain.
-    pub(super) precious_rank: Option<u64>,
+    pub(super) is_precious: bool,
 
     // Diagnostics
     //
@@ -332,7 +332,7 @@ impl Chain {
         let mut chain = Self {
             network: network.clone(),
             inner,
-            precious_rank: None,
+            is_precious: false,
             last_fork_height: None,
             detached_index_entries: Default::default(),
             index_removals_since_rebuild: 0,
@@ -359,7 +359,7 @@ impl Chain {
     /// even if the blocks in the two chains are equal.
     #[cfg(any(test, feature = "proptest-impl"))]
     pub fn eq_internal_state(&self, other: &Chain) -> bool {
-        self.inner == other.inner && self.precious_rank == other.precious_rank
+        self.inner == other.inner && self.is_precious == other.is_precious
     }
 
     /// Returns the last fork height if that height is still in the non-finalized state.
@@ -409,7 +409,7 @@ impl Chain {
 
         tracing::debug!(block = %block.block, "adding block to chain");
         self.blocks.insert(block.height, Arc::new(block));
-        self.precious_rank = None;
+        self.is_precious = false;
 
         Ok(self)
     }
@@ -494,7 +494,7 @@ impl Chain {
         }
 
         let mut forked = self.clone();
-        forked.precious_rank = None;
+        forked.is_precious = false;
 
         // Revert blocks above the fork
         while forked.non_finalized_tip_hash() != fork_tip {
@@ -2655,10 +2655,10 @@ impl Ord for Chain {
     /// interior mutability. The tip block's `received_time` is set by the block verifier
     /// before the block is pushed onto a chain, and is never modified afterwards.
     ///
-    /// Precious ranks must only change after removing a chain from
+    /// The precious preference must only change after removing a chain from
     /// [`NonFinalizedState::chain_set`][2], followed by reinsertion.
     ///
-    /// `cmp` returns [`Ordering::Equal`] only when cumulative work, precious rank,
+    /// `cmp` returns [`Ordering::Equal`] only when cumulative work, precious preference,
     /// receipt time, and tip hash match. Inserting an equal chain is a no-op;
     /// callers replacing an existing chain must remove it first.
     ///
@@ -2668,7 +2668,7 @@ impl Ord for Chain {
     fn cmp(&self, other: &Self) -> Ordering {
         self.partial_cumulative_work
             .cmp(&other.partial_cumulative_work)
-            .then_with(|| self.precious_rank.cmp(&other.precious_rank))
+            .then_with(|| self.is_precious.cmp(&other.is_precious))
             .then_with(|| {
                 let self_tip = self
                     .tip_block()
@@ -2698,7 +2698,7 @@ impl PartialOrd for Chain {
 
 impl PartialEq for Chain {
     /// Chain equality for [`NonFinalizedState::chain_set`][1], using proof of work,
-    /// precious rank, the tip block's receipt time, then the tip block hash.
+    /// precious preference, the tip block's receipt time, then the tip block hash.
     ///
     /// [1]: super::NonFinalizedState::chain_set
     fn eq(&self, other: &Self) -> bool {

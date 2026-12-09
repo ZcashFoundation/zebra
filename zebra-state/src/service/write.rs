@@ -488,6 +488,11 @@ impl WriteBlockWorkerTask {
         let mut candidate_trees: Option<PrecomputedTrees> = None;
 
         while let Some(msg) = non_finalized_block_write_receiver.blocking_recv() {
+            // Answers a request that can change the chains, once `publish` has been handled.
+            let mut respond: Option<Box<dyn FnOnce()>> = None;
+            // Whether that request changed the chains, so they have to be published.
+            let mut publish = true;
+
             let queued_child_and_rsp_tx = match msg {
                 NonFinalizedWriteMessage::Commit(queued_child) => Some(queued_child),
                 NonFinalizedWriteMessage::MiningCandidate { block, rsp_tx } => {
@@ -513,47 +518,58 @@ impl WriteBlockWorkerTask {
                 }
                 NonFinalizedWriteMessage::Invalidate { hash, rsp_tx } => {
                     tracing::info!(?hash, "invalidating a block in the non-finalized state");
-                    let _ = rsp_tx.send(non_finalized_state.invalidate_block(hash));
+                    let result = non_finalized_state.invalidate_block(hash);
+                    respond = Some(Box::new(move || {
+                        let _ = rsp_tx.send(result);
+                    }));
                     None
                 }
                 NonFinalizedWriteMessage::Reconsider { hash, rsp_tx } => {
                     tracing::info!(?hash, "reconsidering a block in the non-finalized state");
-                    let _ = rsp_tx
-                        .send(non_finalized_state.reconsider_block(hash, &finalized_state.db));
+                    let result = non_finalized_state.reconsider_block(hash, &finalized_state.db);
+                    respond = Some(Box::new(move || {
+                        let _ = rsp_tx.send(result);
+                    }));
                     None
                 }
                 // Adapted from zakura-core/zakura#1117
                 // (https://github.com/zakura-core/zakura/pull/1117).
                 NonFinalizedWriteMessage::Precious { hash, rsp_tx } => {
+                    // A caller that timed out has been told the request failed, so applying
+                    // it later would change the best tip behind the caller's back.
+                    if rsp_tx.is_closed() {
+                        tracing::debug!(?hash, "skipping an abandoned precious block request");
+                        continue;
+                    }
+
                     tracing::info!(?hash, "preferring a block in the non-finalized state");
                     let best_tip = non_finalized_state.best_tip();
                     let result = non_finalized_state.precious_block(hash, &finalized_state.db);
 
-                    // Publish a new best tip before answering, so the caller reads it next. A
-                    // call that keeps the best tip has nothing new to publish.
-                    if non_finalized_state.best_tip() != best_tip {
-                        update_latest_chain_channels(
-                            non_finalized_state,
-                            &finalized_state.db,
-                            chain_tip_sender,
-                            non_finalized_state_sender,
-                            backup_dir_path.as_deref(),
-                        );
-                    }
-                    let _ = rsp_tx.send(result);
-                    continue;
+                    // A call that keeps the best tip has nothing new to publish.
+                    publish = non_finalized_state.best_tip() != best_tip;
+                    respond = Some(Box::new(move || {
+                        let _ = rsp_tx.send(result);
+                    }));
+                    None
                 }
             };
 
             let Some((queued_child, rsp_tx, contextual)) = queued_child_and_rsp_tx else {
-                forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
-                update_latest_chain_channels(
-                    non_finalized_state,
-                    &finalized_state.db,
-                    chain_tip_sender,
-                    non_finalized_state_sender,
-                    backup_dir_path.as_deref(),
-                );
+                if publish {
+                    forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
+                    update_latest_chain_channels(
+                        non_finalized_state,
+                        &finalized_state.db,
+                        chain_tip_sender,
+                        non_finalized_state_sender,
+                        backup_dir_path.as_deref(),
+                    );
+                }
+                // Answer after publishing, so the caller reads the new best tip next.
+                if let Some(respond) = respond {
+                    respond();
+                }
                 continue;
             };
 

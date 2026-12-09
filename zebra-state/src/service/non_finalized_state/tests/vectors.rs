@@ -1827,7 +1827,7 @@ fn precious_block_never_overrides_more_work() {
         .unwrap();
     assert!(
         state.eq_internal_state(&before),
-        "a lower-work call must not store a rank"
+        "a lower-work call must not store a preference"
     );
 }
 
@@ -1840,9 +1840,9 @@ fn precious_block_preference_drops_on_push_and_fork() {
         .precious_block(second.hash(), &finalized_state.db)
         .unwrap();
     let precious = state.best_chain().unwrap();
-    assert!(precious.precious_rank.is_some());
+    assert!(precious.is_precious);
     for hash in [root.hash(), second.hash()] {
-        assert!(precious.fork(hash).unwrap().precious_rank.is_none());
+        assert!(!precious.fork(hash).unwrap().is_precious);
     }
 
     let first_child = first.make_fake_child().set_work(10);
@@ -1853,10 +1853,66 @@ fn precious_block_preference_drops_on_push_and_fork() {
         prepared.received_time = Some(received + Duration::from_secs(delay));
         state.commit_block(prepared, &finalized_state).unwrap();
     }
-    assert!(state
-        .chain_iter()
-        .all(|chain| chain.precious_rank.is_none()));
+    assert!(state.chain_iter().all(|chain| !chain.is_precious));
     assert_eq!(state.best_tip().unwrap().1, first_child.hash());
+}
+
+/// A later call drops the earlier preference, so it can't come back when the latest preferred
+/// tip is extended and rolled back. A call on the invalidated block then changes nothing.
+#[test]
+fn precious_block_drops_superseded_preferences() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    for tip in [&second, &first] {
+        state
+            .precious_block(tip.hash(), &finalized_state.db)
+            .unwrap();
+    }
+    assert_eq!(
+        state.chain_iter().filter(|chain| chain.is_precious).count(),
+        1,
+        "only the latest preference is kept"
+    );
+
+    let child = first.make_fake_child().set_work(10);
+    state
+        .commit_block(child.clone().prepare(), &finalized_state)
+        .unwrap();
+    state.invalidate_block(child.hash()).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+
+    let before = state.clone();
+    assert_eq!(
+        state
+            .precious_block(child.hash(), &finalized_state.db)
+            .unwrap(),
+        child.hash()
+    );
+    assert!(state.eq_internal_state(&before));
+}
+
+/// A call on the best tip drops an earlier preference for another tip, so that preference can't
+/// win once the best tip is rolled back to an equal-work tip.
+#[test]
+fn precious_block_on_best_tip_drops_earlier_preference() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+
+    let child = first.make_fake_child().set_work(10);
+    state
+        .commit_block(child.clone().prepare(), &finalized_state)
+        .unwrap();
+    assert_eq!(state.best_tip().unwrap().1, child.hash());
+    state
+        .precious_block(child.hash(), &finalized_state.db)
+        .unwrap();
+    assert!(state.chain_iter().all(|chain| !chain.is_precious));
+
+    state.invalidate_block(child.hash()).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
 }
 
 /// A call on a known block that isn't a tip, or on a finalized block, changes nothing, and a
