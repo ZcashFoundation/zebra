@@ -120,7 +120,11 @@ fn format_upgrades(
             "add NSM value balance",
             Version::new(29, 0, 0),
         )),
-    ] as [Box<dyn DiskFormatUpgrade>; 7])
+        Box::new(no_migration::NoMigration::new(
+            "add FDLDF value balance",
+            Version::new(30, 0, 0),
+        )),
+    ] as [Box<dyn DiskFormatUpgrade>; 8])
         .into_iter()
         .filter(move |upgrade| {
             upgrade.version().cmp_precedence(&min_version()) == Ordering::Greater

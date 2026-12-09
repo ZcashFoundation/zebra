@@ -240,6 +240,7 @@ async fn nu7_nsm_mining_reorg_and_restart() -> Result<()> {
     }
 
     let _init_guard = zebra_test::init();
+
     tokio::time::timeout(Duration::from_secs(300), async {
         let seed = Amount::<NonNegative>::try_from(100_000_000)?;
         let network = Network::new_regtest(RegtestParameters {
@@ -495,9 +496,11 @@ async fn nu7_nsm_mining_reorg_and_restart() -> Result<()> {
         let version = zebra_state::state_database_format_version_on_disk(&config.state, &network)
             .map_err(|err| eyre!(err))?
             .expect("persistent node must create a database version");
+
         assert_eq!(
-            version.major, 29,
-            "the ordinary node must use the v29 database"
+            version.major,
+            zebra_state::state_database_format_version_in_code().major,
+            "the ordinary node must use the current database format"
         );
 
         // Reopen the actual node's state, including its synchronous non-finalized backup.

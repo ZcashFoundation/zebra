@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Changed
+body: Upgraded the state database to v30 to store the FDLDF lockbox balance. Existing v29 caches are reused without a resync. Back up the v29 cache for rollback and upgrade direct database readers with the writer.
+time: 2026-12-08T20:52:55.304438185Z

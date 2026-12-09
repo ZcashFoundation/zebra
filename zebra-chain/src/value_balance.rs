@@ -21,7 +21,7 @@ use ValueBalanceError::*;
 /// The number of bytes in a serialized [`ValueBalance`]: eight bytes per chain value pool.
 ///
 /// Legacy records without trailing pools stay parsable, see [`ValueBalance::from_bytes`].
-pub const SERIALIZED_SIZE: usize = 56;
+pub const SERIALIZED_SIZE: usize = 64;
 
 /// A balance in each chain value pool or transaction value pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -32,11 +32,15 @@ pub struct ValueBalance<C> {
     orchard: Amount<C>,
     deferred: Amount<C>,
     ironwood: Amount<C>,
+
     /// The NSM value balance, `NSMValueBalance`: value removed from circulation and not yet
     /// reissued through block subsidies.
     ///
     /// It is not in circulation and is excluded from the issued supply (see [`Self::total`]).
     nsm: Amount<C>,
+
+    /// Future Dev and Legal Defense Fund Lockbox balance.
+    fdldf: Amount<C>,
 }
 
 impl<C> ValueBalance<C>
@@ -168,6 +172,17 @@ where
         self
     }
 
+    /// Returns the Future Dev and Legal Defense Fund Lockbox amount.
+    pub fn fdldf_amount(&self) -> Amount<C> {
+        self.fdldf
+    }
+
+    /// Sets the Future Dev and Legal Defense Fund Lockbox amount independently of the other pools.
+    pub fn set_fdldf_amount(&mut self, amount: Amount<C>) -> &Self {
+        self.fdldf = amount;
+        self
+    }
+
     /// Creates a [`ValueBalance`] where all the pools are zero.
     pub fn zero() -> Self {
         let zero = Amount::zero();
@@ -179,6 +194,7 @@ where
             deferred: zero,
             ironwood: zero,
             nsm: zero,
+            fdldf: zero,
         }
     }
 
@@ -194,6 +210,7 @@ where
             self.orchard,
             self.deferred,
             self.ironwood,
+            self.fdldf,
         ]
         .into_iter()
         .map(|amount| i128::from(amount.zatoshis()))
@@ -216,6 +233,7 @@ where
             deferred: self.deferred.constrain().map_err(Deferred)?,
             ironwood: self.ironwood.constrain().map_err(Ironwood)?,
             nsm: self.nsm.constrain().map_err(Nsm)?,
+            fdldf: self.fdldf.constrain().map_err(Fdldf)?,
         })
     }
 }
@@ -416,8 +434,7 @@ impl ValueBalance<NonNegative> {
     /// To byte array.
     ///
     /// Each new pool is appended after the previous ones, so records written by earlier Zebra
-    /// versions (32 bytes without `deferred`, 40 bytes with it, or 48 bytes with `ironwood`)
-    /// remain parsable by [`Self::from_bytes`].
+    /// versions (32, 40, 48, or 56 bytes) remain parsable by [`Self::from_bytes`].
     pub fn to_bytes(self) -> [u8; SERIALIZED_SIZE] {
         let mut bytes = [0; SERIALIZED_SIZE];
         for (destination, amount) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
@@ -428,6 +445,7 @@ impl ValueBalance<NonNegative> {
             self.deferred,
             self.ironwood,
             self.nsm,
+            self.fdldf,
         ]) {
             *destination = amount.to_bytes();
         }
@@ -437,7 +455,7 @@ impl ValueBalance<NonNegative> {
     /// From byte array.
     ///
     /// Accepts 32-byte (pre-`deferred`), 40-byte (pre-`ironwood`), 48-byte (pre-`nsm`),
-    /// and 56-byte records; missing trailing pools default to zero.
+    /// 56-byte (pre-FDLDF), and 64-byte records; missing trailing pools default to zero.
     #[allow(clippy::unwrap_in_result)]
     pub fn from_bytes(bytes: &[u8]) -> Result<ValueBalance<NonNegative>, ValueBalanceError> {
         let bytes_length = bytes.len();
@@ -497,13 +515,24 @@ impl ValueBalance<NonNegative> {
         };
 
         let nsm = match bytes_length {
-            56 => Amount::from_bytes(
+            56 | 64 => Amount::from_bytes(
                 bytes[48..56]
                     .try_into()
                     .expect("NSM amount should be parsable"),
             )
             .map_err(Nsm)?,
             _ => Amount::zero(),
+        };
+
+        let fdldf = if bytes_length == 64 {
+            Amount::from_bytes(
+                bytes[56..64]
+                    .try_into()
+                    .expect("FDLDF occupies eight bytes"),
+            )
+            .map_err(Fdldf)?
+        } else {
+            Amount::zero()
         };
 
         Ok(ValueBalance {
@@ -514,6 +543,7 @@ impl ValueBalance<NonNegative> {
             deferred,
             ironwood,
             nsm,
+            fdldf,
         })
     }
 }
@@ -542,6 +572,9 @@ pub enum ValueBalanceError {
     /// NSM amount error {0}
     Nsm(amount::Error),
 
+    /// FDLDF amount error {0}
+    Fdldf(amount::Error),
+
     /// total amount error {0}
     Total(amount::Error),
 
@@ -559,6 +592,7 @@ impl fmt::Display for ValueBalanceError {
             Deferred(e) => format!("deferred amount err: {e}"),
             Ironwood(e) => format!("ironwood amount err: {e}"),
             Nsm(e) => format!("NSM amount err: {e}"),
+            Fdldf(e) => format!("FDLDF amount err: {e}"),
             Total(e) => format!("total amount err: {e}"),
             Unparsable => "value balance is unparsable".to_string(),
         })
@@ -579,6 +613,7 @@ where
             deferred: (self.deferred + rhs.deferred).map_err(Deferred)?,
             ironwood: (self.ironwood + rhs.ironwood).map_err(Ironwood)?,
             nsm: (self.nsm + rhs.nsm).map_err(Nsm)?,
+            fdldf: (self.fdldf + rhs.fdldf).map_err(Fdldf)?,
         })
     }
 }
@@ -630,6 +665,7 @@ where
             deferred: (self.deferred - rhs.deferred).map_err(Deferred)?,
             ironwood: (self.ironwood - rhs.ironwood).map_err(Ironwood)?,
             nsm: (self.nsm - rhs.nsm).map_err(Nsm)?,
+            fdldf: (self.fdldf - rhs.fdldf).map_err(Fdldf)?,
         })
     }
 }
@@ -701,6 +737,7 @@ where
             deferred: self.deferred.neg(),
             ironwood: self.ironwood.neg(),
             nsm: self.nsm.neg(),
+            fdldf: self.fdldf.neg(),
         }
     }
 }
