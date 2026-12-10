@@ -750,17 +750,31 @@ async fn v7_transaction_that_breaks_a_rule_is_rejected() {
             Err(Library::TransparentDeltaMismatch),
             None,
         ),
-        // `zcash_primitives` accepts this, and Zebra does not.
+        // ZIP 233 NSM delta rules: positive delta would mint value; unbalanced NSM delta fails
+        // value conservation.
         (
-            "a ZIP 233 amount",
+            "a positive ZIP 233 NSM delta",
             spend_with_deltas(vec![
                 delta(BundleType::TRANSPARENT, 1_000),
-                delta(BundleType::FEE, -400),
-                delta(BundleType::ZIP233_NSM, -600),
+                delta(BundleType::FEE, -1_600),
+                delta(BundleType::ZIP233_NSM, 600),
             ]),
             NU8_HEIGHT,
-            Ok(()),
-            Some(Zebra::V7Zip233NotActive),
+            Err(Library::Zip233DeltaPositive {
+                value: balance(600),
+            }),
+            Some(Zebra::V7NsmAddsValue),
+        ),
+        (
+            "an unbalanced ZIP 233 NSM delta",
+            spend_with_deltas(vec![
+                delta(BundleType::TRANSPARENT, 1_000),
+                delta(BundleType::FEE, -1_000),
+                delta(BundleType::ZIP233_NSM, -1),
+            ]),
+            NU8_HEIGHT,
+            Err(Library::ValueImbalance { sum: -1 }),
+            None,
         ),
         // Rules that Zebra checks before it asks `zcash_primitives`.
         (
@@ -865,12 +879,7 @@ async fn v7_transaction_that_breaks_a_rule_is_rejected() {
             let library_error = library_verdict.expect_err("these cases break a library rule");
             Zebra::V7ConsensusRule(library_error.to_string())
         });
-        let score = if expected == Zebra::V7Zip233NotActive {
-            0
-        } else {
-            100
-        };
-        assert_eq!(expected.mempool_misbehavior_score(), score, "{name}");
+        assert_eq!(expected.mempool_misbehavior_score(), 100, "{name}");
 
         // The state holds no output, and both verifiers fail in another way if they ask it
         // for one.
@@ -1190,7 +1199,42 @@ async fn v7_coinbase_follows_the_coinbase_rules() {
                 Ok(()),
             ),
             NU8_HEIGHT,
-            Err(Zebra::V7Zip233NotActive),
+            Ok(()),
+        ),
+        (
+            "a coinbase removing all of its subsidy with no other output",
+            made(
+                V7Parts {
+                    deltas: vec![
+                        delta(BundleType::COINBASE, 1_000),
+                        delta(BundleType::ZIP233_NSM, -1_000),
+                    ],
+                    transparent: None,
+                    ..coinbase(&[])
+                },
+                Ok(()),
+            ),
+            NU8_HEIGHT,
+            Ok(()),
+        ),
+        (
+            "a coinbase with a positive ZIP 233 NSM delta",
+            made(
+                V7Parts {
+                    deltas: vec![
+                        delta(BundleType::TRANSPARENT, -1_100),
+                        delta(BundleType::COINBASE, 1_000),
+                        delta(BundleType::ZIP233_NSM, 100),
+                    ],
+                    transparent: transparent_bundle(&[], &[1_100]),
+                    ..coinbase(&[])
+                },
+                Err(Library::Zip233DeltaPositive {
+                    value: ZatBalance::from_i64(100).unwrap(),
+                }),
+            ),
+            NU8_HEIGHT,
+            Err(Zebra::V7NsmAddsValue),
         ),
         (
             "a coinbase that pays a Sapling output",
@@ -1296,12 +1340,7 @@ async fn v7_coinbase_follows_the_coinbase_rules() {
         assert_eq!(transaction.version(), 7, "{name}");
         assert!(transaction.is_coinbase(), "{name}");
         if let Err(error) = &expected {
-            let score = if *error == Zebra::V7Zip233NotActive {
-                0
-            } else {
-                100
-            };
-            assert_eq!(error.mempool_misbehavior_score(), score, "{name}");
+            assert_eq!(error.mempool_misbehavior_score(), 100, "{name}");
         }
 
         // The state holds no output, and both verifiers fail in another way if they ask it
@@ -1460,4 +1499,113 @@ async fn v7_transaction_with_pq_data_is_rejected() {
             "{name}"
         );
     }
+}
+
+/// From NU8, both verifiers accept a signed V7 transaction that removes value from circulation
+/// (ZIP 233), including one whose removal is its only output. Without the NSM delta, a
+/// transaction with no outputs is rejected with `NoOutputs`. Before NU8, the V7 consensus branch
+/// ID check rejects the transaction.
+#[tokio::test]
+async fn v7_zip233_nsm_removal_rules_and_activation() {
+    const SPENT_VALUE: u64 = 1_000_000;
+    const REMOVAL: u64 = 400_000;
+    // Conventional ZIP-317 fee for 1 P2PKH input and 0 or 1 outputs (2 grace actions * 1,000).
+    const FEE: u64 = 2_000;
+
+    let network = network();
+    let key = TransparentSigningKey::random();
+    let lock_script = key.address(network.kind()).script();
+    let spent_outpoint = transparent::OutPoint {
+        hash: transaction::Hash([9; 32]),
+        index: 0,
+    };
+    let spent_output =
+        transparent::Output::new(SPENT_VALUE.try_into().unwrap(), lock_script.clone());
+    let after_nu8 = (NU8_HEIGHT + 1).expect("height is valid");
+
+    // 1. Valid removal with transparent change output: accepted at and after NU8.
+    let with_change = Arc::new(
+        Transaction::signed_transparent_v7_with_zip233(
+            &network,
+            NU8_HEIGHT,
+            &key,
+            &[(spent_outpoint, spent_output.clone())],
+            &[],
+            REMOVAL.try_into().unwrap(),
+        )
+        .expect("signed removal with change builds"),
+    );
+    assert_eq!(u64::from(with_change.zip233_amount()), REMOVAL);
+    assert_eq!(
+        with_change.nsm_value_balance().nsm_amount().zatoshis(),
+        -(REMOVAL as i64)
+    );
+    assert_eq!(
+        with_change.value_pool_deltas().fee().map(u64::from),
+        Some(FEE)
+    );
+    let known = utxos(&with_change, SPENT_VALUE, &lock_script);
+    assert_eq!(
+        verdicts(&with_change, NU8_HEIGHT, known.clone()).await,
+        [Ok(()), Ok(())]
+    );
+    assert_eq!(
+        verdicts(&with_change, after_nu8, known.clone()).await,
+        [Ok(()), Ok(())]
+    );
+
+    // Activation boundary: rejected before NU8 by the consensus branch ID check (a V7
+    // transaction carries the NU8 branch ID).
+    assert_eq!(
+        verdicts(&with_change, NU7_HEIGHT, known).await,
+        [
+            Err(TransactionError::WrongConsensusBranchId),
+            Err(TransactionError::WrongConsensusBranchId),
+        ]
+    );
+
+    // 2. Removal-only output: zero transparent or shielded outputs, entire input minus fee
+    //    removed from circulation.
+    let full_removal = SPENT_VALUE - FEE;
+    let removal_only = Arc::new(
+        Transaction::signed_transparent_v7_with_zip233(
+            &network,
+            NU8_HEIGHT,
+            &key,
+            &[(spent_outpoint, spent_output)],
+            &[],
+            full_removal.try_into().unwrap(),
+        )
+        .expect("signed removal-only transaction builds"),
+    );
+    assert!(removal_only.outputs().is_empty());
+    assert!(!removal_only.has_transparent_or_shielded_outputs());
+    assert_eq!(u64::from(removal_only.zip233_amount()), full_removal);
+    let known_removal_only = utxos(&removal_only, SPENT_VALUE, &lock_script);
+    assert_eq!(
+        verdicts(&removal_only, NU8_HEIGHT, known_removal_only).await,
+        [Ok(()), Ok(())]
+    );
+
+    // Removing the NSM delta from a no-output transaction fails the output-side condition.
+    let (no_output_no_nsm, library_verdict) = V7Parts {
+        deltas: vec![
+            delta(BundleType::TRANSPARENT, 1_000),
+            delta(BundleType::FEE, -1_000),
+        ],
+        transparent: transparent_bundle(&[outpoint(1)], &[]),
+        ..Default::default()
+    }
+    .build();
+    assert_eq!(
+        library_verdict,
+        Err(V7ConsensusError::MissingOutputSideCondition)
+    );
+    assert_eq!(
+        verdicts(&no_output_no_nsm, NU8_HEIGHT, Utxos::new()).await,
+        [
+            Err(TransactionError::NoOutputs),
+            Err(TransactionError::NoOutputs),
+        ]
+    );
 }
