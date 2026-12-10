@@ -1,5 +1,8 @@
 //! Block subsidy, funding stream, and miner fee consensus checks.
 
+#[cfg(test)]
+mod tests;
+
 use mset::MultiSet;
 use zcash_primitives::transaction::zip248::{BundleType, CoinbaseBundle};
 
