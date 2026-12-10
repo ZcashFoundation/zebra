@@ -47,8 +47,9 @@ use crate::{
     },
     peer_cache_updater::peer_cache_updater,
     peer_set::{
-        crawl_once, crawler_services, next_reconnect_peer, ready_peer_count, set::MorePeers,
-        ActiveConnectionCounter, ConnectionTracker, CrawlService, NextPeerService, PeerSet,
+        crawl_once, crawler_services, next_reconnect_peer_with_priority, ready_peer_count,
+        set::MorePeers, ActiveConnectionCounter, ConnectionTracker, CrawlService, NextPeerService,
+        PeerSet,
     },
     protocol::external::{canonical_peer_addr, canonical_socket_addr},
     AddressBook, BanList, BoxError, Config, MisbehaviorReport, NetworkService, PeerSocketAddr,
@@ -574,7 +575,7 @@ async fn limit_initial_peers(
     // Initial peers are limited because:
     // - the number of initial peers is limited
     // - this code runs at startup, then at most once every
-    //   `MIN_INITIAL_PEER_RECOVERY_INTERVAL` while the node has no outbound peers
+    //   `MIN_INITIAL_PEER_RECOVERY_INTERVAL` while the node has no established outbound peers
     //
     // # Correctness
     //
@@ -1066,9 +1067,12 @@ enum CrawlerAction {
     DemandCrawlFinished,
     /// Clear a finished TimerCrawl, with `ready_candidates` candidates ready after crawling.
     TimerCrawlFinished { ready_candidates: usize },
-    /// Clear a finished re-add of the initial peers, which left `ready_candidates`
-    /// candidates ready to dial.
-    InitialPeersReadded { ready_candidates: usize },
+    /// Clear a finished re-add of the initial peers, with the chosen `recovered_peers`
+    /// and the number of `ready_candidates` left ready to dial.
+    InitialPeersReadded {
+        recovered_peers: HashSet<PeerSocketAddr>,
+        ready_candidates: usize,
+    },
 }
 
 /// Given a channel `demand_rx` that signals a need for new peers, try to find
@@ -1091,11 +1095,12 @@ enum CrawlerAction {
 /// permanent internal error. Transient errors and individual peer errors should
 /// be handled within the crawler.
 ///
-/// If a timer crawl finishes with no outbound connections and no ready candidates,
-/// re-add the initial peers to the address book, at most once every
-/// [`constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL`]. This resolves the DNS seeders
-/// and reloads the disk cache again, and makes failed initial peers eligible for
-/// another connection attempt after the usual reconnection delay.
+/// If a timer crawl finishes with no ready candidates and no outbound connections or
+/// handshakes, or with no established outbound connections for at least
+/// [`constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL`], re-add the initial peers to the
+/// address book, at most once every [`constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL`].
+/// This resolves the DNS seeders and reloads the disk cache again, and makes failed
+/// initial peers eligible for another connection attempt after the usual reconnection delay.
 ///
 /// Uses `active_outbound_connections` to limit the number of active outbound connections
 /// across both the initial peers and crawler. The limit is based on `config`.
@@ -1119,7 +1124,7 @@ enum CrawlerAction {
 )]
 async fn crawl_and_dial<C, S>(
     config: Config,
-    demand_tx: futures::channel::mpsc::Sender<MorePeers>,
+    mut demand_tx: futures::channel::mpsc::Sender<MorePeers>,
     mut demand_rx: futures::channel::mpsc::Receiver<MorePeers>,
     next_peer_service: NextPeerService,
     crawl_service: CrawlService<S>,
@@ -1171,6 +1176,9 @@ where
     let has_initial_peer_sources = !config.initial_peer_hostnames().is_empty()
         || (config.cache_dir.is_enabled() && !config.network.local_initial_peers_only());
     let mut last_initial_peer_readd: Option<Instant> = None;
+    let mut recovered_initial_peers: Arc<HashSet<PeerSocketAddr>> = Arc::default();
+    let mut disconnected_since: Option<Instant> =
+        (active_outbound_connections.open_count() == 0).then(Instant::now);
 
     // # Concurrency
     //
@@ -1231,6 +1239,7 @@ where
                 let address_book_updater = address_book_updater.clone();
                 let demand_tx = demand_tx.clone();
                 let network = config.network.clone();
+                let priority_addrs = recovered_initial_peers.clone();
 
                 // Increment the connection count before we spawn the connection.
                 let outbound_connection_tracker = active_outbound_connections.track_connection();
@@ -1246,11 +1255,14 @@ where
                 // rate-limited. So the next peer pacing is awaited inside the spawned task.
                 handshakes.spawn(
                     async move {
-                        // Try to get the next available peer for a handshake.
-                        //
-                        // The next peer request is served by the address book updater
-                        // task, so it shouldn't hang.
-                        let candidate = next_reconnect_peer(&mut next_peer_service).await;
+                        // Try to get the next available peer for a handshake, preferring
+                        // eligible recovered initial peers ahead of untried gossiped peers
+                        // while sharing `next_peer_service`'s rate limiter.
+                        let candidate = next_reconnect_peer_with_priority(
+                            &mut next_peer_service,
+                            priority_addrs,
+                        )
+                        .await;
 
                         if let Some(candidate) = candidate {
                             // we don't need to spawn here, because there's nothing running concurrently
@@ -1325,19 +1337,39 @@ where
             Ok(TimerCrawlFinished { ready_candidates }) => {
                 debug!("timer-based crawl finished");
 
+                let established_outbound_connections = active_outbound_connections.open_count();
+                let total_outbound_connections = active_outbound_connections.update_count();
+                if established_outbound_connections > 0 {
+                    disconnected_since = None;
+                    if !recovered_initial_peers.is_empty() {
+                        recovered_initial_peers = Arc::default();
+                    }
+                } else {
+                    disconnected_since.get_or_insert_with(Instant::now);
+                }
+
                 let readd_is_due = last_initial_peer_readd.is_none_or(|last_readd| {
                     last_readd.elapsed() >= constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL
+                });
+                let stuck_disconnected = disconnected_since.is_some_and(|since| {
+                    since.elapsed() >= constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL
                 });
 
                 // Inbound peers don't stop a re-add: outbound peers are chosen by this node,
                 // so they are harder for an attacker to control.
+                //
+                // Re-add immediately when completely idle with no ready candidates and no
+                // outbound connections or in-flight handshakes, or after a full recovery
+                // interval with no established outbound connections (even if unverified
+                // gossiped candidates are still ready or being dialed).
+                let idle_without_peers = ready_candidates == 0 && total_outbound_connections == 0;
                 if has_initial_peer_sources
                     && readd_is_due
-                    && ready_candidates == 0
-                    && active_outbound_connections.update_count() == 0
+                    && (idle_without_peers || stuck_disconnected)
                 {
                     warn!(
-                        "no outbound peer connections and no peer addresses ready to connect to, \
+                        ?ready_candidates,
+                        "no established outbound peer connections, \
                          adding the initial peers again. \
                          Hint: check the network connection and the configured initial peers",
                     );
@@ -1345,41 +1377,57 @@ where
 
                     let config = config.clone();
                     let address_book_service = address_book_service.clone();
-                    let demand_tx = demand_tx.clone();
-                    // There are no outbound connections, so every outbound slot is spare.
-                    let spare_capacity = config.peerset_outbound_connection_limit();
 
                     handshakes.spawn(
                         async move {
                             // Resolving DNS retries until it finds a peer when there are no
                             // cached peers, so stop it before the next re-add.
-                            let re_add = tokio::time::timeout(
+                            let recovered_peers = match tokio::time::timeout(
                                 constants::INITIAL_PEER_RECOVERY_TIMEOUT,
                                 limit_initial_peers(&config, &address_book_service),
                             )
-                            .await;
-                            if re_add.is_err() {
-                                info!(
-                                    timeout = ?constants::INITIAL_PEER_RECOVERY_TIMEOUT,
-                                    "timed out resolving the initial peers, \
-                                     retrying after the next recovery interval",
-                                );
-                            }
+                            .await
+                            {
+                                Ok(peers) => peers,
+                                Err(_elapsed) => {
+                                    info!(
+                                        timeout = ?constants::INITIAL_PEER_RECOVERY_TIMEOUT,
+                                        "timed out resolving the initial peers, \
+                                         retrying after the next recovery interval",
+                                    );
+                                    HashSet::new()
+                                }
+                            };
 
-                            let ready_candidates = queue_ready_candidate_demand(
-                                &address_book_service,
-                                demand_tx,
-                                spare_capacity,
-                            )
-                            .await;
+                            let ready_candidates = ready_peer_count(&address_book_service).await;
 
-                            Ok(InitialPeersReadded { ready_candidates })
+                            Ok(InitialPeersReadded {
+                                recovered_peers,
+                                ready_candidates,
+                            })
                         }
                         .in_current_span(),
                     );
                 }
             }
-            Ok(InitialPeersReadded { ready_candidates }) => {
+            Ok(InitialPeersReadded {
+                recovered_peers,
+                ready_candidates,
+            }) => {
+                // Prioritize eligible recovered initial peers ahead of untried gossiped
+                // peers on subsequent outbound dials until an outbound peer connects.
+                recovered_initial_peers = Arc::new(recovered_peers);
+
+                // Recompute spare capacity after DNS resolution finishes so dials that
+                // failed while resolving initial peers don't suppress recovery demand.
+                let spare_capacity = config
+                    .peerset_outbound_connection_limit()
+                    .saturating_sub(active_outbound_connections.update_count());
+                for _ in 0..spare_capacity.min(ready_candidates) {
+                    if demand_tx.try_send(MorePeers).is_err() {
+                        break;
+                    }
+                }
                 info!(?ready_candidates, "finished adding the initial peers again");
             }
 
