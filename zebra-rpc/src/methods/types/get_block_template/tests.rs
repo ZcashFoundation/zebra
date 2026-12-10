@@ -1170,3 +1170,55 @@ fn proposal_transactions_are_bounded() {
         None
     );
 }
+
+/// A coinbase transaction can't pay a post-quantum (PQ) P2SH receiver ([ZIP 273]), so a miner
+/// address whose only receiver is one has no receiver that it can pay, and an Orchard receiver
+/// beside one is paid like an Orchard-only address.
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273
+#[test]
+fn miner_addresses_with_a_pq_receiver_are_paid_only_at_their_other_receivers() {
+    use zcash_address::unified::{
+        self, Container, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision,
+    };
+    use zebra_chain::parameters::test_networks;
+
+    let _init_guard = zebra_test::init();
+
+    let net = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(5),
+        nu8: Some(10),
+        ..Default::default()
+    });
+
+    let (network_type, _, default_ua) = unified::Address::decode(&default_miner_address(
+        net.kind(),
+        &MinerAddressType::Unified,
+    ))
+    .expect("the default Unified miner address decodes");
+    let orchard = default_ua
+        .items()
+        .into_iter()
+        .find(|item| matches!(item, Receiver::Orchard(_)))
+        .expect("the default Unified miner address has an Orchard receiver");
+    let pq = Receiver::PqP2sh(PqP2shReceiver::from_parts(PqScheme::BONSAI, [7; 32]));
+    let address = |items: Vec<Receiver>| {
+        let encoded = unified::Address::try_from_items(
+            Revision::R2,
+            items.into_iter().map(unified::Uitem::Data).collect(),
+        )
+        .expect("the items make a valid Unified Address")
+        .encode(&network_type);
+        MinerParams::from(Address::decode(&net, &encoded).expect("the address decodes"))
+    };
+
+    let pq_only = address(vec![pq.clone()]);
+    assert!(!pq_only.can_be_paid_outside(&[], Some(Ironwood), Some(Sapling)));
+    assert!(!pq_only.has_receiver_outside(&[], &net));
+    assert!(!pq_only.has_shielded_component());
+
+    let orchard_and_pq = address(vec![orchard, pq]);
+    assert!(orchard_and_pq.has_receiver_outside(&[], &net));
+    assert!(!orchard_and_pq.has_receiver_outside(&[Ironwood], &net));
+    assert!(orchard_and_pq.has_shielded_component());
+}
