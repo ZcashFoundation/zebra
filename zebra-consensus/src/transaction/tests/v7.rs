@@ -45,7 +45,7 @@ use crate::{error::TransactionError, BoxError};
 
 use super::{
     super::{
-        check, check_block_context_rules, v7_bundle_with_sighashes,
+        check, check_block_context_rules, check_common_consensus_rules, v7_bundle_with_sighashes,
         verify_v7_transaction_network_upgrade, BlockContext, BlockRequest, BlockTxVerifier,
         MempoolRequest, MempoolTxVerifier,
     },
@@ -1608,4 +1608,50 @@ async fn v7_zip233_nsm_removal_rules_and_activation() {
             Err(TransactionError::NoOutputs),
         ]
     );
+}
+
+/// The ZIP 248 test vectors that remove value from circulation, from `zcash/zcash-test-vectors`.
+/// Zebra's vector test in `zebra-chain` only checks how they parse and hash.
+const ZIP248_BURN_VECTORS: [(&str, &str); 2] = [
+    (
+        "transparent_1in_0out_burn",
+        "0700008020a387879230e142131fc00f03000060ea0000000000000500f0d8ffffffffffff0600b03cffffff\
+             ffffff010000300125c9a138f49b1a537edcf04be34a9851a7af9db6990ed83dd64af3597c04323ea51b0052\
+             ad8084a80000002c8d13090100000c01000952ac63526363656aac",
+    ),
+    (
+        "transparent_1in_1out_burn",
+        "0700008020a387879230e1429418ee1703000011270000000000000500f0d8ffffffffffff0600ffffffffff\
+             ffffff0100003f0147f1e191e00c7a1d48af046827591e9733a97fa6b679f3dc601d008285edcbdae69ce8fc\
+             1be4aac001e746040e1a700000060065516a53630000c8f7393c010000080100055251656353",
+    ),
+];
+
+/// From NU8, the ZIP 248 burn vectors pass the consensus rules that the block and mempool
+/// verifiers share, which include the output and ZIP 233 rules. Before NU8, the branch ID rule
+/// rejects them. Their transparent scripts are random test data, so they can't pass script
+/// verification.
+#[test]
+fn zip248_burn_vectors_pass_the_shared_rules_from_nu8() {
+    let _init_guard = zebra_test::init();
+
+    let network = network();
+    for (name, tx) in ZIP248_BURN_VECTORS {
+        let tx: Transaction = hex::decode(tx)
+            .expect("the vector is hex")
+            .zcash_deserialize_into()
+            .expect("the vector parses");
+        assert!(!tx.zip233_amount().is_zero(), "{name}");
+
+        assert_eq!(
+            check_common_consensus_rules(&tx, NU8_HEIGHT, NetworkUpgrade::Nu8, &network),
+            Ok(()),
+            "{name}"
+        );
+        assert_eq!(
+            check_common_consensus_rules(&tx, NU7_HEIGHT, NetworkUpgrade::Nu7, &network),
+            Err(TransactionError::WrongConsensusBranchId),
+            "{name}"
+        );
+    }
 }
