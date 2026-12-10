@@ -236,3 +236,58 @@ async fn cached_v4_script_success_needs_the_same_consensus_branch() {
         "the other branch must reach the script verifier"
     );
 }
+
+/// A remembered success of a post-quantum (PQ) input answers only a PQ request for the same
+/// transaction, PQ coins and input. The legacy input at the same index has its own entry.
+#[tokio::test]
+async fn cached_pq_script_success_needs_the_same_input_kind_and_pq_coins() {
+    use crate::transaction::tests::pq::{pq_coin, Spend};
+
+    let _init_guard = zebra_test::init();
+
+    let request = |spend: &Spend, kind| Request {
+        cached_ffi_transaction: Arc::new(spend.cached(spend.transaction())),
+        kind,
+        input_index: 0,
+    };
+    let spend = Spend::signed();
+    let cache = VERIFIER.isolated();
+
+    for _ in 0..2 {
+        cache
+            .clone()
+            .oneshot(request(&spend, InputKind::Pq))
+            .await
+            .expect("the PQ input is signed");
+    }
+    assert_eq!(cache.inner_calls_for(&request(&spend, InputKind::Pq)), 1);
+
+    // The legacy input spends an `OP_TRUE` coin, so it is valid too, but its success is verified
+    // and remembered separately.
+    cache
+        .clone()
+        .oneshot(request(&spend, InputKind::Legacy))
+        .await
+        .expect("the legacy input spends an OP_TRUE coin");
+    assert_eq!(
+        cache.inner_calls_for(&request(&spend, InputKind::Legacy)),
+        1
+    );
+
+    // The PQ signature commits to the value of the PQ coin, so the same transaction is invalid
+    // when it spends another value.
+    let mut other_coin = spend.clone();
+    other_coin.pq_coins[0] = pq_coin(100_001);
+    for attempt in 1..=2 {
+        cache
+            .clone()
+            .oneshot(request(&other_coin, InputKind::Pq))
+            .await
+            .expect_err("the signature doesn't sign for this coin");
+        assert_eq!(
+            cache.inner_calls_for(&request(&other_coin, InputKind::Pq)),
+            attempt,
+            "every failure must reach the script verifier"
+        );
+    }
+}
