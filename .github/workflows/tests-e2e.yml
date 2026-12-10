@@ -1,0 +1,559 @@
+# Runs the `e2e` test tier: tests that build or read a real chain disk.
+#
+# Builders save a new chain disk, and each builder module holds one test, so each builder
+# module has one job. Readers start from a disk a builder saved. `list-tests` lists the
+# reader modules with `cargo nextest list`, and each reader job runs one test per matrix
+# entry, on its own copy of the disk. A new test in an existing module gets its own job
+# without a workflow edit. A new module needs a job here and an entry in
+# .github/scripts/e2e-jobs.py, or `list-tests` fails.
+name: End-to-End Tests
+
+# Ensures that only one workflow task will run at a time. Previous builds, if
+# already in process, will get cancelled. Only the latest commit will be allowed
+# to run, cancelling any workflows in between
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.event_name == 'workflow_dispatch' && 'manual' || github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+on:
+  schedule:
+    # Run this job every Friday at mid-day UTC
+    # The full syncs run only here and in manual runs; the Go lightwalletd cached-state jobs also run on labeled PRs
+    - cron: 0 12 * * 5
+
+  #! The `E2E_BACKEND` repository variable chooses where the jobs run. Only `gcp` is
+  #! supported. When the variable is unset, ZcashFoundation/zebra runs on GCP and any
+  #! other repository skips the whole workflow, so a fork doesn't start multi-day syncs
+  #! unless it sets the variable and its own GCP credentials. The `gate` job applies
+  #! this, and every other job needs it.
+
+  workflow_dispatch:
+    inputs:
+      network:
+        default: Mainnet
+        description: "Network to deploy: Mainnet or Testnet"
+        required: true
+      regenerate-disks:
+        type: boolean
+        default: false
+        description: Just run a Zebra checkpoint sync and update checkpoint disks
+        required: true
+      run-full-sync:
+        type: boolean
+        default: false
+        description: Just run a Zebra full sync on `network`, and update tip disks
+        required: true
+      run-lwd-sync:
+        type: boolean
+        default: false
+        description: Just run a lightwalletd full sync and update tip disks
+        required: true
+      force_save_to_disk:
+        required: false
+        type: boolean
+        default: false
+        description: Force tests to always create a cached state disk, if they already create disks
+      no_cache:
+        description: Disable the Docker cache for this build
+        required: false
+        type: boolean
+        default: false
+
+  pull_request:
+    branches: [main]
+    types: [labeled, synchronize, reopened]
+
+  workflow_call:
+    inputs:
+      network:
+        default: Mainnet
+        type: string
+      regenerate-disks:
+        default: false
+        type: boolean
+      run-full-sync:
+        default: false
+        type: boolean
+      run-lwd-sync:
+        default: false
+        type: boolean
+      force_save_to_disk:
+        default: false
+        type: boolean
+      no_cache:
+        default: false
+        type: boolean
+
+  push:
+    # Run only on main branch updates that modify Rust code or dependencies.
+    branches:
+      - main
+    paths:
+      # code and tests
+      - "**/*.rs"
+      # hard-coded checkpoints and proptest regressions
+      - "**/*.txt"
+      # test data snapshots
+      - "**/*.snap"
+      # dependencies
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      # configuration files
+      - .cargo/config.toml
+      - .config/nextest.toml
+      - "**/clippy.toml"
+      # supply chain security
+      - "**/deny.toml"
+      # workflow definitions
+      - docker/**
+      - .dockerignore
+      - .github/workflows/tests-e2e.yml
+      - .github/scripts/e2e-jobs.py
+      - .github/workflows/zfnd-deploy-integration-tests-gcp.yml
+      - .github/workflows/zfnd-find-cached-disks.yml
+      - .github/workflows/zfnd-build-docker-image.yml
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_LIB_BACKTRACE: 1
+  RUST_LOG: info
+  COLORBT_SHOW_HIDDEN: 1
+
+jobs:
+  # Decides whether this run tests anything. It skips forked PRs, which the merge queue
+  # checks instead, PRs without the `run-stateful-tests` label, and repositories whose
+  # `E2E_BACKEND` isn't `gcp`. Every other job needs this one, so they skip with it.
+  gate:
+    name: Decide whether to run end-to-end tests
+    if: ${{ (!startsWith(github.event_name, 'pull') || !github.event.pull_request.head.repo.fork) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-stateful-tests')) && (vars.E2E_BACKEND || (github.repository == 'ZcashFoundation/zebra' && 'gcp')) == 'gcp' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "Running end-to-end tests on GCP"
+
+  # Build the docker image used by the tests.
+  #
+  # The default network in the Zebra config in the image is mainnet, unless a manually triggered
+  # workflow or repository variable is configured differently. Testnet jobs change that config to
+  # testnet when running the image.
+  build:
+    name: Build CI Docker
+    needs: gate
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+      statuses: write
+      attestations: write # required by the called build workflow's merge job
+    uses: ./.github/workflows/zfnd-build-docker-image.yml
+    with:
+      source_sha: ${{ github.sha }}
+      dockerfile_path: ./docker/Dockerfile
+      dockerfile_target: tests
+      image_name: ${{ vars.CI_IMAGE_NAME }}
+      no_cache: ${{ inputs.no_cache || false }}
+      rust_backtrace: full
+      rust_lib_backtrace: full
+      rust_log: info
+      features: ${{ format('{0} {1}', vars.RUST_PROD_FEATURES, vars.RUST_TEST_FEATURES) }}
+    # This step needs access to Docker Hub secrets to run successfully
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  # Lists the `e2e` tests, and groups the readers by module for the reader jobs' matrices.
+  # Builders select a whole module, so they also wait for this job to check that each
+  # builder module holds one test. The job mapping lives in .github/scripts/e2e-jobs.py.
+  list-tests:
+    name: List end-to-end tests
+    needs: gate
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    outputs:
+      # The checkpoint jobs run on the selected network only.
+      checkpoint: ${{ (inputs.network || vars.ZCASH_NETWORK) == 'Testnet' && steps.list.outputs.testnet-checkpoint || steps.list.outputs.mainnet-checkpoint }}
+      mainnet-tip: ${{ steps.list.outputs.mainnet-tip }}
+      mainnet-tip-lwd: ${{ steps.list.outputs.mainnet-tip-lwd }}
+      testnet-tip: ${{ steps.list.outputs.testnet-tip }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
+        with:
+          toolchain: 1.100.0
+          cache-key: e2e-test-list
+          cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        with:
+          tool: cargo-nextest
+      - uses: ./.github/actions/setup-zebra-build
+      - name: List the tests in each module
+        id: list
+        run: python3 .github/scripts/e2e-jobs.py >> "$GITHUB_OUTPUT"
+
+  # Check if the cached state disks used by the tests are available for the default network.
+  #
+  # The default network is mainnet unless a manually triggered workflow or repository variable
+  # is configured differently.
+  #
+  # The outputs for this job have the same names as the workflow outputs in zfnd-find-cached-disks.yml
+  get-available-disks:
+    name: Check if cached state disks exist for ${{ inputs.network || vars.ZCASH_NETWORK }}
+    needs: gate
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-find-cached-disks.yml
+    with:
+      network: ${{ inputs.network || vars.ZCASH_NETWORK }}
+
+  # Check if the cached state disks used by the tests are available for testnet.
+  #
+  # The outputs for this job have the same names as the workflow outputs in zfnd-find-cached-disks.yml
+  # Some outputs are ignored, because we don't run those jobs on testnet.
+  get-available-disks-testnet:
+    name: Check if cached state disks exist for testnet
+    needs: gate
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-find-cached-disks.yml
+    with:
+      network: Testnet
+
+  # Builders
+
+  # Saves a checkpoint disk for the selected network.
+  #
+  # Runs when there is no checkpoint disk for the state version in constants.rs or its
+  # upgradable previous version, or on request with `regenerate-disks`.
+  checkpoint-builder:
+    name: ${{ inputs.network || vars.ZCASH_NETWORK }} checkpoint disk
+    needs: [build, list-tests, get-available-disks]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
+    if: ${{ (needs.get-available-disks.result == 'success' && !fromJSON(needs.get-available-disks.outputs.zebra_checkpoint_disk)) || inputs.regenerate-disks }}
+    concurrency:
+      group: ${{ format('{0}sync-to-mandatory-checkpoint-{1}', github.event_name == 'workflow_dispatch' && format('manual-{0}-', github.run_id) || '', inputs.network || vars.ZCASH_NETWORK) }}
+      cancel-in-progress: false
+    secrets:
+      GCP_SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+    with:
+      app_name: zebrad
+      test_id: sync-to-mandatory-checkpoint
+      test_description: Save a ${{ inputs.network || vars.ZCASH_NETWORK }} checkpoint disk
+      test_variables: ${{ format('ZEBRA_NETWORK__NETWORK={0},NEXTEST_PROFILE=e2e,NEXTEST_FILTER=test(/^e2e::{1}::build::checkpoint::/)', inputs.network || vars.ZCASH_NETWORK, (inputs.network || vars.ZCASH_NETWORK) == 'Testnet' && 'testnet' || 'mainnet') }}
+      network: ${{ inputs.network || vars.ZCASH_NETWORK }}
+      is_long_test: true
+      needs_zebra_state: false
+      saves_to_disk: true
+      force_save_to_disk: ${{ inputs.force_save_to_disk || false }}
+      disk_suffix: checkpoint
+      height_grep_text: flushing database to disk .*height.*=.*Height.*\(
+
+  # Saves a Mainnet tip disk with a full sync.
+  #
+  # Runs on schedule, when there is no tip disk for the state version in constants.rs or its
+  # upgradable previous version, and in Mainnet runs with `run-full-sync`.
+  mainnet-tip-builder:
+    name: Mainnet tip disk
+    needs: [build, list-tests, get-available-disks]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
+    if: ${{ github.event_name == 'schedule' || ((inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && !fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)) || inputs.run-full-sync)) }}
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && format('manual-{0}-sync-full-mainnet', github.run_id) || 'sync-full-mainnet' }}
+      cancel-in-progress: false
+    secrets:
+      GCP_SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+    with:
+      app_name: zebrad
+      test_id: sync-full-mainnet
+      test_description: Save a Mainnet tip disk
+      test_variables: "ZEBRA_NETWORK__NETWORK=Mainnet,NEXTEST_PROFILE=e2e,NEXTEST_FILTER=test(/^e2e::mainnet::build::tip::/)"
+      network: Mainnet
+      # This test runs for longer than 6 hours, so it needs multiple jobs
+      is_long_test: true
+      needs_zebra_state: false
+      saves_to_disk: true
+      force_save_to_disk: ${{ inputs.force_save_to_disk || false }}
+      height_grep_text: current_height.*=.*Height.*\(
+
+  # Saves a Testnet tip disk with a full sync.
+  #
+  # Testnet is less stable than Mainnet, so its tip jobs never fail the workflow.
+  testnet-tip-builder:
+    name: Testnet tip disk
+    needs: [build, list-tests, get-available-disks-testnet]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
+    if: ${{ github.event_name == 'schedule' || (needs.get-available-disks-testnet.result == 'success' && !fromJSON(needs.get-available-disks-testnet.outputs.zebra_tip_disk)) || (inputs.run-full-sync && (inputs.network || vars.ZCASH_NETWORK) == 'Testnet') }}
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && format('manual-{0}-sync-full-testnet', github.run_id) || 'sync-full-testnet' }}
+      cancel-in-progress: false
+    secrets:
+      GCP_SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+    with:
+      app_name: zebrad
+      test_id: sync-full-testnet
+      test_description: Save a Testnet tip disk
+      test_variables: "ZEBRA_NETWORK__NETWORK=Testnet,NEXTEST_PROFILE=e2e,NEXTEST_FILTER=test(/^e2e::testnet::build::tip::/)"
+      network: Testnet
+      is_long_test: true
+      needs_zebra_state: false
+      saves_to_disk: true
+      force_save_to_disk: ${{ inputs.force_save_to_disk || false }}
+      height_grep_text: current_height.*=.*Height.*\(
+      allow_failure: true
+
+  # Saves a lightwalletd cache disk, starting lightwalletd with an empty cache on the Mainnet tip disk.
+  #
+  # Runs on schedule, when there is no lightwalletd disk, and in Mainnet runs with `run-lwd-sync`.
+  mainnet-lwd-cache-builder:
+    name: Mainnet lightwalletd cache disk
+    needs: [list-tests, mainnet-tip-builder, get-available-disks]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
+    if: ${{ !cancelled() && !failure() && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)) || needs.mainnet-tip-builder.result == 'success') && (github.event_name == 'schedule' || (needs.get-available-disks.result == 'success' && !fromJSON(needs.get-available-disks.outputs.lwd_tip_disk)) || inputs.run-lwd-sync) }}
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && format('manual-{0}-lwd-sync-full', github.run_id) || 'lwd-sync-full' }}
+      cancel-in-progress: false
+    secrets:
+      GCP_SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+    with:
+      app_name: lightwalletd
+      test_id: lwd-sync-full
+      test_description: Save a lightwalletd cache disk
+      test_variables: "ZEBRA_NETWORK__NETWORK=Mainnet,NEXTEST_PROFILE=e2e,NEXTEST_FILTER=test(/^e2e::mainnet::build::lwd_cache::/),TEST_LIGHTWALLETD=1"
+      network: Mainnet
+      # This test runs for longer than 6 hours, so it needs multiple jobs
+      is_long_test: true
+      needs_zebra_state: true
+      needs_lwd_state: false
+      saves_to_disk: true
+      force_save_to_disk: ${{ inputs.force_save_to_disk || false }}
+      disk_prefix: lwd-cache
+      height_grep_text: "Waiting for block: "
+
+  # Readers
+  #
+  # Each reader job runs one test per matrix entry, on its own copy of the disk. Readers
+  # skip in runs that only build disks: `regenerate-disks`, `run-full-sync`, and `run-lwd-sync`.
+
+  checkpoint-readers:
+    name: ${{ matrix.test }}
+    needs: [list-tests, checkpoint-builder, get-available-disks]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
+    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.checkpoint != '[]' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_checkpoint_disk)) || needs.checkpoint-builder.result == 'success') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.list-tests.outputs.checkpoint) }}
+    secrets:
+      GCP_SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+    with:
+      app_name: zebrad
+      test_id: ${{ matrix.id }}
+      test_description: ${{ matrix.test }}
+      test_variables: "ZEBRA_NETWORK__NETWORK=${{ inputs.network || vars.ZCASH_NETWORK }},NEXTEST_PROFILE=e2e,NEXTEST_FILTER=test(=${{ matrix.test }})"
+      network: ${{ inputs.network || vars.ZCASH_NETWORK }}
+      needs_zebra_state: true
+      saves_to_disk: false
+      disk_suffix: checkpoint
+
+  mainnet-tip-readers:
+    name: ${{ matrix.test }}
+    needs: [list-tests, mainnet-tip-builder, get-available-disks]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
+    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.mainnet-tip != '[]' && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)) || needs.mainnet-tip-builder.result == 'success') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.list-tests.outputs.mainnet-tip) }}
+    secrets:
+      GCP_SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+    with:
+      app_name: zebrad
+      test_id: ${{ matrix.id }}
+      test_description: ${{ matrix.test }}
+      test_variables: "ZEBRA_NETWORK__NETWORK=Mainnet,NEXTEST_PROFILE=e2e,NEXTEST_FILTER=test(=${{ matrix.test }})"
+      network: Mainnet
+      needs_zebra_state: true
+      saves_to_disk: ${{ matrix.saves }}
+      force_save_to_disk: ${{ matrix.saves && inputs.force_save_to_disk || false }}
+      height_grep_text: current_height.*=.*Height.*\(
+
+  # Go lightwalletd readers run weekly, in manual runs, and on labeled PRs, but not on
+  # `main` pushes (#9941).
+  mainnet-tip-lwd-readers:
+    name: ${{ matrix.test }}
+    needs: [list-tests, mainnet-lwd-cache-builder, get-available-disks]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
+    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.mainnet-tip-lwd != '[]' && github.event_name != 'push' && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.lwd_tip_disk)) || needs.mainnet-lwd-cache-builder.result == 'success') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.list-tests.outputs.mainnet-tip-lwd) }}
+    secrets:
+      GCP_SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+    with:
+      app_name: lightwalletd
+      test_id: ${{ matrix.id }}
+      test_description: ${{ matrix.test }}
+      test_variables: "ZEBRA_NETWORK__NETWORK=Mainnet,NEXTEST_PROFILE=e2e,NEXTEST_FILTER=test(=${{ matrix.test }}),TEST_LIGHTWALLETD=1"
+      network: Mainnet
+      needs_zebra_state: true
+      needs_lwd_state: true
+      saves_to_disk: ${{ matrix.saves }}
+      force_save_to_disk: ${{ matrix.saves && inputs.force_save_to_disk || false }}
+      disk_prefix: lwd-cache
+      height_grep_text: "Waiting for block: "
+
+  testnet-tip-readers:
+    name: ${{ matrix.test }}
+    needs: [list-tests, testnet-tip-builder, get-available-disks-testnet]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
+    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.testnet-tip != '[]' && ((needs.get-available-disks-testnet.result == 'success' && fromJSON(needs.get-available-disks-testnet.outputs.zebra_tip_disk)) || needs.testnet-tip-builder.result == 'success') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.list-tests.outputs.testnet-tip) }}
+    secrets:
+      GCP_SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+    with:
+      app_name: zebrad
+      test_id: ${{ matrix.id }}
+      test_description: ${{ matrix.test }}
+      test_variables: "ZEBRA_NETWORK__NETWORK=Testnet,NEXTEST_PROFILE=e2e,NEXTEST_FILTER=test(=${{ matrix.test }})"
+      network: Testnet
+      needs_zebra_state: true
+      saves_to_disk: ${{ matrix.saves }}
+      force_save_to_disk: ${{ matrix.saves && inputs.force_save_to_disk || false }}
+      height_grep_text: current_height.*=.*Height.*\(
+      allow_failure: true
+
+  # Reports a failed run as one of two kinds, each with its own dedup issue:
+  #   - `test`: a test ran and failed, or hung until the job timed out. `main` may be broken.
+  #   - `infra`: no test failed, but the run did: the image build, a GCP instance or disk that
+  #     could not be created, a container that never started, or a failure after the test
+  #     passed, such as saving the cached state image.
+  failure-issue:
+    name: Report main branch failures
+    # Testnet tip jobs are not in this list, because we expect Testnet to fail occasionally.
+    needs:
+      [
+        list-tests,
+        checkpoint-builder,
+        mainnet-tip-builder,
+        mainnet-lwd-cache-builder,
+        checkpoint-readers,
+        mainnet-tip-readers,
+        mainnet-tip-lwd-readers,
+      ]
+    # Only report failed scheduled jobs, manual workflow runs, or `main` branch merges.
+    # (PR statuses are already reported in the PR jobs list, and checked by GitHub's Merge Queue.)
+    # A cancelled run was stopped on purpose or superseded by a newer push, so a run cancelled
+    # before this job starts reports nothing, even if a job failed before the cancellation.
+    # This job does not wait for the Testnet tip jobs, so a report of a Mainnet failure stays if
+    # the run is cancelled later. A job that times out does not cancel the run.
+    if: failure() && !cancelled() && github.event.pull_request == null
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      # A test failed when the `Result of <test_id> test` step of zfnd-deploy-integration-tests-gcp.yml
+      # failed, or was cancelled by the job timeout while zebrad was still running.
+      # Testnet tip jobs and the `success` roll-up jobs are left out: Testnet failures are expected,
+      # and the roll-ups only repeat the failures of the jobs they summarize.
+      - name: Classify the failure
+        id: classify
+        # `bash` sets `pipefail`, so a failed job query stops the step instead of classifying as `infra`.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          FAILED_JOBS=$(gh api --paginate \
+            "repos/${REPOSITORY}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs" \
+            --jq '.jobs[]
+              | select(.conclusion == "failure")
+              | select(.name | test("(^| / )(Testnet tip disk|e2e::testnet::tip::)|deployment success$|(^| / )end-to-end tests success$") | not)' \
+            | jq -s .)
+
+          if jq -e 'any(.[].steps[];
+              (.name | startswith("Result of ")) and (.conclusion == "failure" or .conclusion == "cancelled"))' \
+              <<< "${FAILED_JOBS}" > /dev/null; then
+            KIND="test"
+          else
+            KIND="infra"
+          fi
+          echo "Failure kind: ${KIND}"
+          echo "kind=${KIND}" >> "${GITHUB_OUTPUT}"
+
+      - name: Open or update the failure issue
+        uses: jayqi/failed-build-issue-action@1a893bbf43ef1c2a8705e2b115cd4f0fe3c5649b #v1.2.0
+        with:
+          title-template: "${{ steps.classify.outputs.kind == 'test' && '{{refname}} branch CI failed: {{eventName}} in {{workflow}}' || '{{refname}} branch CI infrastructure failed: {{eventName}} in {{workflow}}' }}"
+          # New failures open an issue with this label.
+          label-name: ${{ steps.classify.outputs.kind == 'test' && 'ci-fail/main' || 'ci-fail/main-infra' }}
+          # If there is already an open issue with this label, any failures become comments on that issue.
+          always-create-new-issue: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  e2e-tests-success:
+    name: end-to-end tests success
+    runs-on: ubuntu-26.04
+    # A gate that failed, rather than skipped, must still fail this check.
+    if: ${{ always() && needs.gate.result != 'skipped' }}
+    needs:
+      - gate
+      - build
+      - list-tests
+      - get-available-disks
+      - get-available-disks-testnet
+      - checkpoint-builder
+      - mainnet-tip-builder
+      - testnet-tip-builder
+      - mainnet-lwd-cache-builder
+      - checkpoint-readers
+      - mainnet-tip-readers
+      - mainnet-tip-lwd-readers
+      - testnet-tip-readers
+    timeout-minutes: 30
+    steps:
+      - name: Decide whether the needed jobs succeeded or failed
+        uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
+        with:
+          allowed-skips: checkpoint-builder,mainnet-tip-builder,testnet-tip-builder,mainnet-lwd-cache-builder,checkpoint-readers,mainnet-tip-readers,mainnet-tip-lwd-readers,testnet-tip-readers
+          jobs: ${{ toJSON(needs) }}

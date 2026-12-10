@@ -17,9 +17,9 @@ They can be skipped for urgent releases.
 To check consensus correctness, we want to test that the state format is valid after a full sync. (Format upgrades are tested in CI on each PR.)
 
 - [ ] Make sure there has been [at least one successful full sync
-  test](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-ci-integration-tests-gcp.yml?query=event%3Aschedule)
+  test](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-e2e.yml?query=event%3Aschedule)
   since the last state change, or start a manual workflow run of
-  [`zfnd-ci-integration-tests-gcp.yml`](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-ci-integration-tests-gcp.yml)
+  [`tests-e2e.yml`](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-e2e.yml)
   with "Just run a Zebra full sync on `network`, and update tip disks"
 
 ## Checkpoints
@@ -101,7 +101,7 @@ privileges is around.
 Follow the [release process](https://github.com/ZcashFoundation/zebra/blob/main/book/src/dev/release-process.md#release-candidate--release-process) for detailed instructions and recovery guidance.
 
 - [ ] Wait for `PR Gate / Release readiness` and every other required check to pass on the latest Release PR commit.
-- [ ] If the release includes `zebrad`, `Zebra tip update / Run sync-update-mainnet test`
+- [ ] If the release includes `zebrad`, `e2e::mainnet::tip::sync_update / Run sync-update-mainnet test`
   passed on the latest Release PR commit, after the `run-stateful-tests` label was
   added with `main` frozen, or on the `main` commit the Release PR is based on.
 - [ ] Double-check the correctness of the version bumps and changelogs. Common pitfalls:

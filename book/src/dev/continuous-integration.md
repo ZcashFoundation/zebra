@@ -11,7 +11,7 @@ see the [CI/CD Architecture documentation](https://github.com/ZcashFoundation/ze
 
 ## Integration Tests
 
-On every PR change, Zebra runs [these Docker tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/zfnd-ci-integration-tests-gcp.yml):
+On PRs labeled `run-stateful-tests` and on `main` pushes, Zebra runs [these end-to-end tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/tests-e2e.yml):
 
 - Zebra update syncs from a cached state Google Cloud tip image
 - lightwalletd full syncs from a cached state Google Cloud tip image

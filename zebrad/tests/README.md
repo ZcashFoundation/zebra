@@ -21,9 +21,10 @@ zebrad/tests/
 1. Put the test in the first tier where it can pass: `integration`, then `live`, then `e2e`
 2. Add `#[ignore = "..."]` to `live`, `e2e`, and `integration::zcashd_compat` tests,
    naming what the test needs
-3. No nextest changes are needed: each profile selects a whole tier. Until the
-   End-to-End Tests workflow selects whole disk modules, a new `e2e` test also
-   needs a job in `.github/workflows/zfnd-ci-integration-tests-gcp.yml`
+3. No nextest or workflow changes are needed: each profile selects a whole tier,
+   and the End-to-End Tests workflow starts one job for each test in an existing
+   `e2e` module. A new `e2e` module needs a job in `.github/workflows/tests-e2e.yml`
+   and an entry in `.github/scripts/e2e-jobs.py`
 
 ## Nextest profiles
 
@@ -32,7 +33,7 @@ zebrad/tests/
 | `default` | unit + integration | Local dev |
 | `ci` | unit + integration | Tests (`tests-unit.yml`), on every PR |
 | `live` | `live::` | Live Network Tests (`tests-live.yml`), weekly |
-| `e2e` | `e2e::`, narrowed by `--filter-expr` | GCP CI |
+| `e2e` | `e2e::`, narrowed by `--filter-expr` | End-to-End Tests (`tests-e2e.yml`), one job per test |
 
 ## Keeping the gate bounded
 

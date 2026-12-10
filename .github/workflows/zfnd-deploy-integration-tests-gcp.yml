@@ -483,7 +483,7 @@ jobs:
       # with that status.
       # (`docker wait` can also wait for multiple containers, but we only ever wait for a single container.)
       #
-      # The `failure-issue` job in zfnd-ci-integration-tests-gcp.yml finds this step by its
+      # The `failure-issue` job in tests-e2e.yml finds this step by its
       # `Result of ` name prefix to tell a failed test from a failed setup step.
       #
       # `ssh` exits 255 when it cannot connect or loses the connection, and the remote command

@@ -48,7 +48,7 @@ condition just goes false. Change the workflow in the same PR.
 | Label | Read by | Effect |
 |---|---|---|
 | `release` | `pr-gate.yml`, `tests-unit.yml`, `release.yml`, `checkpoint-update.yml`, `release-plz.toml` | Marks release PRs; gates release readiness checks. Applied by release-plz and by the release templates |
-| `run-stateful-tests` | `zfnd-ci-integration-tests-gcp.yml` | Adding it to a PR runs the stateful GCP integration tests for that PR |
+| `run-stateful-tests` | `tests-e2e.yml` | Adding it to a PR runs the end-to-end tests for that PR |
 | `run-benchmarks` | `benchmarks.yml` | Adding it to a PR runs the benchmark comparison against the base branch |
 
 ## Labels written by CI
@@ -63,8 +63,8 @@ one.
 | `ci-fail/advisory` | `advisory.yml` — scheduled cargo-deny advisory checks on `main` |
 | `ci-fail/binaries` | `release-binaries.yml` |
 | `ci-fail/live` | `tests-live.yml` — a scheduled live network test failed |
-| `ci-fail/main` | `zfnd-ci-integration-tests-gcp.yml` — an integration test failed on `main` |
-| `ci-fail/main-infra` | `zfnd-ci-integration-tests-gcp.yml` — the integration test infrastructure failed on `main`, such as a GCP instance that could not be created |
+| `ci-fail/main` | `tests-e2e.yml` — an end-to-end test failed on `main` |
+| `ci-fail/main-infra` | `tests-e2e.yml` — the end-to-end test infrastructure failed on `main`, such as a GCP instance that could not be created |
 | `ci-fail/release` | `zfnd-deploy-nodes-gcp.yml` — node deployment and health verification |
 
 ## Adding or removing a label
