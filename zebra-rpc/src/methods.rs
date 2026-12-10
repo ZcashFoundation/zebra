@@ -67,7 +67,7 @@ use zebra_chain::{
     parameters::{
         subsidy::{
             block_subsidy, founders_reward, funding_stream_address, funding_stream_values,
-            miner_subsidy, nsm_value_balance_before, FundingStreamReceiver,
+            lockbox_id, miner_subsidy, nsm_value_balance_before,
         },
         ConsensusBranchId, Network, NetworkKind, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
@@ -3664,12 +3664,13 @@ where
             block_subsidy(height, &net).map_misc_error()?
         };
 
-        let (lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
+        let (mut lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
             funding_stream_values(height, &net, subsidy)
                 .map_misc_error()?
                 .into_iter()
-                // Separate the funding streams into deferred and non-deferred streams
-                .partition(|(receiver, _)| matches!(receiver, FundingStreamReceiver::Deferred));
+                .partition(|(receiver, _)| lockbox_id(*receiver).is_some());
+
+        lockbox_streams.sort_unstable_by_key(|(receiver, _)| lockbox_id(*receiver));
 
         let [lockbox_total, funding_streams_total] =
             [&lockbox_streams, &funding_streams].map(|streams| {

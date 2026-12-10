@@ -224,7 +224,7 @@ pub fn subsidy_is_valid(
 /// Returns the identifier of the lockbox that `receiver` is, in the [ZIP 248] registry.
 ///
 /// [ZIP 248]: https://zips.z.cash/zip-0248
-fn lockbox_id(receiver: FundingStreamReceiver) -> Option<u64> {
+pub fn lockbox_id(receiver: FundingStreamReceiver) -> Option<u64> {
     use FundingStreamReceiver::*;
 
     match receiver {
