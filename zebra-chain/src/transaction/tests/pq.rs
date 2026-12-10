@@ -212,6 +212,32 @@ fn a_pq_input_sequence_number_turns_the_lock_time_on() {
     assert_eq!(locked(false, u32::MAX), None);
 }
 
+/// Replacing the legacy inputs, the legacy outputs or the expiry height of a V7 transaction keeps
+/// its PQ inputs and outputs.
+#[test]
+fn rebuilding_a_v7_transaction_keeps_its_pq_entries() {
+    let tx = mixed_transaction();
+    let pq_inputs = tx.pq_inputs();
+    let pq_outputs = tx.pq_outputs();
+
+    let with_outputs = tx.clone().with_transparent_outputs(vec![output(1), output(2)]);
+    assert_eq!(with_outputs.outputs(), vec![output(1), output(2)]);
+    assert_eq!(with_outputs.pq_inputs(), pq_inputs);
+    assert_eq!(with_outputs.pq_outputs(), pq_outputs);
+
+    let with_inputs = tx.clone().with_transparent_inputs(Vec::new());
+    assert!(with_inputs.inputs().is_empty());
+    assert_eq!(with_inputs.pq_inputs(), pq_inputs);
+    assert_eq!(with_inputs.pq_outputs(), pq_outputs);
+
+    let mut with_expiry = tx.clone();
+    with_expiry.set_expiry_height(Height(30));
+    assert_eq!(with_expiry.expiry_height(), Some(Height(30)));
+    assert_eq!(with_expiry.inputs(), tx.inputs());
+    assert_eq!(with_expiry.pq_inputs(), pq_inputs);
+    assert_eq!(with_expiry.pq_outputs(), pq_outputs);
+}
+
 /// `Arbitrary` for [`transparent::Utxo`] samples both legacy and PQ coins, so property tests
 /// that use it cover PQ coins.
 #[test]

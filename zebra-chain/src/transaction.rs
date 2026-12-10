@@ -1733,33 +1733,25 @@ impl Transaction {
         transparent_bundle: Option<compat::TransparentBundle>,
     ) -> Self {
         let data = &*self.0;
-        let tx_data = compat::transaction_data_from_parts(
-            data.version(),
+        let tx_data = compat::rebuild_transaction_data(
+            data,
             data.consensus_branch_id(),
-            data.lock_time(),
             data.expiry_height(),
             transparent_bundle,
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
             data.orchard_bundle().cloned(),
-            data.ironwood_bundle().cloned(),
         );
         Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
     }
 
     /// Rebuild this transaction with a different expiry height (recomputes txid).
     pub fn set_expiry_height(&mut self, height: block::Height) {
-        let data = self.0.clone().into_data();
-        let new_data = compat::transaction_data_from_parts(
-            data.version(),
+        let data = &*self.0;
+        let new_data = compat::rebuild_transaction_data(
+            data,
             data.consensus_branch_id(),
-            data.lock_time(),
             compat::height_to_block_height(height),
             data.transparent_bundle().cloned(),
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
             data.orchard_bundle().cloned(),
-            data.ironwood_bundle().cloned(),
         );
         self.0 = new_data.freeze().expect("rebuilt from valid transaction");
     }
@@ -1770,17 +1762,13 @@ impl Transaction {
             .branch_id()
             .and_then(|cbid| zcash_protocol::consensus::BranchId::try_from(cbid).ok())
             .expect("network upgrade must have a valid branch ID");
-        let data = self.0.clone().into_data();
-        let new_data = compat::transaction_data_from_parts(
-            data.version(),
+        let data = &*self.0;
+        let new_data = compat::rebuild_transaction_data(
+            data,
             branch_id,
-            data.lock_time(),
             data.expiry_height(),
             data.transparent_bundle().cloned(),
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
             data.orchard_bundle().cloned(),
-            data.ironwood_bundle().cloned(),
         );
         self.0 = new_data.freeze().expect("rebuilt from valid transaction");
     }
@@ -1801,16 +1789,12 @@ impl Transaction {
         bundle: Option<::orchard::Bundle<::orchard::bundle::Authorized, ZatBalance>>,
     ) -> Self {
         let data = &*self.0;
-        let tx_data = compat::transaction_data_from_parts(
-            data.version(),
+        let tx_data = compat::rebuild_transaction_data(
+            data,
             data.consensus_branch_id(),
-            data.lock_time(),
             data.expiry_height(),
             data.transparent_bundle().cloned(),
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
             bundle,
-            data.ironwood_bundle().cloned(),
         );
         Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
     }
