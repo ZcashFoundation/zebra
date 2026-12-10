@@ -25,6 +25,7 @@ Because the tier did not say what a test needs, each CI workflow listed its test
 - **Any runner works.** Tests that need a synced chain run on GCP virtual machines today, and are moving to Kubernetes Jobs. A fork must be able to run every test that needs no synced chain without cloud credentials.
 - **PRs stay fast.** PR CI must not depend on public peers or on a synced chain.
 - **Real-network tests stay real.** Regtest cannot replace tests whose subject is the real Zcash network: checkpoint sync, sync past the mandatory checkpoint, full sync, checkpoint generation, and the live peer handshake.
+- **Chain data that a real sync wrote stays on a chain disk.** A Regtest fixture replaces a chain disk only when the test checks how processes work together, such as the lightwalletd wallet gRPC test. Tests that read what a real sync wrote, such as the spending index, keep their chain disk. The crate tests already check the same logic on synthetic blocks.
 - **Go lightwalletd stays supported.** Its tests keep running.
 
 ## Considered Options
@@ -77,7 +78,7 @@ Inside a tier, modules name the subject, such as `network`, `rpc`, `sync`, or `d
 
 Property, vector, and snapshot tests are testing techniques, not tiers. They stay as file names such as `prop.rs` and `vectors.rs`.
 
-Some `integration` tests need another program: zcashd or Go lightwalletd. These tests live in `integration::zcashd_compat` and `integration::lightwalletd`. Each of these modules gets its own CI job, because the job must install the program. The jobs run weekly, and on PRs that change those tests.
+Some `integration` tests need another program: zcashd or Go lightwalletd. These tests live in `integration::zcashd_compat` and `integration::lightwalletd`, and are ignored with a reason. The `integration::zcashd_compat` tests get their own CI job, which runs weekly and on PRs that change those tests. The `integration::lightwalletd` tests run on every PR, in the same job as the other `integration` tests, after it installs lightwalletd.
 
 A `live` test must finish within 10 minutes. A `live` test failure never blocks a merge, because the result depends on peers that Zebra does not control. When a local setup can check the same behavior, move the test to `integration`.
 
@@ -138,6 +139,7 @@ The shared test helpers stay in `zebrad/tests/common/` instead of the `zebra-tes
 
 ## Revision History
 
+- 2026-12-07. Kept tests that read what a real sync wrote on a chain disk, and moved the lightwalletd wallet gRPC test to a Regtest fixture that runs on every PR.
 - 2026-12-07. Chose runners by whether a test needs a chain disk, and let forks seed tip disks from the public snapshots.
 - 2026-12-06. Replaced the `stateful::` and `e2e::` tiers with tiers named after what a test needs: `unit`, `integration`, `live`, and `e2e`. Split `e2e` into builders and readers, with one disk copy per test. CI jobs now select whole modules, never single tests.
 - 2026-12-02. Removed the lightwalletd and zcashd-compat suite enable flags, and moved the live Mainnet handshake to scheduled advisory CI.

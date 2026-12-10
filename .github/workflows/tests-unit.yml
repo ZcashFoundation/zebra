@@ -84,6 +84,7 @@ jobs:
       JUNIT_REPORT: target/nextest/ci/junit.xml
       JUNIT_UNIT_REPORT: target/nextest/ci/junit-unit.xml
       JUNIT_INDEXER_REPORT: target/nextest/ci/junit-indexer.xml
+      JUNIT_LIGHTWALLETD_REPORT: target/nextest/ci/junit-lightwalletd.xml
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -155,6 +156,22 @@ jobs:
           print(f"Checked {len(selectors)} exact Nextest selectors.")
           PY
 
+      - name: Install lightwalletd
+        id: lightwalletd
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: ./.github/actions/install-lightwalletd
+
+      - name: Run lightwalletd tests
+        if: ${{ !cancelled() && steps.lightwalletd.outcome == 'success' }}
+        run: |
+          rm -f "$JUNIT_REPORT" "$JUNIT_LIGHTWALLETD_REPORT"
+          status=0
+          cargo test-integration --profile ci --cargo-profile ci-test --run-ignored only -E 'test(/^integration::lightwalletd::/)' || status=$?
+          if [ -f "$JUNIT_REPORT" ]; then
+            mv "$JUNIT_REPORT" "$JUNIT_LIGHTWALLETD_REPORT"
+          fi
+          exit "$status"
+
       - name: Run zebra-state indexer tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
@@ -177,6 +194,7 @@ jobs:
 
           reports = [
               ("unit", os.environ["JUNIT_UNIT_REPORT"]),
+              ("lightwalletd", os.environ["JUNIT_LIGHTWALLETD_REPORT"]),
               ("indexer", os.environ["JUNIT_INDEXER_REPORT"]),
           ]
           found_reports = 0

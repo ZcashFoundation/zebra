@@ -48,6 +48,7 @@ unit_tests:
   # The tier commands are cargo aliases.
   - ".cargo/config.toml"
   - ".github/actions/setup-zebra-build/**"
+  - ".github/actions/install-lightwalletd/**"
   - ".github/scripts/apt-install.sh"
   - ".github/path-filters.yml"
 
