@@ -2,15 +2,16 @@
 
 use proptest::prelude::*;
 use serde_json::Value;
-use zebra_chain::{block_info::BlockInfo, serialization::ZcashDeserializeInto};
-
-use super::super::vectors::getblock_with_block_info;
 use zebra_chain::{
     block::{Hash, Height},
+    block_info::BlockInfo,
     parameters::Network,
+    serialization::ZcashDeserializeInto,
 };
 
+use super::super::vectors::getblock_with_block_info;
 use super::{assert_amount, balance_strategy, read_chain_info, state_balances, POOL_IDS};
+use crate::methods::GetBlockchainInfoResponse;
 
 proptest! {
     /// Tip balances preserve every issued pool and exclude NSM from the supply sum.
@@ -106,6 +107,27 @@ proptest! {
 
             assert_amount(entry, "chainValue", "chainValueZat", balance);
             assert_amount(entry, "valueDelta", "valueDeltaZat", change);
+        }
+    }
+
+    /// A seven-pool response survives the public JSON codec with its wire order intact.
+    #[test]
+    fn chain_info_round_trip(response in any::<GetBlockchainInfoResponse>()) {
+        let _guard = zebra_test::init();
+
+        let encoded = serde_json::to_vec(&response)?;
+        let decoded: GetBlockchainInfoResponse = serde_json::from_slice(&encoded)?;
+
+        prop_assert_eq!(&decoded, &response);
+
+        let json: Value = serde_json::from_slice(&encoded)?;
+        let pools = json["valuePools"].as_array().unwrap();
+
+        prop_assert_eq!(pools.len(), POOL_IDS.len());
+
+        for ((entry, id), original) in pools.iter().zip(POOL_IDS).zip(response.value_pools()) {
+            prop_assert_eq!(&entry["id"], id);
+            prop_assert_eq!(&entry["chainValueZat"], original.chain_value_zat().zatoshis());
         }
     }
 }
