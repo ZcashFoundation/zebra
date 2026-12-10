@@ -1,0 +1,73 @@
+name: Live Network Tests
+
+# Runs the `live` test tier, which needs public Zcash peers. A failure here never
+# blocks a merge, because the result depends on peers that Zebra doesn't control.
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - zebrad/tests/live/**
+      - zebrad/tests/common/**
+      - zebrad/tests/main.rs
+      - .github/workflows/tests-live.yml
+      - .github/actions/install-lightwalletd/**
+      - .github/actions/setup-zebra-build/**
+      # The `test-live` alias and the `live` profile.
+      - .cargo/config.toml
+      - .config/nextest.toml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_LIB_BACKTRACE: 1
+  RUST_LOG: info
+  COLORBT_SHOW_HIDDEN: 1
+
+jobs:
+  live:
+    name: Live network tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
+        with:
+          toolchain: 1.100.0
+          cache-key: live-network-tests
+          cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        with:
+          tool: cargo-nextest
+      - uses: ./.github/actions/setup-zebra-build
+      - uses: ./.github/actions/install-lightwalletd
+      - name: Run tests against public peers
+        run: cargo test-live --cargo-profile ci-test
+
+  failure-issue:
+    name: Open or update an issue for live network test failures
+    needs: [live]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: jayqi/failed-build-issue-action@1a893bbf43ef1c2a8705e2b115cd4f0fe3c5649b #v1.2.0
+        with:
+          title-template: "{{refname}} live network tests failed: {{eventName}} in {{workflow}}"
+          label-name: ci-fail/live
+          always-create-new-issue: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}

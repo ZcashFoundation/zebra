@@ -56,6 +56,8 @@ retries = 2
 [profile.live]
 fail-fast = false
 failure-output = "immediate"
+# Public peers enforce per-IP connection limits, so run live Mainnet tests one at a time.
+test-threads = 1
 default-filter = 'test(/^live::/)'
 # Live tests must finish within 10 minutes.
 slow-timeout = { period = "5m", terminate-after = 2 }

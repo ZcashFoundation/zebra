@@ -21,14 +21,17 @@
 //!
 //! ```console
 //! # Unit and integration tests:
-//! cargo nextest run
+//! cargo test-integration
 //!
-//! # Live network tests:
-//! cargo nextest run --profile live --run-ignored=only
+//! # Live network tests, which also need `lightwalletd` on PATH:
+//! cargo test-live
 //!
 //! # End-to-end tests that start from one chain disk:
-//! cargo nextest run --profile e2e --run-ignored=only -E 'test(/^e2e::mainnet::tip::/)'
+//! cargo test-e2e -E 'test(/^e2e::mainnet::tip::/)'
 //! ```
+//!
+//! These commands are cargo aliases in `.cargo/config.toml`. Every tier builds with the same
+//! features, and each alias sets its tier's nextest profile and ignored-test selection.
 //!
 //! See `docs/decisions/testing/0005-test-architecture-refactor.md` for the tier rules.
 
