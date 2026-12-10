@@ -16,7 +16,8 @@ use zebra_chain::{
     parameters::{
         subsidy::{
             block_subsidy, funding_stream_values, miner_fees_are_valid, nsm_reissuance_is_active,
-            subsidy_is_valid, CoinbaseTransactionError, FundingStreamReceiver::Deferred,
+            subsidy_is_valid, CoinbaseTransactionError,
+            FundingStreamReceiver::{self, Deferred},
             SubsidyError,
         },
         testnet::{
@@ -49,6 +50,7 @@ use crate::{
 mod coinbase_attacks;
 mod coinbase_chain;
 mod value_pools;
+mod vectors;
 
 /// The last height before NU8, where NU7 is active.
 const NU7_HEIGHT: Height = Height(NU8_HEIGHT.0 - 1);
@@ -171,8 +173,14 @@ fn block_at(
 /// Returns the network of the transaction tests, with funding streams that pay 12% of the block
 /// subsidy into the deferred pool, from NU8 to the height before [`STREAMS_END`].
 fn lockbox_network() -> Network {
-    let recipients =
-        [(Deferred, 12)].map(|(receiver, numerator)| ConfiguredFundingStreamRecipient {
+    network_with_lockboxes(&[(Deferred, 12)])
+}
+
+/// Configures the given lockbox shares for the NU8 funding interval.
+fn network_with_lockboxes(shares: &[(FundingStreamReceiver, u64)]) -> Network {
+    let recipients = shares
+        .iter()
+        .map(|&(receiver, numerator)| ConfiguredFundingStreamRecipient {
             numerator,
             ..ConfiguredFundingStreamRecipient::new_for(receiver)
         });
@@ -185,7 +193,7 @@ fn lockbox_network() -> Network {
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
             height_range: Some(NU8_HEIGHT..STREAMS_END),
-            recipients: Some(recipients.to_vec()),
+            recipients: Some(recipients.collect()),
         }]),
         ..Default::default()
     })
