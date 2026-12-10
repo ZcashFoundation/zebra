@@ -6658,6 +6658,99 @@ async fn rejected_shielded_pools_change_block_templates_not_block_validity() {
     assert_eq!(response, Ok(SubmitBlockResponse::Accepted));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn generate_propagates_inner_rpc_errors() {
+    #[derive(Clone)]
+    struct FailingVerifier;
+
+    impl tower::Service<zebra_consensus::Request> for FailingVerifier {
+        type Response = block::Hash;
+        type Error = BoxError;
+        type Future = std::future::Ready<std::result::Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Err("verifier unavailable".into()))
+        }
+
+        fn call(&mut self, _req: zebra_consensus::Request) -> Self::Future {
+            unreachable!("submit_block fails in poll_ready before calling the verifier")
+        }
+    }
+
+    let _init_guard = zebra_test::init();
+    let network = test_networks::with_activations(testnet::ConfiguredActivationHeights {
+        nu5: Some(1),
+        ..Default::default()
+    });
+    let genesis = zebra_chain::block::genesis::regtest_genesis_block();
+    let genesis_hash = genesis.hash();
+    let (state, read_state, tip, _) = zebra_state::populated_state([genesis], &network).await;
+    let mined_blocks = crate::SubmitBlockChannel::new();
+    let mempool = tower::service_fn(move |_: mempool::Request| async move {
+        Ok::<_, BoxError>(mempool::Response::FullTransactions {
+            transactions: vec![],
+            transaction_dependencies: Default::default(),
+            last_seen_tip_hash: genesis_hash,
+        })
+    });
+    let rpc_with = |miner_address: Option<&str>, pools| {
+        RpcImpl::new_with_options(
+            network.clone(),
+            mining::Config {
+                miner_address: miner_address.map(|address| address.parse().unwrap()),
+                ..Default::default()
+            },
+            false,
+            "0.0.1",
+            "RPC test",
+            mempool,
+            state.clone(),
+            read_state.clone(),
+            FailingVerifier,
+            MockSyncStatus::default(),
+            tip.clone(),
+            MockAddressBookPeers::default(),
+            tokio::sync::watch::channel(None).1,
+            Some(mined_blocks.sender()),
+            pools,
+        )
+        .0
+    };
+
+    // `generate` propagates non-`-1` `getblocktemplate` errors unchanged.
+    let unconfigured = rpc_with(None, vec![]);
+    let expected_template_err = unconfigured.get_block_template(None).await.unwrap_err();
+    let generate_err = unconfigured.generate(1).await.unwrap_err();
+    assert_eq!(generate_err, expected_template_err);
+    assert_eq!(generate_err.code(), 0);
+
+    // `generatetoaddress` propagates `getblocktemplate` errors unchanged.
+    let orchard = "uregtest1pszqlgxaf5w8mu2yd9uygg8cswp0ec4f7eejqnqc35tztw4tk0sxnt3pym2f3s2872cy2ruuc5n8y9cen5q6ngzlmzu8ztrjesv8zm9j";
+    let expected_coinbase_err = rpc_with(Some(orchard), vec![ShieldedPool::Orchard])
+        .get_block_template(None)
+        .await
+        .unwrap_err();
+    let generate_to_address_err = rpc_with(None, vec![ShieldedPool::Orchard])
+        .generate_to_address(1, orchard.to_string())
+        .await
+        .unwrap_err();
+    assert_eq!(generate_to_address_err, expected_coinbase_err);
+
+    // `generate` propagates `submitblock` errors unchanged.
+    let unified = mining::default_miner_address(network.kind(), &mining::MinerAddressType::Unified);
+    let submit_err = rpc_with(Some(unified), vec![])
+        .generate(1)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        submit_err,
+        ErrorObject::owned(0, "verifier unavailable", None::<()>)
+    );
+}
+
 /// From NU8, block templates have a V7 coinbase ([ZIP 248]), and are valid proposals and accepted
 /// blocks: for a miner that is paid in the Ironwood pool or transparently, until after the end of the
 /// lockbox funding stream. A miner that is paid in the Sapling pool before NU8 is paid at its
