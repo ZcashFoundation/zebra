@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Credit scheduled FDLDF deposits in block pool changes using the parent-funded subsidy. Update exhaustive matches for ValueBalanceError::BlockSubsidy.
+time: 2026-12-10T01:48:46.874754098Z
