@@ -218,29 +218,18 @@ impl ZebraDb {
     // PQ key index queries
 
     /// Returns the total balance and received balance of the PQ coins locked to `keys` in the
-    /// finalized chain.
+    /// finalized chain, or an error if the balances add up to more than `MAX_MONEY`.
     ///
     /// If none of the keys has a balance, returns zeroes.
+    ///
+    /// The total can only exceed `MAX_MONEY` if a block commit changed some of the balances
+    /// during the read, so callers should check the finalized tip and retry.
     ///
     /// # Correctness
     ///
     /// Callers should apply the non-finalized balance change for `keys` to the returned
     /// balance, as for [`Self::partial_finalized_transparent_balance`].
     pub fn partial_finalized_pq_balance(
-        &self,
-        keys: &HashSet<transparent::PqLock>,
-    ) -> (Amount<NonNegative>, u64) {
-        self.try_partial_finalized_pq_balance(keys).expect(
-            "unexpected amount overflow: value balances are valid, so partial sum should be valid",
-        )
-    }
-
-    /// Returns the total balance and received balance of the PQ coins locked to `keys` in the
-    /// finalized chain, or an error if the balances add up to more than `MAX_MONEY`.
-    ///
-    /// The total can only exceed `MAX_MONEY` if a block commit changed some of the balances
-    /// during the read, so callers should check the finalized tip and retry.
-    pub(crate) fn try_partial_finalized_pq_balance(
         &self,
         keys: &HashSet<transparent::PqLock>,
     ) -> amount::Result<(Amount<NonNegative>, u64)> {

@@ -35,7 +35,7 @@ impl IndexKeys for HashSet<transparent::PqLock> {
     }
 
     fn finalized_balance(&self, db: &ZebraDb) -> amount::Result<(Amount<NonNegative>, u64)> {
-        db.try_partial_finalized_pq_balance(self)
+        db.partial_finalized_pq_balance(self)
     }
 
     fn chain_balance_change(
