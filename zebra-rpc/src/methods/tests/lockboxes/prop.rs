@@ -79,6 +79,35 @@ proptest! {
             prop_assert!(entry.get("valueDeltaZat").is_none());
         }
     }
+
+    /// A known parent gives each lockbox its own delta, including a known zero.
+    #[test]
+    fn lockbox_deltas_with_parent(
+        fdldf in balance_strategy(),
+        deferred in balance_strategy(),
+        deposit in balance_strategy(),
+        deferred_deposit in balance_strategy(),
+    ) {
+        let (runtime, _guard) = zebra_test::init_async();
+
+        let parent_block_info = block_info_with_balances(fdldf, deferred);
+        let child_block_info =
+            block_info_with_balances(fdldf + deposit, deferred + deferred_deposit);
+
+        let pools = runtime.block_on(
+            query_block_value_pools(Some(parent_block_info), child_block_info),
+        );
+
+        for (id, balance, change) in [
+            ("fdldf", fdldf + deposit, deposit),
+            ("lockbox", deferred + deferred_deposit, deferred_deposit),
+        ] {
+            let entry = pools.iter().find(|entry| entry["id"] == id).unwrap();
+
+            assert_amount(entry, "chainValue", "chainValueZat", balance);
+            assert_amount(entry, "valueDelta", "valueDeltaZat", change);
+        }
+    }
 }
 
 /// Returns a block's stored balances in the two lockboxes.
