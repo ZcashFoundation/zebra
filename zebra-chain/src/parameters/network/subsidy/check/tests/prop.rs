@@ -40,6 +40,23 @@ proptest! {
         prop_assert_eq!(case.verify_miner_fees_for_outputs(&[reward + deposit]), invalid.clone());
         prop_assert_eq!(case.verify_miner_fees_for_outputs(&[reward, deposit]), invalid);
     }
+
+    /// The miner cannot claim the fees reserved for the NSM, even if they equal the FDLDF deposit.
+    #[test]
+    fn fdldf_rejects_miner_claim_on_removed_fees(
+        case in CoinbaseFeeCase::with_subsidy_and_fees(prop_oneof![
+            // At the scheduled 8% FDLDF weight, both amounts round down to one zatoshi.
+            Just((13, 2)),
+            (subsidies(), 2_u64..10_000),
+        ]),
+    ) {
+        let _guard = zebra_test::init();
+
+        prop_assert_eq!(
+            case.verify_miner_fees_for_outputs(&[case.miner_reward() + case.removed_fees()]),
+            Err(CoinbaseTransactionError::Subsidy(SubsidyError::InvalidMinerFees)),
+        );
+    }
 }
 
 #[derive(Clone, Debug)]
