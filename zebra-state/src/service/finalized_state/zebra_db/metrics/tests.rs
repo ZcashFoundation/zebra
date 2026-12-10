@@ -36,6 +36,27 @@ fn finalized_fdldf_gauge_reports_lockbox_balance() {
     assert_eq!(f64::from_bits(recorder.value.load(Ordering::Relaxed)), 7.0);
 }
 
+/// Finalized chain supply includes both lockboxes and excludes the NSM reserve.
+#[test]
+fn finalized_supply_includes_fdldf() {
+    let _test_guard = zebra_test::init();
+
+    let mut pools = ValueBalance::zero();
+
+    pools.set_deferred_amount(11.try_into().unwrap());
+    pools.set_fdldf_amount(7.try_into().unwrap());
+    pools.set_nsm_amount(5.try_into().unwrap());
+
+    let recorder = SingleMetricRecorder {
+        name: "state.finalized.chain_supply.total",
+        ..Default::default()
+    };
+
+    metrics::with_local_recorder(&recorder, || value_pool_metrics(&pools));
+
+    assert_eq!(f64::from_bits(recorder.value.load(Ordering::Relaxed)), 18.0);
+}
+
 /// Records the counter or gauge with the selected name.
 #[derive(Default)]
 struct SingleMetricRecorder {
