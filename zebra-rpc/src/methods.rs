@@ -231,6 +231,9 @@ pub trait Rpc {
     ///
     /// # Notes
     ///
+    /// The `valuePools` entry with ID `fdldf` reports the accumulated Future Dev and Legal Defense
+    /// Fund Lockbox balance in ZEC and zatoshis. It contributes to `chainSupply`.
+    ///
     /// Some fields from the zcashd reference are missing from Zebra's [`GetBlockchainInfoResponse`]. It only contains the fields
     /// [required for lightwalletd support.](https://github.com/zcash/lightwalletd/blob/v0.4.9/common/common.go#L72-L89)
     #[method(name = "getblockchaininfo")]
@@ -311,6 +314,10 @@ pub trait Rpc {
     /// # Notes
     ///
     /// The `size` field is only returned with verbosity>=2.
+    ///
+    /// Verbose responses include the `fdldf` balance in `valuePools` when block balances are
+    /// available. The entry includes `valueDelta` and `valueDeltaZat` when the block's change
+    /// is known.
     ///
     /// Verbosity 3 adds a `prevout` object to each transparent input and a `fee` field to each
     /// non-coinbase transaction, matching Bitcoin Core's `getblock` verbosity 3.
@@ -777,6 +784,9 @@ pub trait Rpc {
     /// # Notes
     ///
     /// If `height` is not supplied, uses the tip height.
+    /// An active FDLDF stream follows Deferred in `lockboxstreams` when both are present.
+    /// Each has a per-block value in ZEC and zatoshis, contributes to `lockboxtotal`, and omits
+    /// `address`.
     #[method(name = "getblocksubsidy")]
     async fn get_block_subsidy(&self, height: Option<u32>) -> Result<GetBlockSubsidyResponse>;
 
