@@ -136,6 +136,57 @@ fn unscheduled_later_branch_id_has_no_mempool_score() {
     assert_eq!(score(NetworkUpgrade::Nu6_2), 100);
 }
 
+/// A V7 transaction with a post-quantum (PQ) output, relayed one block before NU8, fails with
+/// `WrongConsensusBranchId`, which scores 100, but the mempool gives its peer no score: the
+/// transaction becomes valid at NU8. At NU8 a stale NU7 branch ID outside the grace period keeps
+/// its score.
+#[test]
+fn v7_pq_transaction_one_block_before_nu8_has_no_mempool_score() {
+    let nu8 = Height(1_000);
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu7: Some(1),
+            nu8: Some(nu8.0),
+            ..Default::default()
+        });
+    let pq_output = transparent::PqOutput::new(
+        Amount::try_from(1_000).expect("valid amount"),
+        transparent::PqLock {
+            format: transparent::PqFormat::ZERO,
+            scheme: transparent::PqScheme::BONSAI,
+            commitment: [7; transparent::PQ_COMMITMENT_LEN],
+        },
+    );
+    let transaction = Transaction::test_v7(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![pq_output],
+        zebra_chain::transaction::LockTime::unlocked(),
+        Height(nu8.0 + 20),
+    );
+    let transaction_upgrade = transaction.network_upgrade();
+    assert_eq!(transaction_upgrade, Some(NetworkUpgrade::Nu8));
+
+    let error = TransactionError::WrongConsensusBranchId;
+    assert_eq!(error.mempool_misbehavior_score(), 100);
+
+    let before_nu8 = nu8.previous().expect("NU8 activates above Height::MIN");
+    assert_eq!(
+        adjusted_mempool_misbehavior_score(&error, transaction_upgrade, before_nu8, &network),
+        0,
+    );
+    assert_eq!(
+        adjusted_mempool_misbehavior_score(
+            &error,
+            Some(NetworkUpgrade::Nu7),
+            Height(nu8.0 + 1_000),
+            &network,
+        ),
+        100,
+    );
+}
+
 /// A v4 Sapling deposit has no peer score from NU8, like any other v4 transaction from NU7, so a
 /// peer that hasn't reached NU7 can relay one. A deposit with a branch ID keeps its score.
 #[test]

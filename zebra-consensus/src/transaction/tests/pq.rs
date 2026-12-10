@@ -751,8 +751,12 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
 }
 
 /// The mempool rejects a valid PQ spend for the block below the NU8 height because V7
-/// transactions aren't active yet, not because its scripts fail. Its peer gets no misbehaviour
-/// score, because the spend becomes valid at NU8.
+/// transactions aren't active yet, not because its scripts fail.
+///
+/// Before NU5 the error has no misbehaviour score. From NU5 it is `WrongConsensusBranchId`,
+/// which scores 100 here, and the mempool in `zebrad` clears that score for the branch ID of an
+/// upgrade that activates later, so the peer isn't penalized for a spend that becomes valid at
+/// NU8.
 #[tokio::test]
 async fn a_valid_pq_spend_one_block_before_nu8_fails_without_a_script_error() {
     let _init_guard = zebra_test::init();
@@ -777,10 +781,17 @@ async fn a_valid_pq_spend_one_block_before_nu8_fails_without_a_script_error() {
             .await
             .expect_err("V7 transactions activate at NU8");
         assert_eq!(error, not_active_before_nu8(upgrade_before));
-        // Before NU5, a peer can't tell that a V7 transaction is for a later upgrade.
-        if upgrade_before < NetworkUpgrade::Nu5 {
-            assert_eq!(error.mempool_misbehavior_score(), 0);
-        }
+        let expected_score = if upgrade_before < NetworkUpgrade::Nu5 {
+            // Before NU5, a peer can't tell that a V7 transaction is for a later upgrade.
+            0
+        } else {
+            100
+        };
+        assert_eq!(
+            error.mempool_misbehavior_score(),
+            expected_score,
+            "{upgrade_before:?}"
+        );
     }
 
     verify_in_mempool(&network(), &spend.transaction(), state(spend.coins()), NU8)
