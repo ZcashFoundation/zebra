@@ -1,6 +1,7 @@
 //! Coinbase template properties for the FDLDF funding stream.
 
 mod deposits;
+mod handoff;
 mod ironwood;
 
 use std::ops::Range;
@@ -15,13 +16,13 @@ use zebra_chain::{
         subsidy::{
             block_subsidy_with_parent_nsm_value_balance, miner_fees_are_valid, subsidy_is_valid,
             CoinbaseTransactionError,
-            FundingStreamReceiver::{Deferred, FutureDevAndLegalDefenseFund},
+            FundingStreamReceiver::{Deferred, FutureDevAndLegalDefenseFund, MajorGrants},
         },
         testnet::{
             ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
             ConfiguredFundingStreams, RegtestParameters,
         },
-        Network,
+        Network, NetworkKind,
     },
     serialization::ZcashDeserializeInto,
     transaction::Transaction,
@@ -96,29 +97,53 @@ fn weights() -> impl Strategy<Value = (u64, u64)> {
     ]
 }
 
-/// Builds a Regtest schedule with both lockbox recipients active from NU8 until expiry.
+/// Builds adjacent Regtest schedules with Deferred continuing across the NU8 handoff.
 fn network(range: &Range<u32>, fdldf: u64, deferred: u64) -> Network {
-    Network::new_regtest(RegtestParameters {
+    Network::new_regtest(handoff_parameters(range, fdldf, deferred))
+}
+
+fn handoff_parameters(range: &Range<u32>, fdldf: u64, deferred: u64) -> RegtestParameters {
+    let deferred = ConfiguredFundingStreamRecipient {
+        numerator: deferred,
+        ..ConfiguredFundingStreamRecipient::new_for(Deferred)
+    };
+
+    RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu7: Some(1),
             nu8: Some(range.start),
             ..Default::default()
         },
-        funding_streams: Some(vec![ConfiguredFundingStreams {
-            height_range: Some(Height(range.start)..Height(range.end)),
-            recipients: Some(vec![
-                ConfiguredFundingStreamRecipient {
-                    numerator: fdldf,
-                    ..ConfiguredFundingStreamRecipient::new_for(FutureDevAndLegalDefenseFund)
-                },
-                ConfiguredFundingStreamRecipient {
-                    numerator: deferred,
-                    ..ConfiguredFundingStreamRecipient::new_for(Deferred)
-                },
-            ]),
-        }]),
+        funding_streams: Some(vec![
+            ConfiguredFundingStreams {
+                height_range: Some(Height(range.start - 1)..Height(range.start)),
+                recipients: Some(vec![
+                    ConfiguredFundingStreamRecipient {
+                        receiver: MajorGrants,
+                        numerator: fdldf,
+                        addresses: Some(vec![zcg_address().to_string()]),
+                    },
+                    deferred.clone(),
+                ]),
+            },
+            ConfiguredFundingStreams {
+                height_range: Some(Height(range.start)..Height(range.end)),
+                recipients: Some(vec![
+                    ConfiguredFundingStreamRecipient {
+                        numerator: fdldf,
+                        ..ConfiguredFundingStreamRecipient::new_for(FutureDevAndLegalDefenseFund)
+                    },
+                    deferred,
+                ]),
+            },
+        ]),
         ..Default::default()
-    })
+    }
+}
+
+/// The transparent recipient of the ZCG share before the handoff.
+fn zcg_address() -> transparent::Address {
+    transparent::Address::from_script_hash(NetworkKind::Testnet, [9; 20])
 }
 
 /// Verifies the decoded template using the production subsidy and fee checks.
