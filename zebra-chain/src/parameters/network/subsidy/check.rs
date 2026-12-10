@@ -225,8 +225,13 @@ pub fn subsidy_is_valid(
 ///
 /// [ZIP 248]: https://zips.z.cash/zip-0248
 fn lockbox_id(receiver: FundingStreamReceiver) -> Option<u64> {
-    // TODO: add the second lockbox with its funding stream (#12717).
-    (receiver == FundingStreamReceiver::Deferred).then_some(0)
+    use FundingStreamReceiver::*;
+
+    match receiver {
+        Deferred => Some(0),
+        FutureDevAndLegalDefenseFund => Some(1),
+        Ecc | MajorGrants | ZcashFoundation => None,
+    }
 }
 
 /// Returns the lockbox deposits that a V7 coinbase transaction ([ZIP 248]) must state at `height`,
