@@ -5271,6 +5271,25 @@ async fn rpc_z_validateaddress() {
         z_validate_address.is_valid,
         "Unified address should be valid on Mainnet"
     );
+
+    // ZIP 273 Unified Addresses with a post-quantum (PQ) receiver, beside an Orchard receiver
+    // and alone: valid
+    for address in [
+        "tu1kjsmnuw0fw36t0ngxqv8jnskcp6dqk3tgc8ky9ss3zgztxk36m3auxcm9ttuddqjjeg7p5mwst8az8seq8p40d50j308t7vf8aqlpnky4phf7hf4wjzyadty3f3pjmylzrsqgmazasf5pf29qvfu3vc0qcklt8se",
+        "tu1hnmn9q9pe082wu2r7d68ku52rgt5z72w9nqk0fh66xslchlzmurtegc9pta7k3h3shyncqeh04qs563e9vx077ay",
+    ] {
+        let z_validate_address = rpc
+            .z_validate_address(address.to_string())
+            .await
+            .expect("We should have a validate_address::Response");
+
+        assert!(z_validate_address.is_valid, "{address}");
+        assert_eq!(
+            z_validate_address.address_type,
+            Some(crate::client::ZValidateAddressType::Unified),
+            "{address}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
