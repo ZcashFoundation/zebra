@@ -1,6 +1,6 @@
 //! Randomised property tests for Zcash blocks.
 
-use std::{env, io::ErrorKind};
+use std::{env, io::ErrorKind, ops::Range};
 
 use proptest::{prelude::*, test_runner::Config};
 
@@ -9,8 +9,13 @@ use hex::{FromHex, ToHex};
 use zebra_test::prelude::*;
 
 use crate::{
-    parameters::GENESIS_PREVIOUS_BLOCK_HASH,
+    parameters::{
+        subsidy::{block_subsidy_with_parent_pools, FundingStreamReceiver},
+        testnet::{ConfiguredFundingStreamRecipient, ConfiguredFundingStreams, RegtestParameters},
+        GENESIS_PREVIOUS_BLOCK_HASH,
+    },
     serialization::{SerializationError, ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
+    transaction::LockTime,
 };
 
 use super::super::{
@@ -395,4 +400,75 @@ proptest! {
         };
         super::vectors::assert_parallel_decode_matches_serial(&block.zcash_serialize_to_vec()?);
     }
+}
+
+proptest! {
+    /// An active FDLDF stream credits its configured share of the block subsidy.
+    #[test]
+    fn fdldf_active_block_delta(
+        (range, height) in fdldf_range().prop_flat_map(|range| (Just(range.clone()), range)),
+        numerator in 1_u8..=100,
+    ) {
+        let _test_guard = zebra_test::init();
+
+        let network = fdldf_network(range, numerator);
+        let height = Height(height);
+
+        let subsidy = block_subsidy_with_parent_pools(height, &network, ValueBalance::zero())?;
+
+        let delta = fdldf_block_delta(height, &network)?;
+
+        let expected = subsidy.zatoshis() * i64::from(numerator) / 100;
+        prop_assert_eq!(delta.zatoshis(), expected);
+    }
+}
+
+/// Generates short, nonempty funding intervals before the first Regtest halving.
+fn fdldf_range() -> impl Strategy<Value = Range<u32>> {
+    (10_u32..100, 1_u32..16).prop_map(|(start, length)| start..start + length)
+}
+
+/// Builds a Regtest schedule with one addressless recipient.
+fn fdldf_network(range: Range<u32>, numerator: u8) -> Network {
+    Network::new_regtest(RegtestParameters {
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(Height(range.start)..Height(range.end)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                receiver: FundingStreamReceiver::FutureDevAndLegalDefenseFund,
+                numerator: numerator.into(),
+                addresses: None,
+            }]),
+        }]),
+        ..Default::default()
+    })
+}
+
+/// Reads the pool delta from a coinbase-only block at the query height.
+fn fdldf_block_delta(
+    height: Height,
+    network: &Network,
+) -> Result<Amount<NegativeAllowed>, ValueBalanceError> {
+    let coinbase = Transaction::test_v1(
+        vec![transparent::Input::Coinbase {
+            height,
+            data: vec![0],
+            sequence: u32::MAX,
+        }],
+        vec![],
+        LockTime::unlocked(),
+    );
+
+    let block = Block {
+        header: Arc::new(super::generate::block_header().0),
+        transactions: vec![Arc::new(coinbase)],
+    };
+
+    Ok(block
+        .chain_value_pool_change(
+            &HashMap::<_, transparent::Utxo>::new(),
+            DeferredPoolBalanceChange::zero(),
+            network,
+            ValueBalance::zero(),
+        )?
+        .fdldf_amount())
 }
