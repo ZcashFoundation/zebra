@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: 'Added V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8, in blocks and in the mempool, including transactions that remove value from circulation ([ZIP 233](https://zips.z.cash/zip-0233)).'
+time: 2026-12-10T23:00:00.000000000Z

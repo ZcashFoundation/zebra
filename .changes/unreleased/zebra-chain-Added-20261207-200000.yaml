@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Added
-body: Added `Transaction::coinbase_height`, the block height that a coinbase transaction states.
-time: 2026-12-07T20:00:00.000000000Z

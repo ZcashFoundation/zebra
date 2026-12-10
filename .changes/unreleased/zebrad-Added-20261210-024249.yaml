@@ -1,4 +1,4 @@
 project: zebrad
 kind: Added
-body: Included FDLDF deposits in v7 coinbase templates on custom networks with an active FDLDF funding stream.
+body: 'Added the Future Dev and Legal Defense Fund (FDLDF) lockbox ([ZIP 1018](https://zips.z.cash/zip-1018)) to custom networks. Their funding streams accept a `FutureDevAndLegalDefenseFund` receiver without addresses, Zebra tracks the lockbox balance, and V7 coinbase templates include the deposits.'
 time: 2026-12-10T02:42:49.129728131Z

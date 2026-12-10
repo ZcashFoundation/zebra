@@ -1,4 +1,4 @@
 project: zebra-chain
 kind: breaking
-body: Added the FDLDF lockbox to `ValueBalance` and issued supply. Its canonical byte array is now 64 bytes and pool-specific errors include `ValueBalanceError::Fdldf`.
+body: 'Added the Future Dev and Legal Defense Fund (FDLDF) lockbox to `value_balance::ValueBalance` and issued supply. Its canonical byte array is now 64 bytes, and `ValueBalanceError` has a new `Fdldf` variant, so exhaustive matches on it need an arm for it.'
 time: 2026-12-08T20:52:55.292425026Z

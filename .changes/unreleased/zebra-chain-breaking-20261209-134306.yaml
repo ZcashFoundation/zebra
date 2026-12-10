@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: breaking
-body: Updated `orchard` to 0.17.0-pre.0 and `sapling-crypto` to 0.10.0-pre.0, whose types appear in the public API.
-time: 2026-12-09T13:43:06.000000000Z

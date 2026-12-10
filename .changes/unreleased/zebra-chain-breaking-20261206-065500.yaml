@@ -1,4 +1,4 @@
 project: zebra-chain
 kind: breaking
-body: Updated `zcash_transparent` to 0.12.0, whose `bundle::TxOut` takes its value type as a parameter. A `transparent::Output` converts to a `TxOut<zcash_protocol::value::Zatoshis>`, and `zcash_transparent`'s `address::Script` and `address::TransparentAddress` appear in the `transparent` conversions.
+body: 'Updated `zcash_primitives` to 0.32.0-pre.0, `zcash_transparent` to 0.13.0-pre.0, `zcash_protocol` to 0.12.0-pre.0, `zcash_address` to 0.15.0-pre.0, `zcash_script` to 0.7.0-pre.0, `orchard` to 0.17.0-pre.0 and `sapling-crypto` to 0.10.0-pre.0, whose types appear in the public API. `zcash_transparent`''s `bundle::TxOut` takes its value type as a parameter, so a `transparent::Output` converts to a `TxOut<zcash_protocol::value::Zatoshis>`.'
 time: 2026-12-06T06:55:00.000000000Z
