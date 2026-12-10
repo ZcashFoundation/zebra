@@ -7428,3 +7428,36 @@ async fn regtest_v7_transaction_is_refused_before_nu8_and_mined_from_nu8() {
     let error = format!("{error:?}");
     assert!(error.contains("DuplicateSaplingNullifier"), "{error}");
 }
+
+/// The default chain-info response reports every issued pool with zero balance.
+#[test]
+fn default_chain_info_reports_zero_pools() {
+    let _test_guard = zebra_test::init();
+
+    let response = serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap();
+    let pools = response["valuePools"].as_array().unwrap();
+
+    let ids = pools
+        .iter()
+        .map(|pool| pool["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        ids,
+        [
+            "transparent",
+            "sprout",
+            "sapling",
+            "orchard",
+            "lockbox",
+            "ironwood",
+            "fdldf"
+        ]
+    );
+
+    for pool in pools {
+        assert_eq!(pool["chainValueZat"], 0);
+        assert_eq!(pool["chainValue"].as_f64(), Some(0.0));
+        assert_eq!(pool["monitored"], false);
+    }
+}
