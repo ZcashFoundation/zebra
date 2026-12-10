@@ -7,6 +7,7 @@ use zebra_chain::{
     value_balance::ValueBalance,
 };
 
+use crate::methods::BlockchainValuePoolBalances;
 use zec::Zec;
 
 use super::*;
@@ -38,7 +39,7 @@ pub struct GetBlockchainInfoBalance {
 
 impl GetBlockchainInfoBalance {
     /// Returns a list of [`GetBlockchainInfoBalance`]s converted from the default [`ValueBalance`].
-    pub fn zero_pools() -> [Self; 6] {
+    pub fn zero_pools() -> BlockchainValuePoolBalances {
         Self::value_pools(Default::default(), None)
     }
 
@@ -92,6 +93,11 @@ impl GetBlockchainInfoBalance {
         Self::new_internal("ironwood", amount, delta)
     }
 
+    /// Creates a [`GetBlockchainInfoBalance`] for the FDLDF lockbox (NU8).
+    pub fn fdldf(amount: Amount<NonNegative>, delta: Option<Amount<NegativeAllowed>>) -> Self {
+        Self::new_internal("fdldf", amount, delta)
+    }
+
     /// Creates a [`GetBlockchainInfoBalance`] for the Network Sustainability Mechanism (NSM)
     /// value balance (NU7) after the block at `height` on `network`. `amount` and `delta` are
     /// [ZIP 237]'s values. It is `monitored` from NU7 - 1, also when the balance is zero.
@@ -123,7 +129,7 @@ impl GetBlockchainInfoBalance {
     pub fn value_pools(
         value_balance: ValueBalance<NonNegative>,
         delta_balance: Option<ValueBalance<NegativeAllowed>>,
-    ) -> [Self; 6] {
+    ) -> BlockchainValuePoolBalances {
         [
             Self::transparent(
                 value_balance.transparent_amount(),
@@ -150,6 +156,7 @@ impl GetBlockchainInfoBalance {
                 value_balance.ironwood_amount(),
                 delta_balance.map(|b| b.ironwood_amount()),
             ),
+            Self::fdldf(Amount::zero(), None),
         ]
     }
 

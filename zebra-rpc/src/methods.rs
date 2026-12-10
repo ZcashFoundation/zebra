@@ -4367,8 +4367,8 @@ pub struct EndOfService {
     estimated_time: i64,
 }
 
-/// Type alias for the array of `GetBlockchainInfoBalance` objects
-pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 6];
+/// Issued pool entries in RPC wire order.
+pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 7];
 
 /// Response to a `getblockchaininfo` RPC request.
 ///
