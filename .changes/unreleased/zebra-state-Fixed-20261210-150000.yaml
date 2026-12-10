@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Fixed
+body: The responses to `Request::InvalidateBlock` and `Request::ReconsiderBlock` are sent after the read state and the chain tip are updated, so a read request that follows the response sees the change.
+time: 2026-12-10T15:00:00.000000000Z

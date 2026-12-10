@@ -481,7 +481,7 @@ impl WriteBlockWorkerTask {
 
         while let Some(msg) = non_finalized_block_write_receiver.blocking_recv() {
             let queued_child_and_rsp_tx = match msg {
-                NonFinalizedWriteMessage::Commit(queued_child) => Some(queued_child),
+                NonFinalizedWriteMessage::Commit(queued_child) => queued_child,
                 NonFinalizedWriteMessage::MiningCandidate { block, rsp_tx } => {
                     let candidate = read::difficulty::mining_candidate_chain_info(
                         non_finalized_state,
@@ -503,30 +503,39 @@ impl WriteBlockWorkerTask {
                     let _ = rsp_tx.send(chain_info);
                     continue;
                 }
+                // The caller of an invalidate or reconsider request gets its response after the
+                // chain channels are updated, so a read that follows the response sees the change.
                 NonFinalizedWriteMessage::Invalidate { hash, rsp_tx } => {
                     tracing::info!(?hash, "invalidating a block in the non-finalized state");
-                    let _ = rsp_tx.send(non_finalized_state.invalidate_block(hash));
-                    None
+                    let result = non_finalized_state.invalidate_block(hash);
+                    forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
+                    update_latest_chain_channels(
+                        non_finalized_state,
+                        &finalized_state.db,
+                        chain_tip_sender,
+                        non_finalized_state_sender,
+                        backup_dir_path.as_deref(),
+                    );
+                    let _ = rsp_tx.send(result);
+                    continue;
                 }
                 NonFinalizedWriteMessage::Reconsider { hash, rsp_tx } => {
                     tracing::info!(?hash, "reconsidering a block in the non-finalized state");
-                    let _ = rsp_tx
-                        .send(non_finalized_state.reconsider_block(hash, &finalized_state.db));
-                    None
+                    let result = non_finalized_state.reconsider_block(hash, &finalized_state.db);
+                    forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
+                    update_latest_chain_channels(
+                        non_finalized_state,
+                        &finalized_state.db,
+                        chain_tip_sender,
+                        non_finalized_state_sender,
+                        backup_dir_path.as_deref(),
+                    );
+                    let _ = rsp_tx.send(result);
+                    continue;
                 }
             };
 
-            let Some((queued_child, rsp_tx, contextual)) = queued_child_and_rsp_tx else {
-                forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
-                update_latest_chain_channels(
-                    non_finalized_state,
-                    &finalized_state.db,
-                    chain_tip_sender,
-                    non_finalized_state_sender,
-                    backup_dir_path.as_deref(),
-                );
-                continue;
-            };
+            let (queued_child, rsp_tx, contextual) = queued_child_and_rsp_tx;
 
             let child_hash = queued_child.hash;
             let parent_hash = queued_child.block.header.previous_block_hash;
