@@ -29,7 +29,8 @@ use crate::{
 };
 
 pub use check::{
-    miner_fees_are_valid, subsidy_is_valid, v7_lockbox_deposits, CoinbaseTransactionError,
+    lockbox_id, miner_fees_are_valid, subsidy_is_valid, v7_lockbox_deposits,
+    CoinbaseTransactionError,
 };
 
 use constants::{
@@ -79,7 +80,7 @@ impl FundingStreamReceiver {
             Self::MajorGrants if is_post_nu6 => "Zcash Community Grants NU6",
             Self::MajorGrants => "Major Grants",
             Self::Deferred => "Lockbox NU6",
-            Self::FutureDevAndLegalDefenseFund => "Future Dev and Legal Defense Fund",
+            Self::FutureDevAndLegalDefenseFund => "Future Dev and Legal Defense Fund Lockbox",
         };
 
         (name, specification)

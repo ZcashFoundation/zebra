@@ -67,7 +67,7 @@ use zebra_chain::{
     parameters::{
         subsidy::{
             block_subsidy, founders_reward, funding_stream_address, funding_stream_values,
-            miner_subsidy, nsm_value_balance_before, FundingStreamReceiver,
+            lockbox_id, miner_subsidy, nsm_value_balance_before,
         },
         ConsensusBranchId, Network, NetworkKind, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
@@ -231,6 +231,9 @@ pub trait Rpc {
     ///
     /// # Notes
     ///
+    /// The `valuePools` entry with ID `fdldf` reports the accumulated Future Dev and Legal Defense
+    /// Fund Lockbox balance in ZEC and zatoshis. It contributes to `chainSupply`.
+    ///
     /// Some fields from the zcashd reference are missing from Zebra's [`GetBlockchainInfoResponse`]. It only contains the fields
     /// [required for lightwalletd support.](https://github.com/zcash/lightwalletd/blob/v0.4.9/common/common.go#L72-L89)
     #[method(name = "getblockchaininfo")]
@@ -311,6 +314,10 @@ pub trait Rpc {
     /// # Notes
     ///
     /// The `size` field is only returned with verbosity>=2.
+    ///
+    /// Verbose responses include the `fdldf` balance in `valuePools` when block balances are
+    /// available. The entry includes `valueDelta` and `valueDeltaZat` when the block's change
+    /// is known.
     ///
     /// Verbosity 3 adds a `prevout` object to each transparent input and a `fee` field to each
     /// non-coinbase transaction, matching Bitcoin Core's `getblock` verbosity 3.
@@ -777,6 +784,9 @@ pub trait Rpc {
     /// # Notes
     ///
     /// If `height` is not supplied, uses the tip height.
+    /// An active FDLDF stream follows Deferred in `lockboxstreams` when both are present.
+    /// Each has a per-block value in ZEC and zatoshis, contributes to `lockboxtotal`, and omits
+    /// `address`.
     #[method(name = "getblocksubsidy")]
     async fn get_block_subsidy(&self, height: Option<u32>) -> Result<GetBlockSubsidyResponse>;
 
@@ -3664,12 +3674,13 @@ where
             block_subsidy(height, &net).map_misc_error()?
         };
 
-        let (lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
+        let (mut lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
             funding_stream_values(height, &net, subsidy)
                 .map_misc_error()?
                 .into_iter()
-                // Separate the funding streams into deferred and non-deferred streams
-                .partition(|(receiver, _)| matches!(receiver, FundingStreamReceiver::Deferred));
+                .partition(|(receiver, _)| lockbox_id(*receiver).is_some());
+
+        lockbox_streams.sort_unstable_by_key(|(receiver, _)| lockbox_id(*receiver));
 
         let [lockbox_total, funding_streams_total] =
             [&lockbox_streams, &funding_streams].map(|streams| {
@@ -4367,8 +4378,8 @@ pub struct EndOfService {
     estimated_time: i64,
 }
 
-/// Type alias for the array of `GetBlockchainInfoBalance` objects
-pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 6];
+/// Issued pool entries in RPC wire order.
+pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 7];
 
 /// Response to a `getblockchaininfo` RPC request.
 ///

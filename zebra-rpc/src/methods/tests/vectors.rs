@@ -24,6 +24,7 @@ use zebra_chain::{
     chain_tip::{mock::MockChainTip, NoChainTip},
     history_tree::HistoryTree,
     parameters::{
+        subsidy::FundingStreamReceiver,
         test_networks,
         testnet::{self, Parameters},
         Network::*,
@@ -1328,7 +1329,7 @@ fn value_pool<'a>(obj: &'a BlockObject, id: &str) -> &'a GetBlockchainInfoBalanc
 /// Calls verbose `getblock` for `block` on Mainnet, with a mock state that reports the block at
 /// `height` in the best chain, and the parent and block balances as `prev_block_info` and
 /// `block_info`.
-async fn getblock_with_block_info(
+pub(super) async fn getblock_with_block_info(
     block: Arc<Block>,
     verbosity: u8,
     height: Height,
@@ -7427,4 +7428,37 @@ async fn regtest_v7_transaction_is_refused_before_nu8_and_mined_from_nu8() {
         .expect_err("a transaction that spends a spent note is invalid");
     let error = format!("{error:?}");
     assert!(error.contains("DuplicateSaplingNullifier"), "{error}");
+}
+
+/// The default chain-info response reports every issued pool with zero balance.
+#[test]
+fn default_chain_info_reports_zero_pools() {
+    let _test_guard = zebra_test::init();
+
+    let response = serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap();
+    let pools = response["valuePools"].as_array().unwrap();
+
+    let ids = pools
+        .iter()
+        .map(|pool| pool["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        ids,
+        [
+            "transparent",
+            "sprout",
+            "sapling",
+            "orchard",
+            "lockbox",
+            "ironwood",
+            "fdldf"
+        ]
+    );
+
+    for pool in pools {
+        assert_eq!(pool["chainValueZat"], 0);
+        assert_eq!(pool["chainValue"].as_f64(), Some(0.0));
+        assert_eq!(pool["monitored"], false);
+    }
 }
