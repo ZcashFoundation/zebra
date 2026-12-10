@@ -421,6 +421,24 @@ proptest! {
         let expected = subsidy.zatoshis() * i64::from(numerator) / 100;
         prop_assert_eq!(delta.zatoshis(), expected);
     }
+
+    /// Heights outside the funding interval contribute zero at every configured share.
+    #[test]
+    fn fdldf_inactive_block_delta(
+        (range, height) in fdldf_range().prop_flat_map(|range| {
+            let outside = prop_oneof![1..range.start, range.end..=128];
+            (Just(range), outside)
+        }),
+        numerator in 1_u8..=100,
+    ) {
+        let _test_guard = zebra_test::init();
+
+        let network = fdldf_network(range, numerator);
+
+        let delta = fdldf_block_delta(Height(height), &network)?;
+
+        prop_assert_eq!(delta.zatoshis(), 0);
+    }
 }
 
 /// Generates short, nonempty funding intervals before the first Regtest halving.
