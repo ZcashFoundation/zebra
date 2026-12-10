@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Changed
-body: Updated `zcash_script` to 0.7.0-pre.0, `zpq-blake2-160` to 0.4.0-rc.2, `zcash_primitives` to 0.32.0-pre.0 and `zcash_transparent` to 0.13.0-pre.0, whose V7 signature hashes come from `V7SighashData`, and `zcash_address`, `zcash_keys`, `zcash_proofs` and `zcash_protocol` to the pre-releases published with them.
-time: 2026-12-10T12:30:00.000000000Z

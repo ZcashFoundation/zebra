@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: 'Fixed `getaddressbalance`, `getaddresstxids` and `getaddressutxos` returning balances, transactions or outputs of a fork that Zebra dropped during the request ([#12788](https://github.com/ZcashFoundation/zebra/pull/12788)).'
+time: 2026-12-10T23:00:00.000000000Z

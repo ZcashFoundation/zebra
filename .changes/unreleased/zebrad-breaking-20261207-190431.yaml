@@ -1,0 +1,4 @@
+project: zebrad
+kind: breaking
+body: 'On a network with an NU8 activation height, Zebra refuses to start if `mining.miner_address` is a Sapling address, or a Unified Address with no Orchard or transparent receiver, even before NU8 activates. From NU8, the draft [ZIP 219](https://zips.z.cash/zip-0219) closes the Sapling pool to coinbase outputs, so block templates no longer pay a Sapling receiver. A Unified Address is paid at its Orchard receiver, into the Ironwood pool, or else at its transparent receiver, where `mining.miner_memo` has no effect. Use a Unified Address with an Orchard receiver to keep mining to a shielded address.'
+time: 2026-12-07T19:04:31.927188671Z

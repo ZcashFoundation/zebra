@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: '`invalidateblock` and `reconsiderblock` no longer reply before other RPC methods can see the new chain tip and balances ([#12802](https://github.com/ZcashFoundation/zebra/pull/12802)).'
+time: 2026-12-10T23:00:01.000000000Z

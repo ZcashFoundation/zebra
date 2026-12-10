@@ -1,4 +1,4 @@
 project: zebra-network
 kind: Changed
-body: 'The transactions of a compact block announcement and of a `BlockTransactions` response fail to deserialize when they average less than `zebra_chain::transaction::MIN_TX_SIZE`, the 51 bytes of the smallest V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)), instead of the 54 bytes of the smallest transparent transaction.'
+body: 'The transactions of a compact block announcement and of a `BlockTransactions` response fail to deserialize when they average less than `zebra_chain::transaction::MIN_TX_SIZE`, the 53 bytes of the smallest V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)), instead of the 54 bytes of the smallest transparent transaction.'
 time: 2026-12-06T23:35:00.000000000Z

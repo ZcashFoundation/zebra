@@ -1,4 +1,4 @@
 project: zebra-chain
 kind: Added
-body: 'Added `PqLookup::lock`, which returns the post-quantum lock that a lookup string names, or `None` if consensus rules do not define its scheme; `transparent::pq_address::encode_lock`, which encodes the canonical lookup string of a lock; and `transparent::pq_address::has_lookup_prefix`, which recognizes the `tu1`, `tutest1` and `turegtest1` prefixes.'
+body: 'Added `transparent::pq_address::PqLookup::lock`, which returns the post-quantum lock that a lookup string names, or `None` if consensus rules do not define its scheme; `transparent::pq_address::encode_lock`, which encodes the canonical lookup string of a lock; and `transparent::pq_address::has_lookup_prefix`, which recognizes the `tu1`, `tutest1` and `turegtest1` prefixes.'
 time: 2026-12-08T12:00:01.000000000Z

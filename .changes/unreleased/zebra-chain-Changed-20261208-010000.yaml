@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Changed
-body: '`Transaction::with_transparent_inputs` and `Transaction::with_transparent_outputs` keep the post-quantum inputs and outputs of a V7 transaction. They, `Transaction::set_expiry_height`, `Transaction::set_network_upgrade` and `Transaction::with_orchard_bundle` rebuild a V7 transaction with its stated value pool deltas, coinbase bundle and retained bundles, where they used to panic.'
-time: 2026-12-08T01:00:00.000000000Z
