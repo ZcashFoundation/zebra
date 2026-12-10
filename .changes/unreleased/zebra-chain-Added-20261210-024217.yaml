@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: Included the FDLDF funding stream in coinbase subsidy and miner-fee checks on networks that configure it.
+time: 2026-12-10T02:42:17.890932564Z

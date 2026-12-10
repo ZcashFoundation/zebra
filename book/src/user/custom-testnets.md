@@ -60,6 +60,10 @@ To switch from `MajorGrants` (ZCG) to `FutureDevAndLegalDefenseFund` at NU8,
 end the ZCG group at the activation height and start a new group at that
 height with the fund’s share and the original expiry. Include any continuing
 recipients in both groups. Both lockboxes accept an empty address list.
+At heights that use a v7 coinbase, templates include each nonzero deposit
+under its lockbox ID (0 for Deferred and 1 for the Future Dev and Legal
+Defense Fund). Each deposit is calculated from the block subsidy and
+reduces the miner payout by that amount.
 A ZCG group configured to span NU8 continues paying ZCG through its range.
 
 Regtest skips public DNS seeders before resolving initial peers. Explicitly

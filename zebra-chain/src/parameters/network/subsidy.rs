@@ -197,6 +197,17 @@ impl FundingStreamRecipient {
         }
     }
 
+    /// Returns this recipient's share of the block subsidy.
+    ///
+    /// - Spec equation: `fs.value = floor(block_subsidy(height)*(fs.numerator/fs.denominator))`:
+    ///   <https://zips.z.cash/protocol/protocol.pdf#subsidies>
+    /// - In Rust, "integer division rounds towards zero":
+    ///   <https://doc.rust-lang.org/stable/reference/expressions/operator-expr.html#arithmetic-and-logical-binary-operators>
+    ///   This is the same as `floor()`, because these numbers are all nonnegative.
+    fn value(&self, subsidy: Amount<NonNegative>) -> Result<Amount<NonNegative>, amount::Error> {
+        (subsidy * self.numerator())? / FUNDING_STREAM_RECEIVER_DENOMINATOR
+    }
+
     /// Returns the numerator for this funding stream.
     pub fn numerator(&self) -> u64 {
         self.numerator
@@ -469,15 +480,7 @@ pub fn funding_stream_values(
         let funding_streams = network.funding_streams(height);
         if let Some(funding_streams) = funding_streams {
             for (&receiver, recipient) in funding_streams.recipients() {
-                // - Spec equation: `fs.value = floor(block_subsidy(height)*(fs.numerator/fs.denominator))`:
-                //   https://zips.z.cash/protocol/protocol.pdf#subsidies
-                // - In Rust, "integer division rounds towards zero":
-                //   https://doc.rust-lang.org/stable/reference/expressions/operator-expr.html#arithmetic-and-logical-binary-operators
-                //   This is the same as `floor()`, because these numbers are all positive.
-                let amount_value = ((expected_block_subsidy * recipient.numerator())?
-                    / FUNDING_STREAM_RECEIVER_DENOMINATOR)?;
-
-                results.insert(receiver, amount_value);
+                results.insert(receiver, recipient.value(expected_block_subsidy)?);
             }
         }
     }
