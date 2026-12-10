@@ -1328,7 +1328,7 @@ fn value_pool<'a>(obj: &'a BlockObject, id: &str) -> &'a GetBlockchainInfoBalanc
 /// Calls verbose `getblock` for `block` on Mainnet, with a mock state that reports the block at
 /// `height` in the best chain, and the parent and block balances as `prev_block_info` and
 /// `block_info`.
-async fn getblock_with_block_info(
+pub(super) async fn getblock_with_block_info(
     block: Arc<Block>,
     verbosity: u8,
     height: Height,

@@ -1,6 +1,10 @@
 //! Properties of the chain-info and block responses.
 
 use proptest::prelude::*;
+use serde_json::Value;
+use zebra_chain::{block_info::BlockInfo, serialization::ZcashDeserializeInto};
+
+use super::super::vectors::getblock_with_block_info;
 use zebra_chain::{
     block::{Hash, Height},
     parameters::Network,
@@ -54,4 +58,50 @@ proptest! {
         );
         assert_amount(&json["nsmValueBalance"], "chainValue", "chainValueZat", values[7]);
     }
+
+    /// A block retains both lockbox balances when its parent's records are unavailable.
+    #[test]
+    fn lockbox_balances_without_parent(
+        fdldf in balance_strategy(),
+        deferred in balance_strategy(),
+    ) {
+        let (runtime, _guard) = zebra_test::init_async();
+
+        let child_block_info = block_info_with_balances(fdldf, deferred);
+
+        let pools = runtime.block_on(query_block_value_pools(None, child_block_info));
+
+        for (id, expected) in [("fdldf", fdldf), ("lockbox", deferred)] {
+            let entry = pools.iter().find(|entry| entry["id"] == id).unwrap();
+
+            assert_amount(entry, "chainValue", "chainValueZat", expected);
+            prop_assert!(entry.get("valueDelta").is_none());
+            prop_assert!(entry.get("valueDeltaZat").is_none());
+        }
+    }
+}
+
+/// Returns a block's stored balances in the two lockboxes.
+fn block_info_with_balances(fdldf: u32, deferred: u32) -> BlockInfo {
+    BlockInfo::new(state_balances([0, 0, 0, 0, deferred, 0, fdldf, 0]), 0)
+}
+
+/// Queries a non-genesis block so a missing parent represents unknown deltas.
+async fn query_block_value_pools(
+    parent_block_info: Option<BlockInfo>,
+    child_block_info: BlockInfo,
+) -> Vec<Value> {
+    let block = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+
+    let response =
+        getblock_with_block_info(block, 1, Height(1), parent_block_info, child_block_info).await;
+
+    response
+        .value_pools
+        .unwrap()
+        .iter()
+        .map(|pool| serde_json::to_value(pool).unwrap())
+        .collect()
 }
