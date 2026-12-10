@@ -139,10 +139,23 @@ pub fn lock_time_has_passed(
 /// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
 ///
 /// Only a V7 transaction can have a coinbase bundle, so this needs no version test.
+///
+/// From NU8, removing value from circulation ([ZIP 233]) also counts as an output:
+///
+/// > [NU6.3 onward] If effectiveVersion ≥ 6, at least one of these output-side conditions MUST be
+/// > satisfied:
+/// > - `zip233_amount > 0`, as defined in ZIP 233.
+///
+/// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
+///
+/// Only a V7 transaction with a negative NSM delta has a nonzero `zip233_amount`, so this also
+/// needs no version test.
+///
+/// [ZIP 233]: https://zips.z.cash/zip-0233
 pub fn has_inputs_and_outputs(tx: &Transaction) -> Result<(), TransactionError> {
     if !tx.has_transparent_or_shielded_inputs() && tx.coinbase_bundle().is_none() {
         Err(TransactionError::NoInputs)
-    } else if !tx.has_transparent_or_shielded_outputs() {
+    } else if !tx.has_transparent_or_shielded_outputs() && tx.zip233_amount().is_zero() {
         Err(TransactionError::NoOutputs)
     } else {
         Ok(())
@@ -339,31 +352,6 @@ pub fn coinbase_sapling_outputs_empty(
 pub(crate) fn no_pq_transparent_data(tx: &Transaction) -> Result<(), TransactionError> {
     if tx.has_pq_transparent_data() {
         return Err(TransactionError::PqTransparentUnsupported);
-    }
-
-    Ok(())
-}
-
-/// Rejects a V7 transaction that removes value from circulation ([ZIP 233]).
-///
-/// # Consensus
-///
-/// > a full validator MUST verify that the pair is registered for v7 and activated for the
-/// > consensus epoch of the block containing the transaction.
-///
-/// <https://zips.z.cash/zip-0248#bundle-availability>
-///
-/// No network upgrade activates the ZIP 233 bundle yet, but `zcash_primitives` accepts it, so a
-/// peer that only uses its rules can honestly relay one. The error is not scored.
-///
-/// [ZIP 233]: https://zips.z.cash/zip-0233
-pub(crate) fn v7_has_no_zip233_amount(tx: &Transaction) -> Result<(), TransactionError> {
-    if tx
-        .value_pool_deltas()
-        .value_delta(BundleType::ZIP233_NSM)
-        .is_some()
-    {
-        return Err(TransactionError::V7Zip233NotActive);
     }
 
     Ok(())
