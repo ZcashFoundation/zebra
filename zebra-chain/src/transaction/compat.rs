@@ -338,6 +338,7 @@ pub(crate) fn transaction_data_from_parts(
 /// Unlike [`transaction_data_from_parts`], this also rebuilds a v7 transaction: it keeps the
 /// stated value pool deltas, the coinbase bundle and the retained bundles. The deltas are kept
 /// as stated, so a new transparent or Orchard bundle can leave them unbalanced.
+#[cfg(any(test, feature = "proptest-impl"))]
 pub(crate) fn rebuild_transaction_data(
     data: &zp_tx::TransactionData<zp_tx::Authorized>,
     branch_id: zcash_protocol::consensus::BranchId,
