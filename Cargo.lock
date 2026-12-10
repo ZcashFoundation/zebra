@@ -7315,6 +7315,7 @@ dependencies = [
  "secp256k1",
  "sha2 0.10.9",
  "zcash_script",
+ "zpq-blake2-160",
 ]
 
 [[package]]

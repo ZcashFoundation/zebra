@@ -1117,3 +1117,53 @@ fn a_pq_body_refuses_the_160_bit_hashes_and_keeps_sha256() {
         );
     }
 }
+
+/// A spend that Zebra signs and verifies also verifies under the independent PQ spend verifier
+/// of `zcash_transparent`, which computes the commitment, applies the `ZcashT` context and
+/// checks the Bonsai signature with its own code. A flipped byte in the signature fails both.
+///
+/// The signature hash still comes from `zcash_primitives` on both sides, so this doesn't check
+/// it independently.
+#[test]
+fn a_zebra_signed_pq_spend_verifies_under_zcash_transparent() {
+    use zcash_transparent::bundle::pq::{
+        verification::BonsaiSignatureChecker, Commitment, Output, Scheme,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let body = single_key_body(&KEY1.public_key());
+    let commitment = commitment_to(&body);
+    assert_eq!(
+        Commitment::from_body(&body),
+        Commitment::from_bytes(commitment),
+        "both implementations compute the same commitment"
+    );
+
+    let signature = sign_for(&KEY1, commitment);
+    let mut flipped = signature.clone();
+    flipped[signature.len() / 2] ^= 1;
+
+    let message: [u8; 32] = pq_message(commitment, LockTime::unlocked(), u32::MAX)
+        .try_into()
+        .expect("a signature hash is 32 bytes");
+    let checker = BonsaiSignatureChecker::new(message, 0, u32::MAX);
+    let coin = Output::new(
+        Zatoshis::from_u64(10_000).expect("a valid amount"),
+        Scheme::BONSAI,
+        Commitment::from_bytes(commitment),
+    );
+
+    for (signature, valid) in [(signature, true), (flipped, false)] {
+        let unlock_script = input_script(&[signature], &body);
+
+        let zebra = eval_raw(&unlock_script, commitment, LockTime::unlocked(), u32::MAX);
+        let librustzcash = coin.verify_spend(
+            &Script(zcash_script::script::Code(unlock_script.clone())),
+            &checker,
+        );
+
+        assert_eq!(zebra.is_ok(), valid, "{zebra:?}");
+        assert_eq!(librustzcash.is_ok(), valid, "{librustzcash:?}");
+    }
+}
