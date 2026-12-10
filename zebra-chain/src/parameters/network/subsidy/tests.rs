@@ -411,6 +411,7 @@ fn nsm_reissuance_starts_at_the_first_reference_crossing() -> Result<(), Report>
     let no_crossing = Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu7: Some(20_000_001),
+            nu8: None,
             ..Network::new_default_testnet().activation_list().into()
         })?
         .clear_funding_streams()
@@ -557,6 +558,7 @@ fn reissuance_height_requires_nu7_and_a_valid_height() {
         Parameters::build()
             .with_activation_heights(ConfiguredActivationHeights {
                 nu7: None,
+                nu8: None,
                 ..Network::new_default_testnet().activation_list().into()
             })
             .unwrap()
