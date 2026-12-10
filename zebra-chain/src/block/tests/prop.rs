@@ -432,6 +432,33 @@ proptest! {
         let expected = subsidy.zatoshis() * funding.fdldf_share / 100;
         prop_assert_eq!(delta.zatoshis(), expected);
     }
+
+    /// Outside its range, FDLDF receives zero even if another recipient is active.
+    #[test]
+    fn fdldf_inactive_block_delta(
+        (range, height) in fdldf_range().prop_flat_map(|range| {
+            let outside = prop_oneof![
+                Just(range.start - 1),
+                Just(range.end),
+                2..range.start,
+                range.end..=128,
+            ];
+            (Just(range), outside)
+        }),
+        funding in any::<FundingInputs>(),
+        nsm_amount in nsm_reserve(),
+        reissuance_height in prop::option::of(2_u32..=128),
+    ) {
+        let _test_guard = zebra_test::init();
+
+        let network = funding.network(range, reissuance_height.unwrap_or(height));
+        let mut parent = ValueBalance::zero();
+        parent.set_nsm_amount(nsm_amount);
+
+        let delta = fdldf_block_delta(Height(height), &network, parent)?;
+
+        prop_assert_eq!(delta.zatoshis(), 0);
+    }
 }
 
 /// Generates short, nonempty funding intervals before the first Regtest halving.
