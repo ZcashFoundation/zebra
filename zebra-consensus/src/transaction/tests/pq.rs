@@ -1286,6 +1286,19 @@ fn a_coinbase_transaction_has_no_pq_inputs() {
             V7ConsensusError::CoinbaseTransparentInputs { tx_in_count: 1 }.to_string()
         )),
     );
+
+    // The script checks refuse the input too, without reading its script.
+    let coins = vec![(PQ_OUTPOINT, pq_coin(1_000))];
+    assert_eq!(zebra_script::pq_sigop_count(&coinbase, &coins), 0);
+    let cached = CachedFfiTransaction::new(
+        Arc::new(coinbase),
+        Arc::new(Vec::new()),
+        Arc::new(coins),
+        NetworkUpgrade::Nu8,
+    )
+    .expect("the coin is paired with the PQ input");
+    assert_eq!(cached.pq_context_digest(), None);
+    assert_eq!(cached.is_valid_pq(0), Err(zebra_script::Error::TxCoinbase));
 }
 
 /// The mempool takes the coin of a PQ input only from the best chain, never from the mempool. A
