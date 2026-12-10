@@ -1120,7 +1120,7 @@ enum CrawlerAction {
 )]
 async fn crawl_and_dial<C, S>(
     config: Config,
-    demand_tx: futures::channel::mpsc::Sender<MorePeers>,
+    mut demand_tx: futures::channel::mpsc::Sender<MorePeers>,
     mut demand_rx: futures::channel::mpsc::Receiver<MorePeers>,
     next_peer_service: NextPeerService,
     crawl_service: CrawlService<S>,
@@ -1367,10 +1367,6 @@ where
 
                     let config = config.clone();
                     let address_book_service = address_book_service.clone();
-                    let demand_tx = demand_tx.clone();
-                    let spare_capacity = config
-                        .peerset_outbound_connection_limit()
-                        .saturating_sub(total_outbound_connections);
 
                     handshakes.spawn(
                         async move {
@@ -1389,12 +1385,7 @@ where
                                 );
                             }
 
-                            let ready_candidates = queue_ready_candidate_demand(
-                                &address_book_service,
-                                demand_tx,
-                                spare_capacity,
-                            )
-                            .await;
+                            let ready_candidates = ready_peer_count(&address_book_service).await;
 
                             Ok(InitialPeersReadded { ready_candidates })
                         }
@@ -1403,6 +1394,16 @@ where
                 }
             }
             Ok(InitialPeersReadded { ready_candidates }) => {
+                // Recompute spare capacity after DNS resolution finishes so dials that
+                // failed while resolving initial peers don't suppress recovery demand.
+                let spare_capacity = config
+                    .peerset_outbound_connection_limit()
+                    .saturating_sub(active_outbound_connections.update_count());
+                for _ in 0..spare_capacity.min(ready_candidates) {
+                    if demand_tx.try_send(MorePeers).is_err() {
+                        break;
+                    }
+                }
                 info!(?ready_candidates, "finished adding the initial peers again");
             }
 
