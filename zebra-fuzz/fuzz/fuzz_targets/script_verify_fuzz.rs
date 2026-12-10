@@ -13,9 +13,8 @@
 //! - It drives the interpreter with deserialized transactions, so
 //!   signature checks reach Zebra's sighash computation.
 //!
-//! `zebra-script` no longer calls zcashd's C++ interpreter. That
-//! interpreter is still fuzzed directly, and compared with Zebra's
-//! sigop counter, in `script_flag_matrix_fuzz`.
+//! `zebra-script` no longer calls zcashd's C++ interpreter, and the fuzzers
+//! no longer compare with it: zcash_script 0.7 removed it.
 //!
 //! We wrap each invariant in `catch_unwind` so that a panic on one
 //! invariant (e.g. an `as` cast that traps in debug, or a
@@ -332,8 +331,7 @@ fn drive_is_valid(
     // `Sigops::sigops` walks the raw bytes of every input and output
     // script with `zebra_script::legacy_sigop_count`. The scripts are
     // attacker-controlled, so a slip in push-length handling would
-    // panic here. `script_flag_matrix_fuzz` compares the counter with
-    // zcashd's C++ `GetSigOpCount`.
+    // panic here.
     // ───────────────────────────────────────────────────────────────────
     let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         use zebra_script::Sigops;

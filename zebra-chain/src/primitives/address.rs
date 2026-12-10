@@ -115,7 +115,9 @@ impl zcash_address::TryFromAddress for Address {
                 unified::Receiver::P2sh(data) => {
                     transparent = Some(transparent::Address::from_script_hash(network, data));
                 }
-                unified::Receiver::Unknown { .. } => {
+                // A post-quantum receiver names a key for the address index, not a payment
+                // address (see `transparent::pq_address`).
+                unified::Receiver::PqP2sh(_) | unified::Receiver::Unknown { .. } => {
                     return Err(BoxError::from("Unsupported receiver in a Unified Address.").into());
                 }
             }

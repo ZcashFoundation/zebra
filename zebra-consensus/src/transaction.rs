@@ -334,9 +334,7 @@ where
                     tx.clone(),
                     Arc::new(spent_outputs),
                     Arc::new(pq_spent_outputs),
-                    &network,
-                    nu,
-                )
+                    nu,)
                 .map_err(|error| sighasher_error(error, tx.version(), nu))?,
             );
 
@@ -607,9 +605,7 @@ where
                     tx.clone(),
                     Arc::new(spent_outputs),
                     Arc::new(pq_spent_outputs),
-                    &network,
-                    nu,
-                )
+                    nu,)
                 .map_err(|error| sighasher_error(error, tx.version(), nu))?,
             );
 

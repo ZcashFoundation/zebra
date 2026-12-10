@@ -1046,28 +1046,6 @@ fn zip244_sighash() -> Result<()> {
     Ok(())
 }
 
-/// The previous outputs of a transaction, as `zcash_primitives` takes them when they are not
-/// part of the transaction data.
-struct PreviousOutputs<'a>(&'a [transparent::Output]);
-
-impl zcash_transparent::sighash::TransparentAuthorizingContext<zcash_protocol::value::Zatoshis>
-    for PreviousOutputs<'_>
-{
-    fn input_amounts(&self) -> Vec<zcash_protocol::value::Zatoshis> {
-        self.0
-            .iter()
-            .map(|output| output.value.try_into().expect("test amounts are valid"))
-            .collect()
-    }
-
-    fn input_scriptpubkeys(&self) -> Vec<zcash_transparent::address::Script> {
-        self.0
-            .iter()
-            .map(|output| (&output.lock_script).into())
-            .collect()
-    }
-}
-
 /// Each signature of a V7 transaction has its own sighash ([ZIP 248]). For a transaction with
 /// each combination of bundles, the sighasher keeps the transaction's ID and its Ironwood bundle,
 /// and returns the sighashes that `zcash_primitives` computes from the parsed transaction. It
@@ -1076,10 +1054,8 @@ impl zcash_transparent::sighash::TransparentAuthorizingContext<zcash_protocol::v
 /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
 #[test]
 fn v7_sighashes_match_zcash_primitives() {
-    use zcash_primitives::transaction::sighash::{
-        PrecomputedSighashData, SignableInput, V7SignatureContext,
-    };
-    use zcash_transparent::sighash::{SighashType, SignableInput as TransparentInput};
+    use zcash_primitives::transaction::sighash::{V7SighashData, V7SignatureContext};
+    use zcash_transparent::sighash::{SighashType, TransparentSigningContext};
 
     use crate::primitives::zcash_primitives::{sighash_inner, SighashError};
 
@@ -1129,38 +1105,40 @@ fn v7_sighashes_match_zcash_primitives() {
                 Arc::new(Vec::new()),
             )
             .expect("the transaction has the NU8 branch ID and an output for each input");
-        let library = PrecomputedSighashData::new_zip244_with_context(
-            tx.inner().clone().into_data(),
+        let data = tx.inner().clone().into_data();
+        let spent_outputs = data
+            .transparent_bundle()
+            .map(|bundle| bundle.vin())
+            .unwrap_or_default()
+            .iter()
+            .zip(&previous_outputs)
+            .map(|(input, output)| {
+                (
+                    input.prevout().clone(),
+                    output.try_into().expect("a valid output"),
+                )
+            })
+            .collect();
+        let library = V7SighashData::from_transaction(
+            &data,
             &(),
-            &PreviousOutputs(&previous_outputs),
+            &TransparentSigningContext::new(spent_outputs, Vec::new()),
         )
         .expect("the transaction is V7 and has an output for each input");
-        let expected = |context: V7SignatureContext<'_>| {
+        let expected = |context: V7SignatureContext| {
             let sighash = library
-                .signature_hash(&SignableInput::V7(context))
+                .signature_hash(&context)
                 .expect("the transaction has this signature");
             SigHash(*sighash.as_ref())
         };
 
         for (index, output) in previous_outputs.iter().enumerate() {
-            let lock_script = (&output.lock_script).into();
-            let input = TransparentInput::from_parts(
-                tx.transparent_bundle()
-                    .expect("a transaction with inputs has a transparent bundle"),
-                SighashType::ALL,
-                index,
-                &lock_script,
-                &lock_script,
-                output.value.try_into().expect("a small amount"),
-            )
-            .expect("the transaction has this input");
-
             assert_eq!(
                 sighasher.sighash(
                     HashType::ALL,
                     Some((index, output.lock_script.as_raw_bytes().to_vec())),
                 ),
-                expected(V7SignatureContext::Transparent(input)),
+                expected(V7SignatureContext::Transparent { index }),
             );
             checked[0] += 1;
         }

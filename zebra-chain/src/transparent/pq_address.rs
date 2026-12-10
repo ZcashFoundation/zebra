@@ -62,13 +62,10 @@
 //!
 //! # Why Zebra parses lookup strings itself
 //!
-//! `zcash_address` parses the PQ receiver only under `--cfg zcash_unstable="nu8"`, and Zebra
-//! does not set that cfg. Without it, `zcash_address` reads typecode `0x04` as an unknown
-//! receiver of any length. It then accepts strings that the rule rejects: typecode `0x04`
-//! under the `zu` prefix, in Revision 0, beside a P2PKH, P2SH or Sapling receiver, or with
-//! non-zero padding bits. It also rejects an all-uppercase string, and it encodes the
-//! receiver under the `zu` prefix. This module therefore decodes the Bech32m string,
-//! inverts F4Jumble and parses the items itself.
+//! `zcash_address` parses the PQ P2SH receiver (zcash/librustzcash#3443), but its rule for
+//! Unified Addresses is not the lookup string rule: it accepts unrecognized items beside the
+//! receiver, which make a lookup string invalid. This module therefore decodes the Bech32m
+//! string, inverts F4Jumble and parses the items itself.
 //!
 //! The rule follows the `pq_lookup` module of `zcash_address` in librustzcash, and this
 //! module passes the same test vectors.

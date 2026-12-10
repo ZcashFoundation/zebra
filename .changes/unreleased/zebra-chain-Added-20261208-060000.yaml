@@ -1,4 +1,4 @@
 project: zebra-chain
 kind: Added
-body: 'Added `SigHasher::pq_signed_message`, which returns the message that the signatures of a post-quantum (PQ) input sign: the length of the signing context, the signing context, which names the network and the lock of the spent coin, then the sighash of the input. With the `proptest-impl` feature, `transaction::PqSigningKey` signs PQ inputs with a Bonsai key, and the `transaction::test_signing_pq` module builds their unlock scripts.'
+body: 'Added `SigHasher::v7_pq_input_sighash`, which returns the sighash of a post-quantum (PQ) input: the message that each of its Bonsai signatures signs, with the context `ZcashT` ([ZIP 273](https://zips.z.cash/zip-0273)). With the `proptest-impl` feature, `transaction::PqSigningKey` signs PQ inputs with a Bonsai key, and the `transaction::test_signing_pq` module builds their unlock scripts.'
 time: 2026-12-08T06:00:00.000000000Z

@@ -143,7 +143,6 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
     let _init_guard = zebra_test::init();
 
     assert_eq!(MAX_BLOCK_SIGOPS, 20_000);
-    let kind = network().kind();
 
     // Checks a proposal with a PQ spend of a coin locked to `body`, whose PQ input pushes
     // `signatures` copies of a valid signature and `fillers` arguments of the signature length,
@@ -168,7 +167,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
             legacy_coins: Vec::new(),
             pq_coins: vec![coin],
         };
-        let signature = KEY.sign_pq_input(&spend.sighasher(), kind, 0);
+        let signature = KEY.sign_pq_input(&spend.sighasher(), 0);
         let filler = vec![0; MAX_ARGUMENT_BYTES];
         let arguments: Vec<&[u8]> = std::iter::repeat_n(&signature[..], signatures)
             .chain(std::iter::repeat_n(&filler[..], fillers))

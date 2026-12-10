@@ -383,23 +383,23 @@ impl Spend {
     /// Returns [`Spend::unsigned`], signed for Regtest.
     pub(crate) fn signed() -> Self {
         let mut spend = Self::unsigned();
-        spend.sign(NetworkKind::Regtest);
+        spend.sign();
         spend
     }
 
-    /// Signs each PQ input with [`KEY`] alone, for a network of `network` kind.
-    pub(crate) fn sign(&mut self, network: NetworkKind) {
+    /// Signs each PQ input with [`KEY`] alone.
+    pub(crate) fn sign(&mut self) {
         let sighasher = self.sighasher();
         for index in 0..self.parts.pq_inputs.len() {
-            let signature = KEY.sign_pq_input(&sighasher, network, index);
+            let signature = KEY.sign_pq_input(&sighasher, index);
             self.parts.pq_inputs[index].unlock_script =
                 pq_unlock_script(&[&signature], &KEY.body());
         }
     }
 
-    /// Returns the signature of PQ input `index` by [`KEY`], for Regtest.
+    /// Returns the signature of PQ input `index` by [`KEY`].
     pub(crate) fn signature(&self, index: usize) -> Vec<u8> {
-        KEY.sign_pq_input(&self.sighasher(), NetworkKind::Regtest, index)
+        KEY.sign_pq_input(&self.sighasher(), index)
     }
 
     /// Returns the sighasher of this spend at NU8. A sighash doesn't cover input scripts, so it
@@ -482,7 +482,6 @@ impl Spend {
             Arc::new(transaction),
             Arc::new(legacy),
             Arc::new(pq),
-            &network(),
             NetworkUpgrade::Nu8,
         )
         .expect("the transaction is V7 and has its coins")
@@ -604,7 +603,7 @@ fn standard_pq_spend() -> Spend {
         legacy_coins: Vec::new(),
         pq_coins: vec![pq_coin(1_000_000)],
     };
-    spend.sign(NetworkKind::Regtest);
+    spend.sign();
     spend
 }
 
@@ -789,30 +788,19 @@ async fn a_valid_pq_spend_one_block_before_nu8_fails_without_a_script_error() {
         .expect("the mempool accepts the same spend from NU8");
 }
 
-/// A PQ signature commits to the kind of network it is for, and to the transaction.
+/// A PQ signature commits to the transaction: here, to the sequence number of the PQ input.
 #[tokio::test]
-async fn a_signature_for_another_network_or_digest_fails() {
+async fn a_signature_for_another_digest_fails() {
     let _init_guard = zebra_test::init();
 
-    let mut spends = Vec::new();
-    for network in [NetworkKind::Mainnet, NetworkKind::Testnet] {
-        let mut spend = Spend::unsigned();
-        spend.sign(network);
-        spends.push(spend);
-    }
-
-    // Signing commits to the sequence number of the PQ input.
     let mut other_digest = Spend::signed();
     other_digest.parts.pq_inputs[0].sequence = 1;
-    spends.push(other_digest);
 
-    for spend in spends {
-        let result = verify_block(&spend, NU8).await;
-        assert!(
-            matches!(result, Err(TransactionError::Script(_))),
-            "{result:?}"
-        );
-    }
+    let result = verify_block(&other_digest, NU8).await;
+    assert!(
+        matches!(result, Err(TransactionError::Script(_))),
+        "{result:?}"
+    );
 }
 
 /// A legacy input spends only a legacy coin, and a PQ input spends only a PQ coin.
@@ -916,7 +904,7 @@ async fn the_transparent_delta_must_count_the_spent_pq_coins() {
     // shrinks too, but the transparent delta no longer counts the PQ coin.
     let mut spend = Spend::unsigned();
     spend.parts.transparent_delta = 10_000;
-    spend.sign(NetworkKind::Regtest);
+    spend.sign();
     let mismatch = Err(TransactionError::SpentValueDeltaMismatch);
 
     assert_eq!(verify_block(&spend, NU8).await, mismatch);
@@ -938,7 +926,7 @@ async fn a_transparent_delta_above_the_legacy_and_pq_coins_spent_is_rejected() {
     // Claiming 30,000, with a larger fee, would create 10,000 zatoshis.
     let mut spend = Spend::unsigned();
     spend.parts.transparent_delta = 30_000;
-    spend.sign(NetworkKind::Regtest);
+    spend.sign();
 
     assert_eq!(
         verify_block(&spend, NU8).await,
@@ -1064,7 +1052,7 @@ async fn a_pq_output_with_an_undefined_scheme_fails_the_v7_rules() {
 
     let mut spend = Spend::unsigned();
     spend.parts.pq_outputs[0].lock.scheme = transparent::PqScheme::from_u8(2);
-    spend.sign(NetworkKind::Regtest);
+    spend.sign();
     let transaction = spend.transaction();
     let bytes = transaction
         .zcash_serialize_to_vec()
@@ -1110,7 +1098,7 @@ fn locked_spend(pq_sequence: u32, lock_time: LockTime) -> Spend {
     let mut spend = Spend::unsigned();
     spend.parts.lock_time = lock_time;
     spend.parts.pq_inputs[0].sequence = pq_sequence;
-    spend.sign(NetworkKind::Regtest);
+    spend.sign();
     spend
 }
 
@@ -1434,7 +1422,7 @@ fn built_spend() -> Spend {
         };
         *unlock_script = LEGACY_KEY.p2pkh_unlock_script(&sighasher, index, coin);
     }
-    spend.sign(NetworkKind::Regtest);
+    spend.sign();
 
     spend
 }
@@ -1746,7 +1734,7 @@ async fn v7_transparent_value_sums_reject_overflow_wrapping_and_off_by_one_delta
     for delta_offset in [-1, 1] {
         let mut spend = Spend::unsigned();
         spend.parts.transparent_delta += delta_offset;
-        spend.sign(NetworkKind::Regtest);
+        spend.sign();
 
         assert_eq!(
             verify_block(&spend, NU8).await,

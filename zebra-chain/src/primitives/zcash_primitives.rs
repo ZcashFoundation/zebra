@@ -15,65 +15,49 @@ use crate::{
     Error,
 };
 
-use crate::{
-    parameters::{NetworkKind, NetworkUpgrade},
-    transaction::Transaction,
-};
+use crate::{parameters::NetworkUpgrade, transaction::Transaction};
 
 // TODO: move copied and modified code to a separate module.
 //
 // Used by boilerplate code below.
 
+/// The outpoint and coin that each legacy input spends, in legacy input order.
+type LegacySpentOutputs = Vec<(
+    zcash_transparent::bundle::OutPoint,
+    zcash_transparent::bundle::TxOut<Zatoshis>,
+)>;
+
+/// The outpoint and post-quantum (PQ) coin that each PQ input spends, in PQ input order.
+type PqSpentOutputs = Vec<(
+    zcash_transparent::bundle::OutPoint,
+    zcash_transparent::bundle::pq::Output<Zatoshis>,
+)>;
+
 #[derive(Clone, Debug)]
 struct TransparentAuth {
-    all_prev_outputs: Arc<Vec<transparent::Output>>,
-    /// The post-quantum (PQ) coin that each PQ input spends, with the input's outpoint, in PQ
-    /// input order.
-    pq_inputs: Arc<
-        Vec<(
-            zcash_transparent::bundle::OutPoint,
-            zcash_transparent::bundle::pq::Output<Zatoshis>,
-        )>,
-    >,
+    /// The outpoint and coin that each legacy input spends, in legacy input order.
+    inputs: Arc<LegacySpentOutputs>,
 }
 
 impl zcash_transparent::bundle::Authorization for TransparentAuth {
     type ScriptSig = zcash_transparent::address::Script;
 }
 
-// In this block we convert our Output to a librustzcash to TxOut.
-// (We could do the serialize/deserialize route but it's simple enough to convert manually)
 impl zcash_transparent::sighash::TransparentAuthorizingContext<Zatoshis> for TransparentAuth {
-    fn input_amounts(&self) -> Vec<Zatoshis> {
-        self.all_prev_outputs
+    fn spent_outputs<'a>(
+        &'a self,
+    ) -> impl ExactSizeIterator<
+        Item = (
+            &'a zcash_transparent::bundle::OutPoint,
+            &'a zcash_transparent::bundle::TxOut<Zatoshis>,
+        ),
+    >
+    where
+        Zatoshis: 'a,
+    {
+        self.inputs
             .iter()
-            .map(|prevout| {
-                prevout
-                    .value
-                    .try_into()
-                    .expect("will not fail since it was previously validated")
-            })
-            .collect()
-    }
-
-    fn input_scriptpubkeys(&self) -> Vec<zcash_transparent::address::Script> {
-        self.all_prev_outputs
-            .iter()
-            .map(|prevout| {
-                zcash_transparent::address::Script(script::Code(
-                    prevout.lock_script.as_raw_bytes().into(),
-                ))
-            })
-            .collect()
-    }
-
-    fn pq_inputs(
-        &self,
-    ) -> Vec<(
-        zcash_transparent::bundle::OutPoint,
-        zcash_transparent::bundle::pq::Output<Zatoshis>,
-    )> {
-        self.pq_inputs.as_ref().clone()
+            .map(|(outpoint, output)| (outpoint, output))
     }
 }
 
@@ -279,8 +263,32 @@ pub(crate) struct PrecomputedTxData {
     ///
     /// Computing these once per transaction keeps the cost of computing the signature
     /// hashes of all of its inputs linear in the number of inputs.
-    sighash_data: PrecomputedSighashData<PrecomputedAuth>,
+    digests: PrecomputedDigests,
     all_previous_outputs: Arc<Vec<transparent::Output>>,
+}
+
+/// The digests of a transaction that its signature hashes commit to.
+#[derive(Debug)]
+enum PrecomputedDigests {
+    /// A transaction before V7, with the ZIP 143 or ZIP 244 digests.
+    ///
+    /// Both variants hold the transaction data inline, so both are boxed.
+    PreV7(Box<PrecomputedSighashData<PrecomputedAuth>>),
+    /// A V7 transaction, with the [ZIP 248] digests.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    V7(Box<V7Digests>),
+}
+
+/// A V7 transaction, and the [ZIP 248] digests that its signature hashes commit to.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+#[derive(Debug)]
+struct V7Digests {
+    /// The transaction.
+    tx: zp_tx::TransactionData<zp_tx::Authorized>,
+    /// The digests that every signature hash of the transaction commits to.
+    sighash_data: zp_tx::sighash::V7SighashData,
 }
 
 impl PrecomputedTxData {
@@ -330,28 +338,96 @@ impl PrecomputedTxData {
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
     ) -> Result<PrecomputedTxData, Error> {
-        let inner = tx.inner();
-
         // Clone the transaction to get an owned TransactionData we can transform.
-        // Reconstruct with the correct branch_id (the stored value may differ for
-        // V1-V4 transactions that were parsed without network context).
         //
         // The rebuild must preserve every bundle: losing the Ironwood one would leave
         // `PrecomputedTxData::ironwood_bundle` empty, and the verifier queues an Ironwood proof
         // check only when that returns `Some`.
-        let data = inner.clone().into_data();
+        let data = tx.inner().clone().into_data();
+
+        // `zcash_primitives` pairs each spent coin with an outpoint, and refuses a list whose
+        // length or outpoints don't match the inputs. Zebra's callers give the legacy coins in
+        // legacy input order, so they get the outpoints of the inputs. The PQ coins come with
+        // the outpoints the caller found them at, so a caller that loads them in the wrong order
+        // gets an error instead of a wrong signature hash.
+        let legacy_inputs = data
+            .transparent_bundle()
+            .map(|bundle| bundle.vin())
+            .unwrap_or_default();
+        // From V5, every transparent signature hash commits to the outputs that all the inputs
+        // spend. Earlier signature hashes commit only to the output that their input spends, so
+        // callers can give fewer. A coinbase input spends no output, so a coinbase transaction
+        // is given none.
+        let commits_to_every_input = !matches!(
+            data.version(),
+            zp_tx::TxVersion::Sprout(_) | zp_tx::TxVersion::V3 | zp_tx::TxVersion::V4
+        );
+        if commits_to_every_input
+            && all_previous_outputs.len() != legacy_inputs.len()
+            && !(tx.is_coinbase() && all_previous_outputs.is_empty())
+        {
+            return Err(Error::Conversion(format!(
+                "a transaction with {} transparent inputs was given {} previous outputs",
+                legacy_inputs.len(),
+                all_previous_outputs.len(),
+            )));
+        }
+        let legacy_spent_outputs: LegacySpentOutputs = legacy_inputs
+            .iter()
+            .zip(all_previous_outputs.iter())
+            .map(|(input, output)| Ok((input.prevout().clone(), output.try_into()?)))
+            .collect::<Result<_, io::Error>>()
+            .map_err(|error| Error::Conversion(error.to_string()))?;
+
         // `tx.version()` is also 7 for a pre-Overwinter transaction whose header says 7, which
         // is not a V7 transaction.
-        let is_v7 = data.version() == zp_tx::TxVersion::V7;
-        let data_with_branch_id = if is_v7 {
-            // A V7 transaction keeps its own data. The rebuild would drop its value pool deltas,
-            // its Ironwood bundle and its coinbase bundle, which changes its ID and so every
-            // signature hash. Its branch ID needs no correction: `new` checked that it matches.
+        let digests = if data.version() == zp_tx::TxVersion::V7 {
+            // A V7 transaction keeps its own data: its branch ID needs no correction, because
+            // `new` checked that it matches.
             check_v7_signature_positions(&data)?;
 
-            data
+            let pq_spent_outputs: PqSpentOutputs = pq_spent_outputs
+                .iter()
+                .map(|(outpoint, coin)| {
+                    zcash_transparent::bundle::pq::Output::try_from(*coin)
+                        .map(|coin| {
+                            (
+                                zcash_transparent::bundle::OutPoint::new(
+                                    outpoint.hash.0,
+                                    outpoint.index,
+                                ),
+                                coin,
+                            )
+                        })
+                        .map_err(|error| Error::Conversion(error.to_string()))
+                })
+                .collect::<Result<_, _>>()?;
+            let spent_outputs = zcash_transparent::sighash::TransparentSigningContext::new(
+                legacy_spent_outputs,
+                pq_spent_outputs,
+            );
+            let sighash_data =
+                zp_tx::sighash::V7SighashData::from_transaction(&data, &(), &spent_outputs)
+                    .map_err(|error| Error::Conversion(error.to_string()))?;
+
+            PrecomputedDigests::V7(Box::new(V7Digests {
+                tx: data,
+                sighash_data,
+            }))
         } else {
-            crate::transaction::compat::transaction_data_from_parts(
+            // Only V7 transactions spend PQ coins.
+            if !pq_spent_outputs.is_empty() {
+                return Err(Error::Conversion(format!(
+                    "a version {} transaction has no post-quantum inputs, but was given {} \
+                     spent post-quantum coins",
+                    tx.version(),
+                    pq_spent_outputs.len(),
+                )));
+            }
+
+            // Reconstruct with the correct branch_id (the stored value may differ for V1-V4
+            // transactions that were parsed without network context).
+            let data = crate::transaction::compat::transaction_data_from_parts(
                 data.version(),
                 branch_id,
                 data.lock_time(),
@@ -361,36 +437,11 @@ impl PrecomputedTxData {
                 data.sapling_bundle().cloned(),
                 data.orchard_bundle().cloned(),
                 data.ironwood_bundle().cloned(),
-            )
-        };
-
-        // Every V7 signature hash commits to the PQ coins that the transaction spends, so
-        // `zcash_primitives` needs each of them, with the outpoint the caller found it at. It
-        // refuses a list whose length or outpoints don't match the PQ inputs, so a caller that
-        // loads coins in the wrong order gets an error instead of a wrong signature hash.
-        let pq_inputs = pq_spent_outputs
-            .iter()
-            .map(|(outpoint, coin)| {
-                zcash_transparent::bundle::pq::Output::try_from(*coin)
-                    .map(|coin| {
-                        (
-                            zcash_transparent::bundle::OutPoint::new(
-                                outpoint.hash.0,
-                                outpoint.index,
-                            ),
-                            coin,
-                        )
-                    })
-                    .map_err(|error| Error::Conversion(error.to_string()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let tx_data: zp_tx::TransactionData<PrecomputedAuth> = data_with_branch_id
-            .map_authorization(
+            );
+            let tx_data: zp_tx::TransactionData<PrecomputedAuth> = data.map_authorization(
                 MapTransparent {
                     auth: TransparentAuth {
-                        all_prev_outputs: all_previous_outputs.clone(),
-                        pq_inputs: Arc::new(pq_inputs),
+                        inputs: Arc::new(legacy_spent_outputs),
                     },
                 },
                 IdentityMap,
@@ -399,9 +450,14 @@ impl PrecomputedTxData {
                 (),
             );
 
+            PrecomputedDigests::PreV7(Box::new(
+                PrecomputedSighashData::new(tx_data, &())
+                    .map_err(|error| Error::Conversion(error.to_string()))?,
+            ))
+        };
+
         Ok(PrecomputedTxData {
-            sighash_data: PrecomputedSighashData::new(tx_data, &())
-                .map_err(|error| Error::Conversion(error.to_string()))?,
+            digests,
             all_previous_outputs,
         })
     }
@@ -410,7 +466,10 @@ impl PrecomputedTxData {
     pub fn orchard_bundle(
         &self,
     ) -> Option<orchard::bundle::Bundle<orchard::bundle::Authorized, ZatBalance>> {
-        self.sighash_data.tx().orchard_bundle().cloned()
+        match &self.digests {
+            PrecomputedDigests::PreV7(sighash_data) => sighash_data.tx().orchard_bundle().cloned(),
+            PrecomputedDigests::V7(v7) => v7.tx.orchard_bundle().cloned(),
+        }
     }
 
     /// Returns the Ironwood bundle of the transaction (NU6.3 onward).
@@ -420,26 +479,39 @@ impl PrecomputedTxData {
     pub fn ironwood_bundle(
         &self,
     ) -> Option<orchard::bundle::Bundle<orchard::bundle::Authorized, ZatBalance>> {
-        self.sighash_data.tx().ironwood_bundle().cloned()
+        match &self.digests {
+            PrecomputedDigests::PreV7(sighash_data) => sighash_data.tx().ironwood_bundle().cloned(),
+            PrecomputedDigests::V7(v7) => v7.tx.ironwood_bundle().cloned(),
+        }
     }
 
     /// Returns the Sapling bundle of the transaction.
     pub fn sapling_bundle(
         &self,
     ) -> Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>> {
-        self.sighash_data.tx().sapling_bundle().cloned()
+        match &self.digests {
+            PrecomputedDigests::PreV7(sighash_data) => sighash_data.tx().sapling_bundle().cloned(),
+            PrecomputedDigests::V7(v7) => v7.tx.sapling_bundle().cloned(),
+        }
     }
 
     /// Returns the ID of the transaction in the precomputed data, if it is V5 or later.
     #[cfg(test)]
     pub(crate) fn txid(&self) -> Option<crate::transaction::Hash> {
-        let tx = self.sighash_data.tx();
-        let zp_tx::TxDigests::Zip244(digests) = self.sighash_data.tx_digests() else {
-            return None;
-        };
+        match &self.digests {
+            PrecomputedDigests::PreV7(sighash_data) => {
+                let tx = sighash_data.tx();
+                let zp_tx::TxDigests::Zip244(digests) = sighash_data.tx_digests() else {
+                    return None;
+                };
 
-        zp_tx::txid::to_txid(tx.version(), tx.consensus_branch_id(), digests)
-            .map(|txid| crate::transaction::Hash(*txid.as_ref()))
+                zp_tx::txid::to_txid(tx.version(), tx.consensus_branch_id(), digests)
+                    .map(|txid| crate::transaction::Hash(*txid.as_ref()))
+            }
+            PrecomputedDigests::V7(v7) => {
+                Some(crate::transaction::Hash(*v7.sighash_data.txid().as_ref()))
+            }
+        }
     }
 
     /// Returns the signature hash of each Sapling spend of a V7 transaction, in order, and the
@@ -449,8 +521,11 @@ impl PrecomputedTxData {
     pub(crate) fn v7_sapling_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
         use zp_tx::sighash::V7SignatureContext::{SaplingBinding, SaplingSpend};
 
-        let spends = self.sighash_data.tx().sapling_bundle()?.shielded_spends();
-        self.v7_sighashes(spends.len(), |index| SaplingSpend { index }, SaplingBinding)
+        let PrecomputedDigests::V7(v7) = &self.digests else {
+            return None;
+        };
+        let spends = v7.tx.sapling_bundle()?.shielded_spends().len();
+        self.v7_sighashes(spends, |index| SaplingSpend { index }, SaplingBinding)
     }
 
     /// Returns the signature hash of each Orchard action of a V7 transaction, in order, and
@@ -460,12 +535,11 @@ impl PrecomputedTxData {
     pub(crate) fn v7_orchard_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
         use zp_tx::sighash::V7SignatureContext::{OrchardAction, OrchardBinding};
 
-        let actions = self.sighash_data.tx().orchard_bundle()?.actions();
-        self.v7_sighashes(
-            actions.len(),
-            |index| OrchardAction { index },
-            OrchardBinding,
-        )
+        let PrecomputedDigests::V7(v7) = &self.digests else {
+            return None;
+        };
+        let actions = v7.tx.orchard_bundle()?.actions().len();
+        self.v7_sighashes(actions, |index| OrchardAction { index }, OrchardBinding)
     }
 
     /// Returns the signature hash of each Ironwood action of a V7 transaction, in order, and
@@ -475,63 +549,41 @@ impl PrecomputedTxData {
     pub(crate) fn v7_ironwood_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
         use zp_tx::sighash::V7SignatureContext::{IronwoodAction, IronwoodBinding};
 
-        let actions = self.sighash_data.tx().ironwood_bundle()?.actions();
-        self.v7_sighashes(
-            actions.len(),
-            |index| IronwoodAction { index },
-            IronwoodBinding,
-        )
+        let PrecomputedDigests::V7(v7) = &self.digests else {
+            return None;
+        };
+        let actions = v7.tx.ironwood_bundle()?.actions().len();
+        self.v7_sighashes(actions, |index| IronwoodAction { index }, IronwoodBinding)
     }
 
     /// Returns the signature hash that the signatures of post-quantum (PQ) input `index` of a V7
-    /// transaction sign.
+    /// transaction sign: the message of each Bonsai signature ([ZIP 273]).
     ///
     /// Returns `None` if the transaction is not V7 or has no PQ input `index`.
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273#signed-message
     pub(crate) fn v7_pq_input_sighash(&self, index: usize) -> Option<SigHash> {
+        let PrecomputedDigests::V7(v7) = &self.digests else {
+            return None;
+        };
         // `zcash_primitives` has no signature hash for a PQ input that the transaction does not
         // have.
-        if !self.has_v7_pq_input(index) {
+        if v7
+            .tx
+            .transparent_bundle()
+            .is_none_or(|bundle| index >= bundle.pq_inputs().len())
+        {
             return None;
         }
 
-        let input =
-            zp_tx::sighash::SignableInput::V7(zp_tx::sighash::V7SignatureContext::Pq { index });
-        let sighash = self.sighash_data.signature_hash(&input).expect(
-            "the transaction has PQ input `index`, and `new` checked that it has a spent PQ coin \
-             for each PQ input",
-        );
-        Some(SigHash(*sighash.as_ref()))
-    }
-
-    /// Returns the message that the signatures of post-quantum (PQ) input `index` of a V7
-    /// transaction sign on a network of `network` kind.
-    ///
-    /// Returns `None` if the transaction is not V7 or has no PQ input `index`.
-    pub(crate) fn pq_signed_message(&self, network: NetworkKind, index: usize) -> Option<Vec<u8>> {
-        // `zcash_primitives` has no signing message for a PQ input that the transaction does not
-        // have.
-        if !self.has_v7_pq_input(index) {
-            return None;
-        }
-
-        let message = self
+        let sighash = v7
             .sighash_data
-            .pq_signing_message(network.into(), index)
+            .signature_hash(&zp_tx::sighash::V7SignatureContext::Pq { index })
             .expect(
                 "the transaction has PQ input `index`, and `new` checked that it has a spent PQ \
                  coin for each PQ input",
             );
-        Some(message.as_ref().to_vec())
-    }
-
-    /// Returns `true` if the transaction is V7 and has a PQ input `index`.
-    fn has_v7_pq_input(&self, index: usize) -> bool {
-        let tx = self.sighash_data.tx();
-
-        tx.version() == zp_tx::TxVersion::V7
-            && tx
-                .transparent_bundle()
-                .is_some_and(|bundle| index < bundle.pq_inputs().len())
+        Some(SigHash(*sighash.as_ref()))
     }
 
     /// Returns the signature hashes of the first `count` positions of a bundle of a V7
@@ -546,18 +598,17 @@ impl PrecomputedTxData {
     fn v7_sighashes(
         &self,
         count: usize,
-        position: impl Fn(usize) -> zp_tx::sighash::V7SignatureContext<'static>,
-        binding: zp_tx::sighash::V7SignatureContext<'static>,
+        position: impl Fn(usize) -> zp_tx::sighash::V7SignatureContext,
+        binding: zp_tx::sighash::V7SignatureContext,
     ) -> Option<(Vec<SigHash>, SigHash)> {
-        if self.sighash_data.tx().version() != zp_tx::TxVersion::V7 {
+        let PrecomputedDigests::V7(v7) = &self.digests else {
             return None;
-        }
+        };
 
         let sighash = |context| {
-            let input = zp_tx::sighash::SignableInput::V7(context);
-            let sighash = self
+            let sighash = v7
                 .sighash_data
-                .signature_hash(&input)
+                .signature_hash(&context)
                 .expect("the bundle has this position");
             SigHash(*sighash.as_ref())
         };
@@ -733,6 +784,32 @@ pub(crate) fn sighash_inner(
     sighash_type: zcash_transparent::sighash::SighashType,
     input_index_script_code: Option<(usize, Vec<u8>)>,
 ) -> Result<SigHash, SighashError> {
+    let sighash_data = match &precomputed_tx_data.digests {
+        PrecomputedDigests::PreV7(sighash_data) => sighash_data,
+        PrecomputedDigests::V7(v7) => {
+            // A V7 transaction gets the ZIP 248 hash of the input, which ignores the script
+            // code and only exists for `SIGHASH_ALL`. Callers check the hash type.
+            let Some((input_index, _script_code)) = input_index_script_code else {
+                return Err(SighashError::NoSharedSighashInV7);
+            };
+            let input_count = precomputed_tx_data.all_previous_outputs.len();
+            if input_index >= input_count {
+                return Err(SighashError::InputIndexOutOfBounds {
+                    input_index,
+                    input_count,
+                });
+            }
+
+            return v7
+                .sighash_data
+                .signature_hash(&zp_tx::sighash::V7SignatureContext::Transparent {
+                    index: input_index,
+                })
+                .map(|sighash| SigHash(*sighash.as_ref()))
+                .map_err(SighashError::Library);
+        }
+    };
+
     let lock_script: zcash_transparent::address::Script;
     let unlock_script: zcash_transparent::address::Script;
     let signable_input = match input_index_script_code {
@@ -757,8 +834,7 @@ pub(crate) fn sighash_inner(
             // the transaction has at least one transparent input, so reaching
             // a `None` here means the caller violated the precondition or
             // librustzcash changed its behaviour.
-            let bundle = precomputed_tx_data
-                .sighash_data
+            let bundle = sighash_data
                 .tx()
                 .transparent_bundle()
                 .ok_or(SighashError::NoTransparentBundle)?;
@@ -781,24 +857,12 @@ pub(crate) fn sighash_inner(
                 bundle_vin_len: bundle.vin().len(),
                 all_prev_outputs_len,
             })?;
-            // A V7 transaction gets the ZIP 248 hash of the input, which ignores the script code
-            // and only exists for `SIGHASH_ALL`.
-            zp_tx::sighash::SignableInput::transparent(
-                precomputed_tx_data.sighash_data.tx().version(),
-                from_parts,
-            )
+            zp_tx::sighash::SignableInput::Transparent(from_parts)
         }
-        None => {
-            if precomputed_tx_data.sighash_data.tx().version() == zp_tx::TxVersion::V7 {
-                return Err(SighashError::NoSharedSighashInV7);
-            }
-
-            zp_tx::sighash::SignableInput::Shielded
-        }
+        None => zp_tx::sighash::SignableInput::Shielded,
     };
 
-    precomputed_tx_data
-        .sighash_data
+    sighash_data
         .signature_hash(&signable_input)
         .map(|sighash| SigHash(*sighash.as_ref()))
         .map_err(SighashError::Library)

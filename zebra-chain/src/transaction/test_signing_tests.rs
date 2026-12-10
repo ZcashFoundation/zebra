@@ -621,7 +621,7 @@ fn a_pq_signing_key_signs_the_message_of_a_pq_input() {
             std::sync::Arc::new(tx.pq_spent_outpoints().zip([coin]).collect()),
         )
         .expect("the transaction has the NU8 branch ID and its PQ coin");
-    let signature = key.sign_pq_input(&sighasher, NetworkKind::Regtest, 0);
+    let signature = key.sign_pq_input(&sighasher, 0);
     assert_eq!(
         signature.len(),
         zpq_blake2_160::SIGNATURE_BYTES,
@@ -629,19 +629,20 @@ fn a_pq_signing_key_signs_the_message_of_a_pq_input() {
     );
     let signature = &signature[..];
 
-    let message = |network| {
-        sighasher
-            .pq_signed_message(network, 0)
-            .expect("the transaction has a PQ input")
-    };
+    // The signature signs the input's sighash with the context `ZcashT`, on every network.
+    let sighash = sighasher
+        .v7_pq_input_sighash(0)
+        .expect("the transaction has a PQ input");
     assert!(zpq_blake2_160::verify(
         &public_key,
-        &message(NetworkKind::Regtest),
+        &sighash.0,
+        b"ZcashT",
         signature
     ));
     assert!(!zpq_blake2_160::verify(
         &public_key,
-        &message(NetworkKind::Mainnet),
+        &sighash.0,
+        b"ZcashS",
         signature
     ));
 

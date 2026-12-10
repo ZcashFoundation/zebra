@@ -6,7 +6,7 @@ use zcash_primitives::transaction::zip248::BundleType;
 
 use crate::{
     block::Block,
-    parameters::{NetworkKind, NetworkUpgrade},
+    parameters::NetworkUpgrade,
     serialization::{SerializationError, ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
     transaction::{HashType, SigHash, SigHasher, Transaction},
     transparent, Error,
@@ -187,23 +187,7 @@ fn zip248_pq_vectors() {
                         .v7_pq_input_sighash(index)
                         .expect("the transaction has this PQ input");
 
-                    // A PQ signature signs the length of its signing context, the context, then
-                    // the sighash. The context names the network, and the format and scheme of
-                    // the Bonsai coin that the input spends.
-                    for (network, context) in [
-                        (NetworkKind::Mainnet, &b"ZCASH/PQ/OUT/main\x00\x01"[..]),
-                        (NetworkKind::Testnet, b"ZCASH/PQ/OUT/test\x00\x01"),
-                        (NetworkKind::Regtest, b"ZCASH/PQ/OUT/regtest\x00\x01"),
-                    ] {
-                        let context_len = u8::try_from(context.len()).expect("a short context");
-                        let message = [&[context_len][..], context, &sighash.0].concat();
-                        assert_eq!(
-                            hasher.pq_signed_message(network, index),
-                            Some(message),
-                            "{name} {label} {network:?}"
-                        );
-                    }
-
+                    // A PQ signature signs this sighash, with the context `ZcashT` (ZIP 273).
                     sighash
                 }
                 _ => panic!("{name}: unknown signature label {label}"),
@@ -211,11 +195,6 @@ fn zip248_pq_vectors() {
             assert_eq!(sighash.0, *expected, "{name} {label}");
         }
         assert_eq!(hasher.v7_pq_input_sighash(pq_spent.len()), None, "{name}");
-        assert_eq!(
-            hasher.pq_signed_message(NetworkKind::Mainnet, pq_spent.len()),
-            None,
-            "{name}"
-        );
 
         // Without the PQ coins, a transaction that spends them has no signature hashes.
         if !pq_spent.is_empty() {

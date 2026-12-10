@@ -339,15 +339,16 @@ proptest! {
             Ok(canonical.clone())
         );
 
-        // `zcash_address` without the `nu8` cfg reads the receiver as an unknown receiver.
+        // `zcash_address` reads the same PQ P2SH receiver.
         let (found, revision, address) = unified::Address::decode(&canonical).unwrap();
-        let mut data = vec![scheme];
-        data.extend_from_slice(&commitment);
+        let mut data = [0; 33];
+        data[0] = scheme;
+        data[1..].copy_from_slice(&commitment);
         prop_assert_eq!(found, network_type(network));
         prop_assert_eq!(revision, unified::Revision::R2);
         prop_assert_eq!(
             address.items(),
-            vec![unified::Receiver::Unknown { typecode: 0x04, data }]
+            vec![unified::Receiver::PqP2sh(unified::PqP2shReceiver::from_bytes(data))]
         );
     }
 }
@@ -487,12 +488,11 @@ fn parse_refuses_another_networks_string() {
 fn parse_refuses_a_revision_0_address() {
     let _init_guard = zebra_test::init();
 
-    // `zcash_address` without the `nu8` cfg accepts this address, because it holds an
-    // Orchard receiver.
+    // `zcash_address` refuses this address too: a PQ P2SH receiver needs Revision 2.
     let mut raw = item(0x03, &[3; 43]);
     raw.extend(pq_item(BONSAI, &[7; 32]));
     let revision_0 = encode_raw("u", &raw);
-    assert!(unified::Address::decode(&revision_0).is_ok());
+    assert!(unified::Address::decode(&revision_0).is_err());
     assert_eq!(
         parse(&revision_0, NetworkKind::Mainnet),
         Err(PqLookupError::NotRevision2)

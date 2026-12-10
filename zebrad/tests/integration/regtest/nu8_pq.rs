@@ -402,7 +402,7 @@ async fn fund_and_spend_pq_coin_across_nu8() -> Result<()> {
                     .collect(),
             ),
         )?;
-        let signature = key.sign_pq_input(&sighasher, NetworkKind::Regtest, 0);
+        let signature = key.sign_pq_input(&sighasher, 0);
         let spend = v7(
             Vec::new(),
             vec![payment],

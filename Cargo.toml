@@ -115,7 +115,6 @@ jsonrpsee-proc-macros = "0.24.9"
 jsonrpsee-types = "0.24.9"
 jubjub = "0.11"
 lazy_static = "1.4"
-libzcash_script = "0.2"
 log = "0.4.27"
 memchr = "2.8"
 metrics = "0.24"
@@ -192,10 +191,10 @@ uint = "0.10"
 vergen-git2 = { version = "9", default-features = false }
 x25519-dalek = "3.0.0"
 zcash_note_encryption = "0.5.1"
-zcash_script = "0.6.1"
+zcash_script = "=0.7.0-pre.0"
 # The Bonsai signature scheme of post-quantum transparent inputs. The exact pin keeps a later
 # release candidate from changing which signatures verify.
-zpq-blake2-160 = { version = "=0.4.0-rc.1", default-features = false }
+zpq-blake2-160 = { version = "=0.4.0-rc.2", default-features = false }
 config = { version = "0.15.14", default-features = false, features = ["toml"] }
 which = "8.0.0"
 
@@ -443,19 +442,13 @@ result_large_err = "allow"
 # (zcash/librustzcash#2271) and its post-quantum transparent lists (zcash/librustzcash#3465).
 # When the supporting crates are released, remove these and raise the version requirements above.
 [patch.crates-io]
-# The PQ script evaluator (the head of ZcashFoundation/zcash_script#324), on top of zcash_script
-# `master`, which has the `SigHashAllOnly` interpreter flag (ZcashFoundation/zcash_script#323) and
-# ZcashFoundation/zcash_script#316. It follows ZIP 273 as merged: PQ signatures carry no hash
-# type byte. Remove this when a zcash_script release has the PQ evaluator and librustzcash uses
-# it.
-zcash_script = { git = "https://github.com/ZcashFoundation/zcash_script", rev = "d09df17c2e19a7fc9a0d78529154af902b0a2762" }
-equihash = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
-f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
-zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
-zcash_history = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
-zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "5e6f4632d23efb683bb01b7ec9836cf268dd2835" }
+equihash = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
+f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
+zcash_history = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
+zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }

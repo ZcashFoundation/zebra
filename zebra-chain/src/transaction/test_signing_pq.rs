@@ -4,7 +4,6 @@
 //! coin with an unlock script that pushes the arguments of the body, then the body itself.
 
 use crate::{
-    parameters::NetworkKind,
     transaction::SigHasher,
     transparent::{self, PqFormat, PqScheme},
 };
@@ -67,31 +66,29 @@ impl PqSigningKey {
         }
     }
 
-    /// Returns the signature of `message`: the argument that a PQ script checks. A PQ
-    /// signature has no hash type byte ([ZIP 273]).
+    /// Returns the signature of `message`: the argument that a PQ script checks. It signs with
+    /// the context `ZcashT`, and has no hash type byte ([ZIP 273]).
     ///
-    /// [ZIP 273]: https://zips.z.cash/zip-0273
+    /// [ZIP 273]: https://zips.z.cash/zip-0273#signed-message
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        self.0.sign(message).to_vec()
+        self.0
+            .sign(message, zcash_transparent::bundle::pq::SIGNING_CONTEXT)
+            .expect("the signing context is short")
+            .to_vec()
     }
 
-    /// Returns the signature of PQ input `index` of the transaction that `sighasher` hashes, on
-    /// a network of `network` kind.
+    /// Returns the signature of PQ input `index` of the transaction that `sighasher` hashes. It
+    /// signs the input's signature hash, which is the same on every network.
     ///
     /// # Panics
     ///
     /// If the transaction is not V7, or has no PQ input `index`.
-    pub fn sign_pq_input(
-        &self,
-        sighasher: &SigHasher,
-        network: NetworkKind,
-        index: usize,
-    ) -> Vec<u8> {
-        let message = sighasher
-            .pq_signed_message(network, index)
+    pub fn sign_pq_input(&self, sighasher: &SigHasher, index: usize) -> Vec<u8> {
+        let sighash = sighasher
+            .v7_pq_input_sighash(index)
             .expect("the transaction is V7 and has this PQ input");
 
-        self.sign(&message)
+        self.sign(&sighash.0)
     }
 }
 

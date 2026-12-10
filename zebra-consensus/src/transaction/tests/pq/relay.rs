@@ -14,7 +14,7 @@ use tower::{service_fn, ServiceExt};
 use zcash_script::pq;
 use zebra_chain::{
     block::{self, Height},
-    parameters::{NetworkKind, NetworkUpgrade},
+    parameters::NetworkUpgrade,
     transaction::test_signing_pq::{minimal_push, pq_unlock_script},
     transparent::OutPoint,
 };
@@ -80,7 +80,7 @@ fn standard_spend_with_pq_output(value: u64) -> Spend {
     let mut spend = standard_pq_spend();
     spend.parts.outputs[0].value = amount(500_000 - value);
     spend.parts.pq_outputs = vec![pq_coin(value)];
-    spend.sign(NetworkKind::Regtest);
+    spend.sign();
     spend
 }
 
@@ -224,7 +224,7 @@ async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
     };
     let mut spend = Spend::unsigned();
     spend.parts.pq_inputs[0].outpoint = unmined_pq_coin;
-    spend.sign(NetworkKind::Regtest);
+    spend.sign();
     let best_chain = HashMap::from([(LEGACY_OUTPOINT, spend.coins()[&LEGACY_OUTPOINT].clone())]);
 
     // The mempool sends each outpoint it is asked for.
@@ -460,7 +460,7 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
 /// transaction IDs, which the mempool keys its verification rejections by. So a spend that is
 /// invalid or non-standard doesn't stop the valid spend with the same txid:
 ///
-/// - a flipped signature bit, a signature for Testnet, a body that the coin doesn't commit to,
+/// - a flipped signature bit, a body that the coin doesn't commit to,
 ///   and a body pushed with a longer encoding than needed fail the mempool and blocks;
 /// - a 166,913-byte input script fails the mempool as non-standard, and passes blocks;
 /// - the valid spend passes both.
@@ -483,7 +483,6 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
 
     let mut flipped = signature.clone();
     flipped[100] ^= 1;
-    let testnet = KEY.sign_pq_input(&valid.sighasher(), NetworkKind::Testnet, 0);
     assert!(body.len() <= 0x4b, "the body has a direct push");
     let mut non_minimal = minimal_push(&signature);
     non_minimal.extend([0x4c, u8::try_from(body.len()).expect("a short body")]);
@@ -493,10 +492,6 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
         (
             "flipped signature bit",
             with_script(pq_unlock_script(&[&flipped], &body).as_raw_bytes().to_vec()),
-        ),
-        (
-            "Testnet signature",
-            with_script(pq_unlock_script(&[&testnet], &body).as_raw_bytes().to_vec()),
         ),
         (
             "uncommitted body",

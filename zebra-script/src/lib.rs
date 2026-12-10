@@ -21,7 +21,7 @@ use zcash_script::{
 };
 use zcash_transparent::bundle as zp_transparent;
 use zebra_chain::{
-    parameters::{ConsensusBranchId, Network, NetworkKind, NetworkUpgrade},
+    parameters::{ConsensusBranchId, NetworkUpgrade},
     serialization::{sha256d, CompactSizeMessage, ZcashSerialize},
     transaction::{HashType, SigHasher, UnminedTxId},
     transparent,
@@ -110,10 +110,6 @@ pub struct CachedFfiTransaction {
     /// The sighasher context to use to compute sighashes.
     sighasher: SigHasher,
 
-    /// The kind of network that the transaction is verified for. The signatures of PQ inputs
-    /// commit to it.
-    network: NetworkKind,
-
     /// The commitment returned by [`Self::context_digest`], computed by [`Self::new`] when an
     /// input script can pass verification.
     context_digest: Option<[u8; 32]>,
@@ -135,19 +131,16 @@ enum InputKind {
 impl CachedFfiTransaction {
     /// Construct a `CachedFfiTransaction` from a `Transaction`, the outputs from previous
     /// transactions that match each input in the transaction being verified, and the
-    /// outpoints and post-quantum (PQ) coins that its PQ inputs spend, for verification on
-    /// `network`.
+    /// outpoints and post-quantum (PQ) coins that its PQ inputs spend.
     ///
     /// `all_previous_outputs` follows the order of the transparent inputs, and `pq_spent_outputs`
     /// the order of the PQ inputs. Returns an error if an outpoint isn't the one its PQ input
     /// names. Every V7 signature hash commits to the PQ coins, so the
-    /// signatures of the transparent inputs depend on them too. The signatures of PQ inputs also
-    /// commit to the kind of `network`.
+    /// signatures of the transparent inputs depend on them too.
     pub fn new(
         transaction: Arc<zebra_chain::transaction::Transaction>,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
-        network: &Network,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
         let sighasher = SigHasher::new(
@@ -165,7 +158,6 @@ impl CachedFfiTransaction {
             all_previous_outputs,
             pq_spent_outputs,
             sighasher,
-            network: network.kind(),
             context_digest: None,
             pq_context_digest: None,
         };
@@ -204,14 +196,7 @@ impl CachedFfiTransaction {
             return Err(Error::PqCoinsMissing);
         }
 
-        // Only the signatures of PQ inputs commit to the network, so any network will do.
-        Self::new(
-            transaction,
-            all_previous_outputs,
-            Arc::new(Vec::new()),
-            &Network::Mainnet,
-            nu,
-        )
+        Self::new(transaction, all_previous_outputs, Arc::new(Vec::new()), nu)
     }
 
     /// Returns the transparent inputs of this transaction, borrowed from the underlying
@@ -274,8 +259,8 @@ impl CachedFfiTransaction {
 
     /// Returns a commitment to everything [`Self::is_valid_pq`] reads except the PQ input index.
     ///
-    /// It commits to what [`Self::context_digest`] commits to, to the kind of network that the
-    /// signatures of PQ inputs sign for, and to the input kind, so it never equals a
+    /// It commits to what [`Self::context_digest`] commits to, and to the input kind, so it never
+    /// equals a
     /// [`Self::context_digest`]. Callers can remember a successful [`Self::is_valid_pq`] under
     /// this digest and the PQ input index.
     ///
@@ -305,14 +290,6 @@ impl CachedFfiTransaction {
         mut writer: impl io::Write,
     ) -> io::Result<()> {
         writer.write_all(&[kind as u8])?;
-        if kind == InputKind::Pq {
-            let network: u8 = match self.network {
-                NetworkKind::Mainnet => 0,
-                NetworkKind::Testnet => 1,
-                NetworkKind::Regtest => 2,
-            };
-            writer.write_all(&[network])?;
-        }
         match self.transaction.unmined_id() {
             UnminedTxId::Legacy(id) => {
                 writer.write_all(&[0])?;
@@ -364,7 +341,7 @@ impl CachedFfiTransaction {
     /// The unlock script of the input pushes arguments, then a body: the script that the coin's
     /// commitment commits to. The body runs on the arguments under the PQ script
     /// rules of `zcash_script`. Its checking opcodes verify Bonsai signatures of
-    /// [`SigHasher::pq_signed_message`], for the kind of network given to [`Self::new`].
+    /// [`SigHasher::v7_pq_input_sighash`], with the context `ZcashT` ([ZIP 273]).
     ///
     /// Returns [`Error::PqCommitmentMismatch`] if the body does not match the coin,
     /// [`Error::ScriptInvalid`] if the body ends false, and [`Error::Pq`] for every other script
@@ -372,7 +349,7 @@ impl CachedFfiTransaction {
     /// PQ signature has no hash type byte ([ZIP 273]).
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
-    /// [ZIP 273]: https://zips.z.cash/zip-0273
+    /// [ZIP 273]: https://zips.z.cash/zip-0273#signed-message
     pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
         let input = self.pq_vin().get(pq_input_index).ok_or(Error::TxIndex)?;
         let (_outpoint, coin) = self
@@ -381,23 +358,23 @@ impl CachedFfiTransaction {
             .filter(|_| self.pq_spent_outputs.len() == self.pq_vin().len())
             .ok_or(Error::TxIndex)?;
         let spend = authenticate_pq_spend(&input.script_sig().0 .0, &coin.lock)?;
-        let message = self
+        let sighash = self
             .sighasher
-            .pq_signed_message(self.network, pq_input_index)
+            .v7_pq_input_sighash(pq_input_index)
             .ok_or(Error::TxIndex)?;
 
-        // A PQ signature has no hash type, and its message holds the digest, so the lock time
-        // checks never ask for a digest.
+        // A PQ signature has no hash type, and its message is the input's signature hash, so the
+        // lock time checks never ask for a digest.
         let no_sighash = |_: &script::Code, _: &zcash_script::signature::HashType| None;
         let checker = PqSignatureChecker {
-            message: &message,
+            message: &sighash.0,
             lock_time: CallbackTransactionSignatureChecker {
                 sighash: &no_sighash,
                 lock_time: i64::from(self.transaction.raw_lock_time()),
                 is_final: input.sequence() == u32::MAX,
             },
         };
-        match pq::eval_script(&spend, BONSAI_SIZES, &checker) {
+        match pq::eval_script(&spend, &coin.lock.commitment, BONSAI_SIZES, &checker) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::ScriptInvalid),
             Err(error) => Err(Error::Pq(error)),
@@ -585,7 +562,7 @@ pub fn authenticate_pq_input(
 
 /// Checks the Bonsai signatures and the lock time of a post-quantum (PQ) input.
 struct PqSignatureChecker<'a> {
-    /// The message that every signature of the input signs.
+    /// The message that every signature of the input signs: its signature hash.
     message: &'a [u8],
     /// The checker of the legacy lock time rules, which PQ inputs share.
     lock_time: CallbackTransactionSignatureChecker<'a>,
@@ -596,11 +573,18 @@ impl pq::SignatureChecker for PqSignatureChecker<'_> {
         &self,
         signature: &[u8],
         public_key: &[u8],
-        _script_code: &script::Code,
     ) -> Result<bool, interpreter::Error> {
         // The evaluator decides an empty signature itself, and has checked the sizes of this
-        // key and signature. A PQ signature has no hash type byte.
-        Ok(zpq_blake2_160::verify(public_key, self.message, signature))
+        // key and signature. A PQ signature has no hash type byte, and signs with the context
+        // `ZcashT` on every network ([ZIP 273]).
+        //
+        // [ZIP 273]: https://zips.z.cash/zip-0273#signed-message
+        Ok(zpq_blake2_160::verify(
+            public_key,
+            self.message,
+            zcash_transparent::bundle::pq::SIGNING_CONTEXT,
+            signature,
+        ))
     }
 
     fn check_lock_time(&self, lock_time: i64) -> bool {

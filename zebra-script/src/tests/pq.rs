@@ -22,7 +22,7 @@ use zcash_transparent::{
 };
 use zebra_chain::{
     block::Height,
-    parameters::{testnet::ConfiguredActivationHeights, Network, NetworkKind, NetworkUpgrade},
+    parameters::NetworkUpgrade,
     serialization::ZcashDeserializeInto,
     transaction::{
         self,
@@ -48,17 +48,6 @@ fn with_outpoints(
     coins: &[transparent::PqOutput],
 ) -> Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>> {
     Arc::new(tx.pq_spent_outpoints().zip(coins.iter().copied()).collect())
-}
-
-/// Returns the Regtest network that the PQ tests verify on, with NU8 active from height 1.
-fn regtest() -> Network {
-    Network::new_regtest(
-        ConfiguredActivationHeights {
-            nu8: Some(1),
-            ..Default::default()
-        }
-        .into(),
-    )
 }
 
 /// Returns a PQ coin of `value` zatoshis, locked to a Bonsai commitment made of `commitment`.
@@ -196,7 +185,6 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
             tx,
             previous_outputs(&lock_script),
             coins,
-            &regtest(),
             NetworkUpgrade::Nu8,
         )
         .expect("the transaction has the NU8 branch ID, a spent output and its PQ coins")
@@ -247,7 +235,6 @@ fn the_context_digest_commits_to_the_spent_pq_coins() {
             tx.clone(),
             previous_outputs(&[0x51]),
             with_outpoints(&tx, coins),
-            &regtest(),
             NetworkUpgrade::Nu8,
         )
         .expect("the transaction has the NU8 branch ID, a spent output and its PQ coins")
@@ -265,39 +252,29 @@ fn the_context_digest_commits_to_the_spent_pq_coins() {
     }
 }
 
-/// The PQ context digest commits to the input kind and the network, so the script cache never
-/// reuses the result of a legacy input for a PQ input, or a PQ result from another network.
+/// The PQ context digest commits to the input kind, so the script cache never reuses the result
+/// of a legacy input for a PQ input.
 #[test]
-fn the_pq_context_digest_commits_to_the_input_kind_and_the_network() {
+fn the_pq_context_digest_commits_to_the_input_kind() {
     let _init_guard = zebra_test::init();
 
     let coins = [pq_coin(4000, 5)];
-    let cached = |network: &Network| {
+    let cached = || {
         let tx = Arc::new(pq_spend(&[], &coins));
         CachedFfiTransaction::new(
             tx.clone(),
             previous_outputs(&[0x51]),
             with_outpoints(&tx, &coins),
-            network,
             NetworkUpgrade::Nu8,
         )
         .expect("the transaction has the NU8 branch ID, a spent output and its PQ coins")
     };
 
-    let regtest = cached(&regtest());
-    let pq_digest = regtest
+    let cached = cached();
+    let pq_digest = cached
         .pq_context_digest()
         .expect("the transaction has a PQ input and its coin");
-    assert_ne!(regtest.context_digest(), Some(pq_digest));
-    assert_ne!(
-        cached(&Network::Mainnet).pq_context_digest(),
-        Some(pq_digest)
-    );
-    // Legacy inputs do not sign for a network.
-    assert_eq!(
-        cached(&Network::Mainnet).context_digest(),
-        regtest.context_digest()
-    );
+    assert_ne!(cached.context_digest(), Some(pq_digest));
 
     let no_pq_inputs = CachedFfiTransaction::new_legacy(
         Arc::new(pq_spend(&[], &[])),
@@ -393,13 +370,8 @@ fn pq_only_spend(unlock_script: &[u8], lock_time: LockTime, sequence: u32) -> Tr
 }
 
 /// Returns the message that the PQ input of a [`pq_only_spend`] of a coin locked to
-/// `commitment` signs on a network of `network` kind.
-fn pq_message(
-    commitment: [u8; 32],
-    lock_time: LockTime,
-    sequence: u32,
-    network: NetworkKind,
-) -> Vec<u8> {
+/// `commitment` signs: its signature hash.
+fn pq_message(commitment: [u8; 32], lock_time: LockTime, sequence: u32) -> Vec<u8> {
     // The message does not depend on the unlock script, so the input can be signed before it
     // has one.
     let unsigned = pq_only_spend(&[], lock_time, sequence);
@@ -410,19 +382,16 @@ fn pq_message(
         with_outpoints(&unsigned, &[bonsai_coin(commitment)]),
     )
     .expect("the transaction has the NU8 branch ID and its PQ coin")
-    .pq_signed_message(network, 0)
+    .v7_pq_input_sighash(0)
     .expect("the transaction has a PQ input")
+    .0
+    .to_vec()
 }
 
 /// Returns the signature of `key` for the PQ input of an unlocked [`pq_only_spend`] of a coin
-/// locked to `commitment`, on a network of `network` kind.
-fn sign_for(key: &PqSigningKey, commitment: [u8; 32], network: NetworkKind) -> Vec<u8> {
-    key.sign(&pq_message(
-        commitment,
-        LockTime::unlocked(),
-        u32::MAX,
-        network,
-    ))
+/// locked to `commitment`.
+fn sign_for(key: &PqSigningKey, commitment: [u8; 32]) -> Vec<u8> {
+    key.sign(&pq_message(commitment, LockTime::unlocked(), u32::MAX))
 }
 
 /// Returns the unlock script that pushes `arguments`, then `body`.
@@ -444,7 +413,6 @@ fn eval_raw(
         tx.clone(),
         Arc::new(Vec::new()),
         with_outpoints(&tx, &[bonsai_coin(commitment)]),
-        &regtest(),
         NetworkUpgrade::Nu8,
     )?
     .is_valid_pq(0)
@@ -484,7 +452,7 @@ fn is_over_budget(result: &Result<(), Error>) -> bool {
 
 /// The signature checking opcodes accept a valid Regtest signature. A non-empty bad signature
 /// aborts the spend under each of them: another key, a flipped bit, a short signature, a
-/// signature followed by a hash type byte, or another network. An empty signature declines to sign, and a key of another
+/// signature followed by a hash type byte. An empty signature declines to sign, and a key of another
 /// length aborts even then. The body must match the commitment exactly, and
 /// `OP_CHECKPQSIGADD` reads and writes minimal numbers.
 #[test]
@@ -507,7 +475,7 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
         ("OP_CHECKPQSIGADD", &add_body),
     ] {
         let commitment = commitment_to(body);
-        let sign = |key: &PqSigningKey, network: NetworkKind| sign_for(key, commitment, network);
+        let sign = |key: &PqSigningKey| sign_for(key, commitment);
         let eval_signature = |signature: Vec<u8>| {
             eval_raw(
                 &input_script(&[signature], body),
@@ -517,20 +485,18 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
             )
         };
 
-        let good = sign(&KEY1, NetworkKind::Regtest);
+        let good = sign(&KEY1);
         assert_eq!(eval_signature(good.clone()), Ok(()), "{opcode}");
 
         let mut flipped = good;
         flipped[100] ^= 0x01;
         for (name, signature) in [
-            ("another key", sign(&KEY2, NetworkKind::Regtest)),
+            ("another key", sign(&KEY2)),
             ("a flipped bit", flipped),
             (
                 "a short signature",
                 vec![1; zpq_blake2_160::SIGNATURE_BYTES - 1],
             ),
-            ("a Mainnet signature", sign(&KEY1, NetworkKind::Mainnet)),
-            ("a Testnet signature", sign(&KEY1, NetworkKind::Testnet)),
         ] {
             let result = eval_signature(signature);
             assert!(is_pq_error(&result), "{opcode} accepts {name}: {result:?}");
@@ -538,7 +504,7 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
         // A PQ signature has no hash type byte, so a valid signature followed by one is too
         // long, whatever the byte.
         for hash_type in [0x00, 0x01, 0x02, 0x81, 0xff] {
-            let mut signature = sign(&KEY1, NetworkKind::Regtest);
+            let mut signature = sign(&KEY1);
             signature.push(hash_type);
             let result = eval_signature(signature);
             assert!(
@@ -579,10 +545,7 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
 
     // The commitment is the personalized BLAKE2b-256 hash of the body alone.
     let commitment = commitment_to(&checksig_body);
-    let unlock_script = input_script(
-        &[sign_for(&KEY1, commitment, NetworkKind::Regtest)],
-        &checksig_body,
-    );
+    let unlock_script = input_script(&[sign_for(&KEY1, commitment)], &checksig_body);
     let mut flipped = commitment;
     flipped[0] ^= 0x01;
     let length_prefixed = commitment_to(
@@ -622,7 +585,7 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
         (&[0xff, 0xff, 0xff, 0x7f], &[0x00, 0x00, 0x00, 0x80, 0x00]),
     ] {
         let body = adds_to(sum);
-        let signature = sign_for(&KEY1, commitment_to(&body), NetworkKind::Regtest);
+        let signature = sign_for(&KEY1, commitment_to(&body));
         assert_eq!(
             eval(&[signature, count.to_vec()], &body),
             Ok(()),
@@ -871,7 +834,7 @@ fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
     ]
     .concat();
     let commitment = commitment_to(&checks_twice);
-    let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
+    let signature = sign_for(&KEY1, commitment);
     let unlock_script = input_script(&[signature.clone(), signature], &checks_twice);
     assert_eq!(
         eval_raw(&unlock_script, commitment, LockTime::unlocked(), u32::MAX),
@@ -887,7 +850,7 @@ fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
         }
         body.push(OP_1);
         let commitment = commitment_to(&body);
-        let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
+        let signature = sign_for(&KEY1, commitment);
         let unlock_script = input_script(&vec![signature; checks], &body);
         let result = eval_raw(&unlock_script, commitment, LockTime::unlocked(), u32::MAX);
         if checks <= MAX_INPUT_CHECKS {
@@ -906,7 +869,7 @@ fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
     }
     threshold.extend([OP_2, OP_NUMEQUAL]);
     let commitment = commitment_to(&threshold);
-    let signatures = keys.map(|key| sign_for(key, commitment, NetworkKind::Regtest));
+    let signatures = keys.map(|key| sign_for(key, commitment));
     for signers in 0u8..8 {
         // The first key checks the top argument, so the arguments are in reverse key order.
         let arguments: Vec<_> = (0..3)
@@ -1022,7 +985,7 @@ fn a_signature_cannot_be_copied() {
     ]
     .concat();
     let commitment = commitment_to(&body);
-    let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
+    let signature = sign_for(&KEY1, commitment);
     let unlock_script = input_script(&[signature], &body);
     assert_eq!(unlock_script.len(), 7_902);
 
@@ -1032,14 +995,8 @@ fn a_signature_cannot_be_copied() {
         u32::MAX,
     ));
     let coins = with_outpoints(&tx, &[bonsai_coin(commitment)]);
-    let cached = CachedFfiTransaction::new(
-        tx,
-        Arc::new(Vec::new()),
-        coins,
-        &regtest(),
-        NetworkUpgrade::Nu8,
-    )
-    .expect("the transaction has the NU8 branch ID and its PQ coin");
+    let cached = CachedFfiTransaction::new(tx, Arc::new(Vec::new()), coins, NetworkUpgrade::Nu8)
+        .expect("the transaction has the NU8 branch ID and its PQ coin");
     assert_eq!(cached.p2sh_sigops(), 1);
     let result = cached.is_valid_pq(0);
     assert!(
@@ -1068,7 +1025,7 @@ fn a_threshold_is_charged_for_its_signatures_not_its_keys() {
     }
     body.extend([OP_2, OP_NUMEQUAL]);
     let commitment = commitment_to(&body);
-    let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
+    let signature = sign_for(&KEY1, commitment);
     // Nineteen empty arguments, then the signatures that the first two checks take.
     let mut arguments = vec![Vec::new(); 19];
     arguments.extend([signature.clone(), signature]);
@@ -1079,43 +1036,25 @@ fn a_threshold_is_charged_for_its_signatures_not_its_keys() {
         u32::MAX,
     ));
     let coins = with_outpoints(&tx, &[bonsai_coin(commitment)]);
-    let cached = CachedFfiTransaction::new(
-        tx,
-        Arc::new(Vec::new()),
-        coins,
-        &regtest(),
-        NetworkUpgrade::Nu8,
-    )
-    .expect("the transaction has the NU8 branch ID and its PQ coin");
+    let cached = CachedFfiTransaction::new(tx, Arc::new(Vec::new()), coins, NetworkUpgrade::Nu8)
+        .expect("the transaction has the NU8 branch ID and its PQ coin");
     assert_eq!(cached.p2sh_sigops(), 2);
     assert_eq!(cached.is_valid_pq(0), Ok(()));
 }
 
-/// A PQ signature commits to the network and to the digest of its input. A signature for
-/// Mainnet, or for the transaction with another sequence number, fails on Regtest.
+/// A PQ signature commits to the signature hash of its input. A signature for the transaction
+/// with another sequence number fails.
 #[test]
-fn a_signature_for_another_network_or_digest_fails() {
+fn a_signature_for_another_digest_fails() {
     let _init_guard = zebra_test::init();
 
     let body = KEY1.body();
     let commitment = KEY1.lock().commitment;
-    let sign = |sequence, network| {
-        KEY1.sign(&pq_message(
-            commitment,
-            LockTime::unlocked(),
-            sequence,
-            network,
-        ))
-    };
+    let sign = |sequence| KEY1.sign(&pq_message(commitment, LockTime::unlocked(), sequence));
 
-    assert_eq!(eval(&[sign(u32::MAX, NetworkKind::Regtest)], &body), Ok(()));
-    for signature in [
-        sign(u32::MAX, NetworkKind::Mainnet),
-        sign(1, NetworkKind::Regtest),
-    ] {
-        let result = eval(&[signature], &body);
-        assert!(is_pq_error(&result), "{result:?}");
-    }
+    assert_eq!(eval(&[sign(u32::MAX)], &body), Ok(()));
+    let result = eval(&[sign(1)], &body);
+    assert!(is_pq_error(&result), "{result:?}");
 }
 
 /// `OP_RIPEMD160`, `OP_SHA1` and `OP_HASH160` are invalid anywhere in a PQ body, executed or

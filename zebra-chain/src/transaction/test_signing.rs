@@ -13,7 +13,7 @@ use zcash_primitives::transaction::{
         zip317::{FeeRule, P2PKH_STANDARD_OUTPUT_SIZE},
         FeeRule as _,
     },
-    sighash::{PrecomputedSighashData, SignableInput},
+    sighash::{PrecomputedSighashData, SignableInput, V7SighashData, V7SignatureContext},
     Authorization, Authorized, TransactionData, TxVersion, Unauthorized,
 };
 use zcash_primitives::transaction::{
@@ -609,21 +609,43 @@ impl Transaction {
             fee,
             zip233_zatoshis,
         )?;
-        let sighash_data = PrecomputedSighashData::new(unauthed_tx, &())?;
-        let signed_bundle = sighash_data
-            .tx()
-            .transparent_bundle()
-            .expect("bundle was just added")
-            .clone()
-            .apply_signatures(
-                |input| {
-                    *sighash_data
-                        .signature_hash(&SignableInput::transparent(version, input))
-                        .expect("the input is from this transaction")
-                        .as_ref()
-                },
-                &signing_set,
-            )?;
+        // A V7 transaction signs the ZIP 248 hash of each input, and earlier versions sign the
+        // ZIP 143 or ZIP 244 hash.
+        let signed_bundle = if version == TxVersion::V7 {
+            let sighash_data = V7SighashData::from_authorizing_context(&unauthed_tx, &())?;
+            unauthed_tx
+                .transparent_bundle()
+                .expect("bundle was just added")
+                .clone()
+                .apply_signatures(
+                    |input| {
+                        let context = V7SignatureContext::Transparent {
+                            index: *input.index(),
+                        };
+                        *sighash_data
+                            .signature_hash(&context)
+                            .expect("the input is from this transaction")
+                            .as_ref()
+                    },
+                    &signing_set,
+                )?
+        } else {
+            let sighash_data = PrecomputedSighashData::new(unauthed_tx, &())?;
+            sighash_data
+                .tx()
+                .transparent_bundle()
+                .expect("bundle was just added")
+                .clone()
+                .apply_signatures(
+                    |input| {
+                        *sighash_data
+                            .signature_hash(&SignableInput::Transparent(input))
+                            .expect("the input is from this transaction")
+                            .as_ref()
+                    },
+                    &signing_set,
+                )?
+        };
 
         let signed_tx = transparent_only::<Authorized>(
             version,
