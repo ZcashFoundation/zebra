@@ -319,12 +319,13 @@ impl Block {
         let needs_fees =
             height.is_some_and(|height| subsidy::nsm_value_balance_is_tracked(height, network));
 
-        let (tx_pool_sum, transaction_fees) = self.transactions.iter().try_fold(
+        let (tx_pool_sum, transaction_fees, zip233_removed) = self.transactions.iter().try_fold(
             (
                 ValueBalance::<NegativeAllowed>::zero(),
                 Amount::<NonNegative>::zero(),
+                Amount::<NonNegative>::zero(),
             ),
-            |(pool_sum, fees), tx| {
+            |(pool_sum, fees, removed), tx| {
                 let value_balance = tx.value_balance(utxos)?;
 
                 // The coinbase transaction consumes the fees rather than paying them, so it is
@@ -339,7 +340,23 @@ impl Block {
                     fees
                 };
 
-                Ok::<_, ValueBalanceError>(((pool_sum + value_balance)?, fees))
+                // Accumulate `NSMFields(height)`: the sum of `zip233_amount` across all
+                // transactions in this block (including the coinbase). Pre-V7 transactions always
+                // have a zero NSM delta, so gating on `needs_fees` avoids an extra
+                // `NetworkUpgrade::current` lookup on the block-commit path. Constraining `-nsm`
+                // to `NonNegative` rejects any positive (minting) NSM delta even on unverified
+                // blocks, so `zip233_removed` can never go negative.
+                let removed = if needs_fees {
+                    let tx_removed = (-value_balance.nsm_amount())
+                        .constrain::<NonNegative>()
+                        .map_err(ValueBalanceError::Nsm)?;
+
+                    (removed + tx_removed).map_err(ValueBalanceError::Nsm)?
+                } else {
+                    removed
+                };
+
+                Ok::<_, ValueBalanceError>(((pool_sum + value_balance)?, fees, removed))
             },
         )?;
 
@@ -350,15 +367,19 @@ impl Block {
         }
 
         if let Some(height) = height {
-            chain_value_pool_change.set_nsm_amount(
-                subsidy::nsm_value_balance_change(
-                    height,
-                    network,
-                    previous_value_pools,
-                    transaction_fees,
-                )
-                .map_err(ValueBalanceError::Nsm)?,
-            );
+            let nsm_change = subsidy::nsm_value_balance_change(
+                height,
+                network,
+                previous_value_pools,
+                transaction_fees,
+            )
+            .map_err(ValueBalanceError::Nsm)?;
+            let zip233_removed = zip233_removed
+                .constrain::<NegativeAllowed>()
+                .map_err(ValueBalanceError::Nsm)?;
+
+            chain_value_pool_change
+                .set_nsm_amount((nsm_change + zip233_removed).map_err(ValueBalanceError::Nsm)?);
         }
 
         Ok((
