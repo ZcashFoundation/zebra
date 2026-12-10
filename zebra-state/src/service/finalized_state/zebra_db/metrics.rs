@@ -80,7 +80,8 @@ pub(crate) fn block_precommit_metrics(block: &Block, hash: block::Hash, height: 
 ///
 /// The values are in zatoshis (1 ZEC = 100,000,000 zatoshis).
 pub(crate) fn value_pool_metrics(value_pool: &ValueBalance<NonNegative>) {
-    // Individual pool balances (zatoshis)
+    // Pool balances and their validated total are bounded by MAX_MONEY (< 2^53 zatoshis),
+    // so f64 gauges represent them exactly.
     metrics::gauge!("state.finalized.value_pool.transparent")
         .set(u64::from(value_pool.transparent_amount()) as f64);
     metrics::gauge!("state.finalized.value_pool.sprout")
@@ -93,13 +94,11 @@ pub(crate) fn value_pool_metrics(value_pool: &ValueBalance<NonNegative>) {
         .set(u64::from(value_pool.ironwood_amount()) as f64);
     metrics::gauge!("state.finalized.value_pool.deferred")
         .set(u64::from(value_pool.deferred_amount()) as f64);
+    metrics::gauge!("state.finalized.value_pool.fdldf")
+        .set(u64::from(value_pool.fdldf_amount()) as f64);
 
-    // Total chain supply (sum of all pools)
-    let total_supply = u64::from(value_pool.transparent_amount())
-        + u64::from(value_pool.sprout_amount())
-        + u64::from(value_pool.sapling_amount())
-        + u64::from(value_pool.orchard_amount())
-        + u64::from(value_pool.ironwood_amount())
-        + u64::from(value_pool.deferred_amount());
-    metrics::gauge!("state.finalized.chain_supply.total").set(total_supply as f64);
+    let total_supply = value_pool
+        .total()
+        .expect("the finalized pool update already validated the total issued supply");
+    metrics::gauge!("state.finalized.chain_supply.total").set(u64::from(total_supply) as f64);
 }

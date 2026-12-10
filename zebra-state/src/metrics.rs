@@ -290,6 +290,11 @@ pub fn describe() {
         "Deferred lockbox pool balance at the finalized tip, in zatoshis."
     );
     describe_gauge!(
+        "state.finalized.value_pool.fdldf",
+        Unit::Count,
+        "Future Dev and Legal Defense Fund lockbox balance at the finalized tip, in zatoshis."
+    );
+    describe_gauge!(
         "state.finalized.chain_supply.total",
         Unit::Count,
         "Total value in all pools at the finalized tip, in zatoshis."

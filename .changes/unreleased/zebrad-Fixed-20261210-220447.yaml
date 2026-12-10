@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Reported the finalized FD-LDF lockbox balance in `state.finalized.value_pool.fdldf` and included it in `state.finalized.chain_supply.total`.
+time: 2026-12-10T22:04:47.304442209Z
