@@ -297,9 +297,8 @@ fn miner_fees_count_a_coinbase_pq_output_once() {
 /// A V7 coinbase transaction can pay a PQ output from the first NU8 block, and the PQ output
 /// counts towards its total output value like a legacy output.
 ///
-/// Zebra doesn't read the height of a V7 coinbase transaction yet, so a block with one fails the
-/// block verifier's coinbase checks. This test checks the rules that apply to the coinbase
-/// transaction alone.
+/// This test checks the rules that apply to the coinbase transaction alone. The tests below check
+/// blocks with such a coinbase transaction.
 #[test]
 fn v7_coinbase_can_pay_a_pq_output_from_the_first_nu8_block() {
     let _init_guard = zebra_test::init();
@@ -332,5 +331,106 @@ fn v7_coinbase_can_pay_a_pq_output_from_the_first_nu8_block() {
             &network,
         ),
         Ok(()),
+    );
+}
+
+/// Returns a block at [`HEIGHT`] whose only transaction is `coinbase`.
+fn block_with_coinbase(coinbase: Transaction) -> Arc<Block> {
+    let mut block = Block::zcash_deserialize(&zebra_test::vectors::BLOCK_MAINNET_1_BYTES[..])
+        .expect("block is valid");
+    block.transactions = vec![Arc::new(coinbase)];
+    Arc::make_mut(&mut block.header).merkle_root =
+        block.transactions.iter().map(|tx| tx.hash()).collect();
+
+    Arc::new(block)
+}
+
+/// The block verifier accepts a block proposal whose V7 coinbase transaction pays a PQ output
+/// beside a legacy output.
+#[tokio::test]
+async fn a_block_with_a_v7_coinbase_that_pays_a_pq_output_is_accepted() {
+    let _init_guard = zebra_test::init();
+
+    let coinbase = v7_coinbase(HEIGHT, &[output(9_000, &[OP_TRUE])], &[], &[pq_coin(1_000)]);
+    let block = block_with_coinbase(coinbase);
+
+    assert_eq!(
+        check_proposal(block.clone(), HashMap::new()).await.ok(),
+        Some(block.hash())
+    );
+}
+
+/// A funding stream is paid only by a legacy output to its address ([ZIP 273] leaves the funding
+/// stream rules unchanged). A V7 coinbase transaction that pays the stream's value to a PQ output
+/// instead has no funding stream output, even though its outputs add up to the block subsidy.
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273
+#[test]
+fn a_funding_stream_paid_only_to_a_pq_output_is_not_found() {
+    use zebra_chain::parameters::{
+        subsidy::{
+            block_subsidy, funding_stream_address, funding_stream_values, subsidy_is_valid,
+            FundingStreamReceiver,
+        },
+        testnet::{ConfiguredFundingStreamRecipient, ConfiguredFundingStreams},
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = Parameters::build()
+        .with_activation_heights(ConfiguredActivationHeights {
+            canopy: Some(1),
+            nu5: Some(1),
+            nu6: Some(1),
+            nu6_3: Some(1),
+            nu7: Some(HEIGHT.0),
+            nu8: Some(HEIGHT.0),
+            ..Default::default()
+        })
+        .expect("activation heights are valid")
+        .with_slow_start_interval(Height::MIN)
+        .with_disable_pow(true)
+        .clear_funding_streams()
+        .with_funding_streams(vec![ConfiguredFundingStreams {
+            height_range: Some(HEIGHT..Height(HEIGHT.0 + 100)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient::new_for(
+                FundingStreamReceiver::ZcashFoundation,
+            )]),
+        }])
+        .with_lockbox_disbursements(Vec::new())
+        .to_network()
+        .expect("network parameters are valid");
+
+    let subsidy = block_subsidy(HEIGHT, &network).expect("the height has a subsidy");
+    let stream_value = funding_stream_values(HEIGHT, &network, subsidy)
+        .expect("the stream values are valid")[&FundingStreamReceiver::ZcashFoundation];
+    let stream_script =
+        funding_stream_address(HEIGHT, &network, FundingStreamReceiver::ZcashFoundation)
+            .expect("the stream has an address")
+            .script();
+    let miner_value = u64::from(subsidy) - u64::from(stream_value) - 1_000;
+
+    let to_address = v7_coinbase(
+        HEIGHT,
+        &[
+            transparent::Output::new(stream_value, stream_script),
+            output(miner_value, &[OP_TRUE]),
+        ],
+        &[],
+        &[pq_coin(1_000)],
+    );
+    let to_pq_output = v7_coinbase(
+        HEIGHT,
+        &[output(miner_value, &[OP_TRUE])],
+        &[],
+        &[pq_coin(u64::from(stream_value)), pq_coin(1_000)],
+    );
+
+    assert!(subsidy_is_valid(&block_with_coinbase(to_address), &network, subsidy).is_ok());
+    assert_eq!(
+        subsidy_is_valid(&block_with_coinbase(to_pq_output), &network, subsidy),
+        Err(CoinbaseTransactionError::Subsidy(
+            SubsidyError::FundingStreamNotFound
+        )),
     );
 }
