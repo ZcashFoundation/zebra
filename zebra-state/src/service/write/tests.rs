@@ -688,3 +688,64 @@ async fn write_worker_drops_a_prepared_chain_that_the_best_chain_passed() {
 
     join_write_worker(sender, worker).await;
 }
+
+#[tokio::test]
+async fn write_worker_publishes_state_before_invalidate_and_reconsider_reply() {
+    let _init_guard = zebra_test::init();
+    let (state, finalized, root, child) = populated_state();
+    let (tip_sender, latest, _change) = ChainTipSender::new(None, &Network::Mainnet);
+    let (state_sender, state_receiver) = watch::channel(state.clone());
+    let (sender, _resets, _rejections, worker) =
+        BlockWriteSender::spawn(finalized, state, tip_sender, state_sender, false, None);
+    let tx = sender.non_finalized.as_ref().unwrap();
+
+    // Repeat invalidate and reconsider in a tight loop to catch replies sent before
+    // `update_latest_chain_channels` updates the watch channels.
+    for round in 0..50 {
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+        tx.send(NonFinalizedWriteMessage::Invalidate {
+            hash: child.hash(),
+            rsp_tx,
+        })
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), rsp_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.unwrap(), child.hash());
+        assert_eq!(
+            state_receiver.borrow().best_tip().map(|(_, hash)| hash),
+            Some(root.hash()),
+            "round {round}: read state snapshot must reflect invalidation before reply"
+        );
+        assert_eq!(
+            latest.best_tip_hash(),
+            Some(root.hash()),
+            "round {round}: latest chain tip must reflect invalidation before reply"
+        );
+
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+        tx.send(NonFinalizedWriteMessage::Reconsider {
+            hash: child.hash(),
+            rsp_tx,
+        })
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), rsp_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.unwrap(), vec![child.hash()]);
+        assert_eq!(
+            state_receiver.borrow().best_tip().map(|(_, hash)| hash),
+            Some(child.hash()),
+            "round {round}: read state snapshot must reflect reconsideration before reply"
+        );
+        assert_eq!(
+            latest.best_tip_hash(),
+            Some(child.hash()),
+            "round {round}: latest chain tip must reflect reconsideration before reply"
+        );
+    }
+
+    join_write_worker(sender, worker).await;
+}
