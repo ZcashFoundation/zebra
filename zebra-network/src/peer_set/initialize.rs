@@ -5,7 +5,7 @@
 //! [tower-balance]: https://github.com/tower-rs/tower/tree/master/tower/src/balance
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -47,8 +47,9 @@ use crate::{
     },
     peer_cache_updater::peer_cache_updater,
     peer_set::{
-        crawl_once, crawler_services, next_reconnect_peer, ready_peer_count, set::MorePeers,
-        ActiveConnectionCounter, ConnectionTracker, CrawlService, NextPeerService, PeerSet,
+        crawl_once, crawler_services, next_reconnect_peer_with_priority, ready_peer_count,
+        set::MorePeers, ActiveConnectionCounter, ConnectionTracker, CrawlService, NextPeerService,
+        PeerSet,
     },
     protocol::external::{canonical_peer_addr, canonical_socket_addr},
     AddressBook, BanList, BoxError, Config, MisbehaviorReport, NetworkService, PeerSocketAddr,
@@ -1175,7 +1176,7 @@ where
     let has_initial_peer_sources = !config.initial_peer_hostnames().is_empty()
         || (config.cache_dir.is_enabled() && !config.network.local_initial_peers_only());
     let mut last_initial_peer_readd: Option<Instant> = None;
-    let mut pending_recovered_peers: VecDeque<PeerSocketAddr> = VecDeque::new();
+    let mut recovered_initial_peers: Arc<HashSet<PeerSocketAddr>> = Arc::default();
     let mut disconnected_since: Option<Instant> =
         (active_outbound_connections.open_count() == 0).then(Instant::now);
 
@@ -1232,14 +1233,13 @@ where
             // Spawned tasks
             Ok(DemandHandshakeOrCrawl) => {
                 let mut next_peer_service = next_peer_service.clone();
-                let address_book_service = address_book_service.clone();
                 let crawl_service = crawl_service.clone();
                 let outbound_connector = outbound_connector.clone();
                 let peerset_tx = peerset_tx.clone();
                 let address_book_updater = address_book_updater.clone();
                 let demand_tx = demand_tx.clone();
                 let network = config.network.clone();
-                let recovered_peer = pending_recovered_peers.pop_front();
+                let priority_addrs = recovered_initial_peers.clone();
 
                 // Increment the connection count before we spawn the connection.
                 let outbound_connection_tracker = active_outbound_connections.track_connection();
@@ -1255,42 +1255,14 @@ where
                 // rate-limited. So the next peer pacing is awaited inside the spawned task.
                 handshakes.spawn(
                     async move {
-                        // Prefer a recovered initial peer ahead of untried gossiped peers,
-                        // while still enforcing bans and reconnection delays via the address book.
-                        let mut candidate = None;
-                        if let Some(addr) = recovered_peer {
-                            candidate = match address_book_service
-                                .oneshot(AddressBookRequest::AttemptReconnectPeer(addr))
-                                .boxed()
-                                .await
-                            {
-                                Ok(
-                                    crate::address_book_updater::AddressBookResponse::NextReconnectPeer(
-                                        peer,
-                                    ),
-                                ) => peer,
-                                Ok(_) => unreachable!(
-                                    "AttemptReconnectPeer always returns NextReconnectPeer"
-                                ),
-                                Err(error) => {
-                                    debug!(
-                                        ?error,
-                                        ?addr,
-                                        "error checking recovered initial peer, is Zebra shutting down?"
-                                    );
-                                    None
-                                }
-                            };
-                        }
-
-                        // Otherwise try to get the next available peer for a handshake.
-                        //
-                        // The next peer request is served by the address book updater
-                        // task, so it shouldn't hang.
-                        let candidate = match candidate {
-                            Some(candidate) => Some(candidate),
-                            None => next_reconnect_peer(&mut next_peer_service).await,
-                        };
+                        // Try to get the next available peer for a handshake, preferring
+                        // eligible recovered initial peers ahead of untried gossiped peers
+                        // while sharing `next_peer_service`'s rate limiter.
+                        let candidate = next_reconnect_peer_with_priority(
+                            &mut next_peer_service,
+                            priority_addrs,
+                        )
+                        .await;
 
                         if let Some(candidate) = candidate {
                             // we don't need to spawn here, because there's nothing running concurrently
@@ -1369,6 +1341,9 @@ where
                 let total_outbound_connections = active_outbound_connections.update_count();
                 if established_outbound_connections > 0 {
                     disconnected_since = None;
+                    if !recovered_initial_peers.is_empty() {
+                        recovered_initial_peers = Arc::default();
+                    }
                 } else {
                     disconnected_since.get_or_insert_with(Instant::now);
                 }
@@ -1439,9 +1414,9 @@ where
                 recovered_peers,
                 ready_candidates,
             }) => {
-                // Queue recovered initial peers ahead of untried gossiped peers for the
-                // next outbound dials, even if all outbound slots are currently busy.
-                pending_recovered_peers = recovered_peers.into_iter().collect();
+                // Prioritize eligible recovered initial peers ahead of untried gossiped
+                // peers on subsequent outbound dials until an outbound peer connects.
+                recovered_initial_peers = Arc::new(recovered_peers);
 
                 // Recompute spare capacity after DNS resolution finishes so dials that
                 // failed while resolving initial peers don't suppress recovery demand.

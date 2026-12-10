@@ -184,8 +184,30 @@ where
 /// until the rate-limit has passed.
 ///
 /// [`Responded`]: crate::PeerAddrState::Responded
+#[cfg(test)]
 pub(crate) async fn next_reconnect_peer(
     next_peer_service: &mut NextPeerService,
+) -> Option<MetaAddr> {
+    next_reconnect_peer_request(next_peer_service, AddressBookRequest::NextReconnectPeer).await
+}
+
+/// Like [`next_reconnect_peer`], but prefers any eligible peer in `priority_addrs`
+/// ahead of other candidates while still sharing [`NextPeerService`]'s rate limiter.
+pub(crate) async fn next_reconnect_peer_with_priority(
+    next_peer_service: &mut NextPeerService,
+    priority_addrs: std::sync::Arc<std::collections::HashSet<crate::PeerSocketAddr>>,
+) -> Option<MetaAddr> {
+    let request = if priority_addrs.is_empty() {
+        AddressBookRequest::NextReconnectPeer
+    } else {
+        AddressBookRequest::NextReconnectPeerWithPriority(priority_addrs)
+    };
+    next_reconnect_peer_request(next_peer_service, request).await
+}
+
+async fn next_reconnect_peer_request(
+    next_peer_service: &mut NextPeerService,
+    request: AddressBookRequest,
 ) -> Option<MetaAddr> {
     // Atomically choose the next peer and mark it as `AttemptPending`,
     // in a single address book updater request.
@@ -194,11 +216,7 @@ pub(crate) async fn next_reconnect_peer(
     // [`RateLimitOnYield`] middleware, which only sleeps before yielding
     // an address: when there is no peer, `None` is returned immediately.
     let response = match next_peer_service.ready().await {
-        Ok(next_peer_service) => {
-            next_peer_service
-                .call(AddressBookRequest::NextReconnectPeer)
-                .await
-        }
+        Ok(next_peer_service) => next_peer_service.call(request).await,
         Err(error) => Err(error),
     };
 
