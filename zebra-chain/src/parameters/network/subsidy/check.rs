@@ -303,6 +303,10 @@ fn stated_subsidy_and_lockbox_deposits_are_valid(
 ///
 /// For a V7 coinbase transaction, this also checks the fees that it states.
 ///
+/// `coinbase_tx` must already have passed transaction verification, which rejects a V7
+/// transaction whose ZIP 233 value pool delta is positive. This check counts the ZIP 233 amount
+/// toward the coinbase's total output without checking its sign.
+///
 /// [7.1.2]: https://zips.z.cash/protocol/protocol.pdf#txnconsensus
 pub fn miner_fees_are_valid(
     coinbase_tx: &Transaction,
@@ -363,8 +367,7 @@ pub fn miner_fees_are_valid(
     //
     // The expected lockbox funding stream output of the coinbase transaction is also subtracted
     // from the block subsidy value plus the transaction fees paid by transactions in this block.
-    // ZIP 233's amount is the negated NSM delta, zero before v7. The transaction verifier rejects a
-    // positive NSM delta with `V7NsmAddsValue`, so this amount isn't negative here.
+    // ZIP 233's amount is the negated NSM delta, zero before v7.
     let zip233_amount = -coinbase_tx.nsm_value_balance().nsm_amount();
     let total_output_value = (transparent_value_balance
         - sapling_value_balance
