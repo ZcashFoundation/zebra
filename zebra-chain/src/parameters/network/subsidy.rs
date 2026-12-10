@@ -25,7 +25,7 @@ use crate::{
     block::{Height, HeightDiff},
     parameters::{Network, NetworkUpgrade},
     transparent,
-    value_balance::ValueBalance,
+    value_balance::{ValueBalance, ValueBalanceError},
 };
 
 pub use check::{
@@ -483,6 +483,35 @@ pub fn funding_stream_values(
     }
 
     Ok(results)
+}
+
+/// Returns the scheduled FDLDF deposit at `height` using the exact parent's pools.
+pub(crate) fn fdldf_value_balance_change(
+    height: Height,
+    network: &Network,
+    parent_chain_value_pools: ValueBalance<NonNegative>,
+) -> Result<Amount<NegativeAllowed>, ValueBalanceError> {
+    let receiver = FundingStreamReceiver::FutureDevAndLegalDefenseFund;
+
+    if network
+        .funding_streams(height)
+        .and_then(|streams| streams.recipient(receiver))
+        .is_none()
+    {
+        return Ok(Amount::zero());
+    }
+
+    let subsidy = block_subsidy_with_parent_pools(height, network, parent_chain_value_pools)
+        .map_err(ValueBalanceError::BlockSubsidy)?;
+    let deposits =
+        funding_stream_values(height, network, subsidy).map_err(ValueBalanceError::Fdldf)?;
+
+    deposits
+        .get(&receiver)
+        .copied()
+        .unwrap_or_default()
+        .constrain()
+        .map_err(ValueBalanceError::Fdldf)
 }
 
 /// Block subsidy errors.
