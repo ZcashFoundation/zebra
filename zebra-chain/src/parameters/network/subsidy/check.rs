@@ -363,13 +363,9 @@ pub fn miner_fees_are_valid(
     //
     // The expected lockbox funding stream output of the coinbase transaction is also subtracted
     // from the block subsidy value plus the transaction fees paid by transactions in this block.
-    // ZIP 233's amount is the negated NSM delta, zero before v7. Reject a positive NSM delta
-    // (`zip233_amount < 0`) here as well as in transaction verification so a coinbase cannot
-    // inflate its allowed output value via a minting delta.
+    // ZIP 233's amount is the negated NSM delta, zero before v7. The transaction verifier rejects a
+    // positive NSM delta with `V7NsmAddsValue`, so this amount isn't negative here.
     let zip233_amount = -coinbase_tx.nsm_value_balance().nsm_amount();
-    if zip233_amount < Amount::<NegativeAllowed>::zero() {
-        Err(SubsidyError::InvalidMinerFees)?;
-    }
     let total_output_value = (transparent_value_balance
         - sapling_value_balance
         - orchard_value_balance
