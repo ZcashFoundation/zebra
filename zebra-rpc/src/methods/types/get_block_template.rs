@@ -650,7 +650,9 @@ impl MinerParams {
 
         match &self.addr {
             Address::Unified(addr) => {
-                addr.transparent().is_some()
+                addr.transparent()
+                    .and_then(zcash_keys::address::TransparentReceiver::legacy)
+                    .is_some()
                     || (addr.sapling().is_some() && is_open(sapling_pool))
                     || (addr.orchard().is_some() && is_open(orchard_pool))
             }

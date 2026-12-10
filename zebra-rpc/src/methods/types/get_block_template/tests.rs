@@ -795,7 +795,10 @@ fn coinbase_skips_sapling_receivers_from_nu8() {
         panic!("hard-coded Unified address is valid");
     };
     let sapling = unified.sapling().cloned();
-    let transparent = unified.transparent().cloned();
+    let transparent = unified
+        .transparent()
+        .and_then(zcash_keys::address::TransparentReceiver::legacy)
+        .cloned();
     assert!(sapling.is_some() && transparent.is_some() && unified.orchard().is_some());
     let unified_with = |sapling, transparent| {
         Address::Unified(Box::new(

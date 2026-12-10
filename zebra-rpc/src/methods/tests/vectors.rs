@@ -6738,7 +6738,12 @@ async fn mine_block_templates_across_nu8(
     let miner = match miner_pool {
         "ironwood" => Address::Unified(unified),
         "sapling" => {
-            let (sapling, transparent) = (unified.sapling(), unified.transparent());
+            let (sapling, transparent) = (
+                unified.sapling(),
+                unified
+                    .transparent()
+                    .and_then(zcash_keys::address::TransparentReceiver::legacy),
+            );
             let receivers = zcash_keys::address::UnifiedAddress::from_receivers(
                 None,
                 sapling.cloned(),
@@ -6748,7 +6753,12 @@ async fn mine_block_templates_across_nu8(
             );
             Address::Unified(Box::new(receivers.unwrap()))
         }
-        _ => Address::from(*unified.transparent().unwrap()),
+        _ => Address::from(
+            *unified
+                .transparent()
+                .and_then(zcash_keys::address::TransparentReceiver::legacy)
+                .unwrap(),
+        ),
     };
 
     let (state, read_state, tip, _) =

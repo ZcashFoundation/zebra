@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use zcash_primitives::transaction::zip248::BundleType;
+use zcash_primitives::transaction::{zip248::BundleType, V7ConsensusError};
 
 use crate::{
     block::Block,
@@ -52,8 +52,20 @@ fn zip248_valid_vectors() {
             "auth digest",
             tx.auth_digest().map(|digest| digest.0) == Some(test.auth_digest),
         );
+        // The vectors predate the ZIP 219 rules, which `zcash_primitives` checks for every V7
+        // transaction, so the two that pay into the Sapling pool break them.
         let rules = tx.check_v7_consensus_rules();
-        check(&format!("rules: {rules:?}"), rules.is_ok());
+        let rules_ok = match name {
+            "sapling_shield_0spend_1out" => matches!(
+                rules,
+                Err(V7ConsensusError::SaplingPoolBalanceNegative { .. })
+            ),
+            "coinbase_shielded_outputs" => {
+                matches!(rules, Err(V7ConsensusError::CoinbaseSaplingOutputs { .. }))
+            }
+            _ => rules.is_ok(),
+        };
+        check(&format!("rules: {rules:?}"), rules_ok);
 
         let spent: Vec<_> = test
             .amounts

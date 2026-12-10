@@ -54,13 +54,13 @@ orchard = "=0.17.0-pre.0"
 # Used to build Orchard/Ironwood bundles in test helpers; must match orchard's version.
 nonempty = "0.11"
 sapling-crypto = "=0.10.0-pre.0"
-zcash_address = "0.14.0"
+zcash_address = "=0.15.0-pre.0"
 zcash_history = "0.6.0"
-zcash_keys = "0.17.0"
-zcash_primitives = "0.31.1"
-zcash_proofs = "0.31.0"
-zcash_transparent = "0.12.0"
-zcash_protocol = "0.11.0"
+zcash_keys = "=0.18.0-pre.0"
+zcash_primitives = "=0.32.0-pre.0"
+zcash_proofs = "=0.32.0-pre.0"
+zcash_transparent = "=0.13.0-pre.0"
+zcash_protocol = "=0.12.0-pre.0"
 abscissa_core = "0.7"
 base64 = "0.22.1"
 bech32 = "0.11.0"
@@ -437,18 +437,3 @@ unwrap_in_result = "warn"
 
 # TODOs: fix this lint eventually
 result_large_err = "allow"
-
-# Build against the librustzcash `main` commit with the final v7 transaction format: ZIP 248
-# (zcash/librustzcash#2271) and its post-quantum transparent lists (zcash/librustzcash#3465).
-# When the supporting crates are released, remove these and raise the version requirements above.
-[patch.crates-io]
-equihash = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
-f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
-zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
-zcash_history = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
-zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "e563621f89e8a1293c41bcf85d0d408d7eab5b82" }

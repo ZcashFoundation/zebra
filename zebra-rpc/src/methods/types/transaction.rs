@@ -283,7 +283,9 @@ impl TransactionTemplate<NegativeOrZero> {
                         .and_then(|addr| add_sapling_reward(&mut builder, addr))
                 })
                 .or_else(|| {
+                    // A coinbase transaction can't pay a post-quantum P2SH receiver yet.
                     addr.transparent()
+                        .and_then(zcash_keys::address::TransparentReceiver::legacy)
                         .and_then(|addr| add_transparent_reward(&mut builder, addr))
                 }),
 

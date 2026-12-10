@@ -856,7 +856,9 @@ async fn v7_transaction_that_breaks_a_rule_is_rejected() {
                 ..valid_spend()
             },
             NU8_HEIGHT,
-            Ok(()),
+            Err(Library::SaplingPoolBalanceNegative {
+                value: ZatBalance::from_i64(-500).unwrap(),
+            }),
             Some(Zebra::NegativeSaplingValueBalance),
         ),
         // Before NU8. The branch ID is checked first, so a peer that is ahead of this node
@@ -1251,7 +1253,7 @@ async fn v7_coinbase_follows_the_coinbase_rules() {
                     sapling: sapling_bundle(-1_000),
                     ..coinbase(&[])
                 },
-                Ok(()),
+                Err(Library::CoinbaseSaplingOutputs { output_count: 1 }),
             ),
             NU8_HEIGHT,
             Err(Zebra::NegativeSaplingValueBalance),
@@ -1263,7 +1265,7 @@ async fn v7_coinbase_follows_the_coinbase_rules() {
                     sapling: sapling_bundle(0),
                     ..coinbase(&[])
                 },
-                Ok(()),
+                Err(Library::CoinbaseSaplingOutputs { output_count: 1 }),
             ),
             NU8_HEIGHT,
             Err(Zebra::CoinbaseHasSaplingOutputs),
