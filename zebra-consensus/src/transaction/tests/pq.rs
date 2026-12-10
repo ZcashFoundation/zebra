@@ -161,8 +161,12 @@ pub(crate) struct V7Parts {
     pub(crate) lock_time: LockTime,
     pub(crate) expiry_height: Height,
     /// The transparent value pool delta: the value of the spent coins less the value of the legacy
-    /// and PQ outputs. The transaction pays it as its fee.
+    /// and PQ outputs. The transaction pays it as its fee, less [`Self::nsm_removal`].
     pub(crate) transparent_delta: i64,
+    /// The value that the transaction removes from circulation ([ZIP 233]).
+    ///
+    /// [ZIP 233]: https://zips.z.cash/zip-0233
+    pub(crate) nsm_removal: i64,
 }
 
 impl V7Parts {
@@ -182,6 +186,7 @@ impl V7Parts {
             lock_time: LockTime::unlocked(),
             expiry_height: Height(1_000),
             transparent_delta,
+            nsm_removal: 0,
         }
     }
 
@@ -204,10 +209,21 @@ impl V7Parts {
 
         // The parts state their transparent delta, which need not match the coins they spend,
         // so they give the deltas that `from_parts_v7_balanced` would derive from it: the
-        // transparent delta, and the fee that balances it.
-        let delta = ZatBalance::from_i64(self.transparent_delta).expect("a valid delta");
+        // transparent delta, the ZIP 233 removal if any, and the fee that balances them.
+        let balance = |value: i64| ZatBalance::from_i64(value).expect("a valid delta");
+        let mut entries = vec![
+            (BundleType::TRANSPARENT, balance(self.transparent_delta)),
+            (
+                BundleType::FEE,
+                balance(self.nsm_removal - self.transparent_delta),
+            ),
+        ];
+        if self.nsm_removal != 0 {
+            entries.push((BundleType::ZIP233_NSM, balance(-self.nsm_removal)));
+        }
         let deltas = ValuePoolDeltas::from_entries(
-            [(BundleType::TRANSPARENT, delta), (BundleType::FEE, -delta)]
+            entries
+                .into_iter()
                 .map(|(kind, value)| (BundleId::new(kind, BundleVariant::DEFAULT), value)),
         )
         .expect("distinct bundle types");
@@ -627,6 +643,38 @@ fn pq_funding() -> Spend {
     spend.parts.pq_outputs = vec![pq_coin(90_000)];
     spend.parts.transparent_delta = 10_000;
     spend
+}
+
+/// A PQ spend can also remove value from circulation ([ZIP 233]). The removed value is not part
+/// of its fee, in block verification or in the mempool.
+///
+/// [ZIP 233]: https://zips.z.cash/zip-0233
+#[tokio::test]
+async fn a_pq_spend_that_removes_value_pays_the_rest_as_its_fee() {
+    let _init_guard = zebra_test::init();
+
+    let mut spend = Spend::unsigned();
+    spend.parts.nsm_removal = 5_000;
+    spend.sign();
+
+    let response = verify_block(&spend, NU8)
+        .await
+        .expect("a signed PQ spend that removes value is valid from NU8");
+    assert_eq!(response.miner_fee, Some(amount(15_000)));
+
+    let mut standard = standard_pq_spend();
+    standard.parts.nsm_removal = 100_000;
+    standard.sign();
+
+    let response = verify_in_mempool(
+        &network(),
+        &standard.transaction(),
+        state(standard.coins()),
+        NU8,
+    )
+    .await
+    .expect("the mempool accepts a standard PQ spend that removes value");
+    assert_eq!(response.transaction.miner_fee, amount(400_000));
 }
 
 #[tokio::test]
