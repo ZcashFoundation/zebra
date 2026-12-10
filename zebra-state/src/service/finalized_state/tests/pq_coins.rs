@@ -413,9 +413,9 @@ fn coinbase_pq_coins_mature_after_100_blocks() {
     assert!(spend_at(Height(1 + 100)).is_ok());
 }
 
-/// A node that runs the v30 format reuses a v29 database: it moves the database directory and
-/// leaves every existing UTXO row as it is. New PQ coins then get rows with the top bit of their
-/// value set.
+/// A node that runs the v30 format reuses a v29 database: it moves the database directory,
+/// creates the PQ key balance column family, and leaves every existing UTXO row as it is. New PQ
+/// coins then get rows with the top bit of their value set, and key balances.
 #[tokio::test]
 async fn v29_cache_is_reused_without_rewriting_utxo_rows() {
     use std::time::Duration;
@@ -427,7 +427,9 @@ async fn v29_cache_is_reused_without_rewriting_utxo_rows() {
         config::check_and_delete_old_state_databases,
         constants::STATE_DATABASE_KIND,
         service::finalized_state::{
+            disk_db::DiskDb,
             disk_format::{IntoDisk, RawBytes},
+            zebra_db::transparent::BALANCE_BY_PQ_KEY,
             ReadDisk, STATE_COLUMN_FAMILIES_IN_CODE,
         },
     };
@@ -479,6 +481,25 @@ async fn v29_cache_is_reused_without_rewriting_utxo_rows() {
     assert!(!legacy_rows.is_empty());
     let expected_tip_hash = state.db.finalized_tip_hash();
     drop(state);
+
+    // A v29 database has no PQ key balance column family. Opening it with the column families of
+    // this version created one, so drop it, as a v29 node never wrote it.
+    let rocksdb_opts = DiskDb::options();
+    let column_families =
+        rocksdb::DB::list_cf(&rocksdb_opts, &old_path).expect("the v29 column families list");
+    let mut raw_db = rocksdb::DB::open_cf(&rocksdb_opts, &old_path, column_families)
+        .expect("the closed v29 database opens");
+    raw_db
+        .drop_cf(BALANCE_BY_PQ_KEY)
+        .expect("the PQ key balance column family drops");
+    drop(raw_db);
+    assert!(
+        !rocksdb::DB::list_cf(&rocksdb_opts, &old_path)
+            .expect("the v29 column families list")
+            .iter()
+            .any(|name| name == BALANCE_BY_PQ_KEY),
+        "the v29 fixture has no PQ key balance column family",
+    );
 
     // Startup cleanup must not remove the cache before the upgrade can reuse it.
     timeout(
@@ -544,4 +565,12 @@ async fn v29_cache_is_reused_without_rewriting_utxo_rows() {
         state.db.utxo(&pq_coin).expect("unspent").utxo.pq_output(),
         Some(pq_output(14_000, 3))
     );
+
+    // The reopened database created the column family, and indexes the new coin's key.
+    let (balance, received) = state
+        .db
+        .pq_key_balance(&pq_output(14_000, 3).lock)
+        .expect("the PQ coin's key has a balance");
+    assert_eq!(balance, amount(14_000));
+    assert_eq!(received, 14_000);
 }
