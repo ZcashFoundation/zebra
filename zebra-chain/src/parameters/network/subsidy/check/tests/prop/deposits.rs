@@ -42,6 +42,29 @@ proptest! {
             Err(CoinbaseTransactionError::Subsidy(SubsidyError::CoinbaseLockboxDepositsMismatch))
         );
     }
+
+    /// Moving value between lockboxes is rejected even though the total deposit is correct.
+    #[test]
+    fn fdldf_redistributed_deposits(
+        height in 2_u32..20,
+        ((subsidy, fdldf, deferred), transfer) in allocations().prop_flat_map(|case| {
+            let (subsidy, _, deferred) = case;
+            (Just(case), 1..subsidy * deferred / 100)
+        }),
+    ) {
+        let _guard = zebra_test::init();
+
+        let network = lockbox_network(fdldf, deferred);
+        let deposits = [
+            (0, subsidy * deferred / 100 - transfer),
+            (1, subsidy * fdldf / 100 + transfer),
+        ];
+
+        prop_assert_eq!(
+            verify_lockbox_deposits(&network, height, subsidy, &deposits),
+            Err(CoinbaseTransactionError::Subsidy(SubsidyError::CoinbaseLockboxDepositsMismatch))
+        );
+    }
 }
 
 /// A subsidy and two positive weights with at least two zatoshis in each deposit.
