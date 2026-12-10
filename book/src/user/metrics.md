@@ -112,6 +112,10 @@ aggregated across nodes:
 The catalog file in a release lists that release's metrics, so you can check your own
 dashboards and alerts against the version you run.
 
+At the finalized tip, `state_finalized_value_pool_fdldf` reports the Future Dev and
+Legal Defense Fund lockbox balance in zatoshis. The `state_finalized_chain_supply_total`
+gauge includes this balance.
+
 ## Process metrics
 
 When the Prometheus endpoint is open, or [Sentry](tracing.md#sentry-production-monitoring)
