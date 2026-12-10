@@ -163,43 +163,54 @@ impl FundingStreams {
     }
 }
 
-/// Applies [ZIP 1018] at NU8 activation `A` to the last of `funding_streams`, the streams that run
-/// to the third halving: their Major Grants share ends at `A`, and from `A` to the end of their
-/// range the same share goes to [`FundingStreamReceiver::FutureDevAndLegalDefenseFund`]. The other
-/// recipients don't change.
+/// The index of the post-NU6.1 streams in the built-in funding streams. They run to the third
+/// halving, so they're the streams that [ZIP 1018] splits at NU8.
 ///
-/// The last streams end at `A` if they span it, followed by the FDLDF streams from `A`. Without
-/// NU8 or a Major Grants recipient, or with `A` at or after their end, nothing changes. With `A`
-/// at or before their start, their whole range pays FDLDF.
+/// [ZIP 1018]: https://zips.z.cash/zip-1018
+pub(super) const POST_NU6_1_FUNDING_STREAMS_INDEX: usize = 2;
+
+/// Applies [ZIP 1018] at NU8 activation `A` to the post-NU6.1 streams in `funding_streams`, at
+/// [`POST_NU6_1_FUNDING_STREAMS_INDEX`]: their Major Grants share ends at `A`, and from `A` to the
+/// end of their range the same share goes to
+/// [`FundingStreamReceiver::FutureDevAndLegalDefenseFund`]. The other recipients don't change.
+///
+/// The post-NU6.1 streams end at `A` if they span it, and the FDLDF streams from `A` are appended,
+/// so the other streams keep their indexes. Without post-NU6.1 streams, NU8 or a Major Grants
+/// recipient, or with `A` at or after their end, nothing changes. With `A` at or before their
+/// start, their whole range pays FDLDF.
 ///
 /// [ZIP 1018]: https://zips.z.cash/zip-1018
 pub(super) fn with_fdldf_split(
     mut funding_streams: Vec<FundingStreams>,
     nu8_activation: Option<Height>,
 ) -> Vec<FundingStreams> {
-    let Some(last) = funding_streams.last_mut() else {
+    let Some(post_nu6_1) = funding_streams.get_mut(POST_NU6_1_FUNDING_STREAMS_INDEX) else {
         return funding_streams;
     };
     let (Some(nu8_activation), Some(numerator)) = (
-        nu8_activation.filter(|activation| *activation < last.height_range.end),
-        last.recipient(FundingStreamReceiver::MajorGrants)
+        nu8_activation.filter(|activation| *activation < post_nu6_1.height_range.end),
+        post_nu6_1
+            .recipient(FundingStreamReceiver::MajorGrants)
             .map(FundingStreamRecipient::numerator),
     ) else {
         return funding_streams;
     };
 
-    let mut fdldf_recipients = last.recipients.clone();
+    let mut fdldf_recipients = post_nu6_1.recipients.clone();
     fdldf_recipients.remove(&FundingStreamReceiver::MajorGrants);
     fdldf_recipients.insert(
         FundingStreamReceiver::FutureDevAndLegalDefenseFund,
         FundingStreamRecipient::new::<[&str; 0], &str>(numerator, []),
     );
 
-    if nu8_activation <= last.height_range.start {
-        last.recipients = fdldf_recipients;
+    if nu8_activation <= post_nu6_1.height_range.start {
+        post_nu6_1.recipients = fdldf_recipients;
     } else {
-        let fdldf = FundingStreams::new(nu8_activation..last.height_range.end, fdldf_recipients);
-        last.height_range.end = nu8_activation;
+        let fdldf = FundingStreams::new(
+            nu8_activation..post_nu6_1.height_range.end,
+            fdldf_recipients,
+        );
+        post_nu6_1.height_range.end = nu8_activation;
         funding_streams.push(fdldf);
     }
 

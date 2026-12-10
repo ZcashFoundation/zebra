@@ -26,7 +26,7 @@ use crate::{
             height_for_halving, nsm_reissuance_crossing_height, nu7_funding_stream_end_height,
             scheduled_block_subsidy, with_fdldf_split, FundingStreamReceiver,
             FundingStreamRecipient, FundingStreams, ParameterSubsidy, LN2_SCALED,
-            TESTNET_INITIAL_NSM_VALUE_BALANCE,
+            POST_NU6_1_FUNDING_STREAMS_INDEX, TESTNET_INITIAL_NSM_VALUE_BALANCE,
         },
         ConsensusBranchId, Network, NetworkKind, NetworkUpgrade,
     },
@@ -568,6 +568,11 @@ pub struct ParametersBuilder {
     slow_start_interval: Height,
     /// Funding streams for this network
     funding_streams: Vec<FundingStreams>,
+    /// Whether the post-NU6.1 funding streams inherit their default height range. Then [ZIP 1018]
+    /// splits them at NU8, see [`with_fdldf_split`]. A configured height range stays as configured.
+    ///
+    /// [ZIP 1018]: https://zips.z.cash/zip-1018
+    inherits_post_nu6_1_funding_stream_range: bool,
     /// A flag indicating whether to allow changes to fields that affect
     /// the funding stream address period.
     should_lock_funding_stream_address_period: bool,
@@ -619,6 +624,7 @@ impl Default for ParametersBuilder {
                 .expect("difficulty limits are valid expanded values"),
             disable_pow: false,
             funding_streams: testnet::FUNDING_STREAMS.clone(),
+            inherits_post_nu6_1_funding_stream_range: true,
             should_lock_funding_stream_address_period: false,
             pre_blossom_halving_interval: PRE_BLOSSOM_HALVING_INTERVAL,
             post_blossom_halving_interval: POST_BLOSSOM_HALVING_INTERVAL,
@@ -799,6 +805,9 @@ impl ParametersBuilder {
     /// of the extra streams requires a default value.
     pub fn with_funding_streams(mut self, funding_streams: Vec<ConfiguredFundingStreams>) -> Self {
         let nu7 = self.nu7_activation_height();
+        self.inherits_post_nu6_1_funding_stream_range = funding_streams
+            .get(POST_NU6_1_FUNDING_STREAMS_INDEX)
+            .is_some_and(|streams| streams.height_range.is_none());
         self.funding_streams = funding_streams
             .into_iter()
             .enumerate()
@@ -835,10 +844,15 @@ impl ParametersBuilder {
         let network = self.to_network_unchecked();
         self.validate_halving_interval(&network)?;
 
-        for funding_streams in &mut self.funding_streams {
+        // The network's streams at the same index have the ranges that run, after the FDLDF split.
+        for (funding_streams, network_funding_streams) in self
+            .funding_streams
+            .iter_mut()
+            .zip(network.all_funding_streams())
+        {
             funding_streams.extend_recipient_addresses(
                 num_funding_stream_addresses_required_for_height_range(
-                    funding_streams.height_range(),
+                    network_funding_streams.height_range(),
                     &network,
                 ),
             );
@@ -1090,7 +1104,8 @@ impl ParametersBuilder {
             activation_heights,
             slow_start_interval,
             funding_streams,
-            should_lock_funding_stream_address_period: has_configured_funding_streams,
+            inherits_post_nu6_1_funding_stream_range,
+            should_lock_funding_stream_address_period: _,
             target_difficulty_limit,
             disable_pow,
             should_allow_unshielded_coinbase_spends,
@@ -1103,15 +1118,16 @@ impl ParametersBuilder {
             temporary_orchard_disabling_soft_fork_height,
         } = self;
 
-        // ZIP 1018 moves the default Major Grants share to its lockbox at NU8. Configured
-        // funding streams stay as configured.
-        let funding_streams = if has_configured_funding_streams {
-            funding_streams
-        } else {
+        // ZIP 1018 moves the Major Grants share of the post-NU6.1 streams to its lockbox at NU8.
+        // Activation heights can't change once funding streams are configured, so this NU8 height
+        // is the one the configured streams were checked against.
+        let funding_streams = if inherits_post_nu6_1_funding_stream_range {
             let nu8_activation = activation_heights
                 .iter()
                 .find_map(|(&height, &upgrade)| (upgrade >= NetworkUpgrade::Nu8).then_some(height));
             with_fdldf_split(funding_streams, nu8_activation)
+        } else {
+            funding_streams
         };
 
         Parameters {
@@ -1142,6 +1158,35 @@ impl ParametersBuilder {
         Network::new_configured_testnet(self.clone().finish())
     }
 
+    /// Rejects configured post-NU6.1 funding streams that the [ZIP 1018] split at NU8 in `network`
+    /// can't apply to unambiguously. The split would replace their FDLDF recipient, or carry a
+    /// recipient with addresses into the new FDLDF streams, which restarts its address list.
+    ///
+    /// [ZIP 1018]: https://zips.z.cash/zip-1018
+    fn check_fdldf_split(&self, network: &Network) -> Result<(), ParametersBuilderError> {
+        use FundingStreamReceiver::{FutureDevAndLegalDefenseFund, MajorGrants};
+
+        let Some(configured) = self.funding_streams.get(POST_NU6_1_FUNDING_STREAMS_INDEX) else {
+            return Ok(());
+        };
+        let streams = network.all_funding_streams();
+        let split = streams.len() > self.funding_streams.len();
+        let replaced = configured.recipient(MajorGrants).is_some()
+            && streams[POST_NU6_1_FUNDING_STREAMS_INDEX]
+                .recipient(MajorGrants)
+                .is_none();
+        let has_fdldf = configured.recipient(FutureDevAndLegalDefenseFund).is_some();
+        let carries_addresses = configured
+            .recipients()
+            .keys()
+            .any(|&receiver| receiver.requires_address() && receiver != MajorGrants);
+
+        if ((split || replaced) && has_fdldf) || (split && carries_addresses) {
+            return Err(ParametersBuilderError::AmbiguousFdldfSplit);
+        }
+        Ok(())
+    }
+
     /// Checks subsidy, funding stream, and checkpoint parameters and builds a configured Testnet.
     ///
     /// Scheduled issuance through [`Height::MAX`] must not exceed [`MAX_MONEY`]. The scheduled
@@ -1153,6 +1198,7 @@ impl ParametersBuilder {
     pub fn to_network(self) -> Result<Network, ParametersBuilderError> {
         self.check_nsm_reissuance_height()?;
         let mut network = self.to_network_unchecked();
+        self.check_fdldf_split(&network)?;
         self.validate_halving_interval(&network)?;
 
         // Final check that the funding streams will be valid for these Testnet parameters. These are
@@ -1184,6 +1230,7 @@ impl ParametersBuilder {
             activation_heights,
             slow_start_interval,
             funding_streams,
+            inherits_post_nu6_1_funding_stream_range: _,
             should_lock_funding_stream_address_period: _,
             target_difficulty_limit,
             disable_pow,
@@ -1370,6 +1417,7 @@ impl Parameters {
 
         parameters.check_nsm_reissuance_height()?;
         check_funding_streams(&parameters.funding_streams)?;
+        parameters.check_fdldf_split(&parameters.to_network_unchecked())?;
 
         Self {
             network_name: "Regtest".to_string(),

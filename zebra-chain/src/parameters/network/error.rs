@@ -140,4 +140,8 @@ pub enum ParametersBuilderError {
     #[error("the NSM reissuance height must be at or after the NU7 activation height")]
     #[non_exhaustive]
     NsmReissuanceHeightBeforeNu7,
+
+    #[error("configure an explicit height range for the post-NU6.1 funding streams when the NU8 switch to FDLDF would replace their FDLDF recipient or restart another recipient's address list")]
+    #[non_exhaustive]
+    AmbiguousFdldfSplit,
 }

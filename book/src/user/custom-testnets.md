@@ -56,15 +56,19 @@ or, when no legacy fields are present, the network defaults.
 The legacy `post_nu6_funding_streams` field uses post-NU6 defaults even when
 `pre_nu6_funding_streams` is omitted.
 
-Without configured funding streams, the default schedule switches from
-`MajorGrants` (ZCG) to `FutureDevAndLegalDefenseFund` at NU8 and runs it to the
-third halving, as ZIP 1018 specifies.
+The default schedule switches from `MajorGrants` (ZCG) to
+`FutureDevAndLegalDefenseFund` at NU8 and runs it to the third halving, as
+ZIP 1018 specifies. Configured funding streams make the same switch when their
+third group, the post-NU6.1 streams, leaves out `height_range`. Zebra refuses
+to start if that group already pays the fund, or if NU8 splits it and it also
+pays ECC or ZF, because it can't tell how those recipients continue.
 
-To make that switch in configured funding streams, end the ZCG group at the
-activation height and start a new group at that height with the fund’s share
-and the original expiry. Include any continuing recipients in both groups.
-Both lockboxes accept an empty address list. A ZCG group configured to span NU8
-continues paying ZCG through its range.
+A group with a configured `height_range` stays as configured, so a ZCG group
+configured to span NU8 continues paying ZCG through its range. To make the
+switch with configured ranges, end the ZCG group at the activation height and
+start a new group at that height with the fund’s share and the original expiry.
+Include any continuing recipients in both groups. Both lockboxes accept an
+empty address list.
 
 Regtest skips public DNS seeders before resolving initial peers. Explicitly
 configured local peers remain supported.

@@ -316,10 +316,12 @@ fn nu7_funding_addresses_change_at_the_stretched_period_boundary() -> Result<(),
 }
 
 /// From NU8 to the third halving, the default Testnet streams pay the Major Grants share into the
-/// FDLDF lockbox. Configured streams stay as configured.
+/// FDLDF lockbox, and so do configured streams that inherit the post-NU6.1 height range. A
+/// configured range stays as configured.
 #[test]
 fn nu8_moves_the_default_major_grants_share_to_the_fdldf_lockbox() -> Result<(), Report> {
-    use FundingStreamReceiver::{Deferred, FutureDevAndLegalDefenseFund, MajorGrants};
+    use crate::parameters::testnet::{ConfiguredFundingStreamRecipient, ConfiguredFundingStreams};
+    use FundingStreamReceiver::{Deferred, Ecc, FutureDevAndLegalDefenseFund, MajorGrants};
 
     let nu8 = 4_470_000;
     let builder = Parameters::build().with_activation_heights(ConfiguredActivationHeights {
@@ -347,28 +349,53 @@ fn nu8_moves_the_default_major_grants_share_to_the_fdldf_lockbox() -> Result<(),
     }
     assert!(network.funding_streams(third_halving).is_none());
 
-    let configured = builder
-        .with_funding_streams(
-            constants::testnet::FUNDING_STREAMS
-                .iter()
-                .map(Into::into)
-                .collect(),
-        )
-        .to_network()?;
-    let streams = configured
-        .funding_streams(Height(nu8))
-        .expect("the configured streams span NU8");
-    assert!(streams.recipient(MajorGrants).is_some());
-    assert!(streams.recipient(FutureDevAndLegalDefenseFund).is_none());
+    // Configured streams pay FDLDF from NU8 only if they inherit the post-NU6.1 range.
+    let explicit_ranges = constants::testnet::FUNDING_STREAMS
+        .iter()
+        .map(Into::into)
+        .collect();
+    for (configured, pays_fdldf) in [
+        (vec![ConfiguredFundingStreams::default(); 3], true),
+        (explicit_ranges, false),
+    ] {
+        let network = builder
+            .clone()
+            .with_funding_streams(configured)
+            .to_network()?;
+        let streams = network
+            .funding_streams(Height(nu8))
+            .expect("the configured streams span NU8");
+        assert_eq!(streams.recipient(MajorGrants).is_none(), pays_fdldf);
+        assert_eq!(
+            streams.recipient(FutureDevAndLegalDefenseFund).is_some(),
+            pays_fdldf
+        );
+    }
 
-    // The address check counts the split streams. With only an NU8 height, the unsplit Major
-    // Grants range would need more addresses than the defaults provide.
-    Parameters::build()
-        .with_activation_heights(ConfiguredActivationHeights {
-            nu8: Some(4_400_000),
-            ..Default::default()
-        })?
-        .to_network()?;
+    // Splitting post-NU6.1 streams that also pay ECC would restart ECC's address list at NU8.
+    let mut ambiguous = vec![ConfiguredFundingStreams::default(); 3];
+    ambiguous[2].recipients = Some(
+        [Ecc, MajorGrants, Deferred]
+            .map(ConfiguredFundingStreamRecipient::new_for)
+            .to_vec(),
+    );
+    assert_eq!(
+        builder.with_funding_streams(ambiguous).to_network().err(),
+        Some(ParametersBuilderError::AmbiguousFdldfSplit)
+    );
+
+    // Address checks and extension count the split streams. With only an NU8 height, the unsplit
+    // Major Grants range would need 28 addresses, more than the 27 defaults, and the split one 26.
+    let nu8_only = Parameters::build().with_activation_heights(ConfiguredActivationHeights {
+        nu8: Some(4_400_000),
+        ..Default::default()
+    })?;
+    nu8_only.clone().to_network()?;
+    let extended = nu8_only.extend_funding_streams()?.to_network()?;
+    let major_grants = extended.all_funding_streams()[2]
+        .recipient(MajorGrants)
+        .expect("the post-NU6.1 streams pay Major Grants before NU8");
+    assert_eq!(major_grants.addresses().len(), 26);
 
     Ok(())
 }

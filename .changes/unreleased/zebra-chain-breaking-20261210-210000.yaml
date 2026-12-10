@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Added `ParametersBuilderError::AmbiguousFdldfSplit`. `ParametersBuilder::to_network` and `Parameters::new_regtest` return it when configured post-NU6.1 funding streams that inherit their height range would switch to FDLDF at NU8 while already paying FDLDF, or would be split at NU8 while also paying ECC or ZF.
+time: 2026-12-10T21:00:00.000000000Z
