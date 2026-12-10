@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: 'Counted the value that a V7 transaction removes from circulation ([ZIP 233](https://zips.z.cash/zip-0233)): `Transaction::value_balance` and `ValueBalance::remaining_transaction_value` include its ZIP 233 value pool delta, so removed value is not a miner fee, and `Block::chain_value_pool_change` adds the block''s removals to the NSM balance. `subsidy::miner_fees_are_valid` counts a V7 coinbase transaction''s ZIP 233 amount in its total output value, and returns `SubsidyError::InvalidMinerFees` if its ZIP 233 delta is positive. Added `Transaction::nsm_value_balance`, `Transaction::zip233_amount` and `ValueBalance::from_nsm_amount`. With the `proptest-impl` feature, `Transaction::signed_transparent_v7_with_zip233` builds and signs a V7 transaction that removes value from circulation.'
+time: 2026-12-10T12:00:00.000000000Z
