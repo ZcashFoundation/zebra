@@ -1,5 +1,6 @@
 //! Tests for reporting the issued pools and their changes through RPC.
 
+mod arbitrary;
 mod prop;
 mod vectors;
 
