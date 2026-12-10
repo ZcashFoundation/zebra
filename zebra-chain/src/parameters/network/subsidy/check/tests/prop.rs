@@ -1,5 +1,7 @@
 //! Generated coinbase balance and lockbox deposit cases.
 
+mod deposits;
+
 use proptest::prelude::*;
 
 use super::lockbox_network;
