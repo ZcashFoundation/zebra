@@ -350,6 +350,11 @@ impl Block {
         }
 
         if let Some(height) = height {
+            chain_value_pool_change.set_fdldf_amount(subsidy::fdldf_value_balance_change(
+                height,
+                network,
+                previous_value_pools,
+            )?);
             chain_value_pool_change.set_nsm_amount(
                 subsidy::nsm_value_balance_change(
                     height,

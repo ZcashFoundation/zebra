@@ -1,6 +1,9 @@
 //! Balances in chain value pools and transaction value pools.
 
-use crate::amount::{self, Amount, Constraint, NegativeAllowed, NonNegative};
+use crate::{
+    amount::{self, Amount, Constraint, NegativeAllowed, NonNegative},
+    parameters::subsidy::SubsidyError,
+};
 
 use core::fmt;
 
@@ -575,6 +578,9 @@ pub enum ValueBalanceError {
     /// FDLDF amount error {0}
     Fdldf(amount::Error),
 
+    /// Failed to calculate the parent-funded subsidy for a scheduled deposit.
+    BlockSubsidy(#[source] SubsidyError),
+
     /// total amount error {0}
     Total(amount::Error),
 
@@ -592,6 +598,7 @@ impl fmt::Display for ValueBalanceError {
             Deferred(e) => format!("deferred amount err: {e}"),
             Ironwood(e) => format!("ironwood amount err: {e}"),
             Nsm(e) => format!("NSM amount err: {e}"),
+            BlockSubsidy(e) => format!("block subsidy error: {e}"),
             Fdldf(e) => format!("FDLDF amount err: {e}"),
             Total(e) => format!("total amount err: {e}"),
             Unparsable => "value balance is unparsable".to_string(),
