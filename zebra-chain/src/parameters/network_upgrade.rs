@@ -148,6 +148,7 @@ pub(super) const TESTNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] 
         (NU6_2, Nu6_2),
         (NU6_3, Nu6_3),
         (NU7, Nu7),
+        (NU8, Nu8),
     ]
 };
 
@@ -246,8 +247,7 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     (Nu6_3, ConsensusBranchId(0x37a5165b)),
     // ZIP 259, matching zcash_protocol's `BranchId::Nu7`.
     (Nu7, ConsensusBranchId(0x77190ad9)),
-    // TODO(NU8): cite the ZIP that assigns this id once it is published. Matches
-    // zcash_protocol's `BranchId::Nu8`.
+    // ZIP 280, matching zcash_protocol's `BranchId::Nu8`.
     (Nu8, ConsensusBranchId(0x42e13092)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
