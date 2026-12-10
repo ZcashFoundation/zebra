@@ -411,7 +411,7 @@ fn nsm_reissuance_starts_at_the_first_reference_crossing() -> Result<(), Report>
     let no_crossing = Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu7: Some(20_000_001),
-            ..Network::new_default_testnet().activation_list().into()
+            ..default_testnet_heights_before(Nu7)
         })?
         .clear_funding_streams()
         .with_lockbox_disbursements(Vec::new())
@@ -551,14 +551,21 @@ fn public_nsm_seeds_match_historical_unclaimed_issuance() -> Result<(), Report> 
     Ok(())
 }
 
+/// Returns the default Testnet activation heights of the upgrades before `upgrade`.
+fn default_testnet_heights_before(upgrade: NetworkUpgrade) -> ConfiguredActivationHeights {
+    Network::new_default_testnet()
+        .activation_list()
+        .into_iter()
+        .filter(|(_, scheduled)| *scheduled < upgrade)
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into()
+}
+
 #[test]
 fn reissuance_height_requires_nu7_and_a_valid_height() {
     assert_eq!(
         Parameters::build()
-            .with_activation_heights(ConfiguredActivationHeights {
-                nu7: None,
-                ..Network::new_default_testnet().activation_list().into()
-            })
+            .with_activation_heights(default_testnet_heights_before(Nu7))
             .unwrap()
             .with_funding_streams(Vec::new())
             .with_nsm_reissuance_height(Height(1))

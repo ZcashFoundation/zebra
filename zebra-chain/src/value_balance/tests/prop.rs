@@ -412,7 +412,11 @@ proptest! {
 
 /// Distributes the subtotal among the six issued pools preceding FDLDF.
 fn issued_pools(subtotal: i64) -> impl Strategy<Value = ValueBalance<NonNegative>> {
-    distributed_balances(subtotal, 6).prop_map(|amounts| {
+    crate::tests::partition_total(subtotal, 6).prop_map(|parts| {
+        let amounts: Vec<_> = parts
+            .into_iter()
+            .map(|part| Amount::try_from(part).expect("each part is within the valid subtotal"))
+            .collect();
         let [transparent, sprout, sapling, orchard, deferred, ironwood] =
             amounts.try_into().expect("six amounts were requested");
 
@@ -427,26 +431,4 @@ fn issued_pools(subtotal: i64) -> impl Strategy<Value = ValueBalance<NonNegative
             fdldf: Amount::zero(),
         }
     })
-}
-
-/// Distributes a nonnegative zatoshi subtotal across at least one pool.
-fn distributed_balances(total: i64, bins: usize) -> BoxedStrategy<Vec<Amount<NonNegative>>> {
-    assert!((0..=MAX_MONEY).contains(&total) && bins > 0);
-
-    let to_amount = |zatoshis: i64| {
-        Amount::try_from(zatoshis).expect("each allocation is within the valid subtotal")
-    };
-
-    if bins == 1 {
-        return Just(vec![to_amount(total)]).boxed();
-    }
-
-    (0..=total)
-        .prop_flat_map(move |last_amount| {
-            distributed_balances(total - last_amount, bins - 1).prop_map(move |mut amounts| {
-                amounts.push(to_amount(last_amount));
-                amounts
-            })
-        })
-        .boxed()
 }

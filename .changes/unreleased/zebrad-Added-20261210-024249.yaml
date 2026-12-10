@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: Included FDLDF deposits in v7 coinbase templates on custom networks with an active FDLDF funding stream.
+time: 2026-12-10T02:42:49.129728131Z

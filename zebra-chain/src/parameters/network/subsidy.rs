@@ -25,7 +25,7 @@ use crate::{
     block::{Height, HeightDiff},
     parameters::{Network, NetworkUpgrade},
     transparent,
-    value_balance::ValueBalance,
+    value_balance::{ValueBalance, ValueBalanceError},
 };
 
 pub use check::{
@@ -34,9 +34,9 @@ pub use check::{
 
 use constants::{
     BLOSSOM_POW_TARGET_SPACING_RATIO, FUNDING_STREAM_RECEIVER_DENOMINATOR,
-    FUNDING_STREAM_SPECIFICATION, LOCKBOX_SPECIFICATION, MAX_BLOCK_SUBSIDY,
-    NU7_POW_TARGET_SPACING_RATIO, POST_BLOSSOM_HALVING_INTERVAL, POST_NU7_HALVING_INTERVAL,
-    PRE_BLOSSOM_HALVING_INTERVAL,
+    FUNDING_STREAM_SPECIFICATION, FUTURE_DEV_AND_LEGAL_DEFENSE_FUND_SPECIFICATION,
+    LOCKBOX_SPECIFICATION, MAX_BLOCK_SUBSIDY, NU7_POW_TARGET_SPACING_RATIO,
+    POST_BLOSSOM_HALVING_INTERVAL, POST_NU7_HALVING_INTERVAL, PRE_BLOSSOM_HALVING_INTERVAL,
 };
 
 /// The funding stream receiver categories.
@@ -54,6 +54,9 @@ pub enum FundingStreamReceiver {
 
     /// The deferred pool contribution, see [ZIP-1015](https://zips.z.cash/zip-1015) for more details.
     Deferred,
+
+    /// The Future Dev and Legal Defense Fund Lockbox (`FDLDF_POOL`).
+    FutureDevAndLegalDefenseFund,
 }
 
 impl FundingStreamReceiver {
@@ -64,26 +67,29 @@ impl FundingStreamReceiver {
     /// [`zcashd`]: https://github.com/zcash/zcash/blob/3f09cfa00a3c90336580a127e0096d99e25a38d6/src/consensus/funding.cpp#L13-L32
     /// [ZIP-1015]: https://zips.z.cash/zip-1015
     pub fn info(&self, is_post_nu6: bool) -> (&'static str, &'static str) {
-        if is_post_nu6 {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Zcash Community Grants NU6",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                LOCKBOX_SPECIFICATION,
-            )
-        } else {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Major Grants",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                FUNDING_STREAM_SPECIFICATION,
-            )
+        let specification = match self {
+            Self::FutureDevAndLegalDefenseFund => FUTURE_DEV_AND_LEGAL_DEFENSE_FUND_SPECIFICATION,
+            _ if is_post_nu6 => LOCKBOX_SPECIFICATION,
+            _ => FUNDING_STREAM_SPECIFICATION,
+        };
+
+        let name = match self {
+            Self::Ecc => "Electric Coin Company",
+            Self::ZcashFoundation => "Zcash Foundation",
+            Self::MajorGrants if is_post_nu6 => "Zcash Community Grants NU6",
+            Self::MajorGrants => "Major Grants",
+            Self::Deferred => "Lockbox NU6",
+            Self::FutureDevAndLegalDefenseFund => "Future Dev and Legal Defense Fund",
+        };
+
+        (name, specification)
+    }
+
+    /// Whether funding streams for this receiver pay to a transparent address.
+    pub(super) fn requires_address(self) -> bool {
+        match self {
+            Self::Deferred | Self::FutureDevAndLegalDefenseFund => false,
+            Self::Ecc | Self::MajorGrants | Self::ZcashFoundation => true,
         }
     }
 
@@ -142,14 +148,13 @@ impl FundingStreams {
         self.recipients.get(&receiver)
     }
 
-    /// Accepts a target number of addresses that all recipients of this funding stream
-    /// except the [`FundingStreamReceiver::Deferred`] receiver should have.
+    /// Sets the address count for receivers with transparent payouts.
     ///
     /// Extends the addresses for all funding stream recipients by repeating their
     /// existing addresses until reaching the provided target number of addresses.
     pub fn extend_recipient_addresses(&mut self, target_len: usize) {
         for (receiver, recipient) in &mut self.recipients {
-            if receiver.is_deferred() {
+            if !receiver.requires_address() {
                 continue;
             }
 
@@ -190,6 +195,17 @@ impl FundingStreamRecipient {
                 })
                 .collect(),
         }
+    }
+
+    /// Returns this recipient's share of the block subsidy.
+    ///
+    /// - Spec equation: `fs.value = floor(block_subsidy(height)*(fs.numerator/fs.denominator))`:
+    ///   <https://zips.z.cash/protocol/protocol.pdf#subsidies>
+    /// - In Rust, "integer division rounds towards zero":
+    ///   <https://doc.rust-lang.org/stable/reference/expressions/operator-expr.html#arithmetic-and-logical-binary-operators>
+    ///   This is the same as `floor()`, because these numbers are all nonnegative.
+    fn value(&self, subsidy: Amount<NonNegative>) -> Result<Amount<NonNegative>, amount::Error> {
+        (subsidy * self.numerator())? / FUNDING_STREAM_RECEIVER_DENOMINATOR
     }
 
     /// Returns the numerator for this funding stream.
@@ -366,7 +382,7 @@ fn funding_stream_address_index(
     network: &Network,
     receiver: FundingStreamReceiver,
 ) -> Option<usize> {
-    if receiver == FundingStreamReceiver::Deferred {
+    if !receiver.requires_address() {
         return None;
     }
 
@@ -464,20 +480,41 @@ pub fn funding_stream_values(
         let funding_streams = network.funding_streams(height);
         if let Some(funding_streams) = funding_streams {
             for (&receiver, recipient) in funding_streams.recipients() {
-                // - Spec equation: `fs.value = floor(block_subsidy(height)*(fs.numerator/fs.denominator))`:
-                //   https://zips.z.cash/protocol/protocol.pdf#subsidies
-                // - In Rust, "integer division rounds towards zero":
-                //   https://doc.rust-lang.org/stable/reference/expressions/operator-expr.html#arithmetic-and-logical-binary-operators
-                //   This is the same as `floor()`, because these numbers are all positive.
-                let amount_value = ((expected_block_subsidy * recipient.numerator())?
-                    / FUNDING_STREAM_RECEIVER_DENOMINATOR)?;
-
-                results.insert(receiver, amount_value);
+                results.insert(receiver, recipient.value(expected_block_subsidy)?);
             }
         }
     }
 
     Ok(results)
+}
+
+/// Returns the scheduled FDLDF deposit at `height` using the exact parent's pools.
+pub(crate) fn fdldf_value_balance_change(
+    height: Height,
+    network: &Network,
+    parent_chain_value_pools: ValueBalance<NonNegative>,
+) -> Result<Amount<NegativeAllowed>, ValueBalanceError> {
+    let receiver = FundingStreamReceiver::FutureDevAndLegalDefenseFund;
+
+    if network
+        .funding_streams(height)
+        .and_then(|streams| streams.recipient(receiver))
+        .is_none()
+    {
+        return Ok(Amount::zero());
+    }
+
+    let subsidy = block_subsidy_with_parent_pools(height, network, parent_chain_value_pools)
+        .map_err(ValueBalanceError::BlockSubsidy)?;
+    let deposits =
+        funding_stream_values(height, network, subsidy).map_err(ValueBalanceError::Fdldf)?;
+
+    deposits
+        .get(&receiver)
+        .copied()
+        .unwrap_or_default()
+        .constrain()
+        .map_err(ValueBalanceError::Fdldf)
 }
 
 /// Block subsidy errors.

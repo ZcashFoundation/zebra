@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: Scheduled NU8 on public Testnet at block 4,726,000. Upgrade before this height to follow Testnet. If your public Testnet configuration pins the previous activation schedule, remove the explicit activation table to inherit the updated defaults. If your mining address has only a Sapling receiver, configure a transparent or Orchard receiver before restarting.
+time: 2026-12-10T17:09:46.000000000Z

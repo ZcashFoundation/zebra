@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 enum ConnectionStatus {
     Opened,
     Closed,
+    ReservationReleased,
 }
 
 /// A counter for active connections.
@@ -126,6 +127,18 @@ impl ActiveConnectionCounter {
                         "a peer connection was closed",
                     );
                 }
+                ConnectionStatus::ReservationReleased => {
+                    self.reserved_count -= 1;
+
+                    debug!(
+                        open_connections = ?self.count,
+                        reserved_connections = ?self.reserved_count,
+                        ?previous_connections,
+                        limit = ?self.limit,
+                        label = ?self.label,
+                        "a pending peer connection attempt ended before opening",
+                    );
+                }
             }
         }
 
@@ -143,6 +156,13 @@ impl ActiveConnectionCounter {
         // .set_len(u64::try_from(self.limit).expect("fits in u64"));
 
         self.count + self.reserved_count
+    }
+
+    /// Check for connection notifications, and return the current number of open
+    /// (established) connections, excluding reserved slots for in-flight attempts.
+    pub fn open_count(&mut self) -> usize {
+        self.update_count();
+        self.count
     }
 }
 
@@ -222,12 +242,13 @@ impl Drop for ConnectionTracker {
         //
         // This channel is actually bounded by the inbound and outbound connection limit.
         //
-        // # Correctness
-        //
-        // Unopened connections should be opened just before being closed to decrement both
-        // the count for pending connection attempts and the count for open connections in
-        // the active connection tracker.
-        self.mark_open();
-        let _ = self.status_notification_tx.send(ConnectionStatus::Closed);
+        // Release unopened reservations directly so `open_count()` never observes a
+        // transient synthetic `Opened` before `Closed`.
+        let status = if self.has_marked_open {
+            ConnectionStatus::Closed
+        } else {
+            ConnectionStatus::ReservationReleased
+        };
+        let _ = self.status_notification_tx.send(status);
     }
 }

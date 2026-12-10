@@ -1,5 +1,8 @@
 //! Block subsidy, funding stream, and miner fee consensus checks.
 
+#[cfg(test)]
+mod tests;
+
 use mset::MultiSet;
 use zcash_primitives::transaction::zip248::{BundleType, CoinbaseBundle};
 
@@ -32,7 +35,7 @@ pub enum CoinbaseTransactionError {
     #[error("missing lockbox disbursements for NU6.1 activation block")]
     MissingLockboxDisbursements,
 
-    #[error("A funding stream other than the deferred pool must have an address")]
+    #[error("An addressed funding stream must have a payout address")]
     FundingStreamAddressNotFound,
 
     #[error("invalid transparent value balance: {0}")]
@@ -203,19 +206,16 @@ pub fn subsidy_is_valid(
             )?;
         };
 
-        // Check each funding stream output.
-        funding_streams.into_iter().try_for_each(
-            |(receiver, expected_amount)| -> Result<(), CoinbaseTransactionError> {
+        // Only addressed streams create transparent outputs.
+        for (receiver, expected_amount) in funding_streams {
+            if receiver.requires_address() {
                 let addr = funding_stream_address(height, net, receiver)
                     .ok_or(CoinbaseTransactionError::FundingStreamAddressNotFound)?;
-
                 if !has_amount(addr, expected_amount) {
-                    Err(SubsidyError::FundingStreamNotFound)?;
+                    return Err(SubsidyError::FundingStreamNotFound.into());
                 }
-
-                Ok(())
-            },
-        )?;
+            }
+        }
 
         Ok(DeferredPoolBalanceChange::new(deferred_pool_balance_change))
     }
@@ -225,8 +225,13 @@ pub fn subsidy_is_valid(
 ///
 /// [ZIP 248]: https://zips.z.cash/zip-0248
 fn lockbox_id(receiver: FundingStreamReceiver) -> Option<u64> {
-    // TODO: add the second lockbox with its funding stream (#12717).
-    (receiver == FundingStreamReceiver::Deferred).then_some(0)
+    use FundingStreamReceiver::*;
+
+    match receiver {
+        Deferred => Some(0),
+        FutureDevAndLegalDefenseFund => Some(1),
+        Ecc | MajorGrants | ZcashFoundation => None,
+    }
 }
 
 /// Returns the lockbox deposits that a V7 coinbase transaction ([ZIP 248]) must state at `height`,
@@ -357,6 +362,9 @@ pub fn miner_fees_are_valid(
     // (no Ironwood bundle), so it is a no-op before NU6.3.
     let ironwood_value_balance = coinbase_tx.ironwood_value_balance().ironwood_amount();
 
+    // ZIP 1018 counts the scheduled FDLDF deposit as coinbase output at an active height.
+    let fdldf = expected_fdldf_deposit(network, height, expected_block_subsidy)?;
+
     // # Consensus
     //
     // > - define the total output value of its coinbase transaction to be the total value in zatoshi of its transparent
@@ -368,8 +376,6 @@ pub fn miner_fees_are_valid(
     // https://zips.z.cash/protocol/protocol.pdf#txnconsensus
     // https://zips.z.cash/zip-0233#changes-to-the-zcash-protocol-specification
     //
-    // The expected lockbox funding stream output of the coinbase transaction is also subtracted
-    // from the block subsidy value plus the transaction fees paid by transactions in this block.
     // ZIP 233's amount is the negated NSM delta, zero before v7.
     let zip233_amount = -coinbase_tx.nsm_value_balance().nsm_amount();
     let total_output_value = (transparent_value_balance
@@ -377,6 +383,7 @@ pub fn miner_fees_are_valid(
         - orchard_value_balance
         - ironwood_value_balance
         + expected_deferred_pool_balance_change.value()
+        + fdldf.constrain::<NegativeAllowed>()?
         + zip233_amount)
         .map_err(|_| SubsidyError::Overflow)?;
 
@@ -410,4 +417,23 @@ pub fn miner_fees_are_valid(
     };
 
     Ok(())
+}
+
+/// Returns the scheduled FDLDF share of the block subsidy at this height.
+fn expected_fdldf_deposit(
+    network: &Network,
+    height: Height,
+    expected_block_subsidy: Amount<NonNegative>,
+) -> Result<Amount<NonNegative>, AmountError> {
+    // Funding streams take effect from Canopy, including on configurable networks.
+    if NetworkUpgrade::current(network, height) < NetworkUpgrade::Canopy {
+        return Ok(Amount::zero());
+    }
+
+    network
+        .funding_streams(height)
+        .and_then(|streams| streams.recipient(FundingStreamReceiver::FutureDevAndLegalDefenseFund))
+        .map_or(Ok(Amount::zero()), |recipient| {
+            recipient.value(expected_block_subsidy)
+        })
 }

@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Fixed
+body: Published non-finalized state and chain-tip updates before replying to block invalidation and reconsideration requests, so callers cannot observe stale tips or balances immediately afterward.
+time: 2026-12-10T11:35:48.273783994Z

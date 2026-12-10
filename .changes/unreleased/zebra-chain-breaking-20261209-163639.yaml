@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Added FundingStreamReceiver::FutureDevAndLegalDefenseFund for addressless funding streams in configured schedules. Update exhaustive receiver matches to handle the new lockbox.
+time: 2026-12-09T16:36:39.876296404Z
