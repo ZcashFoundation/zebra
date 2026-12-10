@@ -675,6 +675,115 @@ fn v7_coinbase_pays_a_funding_stream_to_an_address_with_an_output() {
     );
 }
 
+/// A coinbase transaction pays the FDLDF funding stream ([ZIP 1018]) into its lockbox like the
+/// deferred one: it has no output for it, and a V7 coinbase states it as the deposit into lockbox
+/// 1. A coinbase that pays that share to the miner is rejected.
+///
+/// [ZIP 1018]: https://zips.z.cash/zip-1018
+#[test]
+fn coinbase_deposits_the_fdldf_funding_stream_into_its_lockbox() {
+    use SubsidyError::{CoinbaseLockboxDepositsMismatch, InvalidMinerFees};
+
+    let _init_guard = zebra_test::init();
+
+    // Funding streams that pay 12% of the block subsidy into the deferred pool, and 8% of it
+    // into the FDLDF lockbox.
+    let recipients = [
+        ConfiguredFundingStreamRecipient {
+            numerator: 12,
+            ..ConfiguredFundingStreamRecipient::new_for(FundingStreamReceiver::Deferred)
+        },
+        ConfiguredFundingStreamRecipient::new_for(
+            FundingStreamReceiver::FutureDevAndLegalDefenseFund,
+        ),
+    ];
+    let network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu8: Some(NU8_HEIGHT.0),
+            ..Default::default()
+        },
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(NU8_HEIGHT..Height(NU8_HEIGHT.0 + 10)),
+            recipients: Some(recipients.to_vec()),
+        }]),
+        ..Default::default()
+    });
+    let subsidy = u64::from(block_subsidy(NU8_HEIGHT, &network).expect("the height is valid"));
+    let (deferred, fdldf) = (subsidy * 12 / 100, subsidy * 8 / 100);
+    assert!(fdldf > 0);
+    let miner_address = TransparentSigningKey::random().address(network.kind());
+    let lockbox_change = Ok(DeferredPoolBalanceChange::new(
+        amount(deferred).constrain().expect("valid amount"),
+    ));
+
+    // A V7 coinbase that states `deposits` and pays the rest of what they leave to the miner.
+    let v7_block = |deposits: &[(u64, u64)]| {
+        let mut coinbase = V7Coinbase {
+            height: NU8_HEIGHT,
+            block_subsidy: amount(subsidy),
+            lockbox_deposits: deposits
+                .iter()
+                .map(|&(id, value)| (id, amount(value)))
+                .collect(),
+            ..Default::default()
+        };
+        let payout = coinbase.payout().expect("the stated values leave a payout");
+        coinbase.transparent_outputs = vec![(miner_address, payout)];
+
+        let coinbase = Transaction::v7_coinbase(&network, &coinbase)
+            .expect("zcash_primitives builds the test coinbase");
+        block_with(vec![Arc::new(coinbase)])
+    };
+    // A coinbase of an earlier version that pays `miner` to the miner.
+    let v5_block = |miner: u64| {
+        let coinbase = Transaction::test_v5(
+            NetworkUpgrade::Nu8,
+            vec![transparent::Input::Coinbase {
+                height: NU8_HEIGHT,
+                data: vec![0],
+                sequence: u32::MAX,
+            }],
+            vec![transparent::Output::new(
+                amount(miner),
+                miner_address.script(),
+            )],
+            LockTime::unlocked(),
+            NU8_HEIGHT,
+        );
+        block_with(vec![Arc::new(coinbase)])
+    };
+
+    let cases = [
+        (
+            "a V7 coinbase that states both deposits",
+            v7_block(&[(0, deferred), (1, fdldf)]),
+            lockbox_change.clone(),
+        ),
+        (
+            "a V7 coinbase that leaves out the FDLDF deposit",
+            v7_block(&[(0, deferred)]),
+            Err(CoinbaseLockboxDepositsMismatch),
+        ),
+        (
+            "a V5 coinbase that leaves both deposits",
+            v5_block(subsidy - deferred - fdldf),
+            lockbox_change,
+        ),
+        (
+            "a V5 coinbase that pays the FDLDF share to the miner",
+            v5_block(subsidy - deferred),
+            Err(InvalidMinerFees),
+        ),
+    ];
+    for (name, block, expected) in cases {
+        assert_eq!(
+            subsidy_checks(&network, &block, amount(subsidy), 0),
+            expected,
+            "{name}"
+        );
+    }
+}
+
 /// The smallest V7 coinbase transaction that follows the V7 rules is [`MIN_TX_SIZE`] bytes,
 /// which is less than the smallest transaction of an earlier version. A block that only has
 /// that transaction parses.

@@ -32,7 +32,7 @@ pub enum CoinbaseTransactionError {
     #[error("missing lockbox disbursements for NU6.1 activation block")]
     MissingLockboxDisbursements,
 
-    #[error("A funding stream other than the deferred pool must have an address")]
+    #[error("A funding stream other than a lockbox must have an address")]
     FundingStreamAddressNotFound,
 
     #[error("invalid transparent value balance: {0}")]
@@ -164,12 +164,14 @@ pub fn subsidy_is_valid(
 
         let mut funding_streams = funding_stream_values(height, net, expected_block_subsidy)?;
 
-        // The deferred pool contribution is checked in `miner_fees_are_valid()` according to
-        // [ZIP-1015](https://zips.z.cash/zip-1015).
+        // The lockbox deposits have no outputs. They are checked in `miner_fees_are_valid()`
+        // according to [ZIP-1015](https://zips.z.cash/zip-1015) and
+        // [ZIP-1018](https://zips.z.cash/zip-1018).
         let mut deferred_pool_balance_change = funding_streams
             .remove(&FundingStreamReceiver::Deferred)
             .unwrap_or_default()
             .constrain::<NegativeAllowed>()?;
+        funding_streams.remove(&FundingStreamReceiver::FutureDevAndLegalDefenseFund);
 
         // Check the one-time lockbox disbursements in the NU6.1 activation block's coinbase tx
         // according to [ZIP-271] and [ZIP-1016].
@@ -225,8 +227,13 @@ pub fn subsidy_is_valid(
 ///
 /// [ZIP 248]: https://zips.z.cash/zip-0248
 fn lockbox_id(receiver: FundingStreamReceiver) -> Option<u64> {
-    // TODO: add the second lockbox with its funding stream (#12717).
-    (receiver == FundingStreamReceiver::Deferred).then_some(0)
+    match receiver {
+        FundingStreamReceiver::Deferred => Some(0),
+        FundingStreamReceiver::FutureDevAndLegalDefenseFund => Some(1),
+        FundingStreamReceiver::Ecc
+        | FundingStreamReceiver::ZcashFoundation
+        | FundingStreamReceiver::MajorGrants => None,
+    }
 }
 
 /// Returns the lockbox deposits that a V7 coinbase transaction ([ZIP 248]) must state at `height`,
@@ -359,14 +366,22 @@ pub fn miner_fees_are_valid(
     //
     // https://zips.z.cash/protocol/protocol.pdf#txnconsensus
     //
-    // The expected lockbox funding stream output of the coinbase transaction is also subtracted
+    // [ZIP 1018](https://zips.z.cash/zip-1018) adds `totalFDLDFOutput(height)` beside
+    // `totalDeferredOutput(height)`.
+    //
+    // The expected lockbox funding stream outputs of the coinbase transaction are also subtracted
     // from the block subsidy value plus the transaction fees paid by transactions in this block.
+    let fdldf_deposit = funding_stream_values(height, network, expected_block_subsidy)?
+        .remove(&FundingStreamReceiver::FutureDevAndLegalDefenseFund)
+        .unwrap_or_default()
+        .constrain::<NegativeAllowed>()?;
     let total_output_value = (transparent_value_balance
         - sapling_value_balance
         - orchard_value_balance
         - ironwood_value_balance
-        + expected_deferred_pool_balance_change.value())
-    .map_err(|_| SubsidyError::Overflow)?;
+        + expected_deferred_pool_balance_change.value()
+        + fdldf_deposit)
+        .map_err(|_| SubsidyError::Overflow)?;
 
     // # Consensus
     //
