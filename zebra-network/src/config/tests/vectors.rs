@@ -443,15 +443,20 @@ fn legacy_public_testnet_overrides_require_migration() {
     .unwrap();
     assert!(public.network.is_default_testnet());
 
-    let mut without_nu7 = public.clone();
-    let mut activation_heights: testnet::ConfiguredActivationHeights =
-        public.network.activation_list().into();
-    activation_heights.nu7 = None;
-    without_nu7.network = testnet::Parameters::build()
-        .with_activation_heights(activation_heights)
-        .unwrap()
-        .to_network()
-        .unwrap();
+    let mut pre_nu8: testnet::ConfiguredActivationHeights = public.network.activation_list().into();
+    pre_nu8.nu8 = None;
+    let pre_nu7 = testnet::ConfiguredActivationHeights {
+        nu7: None,
+        ..pre_nu8
+    };
+    let [without_nu7, without_nu8] = [pre_nu7, pre_nu8].map(|activation_heights| Config {
+        network: testnet::Parameters::build()
+            .with_activation_heights(activation_heights)
+            .unwrap()
+            .to_network()
+            .unwrap(),
+        ..public.clone()
+    });
 
     let mut legacy_funding = public.clone();
     let mut streams: Vec<ConfiguredFundingStreams> = public
@@ -472,7 +477,7 @@ fn legacy_public_testnet_overrides_require_migration() {
         .to_network()
         .unwrap();
 
-    for legacy in [without_nu7, legacy_funding] {
+    for legacy in [without_nu7, without_nu8, legacy_funding] {
         let mut serialized: toml::Value =
             toml::from_str(&toml::to_string(&legacy).unwrap()).unwrap();
         assert!(serialized.clone().try_into::<Config>().is_err());
