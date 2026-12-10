@@ -24,6 +24,7 @@ use zebra_chain::{
     chain_tip::{mock::MockChainTip, NoChainTip},
     history_tree::HistoryTree,
     parameters::{
+        subsidy::FundingStreamReceiver,
         test_networks,
         testnet::{self, Parameters},
         Network::*,
