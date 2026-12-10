@@ -144,6 +144,13 @@ impl ActiveConnectionCounter {
 
         self.count + self.reserved_count
     }
+
+    /// Check for connection notifications, and return the current number of open
+    /// (established) connections, excluding reserved slots for in-flight attempts.
+    pub fn open_count(&mut self) -> usize {
+        self.update_count();
+        self.count
+    }
 }
 
 impl Drop for ActiveConnectionCounter {

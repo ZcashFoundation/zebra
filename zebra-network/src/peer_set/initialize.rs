@@ -1172,9 +1172,8 @@ where
     let has_initial_peer_sources = !config.initial_peer_hostnames().is_empty()
         || (config.cache_dir.is_enabled() && !config.network.local_initial_peers_only());
     let mut last_initial_peer_readd: Option<Instant> = None;
-    let mut in_flight_dials: usize = 0;
     let mut disconnected_since: Option<Instant> =
-        (active_outbound_connections.update_count() == 0).then(Instant::now);
+        (active_outbound_connections.open_count() == 0).then(Instant::now);
 
     // # Concurrency
     //
@@ -1239,7 +1238,6 @@ where
                 // Increment the connection count before we spawn the connection.
                 let outbound_connection_tracker = active_outbound_connections.track_connection();
                 let outbound_connections = active_outbound_connections.update_count();
-                in_flight_dials += 1;
                 debug!(?outbound_connections, "opening an outbound peer connection");
 
                 // Spawn each handshake or crawl into an independent task, so handshakes can make
@@ -1320,11 +1318,9 @@ where
 
             // Completed spawned tasks
             Ok(HandshakeFinished) => {
-                in_flight_dials = in_flight_dials.saturating_sub(1);
                 // Already logged in dial()
             }
             Ok(DemandCrawlFinished) => {
-                in_flight_dials = in_flight_dials.saturating_sub(1);
                 // This is set to trace level because when the peerset is
                 // congested it can generate a lot of demand signal very rapidly.
                 trace!("demand-based crawl finished");
@@ -1332,9 +1328,8 @@ where
             Ok(TimerCrawlFinished { ready_candidates }) => {
                 debug!("timer-based crawl finished");
 
+                let established_outbound_connections = active_outbound_connections.open_count();
                 let total_outbound_connections = active_outbound_connections.update_count();
-                let established_outbound_connections =
-                    total_outbound_connections.saturating_sub(in_flight_dials);
                 if established_outbound_connections > 0 {
                     disconnected_since = None;
                 } else {
@@ -1351,13 +1346,16 @@ where
                 // Inbound peers don't stop a re-add: outbound peers are chosen by this node,
                 // so they are harder for an attacker to control.
                 //
-                // Also re-add if we have remained without any established outbound connection
-                // for a full recovery interval, even if unverified gossiped candidates are still
-                // ready or being dialed, so unreachable gossiped addresses can't stall recovery.
+                // Re-add immediately when completely idle with no ready candidates and no
+                // outbound connections or in-flight handshakes, or after a full recovery
+                // interval with no established outbound connections (even if unverified
+                // gossiped candidates are still ready or being dialed).
+                let idle_without_peers = ready_candidates == 0 && total_outbound_connections == 0;
+                let stuck_without_established_peers =
+                    established_outbound_connections == 0 && stuck_disconnected;
                 if has_initial_peer_sources
                     && readd_is_due
-                    && established_outbound_connections == 0
-                    && (ready_candidates == 0 || stuck_disconnected)
+                    && (idle_without_peers || stuck_without_established_peers)
                 {
                     warn!(
                         ?ready_candidates,
