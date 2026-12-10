@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Changed
-body: Scheduled NU8 at height 4,726,000 in the default Testnet parameters. From this block, consensus and transaction signing use branch ID `0x42e13092`.
-time: 2026-12-10T17:09:46.000000000Z

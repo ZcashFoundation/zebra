@@ -1,4 +1,0 @@
-project: zebrad
-kind: Changed
-body: 'Zebra advertises network protocol version 170200, and from NU8 it disconnects peers below 170200 on Testnet and 170210 on Mainnet, as [ZIP 280](https://zips.z.cash/zip-0280) specifies.'
-time: 2026-12-10T23:00:00.000000000Z

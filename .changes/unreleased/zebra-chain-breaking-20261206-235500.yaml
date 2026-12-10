@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: breaking
-body: 'Added the `CoinbaseSubsidyMismatch`, `CoinbaseLockboxDepositsMismatch` and `CoinbaseFeesMismatch` variants to `parameters::subsidy::SubsidyError`, which is not `#[non_exhaustive]`, so exhaustive matches on it need arms for them. They are for a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)). `subsidy::subsidy_is_valid` returns the first one when the coinbase bundle states a block subsidy that is not the expected one, and the second one when its lockbox deposits are not the values of the block''s funding streams to the deferred pool. `subsidy::miner_fees_are_valid` returns the third one when the coinbase transaction''s fee entry is not the total fees of the block''s other transactions. Coinbase transactions of earlier versions state none of these values, and are checked as before.'
-time: 2026-12-06T23:55:00.000000000Z

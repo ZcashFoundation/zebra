@@ -1,4 +1,0 @@
-project: zebrad
-kind: Added
-body: 'Added the draft [ZIP 219](https://zips.z.cash/zip-0219) consensus rules, which close the Sapling pool to new value: from NU8, Zebra rejects transactions with a negative Sapling value balance, and coinbase transactions with Sapling outputs, in blocks and in the mempool.'
-time: 2026-12-07T16:46:16.206100207Z

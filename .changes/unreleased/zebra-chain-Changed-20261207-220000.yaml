@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Changed
-body: V5 and V6 transactions with the NU8 consensus branch ID now deserialize. They are only valid in blocks from the NU8 activation height.
-time: 2026-12-07T22:00:00.000000000Z

@@ -1,4 +1,0 @@
-project: zebra-consensus
-kind: breaking
-body: Added `transaction::check::sapling_value_balance_non_negative()` and `transaction::check::coinbase_sapling_outputs_empty()`, with the `TransactionError::NegativeSaplingValueBalance` and `TransactionError::CoinbaseHasSaplingOutputs` variants, for the draft [ZIP 219](https://zips.z.cash/zip-0219) rules that close the Sapling pool to new value from NU8.
-time: 2026-12-07T16:46:16.17428015Z

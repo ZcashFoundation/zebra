@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [22.0.0] - 2026-12-10
+
+### Breaking Changes
+
+- Updated `zcash_primitives` to 0.32.0-pre.0 and `zcash_transparent` to 0.13.0-pre.0, whose `builder::Error` types convert to `error::TransactionError`, and `orchard` to 0.17.0-pre.0 and `zcash_protocol` to 0.12.0-pre.0, whose types appear in `halo2::Item::new`.
+- Added the `V7ConsensusRule`, `SpentValueDeltaMismatch` and `V7NsmAddsValue` variants to `error::TransactionError`, which is not `#[non_exhaustive]`, so exhaustive matches on it need arms for them.
+- Added `transaction::check::sapling_value_balance_non_negative()` and `transaction::check::coinbase_sapling_outputs_empty()`, with the `TransactionError::NegativeSaplingValueBalance` and `TransactionError::CoinbaseHasSaplingOutputs` variants, for the draft [ZIP 219](https://zips.z.cash/zip-0219) rules that close the Sapling pool to new value from NU8.
+- The block and mempool transaction verifiers accept V7 transactions with post-quantum (PQ) transparent inputs and outputs from NU8 ([ZIP 248](https://zips.z.cash/zip-0248)). They run one script check for each PQ input, and count its signature checks as sigops. A legacy input spends only a legacy coin and a PQ input only a PQ coin, with the errors `TransactionError::LegacyInputSpendsPqCoin` and `TransactionError::PqInputSpendsLegacyCoin`. The V7 transaction rules of `zcash_primitives` cover PQ inputs and outputs, and the transparent value pool delta must equal the value of the legacy and PQ coins spent, less the legacy and PQ outputs. The mempool takes the coin of a PQ input only from the best chain, with the error `TransactionError::PqInputNotInBestChain`, whose misbehavior score is 0. `script::Request` has a `kind` field, a `script::InputKind`.
+
+### Added
+
+- Added `transaction::check::transparent_delta_matches_spent_coins` for the [ZIP 248](https://zips.z.cash/zip-0248) rule that the transparent value pool delta of a V7 transaction is the total value of the coins its legacy and post-quantum inputs spend, minus the total value of its legacy and post-quantum outputs. Transactions of earlier versions always pass.
+- Added `transaction::check::MAX_STANDARD_PQ_SCRIPTSIG_SIZE` (166,912 bytes) and `transaction::check::mempool_standard_pq_inputs`, which the mempool transaction verifier applies to post-quantum (PQ) inputs before it verifies any signature, and which returns their signature checks. A PQ input that does not reveal the body of its coin fails with `TransactionError::Script`, whose misbehavior score is 100, and a PQ input script above the limit fails with `TransactionError::NonStandardInputs`, whose score is 0.
+
+### Changed
+
+- The block and mempool transaction verifiers verify V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)), and accept the valid ones from NU8. V7 is a valid version from NU8, the rules that `zcash_primitives` checks must hold, and the stated transparent value pool delta must be the spent values minus the outputs. Each transparent input, Sapling spend, Orchard action and Ironwood action, and each binding signature, is verified against its own ZIP 248 signature hash. A transparent signature must have the `SIGHASH_ALL` hash type. Sapling, Orchard and Ironwood proofs are verified like those of a V6 transaction. From NU8, the semantic block verifier accepts a block whose coinbase transaction is a V7 transaction with a coinbase bundle, which has no transparent input: `transaction::check::has_inputs_and_outputs` counts the coinbase bundle as an input, and the coinbase rules of the earlier versions apply to it. Its coinbase bundle must state the block's subsidy and the lockbox deposits of the block's funding streams, and its fee entry must be the total fees of the block's other transactions. `coinbase_is_first` rejects a block that has a coinbase bundle in a later transaction with `TransactionError::CoinbaseAfterFirst`, and a block whose V7 coinbase transaction states a height above `Height::MAX` with `BlockError::MissingHeight`. A coinbase transaction of an earlier version stays valid from NU8. The mempool transaction verifier rejects a V7 coinbase transaction with `TransactionError::CoinbaseInMempool`, like every coinbase transaction. From NU8, a V7 transaction can remove value from circulation with a [ZIP 233](https://zips.z.cash/zip-0233) amount, which counts as an output in `transaction::check::has_inputs_and_outputs`. A V7 transaction whose ZIP 233 value pool delta is positive, which would add value, is rejected with `TransactionError::V7NsmAddsValue`, which penalizes the peer that sent it.
+- Raised the MSRV to 1.91.
+
 ## [21.0.0] - 2026-12-07
 
 ### Changed

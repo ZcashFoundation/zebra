@@ -1,4 +1,0 @@
-project: zebra-script
-kind: breaking
-body: 'Updated `zcash_script` to 0.7.0-pre.0, whose `pq::Error` appears in `Error::Pq`, and `zcash_primitives` to 0.32.0-pre.0, whose `transaction::Transaction` implements `Sigops`.'
-time: 2026-12-10T12:00:00.000000000Z

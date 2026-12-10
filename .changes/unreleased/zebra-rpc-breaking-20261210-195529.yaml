@@ -1,4 +1,0 @@
-project: zebra-rpc
-kind: breaking
-body: Changed BlockchainValuePoolBalances from a six-element array to a seven-element array. The seventh entry reports the fdldf balance. Decoding a valuePools list now requires seven entries.
-time: 2026-12-10T19:55:29.162835616Z

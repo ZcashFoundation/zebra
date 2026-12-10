@@ -1,4 +1,0 @@
-project: zebrad
-kind: Changed
-body: 'Upgraded the state database format to v30, which stores the Future Dev and Legal Defense Fund (FDLDF) lockbox balance and post-quantum transparent coins. Zebra moves an existing v29 state to `state/v30` on first start, without a resync. Downgrading is not supported: earlier releases can''t use the v30 state, so we advise backing up the v29 state before upgrading. Upgrading directly from Zebra 6.x needs a full resync. Upgrade programs that read the database directly, such as Zaino and Zallet, together with Zebra.'
-time: 2026-12-08T20:52:55.304441747Z

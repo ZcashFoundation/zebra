@@ -1,4 +1,0 @@
-project: zebra-script
-kind: Added
-body: 'Added the verification of the transparent inputs of V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) to `CachedFfiTransaction::is_valid`: signatures are checked against the ZIP 248 sighash, and an input whose scripts give a signature check a signature that is not `SIGHASH_ALL` is invalid with the new `Error::SighashTypeNotAll`, even if its scripts succeed.'
-time: 2026-12-06T17:00:00.000000000Z

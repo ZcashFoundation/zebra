@@ -1,4 +1,0 @@
-project: zebra-consensus
-kind: breaking
-body: 'Updated `zcash_primitives` to 0.32.0-pre.0 and `zcash_transparent` to 0.13.0-pre.0, whose `builder::Error` types convert to `error::TransactionError`, and `orchard` to 0.17.0-pre.0 and `zcash_protocol` to 0.12.0-pre.0, whose types appear in `halo2::Item::new`.'
-time: 2026-12-06T06:55:00.000000000Z

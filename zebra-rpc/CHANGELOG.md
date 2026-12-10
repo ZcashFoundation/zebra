@@ -5,6 +5,31 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [23.0.0] - 2026-12-10
+
+### Breaking Changes
+
+- `getaddressbalance`, `getaddresstxids` and `getaddressutxos` accept post-quantum (PQ) lookup strings beside transparent addresses. They read the transparent and PQ indexes at one best chain tip, merge the answers in chain order, list each transaction once, and apply the 10,000 address limit, `maxEntries` and the 100,000 result limit to both kinds together. A lookup string whose scheme consensus rules do not define adds nothing, and a request that names only such strings reads no state. A PQ UTXO has the canonical lookup string as its `address`, an empty `script`, and an `outputIndex` that counts the legacy outputs first. `Utxo::address` returns the new `UtxoAddress`, which serializes as a string, and `Utxo::new` and `Utxo::into_parts` take and return it. `ValidateAddresses::valid_addresses` takes a `NetworkKind` and returns the new `ValidAddresses`. `gettxout` returns null for a PQ output, and `z_listunifiedreceivers` omits a PQ receiver.
+- Updated `zcash_keys` to 0.18.0-pre.0, whose `address::Address` is returned by `MinerParams::addr`, `zcash_address` to 0.15.0-pre.0, whose `ZcashAddress` is in `config::mining::Config`, and `zcash_protocol` to 0.12.0-pre.0, whose `MemoBytes` is returned by `MinerParams::memo`.
+- Changed BlockchainValuePoolBalances from a six-element array to a seven-element array. The seventh entry reports the fdldf balance. Decoding a valuePools list now requires seven entries.
+
+### Added
+
+- Added `pqvin` and `pqvout` to verbose v7 transaction objects, listing post-quantum transparent inputs and outputs, and `PqInput`, `PqScriptSig` and `PqOutput`; both fields are omitted when empty. At `getblock` verbosity 3, each `pqvin` entry has a `prevout` (`PqPrevout`) with the PQ coin it spends. `zebra_rpc::client` re-exports `PqInput`, `PqScriptSig`, `PqOutput`, `PqPrevout` and `UtxoAddress`.
+- Added `value_pool_deltas` and `coinbase` to `client::TransactionObject` for V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)), with the types `client::ValuePoolDelta`, `CoinbaseObject`, `LockboxDeposit`, `MinerPoll` and `MinerSignal`. `TransactionObject::new` leaves them empty.
+- Included Future Dev and Legal Defense Fund (FDLDF) deposits in v7 coinbase templates on custom networks with an active funding stream for it.
+
+### Changed
+
+- Changed `TransactionTemplate::new_coinbase()` to skip the Sapling receiver of the miner address from NU8, which the draft [ZIP 219](https://zips.z.cash/zip-0219) closes to coinbase outputs, and to return an error naming ZIP 219 when the address has no other receiver. Added `MinerParams::is_sapling_only()`.
+- Changed `client::TransactionTemplate::new_coinbase` and `new_coinbase_with_parent_pools` to build a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8, except at a height that has lockbox disbursements.
+- Raised the MSRV to 1.91.
+- Allowed block templates from NU8 to include V7 transactions that remove value from circulation under ZIP 233. The template's own coinbase still removes no value.
+
+### Fixed
+
+- Preserved the original error code and message when `generate` or `generatetoaddress` fails in its internal `getblocktemplate` or `submitblock` call, instead of returning code -1 with a formatted `ErrorObject` string.
+
 ## [22.0.0] - 2026-12-07
 
 ### Added

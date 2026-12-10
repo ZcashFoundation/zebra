@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: breaking
-body: 'Credited scheduled FDLDF deposits in `Block::chain_value_pool_change`, which returns the new `ValueBalanceError::BlockSubsidy` if it can''t calculate the block subsidy. Exhaustive matches on `ValueBalanceError` need an arm for it.'
-time: 2026-12-10T01:48:46.874754098Z

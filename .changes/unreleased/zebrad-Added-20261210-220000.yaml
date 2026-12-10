@@ -1,4 +1,0 @@
-project: zebrad
-kind: Added
-body: 'Added verification of post-quantum (PQ) transparent spends ([ZIP 273](https://zips.z.cash/zip-0273)) with Bonsai signatures ([ZIP 274](https://zips.z.cash/zip-0274)) from NU8, in blocks and in the mempool. Verbose `getrawtransaction` and `getblock` list PQ inputs and outputs in `pqvin` and `pqvout`, and `getaddressbalance`, `getaddresstxids` and `getaddressutxos` accept PQ lookup strings beside transparent addresses. `z_validateaddress` reports a Unified Address with a PQ receiver as valid. Two parts of the ZIP 273 relay policy are not applied yet: the mempool does not accept a PQ input that spends an output of an unmined transaction, so a wallet has to wait for the first PQ payment to be mined before it spends its output, and it has no 320,000-byte limit on the size of a transaction.'
-time: 2026-12-10T22:00:00.000000000Z

@@ -1,4 +1,0 @@
-project: zebra-state
-kind: breaking
-body: 'Database format v30.0.0 also stores the kind of each transparent coin. A legacy coin''s `utxo_by_out_loc` record keeps its v29 bytes. A post-quantum (PQ) coin''s record is its value with the top bit set, then its format, scheme and commitment, and a v29 reader panics on it. Blocks where a legacy input spends a PQ coin, or a PQ input spends a legacy coin, fail with the new `ValidateContextError::TransparentSpendKindMismatch`, which scores the sending peer 100. `ReadResponse::SpentOutputs` includes the PQ coins that PQ inputs spend. `IntoDisk` is implemented for `transparent::Utxo`.'
-time: 2026-12-08T03:00:00.000000000Z

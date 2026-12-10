@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [17.0.0] - 2026-12-10
+
+### Breaking Changes
+
+- Updated to the new major version of `zebra-chain`, whose types appear in the public API.
+
+### Changed
+
+- Raised the MSRV to 1.91.
+
 ## [16.0.0] - 2026-12-07
 
 ### Changed

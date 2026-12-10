@@ -66,12 +66,12 @@ zcash_proofs = { workspace = true, features = ["multicore", "bundled-prover"] }
 zcash_transparent = { workspace = true }
 zcash_script = { workspace = true }
 
-tower-fallback = { path = "../tower-fallback/", version = "0.2.44" }
-tower-batch-control = { path = "../tower-batch-control/", version = "2.0.0" }
+tower-fallback = { path = "../tower-fallback/", version = "0.2.45" }
+tower-batch-control = { path = "../tower-batch-control/", version = "2.1.0" }
 
 zebra-script = { path = "../zebra-script", version = "18.0.0" }
 zebra-state = { path = "../zebra-state", version = "20.0.0" }
-zebra-node-services = { path = "../zebra-node-services", version = "16.0.1" }
+zebra-node-services = { path = "../zebra-node-services", version = "17.0.0" }
 zebra-chain = { path = "../zebra-chain", version = "18.0.0" }
 
 zcash_protocol.workspace = true
