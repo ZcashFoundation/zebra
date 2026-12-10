@@ -187,7 +187,7 @@ impl TransactionTemplate<NegativeOrZero> {
         let default_memo = MemoBytes::empty();
         let memo = miner_params.memo().unwrap_or(&default_memo);
 
-        // Zebra doesn't accept ZIP 233 amounts, so no burn amount is set here. The
+        // The template's coinbase removes no value under ZIP 233, so it sets no burn amount. The
         // fees ZIP 235 removes from circulation are left out of the miner reward above, and need
         // no transaction field.
 
