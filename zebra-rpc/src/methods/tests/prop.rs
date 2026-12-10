@@ -1057,7 +1057,7 @@ fn get_blockchain_info_reports_configured_nu8() {
 /// 3. rpc service,
 ///
 /// and a handle to the mempool tx queue.
-fn mock_services<Tip>(
+pub(super) fn mock_services<Tip>(
     network: Network,
     chain_tip: Tip,
 ) -> (
