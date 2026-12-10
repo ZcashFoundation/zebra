@@ -32,7 +32,7 @@ pub enum CoinbaseTransactionError {
     #[error("missing lockbox disbursements for NU6.1 activation block")]
     MissingLockboxDisbursements,
 
-    #[error("A funding stream other than the deferred pool must have an address")]
+    #[error("An addressed funding stream must have a payout address")]
     FundingStreamAddressNotFound,
 
     #[error("invalid transparent value balance: {0}")]
@@ -203,19 +203,16 @@ pub fn subsidy_is_valid(
             )?;
         };
 
-        // Check each funding stream output.
-        funding_streams.into_iter().try_for_each(
-            |(receiver, expected_amount)| -> Result<(), CoinbaseTransactionError> {
+        // Only addressed streams create transparent outputs.
+        for (receiver, expected_amount) in funding_streams {
+            if receiver.requires_address() {
                 let addr = funding_stream_address(height, net, receiver)
                     .ok_or(CoinbaseTransactionError::FundingStreamAddressNotFound)?;
-
                 if !has_amount(addr, expected_amount) {
-                    Err(SubsidyError::FundingStreamNotFound)?;
+                    return Err(SubsidyError::FundingStreamNotFound.into());
                 }
-
-                Ok(())
-            },
-        )?;
+            }
+        }
 
         Ok(DeferredPoolBalanceChange::new(deferred_pool_balance_change))
     }
