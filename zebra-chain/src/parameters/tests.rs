@@ -252,10 +252,7 @@ fn nu8_branch_id_and_configured_activation() {
     assert_eq!(u32::from(branch_id), 0x42e1_3092);
     assert_eq!(NetworkUpgrade::try_from(0x42e1_3092).unwrap(), Nu8);
     assert_eq!(Nu7.next_upgrade(), Some(Nu8));
-    assert_eq!(
-        zcash_protocol::consensus::BranchId::try_from(branch_id).unwrap(),
-        zcash_protocol::consensus::BranchId::Nu8
-    );
+    assert_eq!(BranchId::try_from(branch_id).unwrap(), BranchId::Nu8);
     assert_eq!(
         NetworkUpgrade::from(zcash_protocol::consensus::NetworkUpgrade::Nu8),
         Nu8

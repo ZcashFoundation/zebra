@@ -445,18 +445,19 @@ fn legacy_public_testnet_overrides_require_migration() {
 
     let mut pre_nu8: testnet::ConfiguredActivationHeights = public.network.activation_list().into();
     pre_nu8.nu8 = None;
-    let pre_nu7 = testnet::ConfiguredActivationHeights {
-        nu7: None,
-        ..pre_nu8
-    };
-    let [without_nu7, without_nu8] = [pre_nu7, pre_nu8].map(|activation_heights| Config {
+    let with_activation_heights = |activation_heights| Config {
         network: testnet::Parameters::build()
             .with_activation_heights(activation_heights)
             .unwrap()
             .to_network()
             .unwrap(),
         ..public.clone()
+    };
+    let without_nu7 = with_activation_heights(testnet::ConfiguredActivationHeights {
+        nu7: None,
+        ..pre_nu8
     });
+    let without_nu8 = with_activation_heights(pre_nu8);
 
     let mut legacy_funding = public.clone();
     let mut streams: Vec<ConfiguredFundingStreams> = public

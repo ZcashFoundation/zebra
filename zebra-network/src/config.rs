@@ -1093,7 +1093,7 @@ where
             return Err(de::Error::custom(
                 "cannot use default initial peers with incompatible testnet; \
                  for public Testnet, remove explicit consensus overrides from \
-                 [network.testnet_parameters] to use the updated public defaults, including NU7; \
+                 [network.testnet_parameters] to use the updated public defaults; \
                  for a custom network, configure its own initial_testnet_peers and \
                  network_magic distinct from public Testnet",
             ));
@@ -1106,7 +1106,7 @@ where
                 "incompatible testnet parameters require network_magic distinct from public Testnet; \
                  for public Testnet, remove explicit consensus overrides from \
                  [network.testnet_parameters] (including activation_heights and funding_streams) \
-                 to use the updated public defaults, including NU7; for a custom network, configure its own \
+                 to use the updated public defaults; for a custom network, configure its own \
                  network_magic and initial_testnet_peers",
             ));
         }
