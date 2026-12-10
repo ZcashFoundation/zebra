@@ -8,7 +8,10 @@ use super::super::{lockbox_network, stated_subsidy_and_lockbox_deposits_are_vali
 use crate::{
     amount::Amount,
     block::Height,
-    parameters::{subsidy::CoinbaseTransactionError, Network},
+    parameters::{
+        subsidy::{CoinbaseTransactionError, SubsidyError},
+        Network,
+    },
 };
 
 proptest! {
@@ -23,6 +26,20 @@ proptest! {
         prop_assert_eq!(
             verify_lockbox_deposits(&network, height, subsidy, &deposits),
             Ok(())
+        );
+    }
+
+    /// Omitting an active FDLDF deposit is rejected even when Deferred is exactly right.
+    #[test]
+    fn fdldf_missing_deposit(height in 2_u32..20, (subsidy, fdldf, deferred) in allocations()) {
+        let _guard = zebra_test::init();
+
+        let network = lockbox_network(fdldf, deferred);
+        let deposits = [(0, subsidy * deferred / 100)];
+
+        prop_assert_eq!(
+            verify_lockbox_deposits(&network, height, subsidy, &deposits),
+            Err(CoinbaseTransactionError::Subsidy(SubsidyError::CoinbaseLockboxDepositsMismatch))
         );
     }
 }

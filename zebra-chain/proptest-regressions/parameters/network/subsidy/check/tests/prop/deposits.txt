@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc c3397e4ca9d2cad2e465ebbda46c2aec1f63a3984b8550f62b095d9ad1d0d4e7 # shrinks to height = 2, (subsidy, fdldf, deferred) = (200, 1, 1)
+cc f155d01e25466b7d3b8e2d0800ddb7c02f626c638b678179312234032798245d # shrinks to height = 2, (subsidy, fdldf, deferred) = (200, 1, 1)
