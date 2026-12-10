@@ -60,6 +60,10 @@ pub(crate) const FUNDING_STREAM_SPECIFICATION: &str = "https://zips.z.cash/zip-0
 /// [ZIP-1015]: https://zips.z.cash/zip-1015
 pub(crate) const LOCKBOX_SPECIFICATION: &str = "https://zips.z.cash/zip-1015";
 
+/// The specification for the Future Dev and Legal Defense Fund lockbox.
+pub(crate) const FUTURE_DEV_AND_LEGAL_DEFENSE_FUND_SPECIFICATION: &str =
+    "https://zips.z.cash/zip-1018";
+
 /// The number of blocks contained in the post-NU6 funding streams height ranges on Mainnet or Testnet, as specified
 /// in [ZIP-1015](https://zips.z.cash/zip-1015).
 pub(crate) const POST_NU6_FUNDING_STREAM_NUM_BLOCKS: u32 = 420_000;

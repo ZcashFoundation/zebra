@@ -34,9 +34,9 @@ pub use check::{
 
 use constants::{
     BLOSSOM_POW_TARGET_SPACING_RATIO, FUNDING_STREAM_RECEIVER_DENOMINATOR,
-    FUNDING_STREAM_SPECIFICATION, LOCKBOX_SPECIFICATION, MAX_BLOCK_SUBSIDY,
-    NU7_POW_TARGET_SPACING_RATIO, POST_BLOSSOM_HALVING_INTERVAL, POST_NU7_HALVING_INTERVAL,
-    PRE_BLOSSOM_HALVING_INTERVAL,
+    FUNDING_STREAM_SPECIFICATION, FUTURE_DEV_AND_LEGAL_DEFENSE_FUND_SPECIFICATION,
+    LOCKBOX_SPECIFICATION, MAX_BLOCK_SUBSIDY, NU7_POW_TARGET_SPACING_RATIO,
+    POST_BLOSSOM_HALVING_INTERVAL, POST_NU7_HALVING_INTERVAL, PRE_BLOSSOM_HALVING_INTERVAL,
 };
 
 /// The funding stream receiver categories.
@@ -54,6 +54,9 @@ pub enum FundingStreamReceiver {
 
     /// The deferred pool contribution, see [ZIP-1015](https://zips.z.cash/zip-1015) for more details.
     Deferred,
+
+    /// The Future Dev and Legal Defense Fund Lockbox (`FDLDF_POOL`).
+    FutureDevAndLegalDefenseFund,
 }
 
 impl FundingStreamReceiver {
@@ -64,26 +67,29 @@ impl FundingStreamReceiver {
     /// [`zcashd`]: https://github.com/zcash/zcash/blob/3f09cfa00a3c90336580a127e0096d99e25a38d6/src/consensus/funding.cpp#L13-L32
     /// [ZIP-1015]: https://zips.z.cash/zip-1015
     pub fn info(&self, is_post_nu6: bool) -> (&'static str, &'static str) {
-        if is_post_nu6 {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Zcash Community Grants NU6",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                LOCKBOX_SPECIFICATION,
-            )
-        } else {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Major Grants",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                FUNDING_STREAM_SPECIFICATION,
-            )
+        let specification = match self {
+            Self::FutureDevAndLegalDefenseFund => FUTURE_DEV_AND_LEGAL_DEFENSE_FUND_SPECIFICATION,
+            _ if is_post_nu6 => LOCKBOX_SPECIFICATION,
+            _ => FUNDING_STREAM_SPECIFICATION,
+        };
+
+        let name = match self {
+            Self::Ecc => "Electric Coin Company",
+            Self::ZcashFoundation => "Zcash Foundation",
+            Self::MajorGrants if is_post_nu6 => "Zcash Community Grants NU6",
+            Self::MajorGrants => "Major Grants",
+            Self::Deferred => "Lockbox NU6",
+            Self::FutureDevAndLegalDefenseFund => "Future Dev and Legal Defense Fund",
+        };
+
+        (name, specification)
+    }
+
+    /// Whether funding streams for this receiver pay to a transparent address.
+    pub(super) fn requires_address(self) -> bool {
+        match self {
+            Self::Deferred | Self::FutureDevAndLegalDefenseFund => false,
+            Self::Ecc | Self::MajorGrants | Self::ZcashFoundation => true,
         }
     }
 
@@ -142,14 +148,13 @@ impl FundingStreams {
         self.recipients.get(&receiver)
     }
 
-    /// Accepts a target number of addresses that all recipients of this funding stream
-    /// except the [`FundingStreamReceiver::Deferred`] receiver should have.
+    /// Sets the address count for receivers with transparent payouts.
     ///
     /// Extends the addresses for all funding stream recipients by repeating their
     /// existing addresses until reaching the provided target number of addresses.
     pub fn extend_recipient_addresses(&mut self, target_len: usize) {
         for (receiver, recipient) in &mut self.recipients {
-            if receiver.is_deferred() {
+            if !receiver.requires_address() {
                 continue;
             }
 
@@ -366,7 +371,7 @@ fn funding_stream_address_index(
     network: &Network,
     receiver: FundingStreamReceiver,
 ) -> Option<usize> {
-    if receiver == FundingStreamReceiver::Deferred {
+    if !receiver.requires_address() {
         return None;
     }
 
