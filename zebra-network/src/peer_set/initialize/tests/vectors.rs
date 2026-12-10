@@ -1056,6 +1056,106 @@ async fn crawler_does_not_readd_banned_initial_peers() {
     stop_crawler(crawl_task_handle).await;
 }
 
+/// Test that the crawler still re-adds failed initial peers after
+/// `MIN_INITIAL_PEER_RECOVERY_INTERVAL` when it has no established outbound connections
+/// and is stuck dialing unreachable gossiped peers (`ready_candidates > 0` and
+/// `in_flight_dials > 0`).
+#[tokio::test(start_paused = true)]
+async fn crawler_readds_failed_initial_peers_while_stuck_with_unreachable_gossiped_peers() {
+    let _init_guard = zebra_test::init();
+
+    const PEER_COUNT: usize = 2;
+    const UNREACHABLE_GOSSIPED_PEERS: u8 = 20;
+
+    let initial_addrs = initial_peer_addrs(PEER_COUNT);
+    let initial_dials = Arc::new(AtomicUsize::new(0));
+    let outbound_connector = {
+        let initial_addrs = initial_addrs.clone();
+        let initial_dials = initial_dials.clone();
+        service_fn(move |req: OutboundConnectorRequest| {
+            let is_initial = initial_addrs.contains(&req.addr);
+            let initial_dials = initial_dials.clone();
+            async move {
+                if is_initial {
+                    initial_dials.fetch_add(1, Ordering::SeqCst);
+                    return Err::<(PeerSocketAddr, peer::Client), BoxError>(
+                        "test initial peer rejected connection".into(),
+                    );
+                }
+
+                // Simulate slow-timeout unreachable gossiped peers so in-flight dials
+                // and remaining ready gossiped candidates stay non-zero across timer crawls.
+                tokio::time::sleep(constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL * 2).await;
+                Err("test gossiped peer timed out".into())
+            }
+        })
+    };
+
+    let (address_book, _peerset_rx, crawl_task_handle) = spawn_crawler_with_initial_peers(
+        PEER_COUNT,
+        true,
+        CRAWLER_TEST_CRAWL_NEW_PEER_INTERVAL,
+        outbound_connector,
+    )
+    .await;
+
+    // Add unreachable gossiped peers before the initial peers finish failing, so
+    // `ready_candidates` stays > 0 even after all initial peers fail.
+    {
+        let mut book = address_book
+            .lock()
+            .expect("panic in previous thread while accessing the address book");
+        let now = zebra_chain::serialization::DateTime32::now();
+        for i in 1..=UNREACHABLE_GOSSIPED_PEERS {
+            let addr: PeerSocketAddr =
+                SocketAddr::new(Ipv4Addr::new(127, 1, 2, i).into(), 55894).into();
+            book.update(
+                MetaAddr::new_gossiped_meta_addr(addr, PeerServices::NODE_NETWORK, now)
+                    .new_gossiped_change()
+                    .expect("gossiped peer has services"),
+            );
+        }
+    }
+
+    while initial_dials.load(Ordering::SeqCst) < PEER_COUNT {
+        tokio::time::sleep(CRAWLER_TEST_CRAWL_NEW_PEER_INTERVAL).await;
+    }
+
+    // Before the recovery interval elapses, the failed initial peers stay Failed
+    // because gossiped candidates are still being tried.
+    tokio::time::sleep(constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL / 2).await;
+    for peer in initial_peers_in_address_book(&address_book, PEER_COUNT) {
+        assert_eq!(
+            peer.expect("initial peers stay in the address book")
+                .last_connection_state,
+            PeerAddrState::Failed,
+            "expected no re-add while gossiped peers are still ready before the recovery interval",
+        );
+    }
+
+    // Once the node has remained without any established outbound connection for
+    // `MIN_INITIAL_PEER_RECOVERY_INTERVAL`, the crawler must re-add initial peers
+    // even though unreachable gossiped peers are still pending and ready.
+    tokio::time::sleep(
+        constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL + CRAWLER_TEST_CRAWL_NEW_PEER_INTERVAL,
+    )
+    .await;
+    for peer in initial_peers_in_address_book(&address_book, PEER_COUNT) {
+        let peer = peer.expect("initial peers stay in the address book");
+        assert_eq!(
+            peer.last_connection_state,
+            PeerAddrState::NeverAttemptedGossiped,
+            "expected failed initial peers to be re-added after being stuck disconnected",
+        );
+        assert!(
+            peer.last_failure().is_some(),
+            "expected a re-added peer to keep its last failure time",
+        );
+    }
+
+    stop_crawler(crawl_task_handle).await;
+}
+
 /// Returns a fake outbound connector that fails its first `fail_first` dials, then connects
 /// and keeps each connection open, the dial count, and a receiver for the open connections.
 fn counting_connector(
