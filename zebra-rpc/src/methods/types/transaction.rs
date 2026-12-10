@@ -885,12 +885,12 @@ pub struct PqInput {
 }
 
 impl PqInput {
-    fn from_input(input: &zebra_chain::transparent::PqInput) -> Self {
+    fn from_input(input: zebra_chain::transparent::PqInput) -> Self {
         Self {
             txid: input.outpoint.hash.encode_hex(),
             vout: input.outpoint.index,
             script_sig: PqScriptSig {
-                hex: input.unlock_script.clone(),
+                hex: input.unlock_script,
             },
             sequence: input.sequence,
             prevout: None,
@@ -943,11 +943,15 @@ impl PqPrevout {
 
 /// Returns the name of the parameter set that `lock`'s format and scheme select, or `unknown`
 /// when consensus rules define no such set.
+///
+/// Each defined pair is named here, so a pair that a later network upgrade defines reads as
+/// `unknown` until it is added.
 fn parameter_set_name(lock: &zebra_chain::transparent::PqLock) -> &'static str {
-    if lock.is_defined() {
-        "bonsai"
-    } else {
-        "unknown"
+    use zebra_chain::transparent::{PqFormat, PqScheme};
+
+    match (lock.format, lock.scheme) {
+        (PqFormat::ZERO, PqScheme::BONSAI) => "bonsai",
+        _ => "unknown",
     }
 }
 
@@ -1008,7 +1012,12 @@ impl PqOutput {
 /// PQ output `j` has the index `k + j`, where `k` is the number of legacy outputs, because
 /// that is its outpoint index.
 fn pq_output_objects(tx: &Transaction) -> Vec<PqOutput> {
-    let legacy_outputs = tx.outputs().len();
+    if tx.pq_output_count() == 0 {
+        return Vec::new();
+    }
+    let legacy_outputs = tx
+        .transparent_bundle()
+        .map_or(0, |bundle| bundle.vout().len());
 
     tx.pq_outputs()
         .iter()
@@ -1386,7 +1395,11 @@ impl TransactionObject {
                     script_pub_key: ScriptPubKey::from_output(output, network),
                 })
                 .collect(),
-            pq_inputs: tx.pq_inputs().iter().map(PqInput::from_input).collect(),
+            pq_inputs: tx
+                .pq_inputs()
+                .into_iter()
+                .map(PqInput::from_input)
+                .collect(),
             pq_outputs: pq_output_objects(&tx),
             shielded_spends: tx
                 .sapling_spends()

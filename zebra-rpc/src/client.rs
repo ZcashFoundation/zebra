@@ -31,8 +31,9 @@ pub use crate::methods::{
         subsidy::{BlockSubsidy, FundingStream, GetBlockSubsidyResponse},
         transaction::{
             CoinbaseObject, Input, JoinSplit, LockboxDeposit, MinerPoll, MinerSignal, Orchard,
-            OrchardAction, OrchardFlags, Output, Prevout, ScriptPubKey, ScriptSig, ShieldedOutput,
-            ShieldedSpend, TransactionObject, TransactionTemplate, ValuePoolDelta,
+            OrchardAction, OrchardFlags, Output, PqInput, PqOutput, PqPrevout, PqScriptSig,
+            Prevout, ScriptPubKey, ScriptSig, ShieldedOutput, ShieldedSpend, TransactionObject,
+            TransactionTemplate, ValuePoolDelta,
         },
         unified_address::ZListUnifiedReceiversResponse,
         validate_address::ValidateAddressResponse,
@@ -43,7 +44,7 @@ pub use crate::methods::{
     GetAddressUtxosResponseObject, GetBlockHashResponse, GetBlockHeaderResponse,
     GetBlockHeightAndHashResponse, GetBlockResponse, GetBlockTransaction, GetBlockTrees,
     GetBlockchainInfoResponse, GetDeprecationInfoResponse, GetInfoResponse,
-    GetRawTransactionResponse, Hash, SendRawTransactionResponse, Utxo,
+    GetRawTransactionResponse, Hash, SendRawTransactionResponse, Utxo, UtxoAddress,
 };
 
 /// Constants needed by clients of Zebra's RPC server
