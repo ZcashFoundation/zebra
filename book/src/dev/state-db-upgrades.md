@@ -166,6 +166,9 @@ and the key's location rows share `utxo_loc_by_transparent_addr_loc` and
 `tx_loc_by_transparent_addr_loc` with address rows. A reused v29 database has no PQ coins, so its
 PQ key index starts empty.
 
+A development build can have written a v30 cache before `balance_by_pq_key` was added. A read-only
+reader can't create the column family, so start the writer on that cache once before the readers.
+
 Stop Zebra and direct database readers before upgrading. Keep a v29 backup
 outside the active cache for rollback. Disabling `state.delete_old_database`
 only disables cleanup; the upgrade still moves the directory. Restore the backup
