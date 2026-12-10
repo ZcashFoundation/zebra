@@ -401,9 +401,9 @@ pub const TIMESTAMP_TRUNCATION_SECONDS: u32 = 30 * 60;
 /// The current protocol version typically changes before Mainnet and Testnet
 /// network upgrades.
 ///
-/// Advertise NU7 support on Mainnet and Testnet.
-/// See [ZIP 204](https://zips.z.cash/zip-0204#assigning-protocol-versions-to-network-upgrades).
-pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_190);
+/// Advertise NU8 support on Mainnet and Testnet.
+/// See [ZIP 280](https://zips.z.cash/zip-0280#nu8-network-constants).
+pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_210);
 
 /// The default RTT estimate for peer responses.
 ///

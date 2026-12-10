@@ -95,6 +95,34 @@ fn nu7_peer_versions_support_public_and_configured_activation() {
     );
 }
 
+/// ZIP 280's NU8 minimum versions apply from the public Testnet activation height.
+#[test]
+fn nu8_peer_versions_follow_zip_280() {
+    let testnet = Network::new_default_testnet();
+
+    assert_eq!(
+        Version::min_specified_for_upgrade(&Mainnet, Nu8),
+        Version(170_210)
+    );
+    assert_eq!(
+        Version::min_specified_for_upgrade(&testnet, Nu8),
+        Version(170_200)
+    );
+    assert!(CURRENT_NETWORK_PROTOCOL_VERSION >= Version(170_210));
+
+    let activation = Nu8
+        .activation_height(&testnet)
+        .expect("public Testnet schedules NU8");
+    assert_eq!(
+        Version::min_remote_for_height(&testnet, activation.previous().unwrap()),
+        Version(170_180),
+    );
+    assert_eq!(
+        Version::min_remote_for_height(&testnet, activation),
+        Version(170_200),
+    );
+}
+
 /// Test the min_specified_for_upgrade and min_specified_for_height functions for `network` with
 /// extreme values.
 fn version_extremes(network: &Network) {
