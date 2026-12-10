@@ -654,6 +654,45 @@ impl Transaction {
         ValueBalance::from_ironwood_amount(amount)
     }
 
+    /// Get the ZIP 233 NSM value balance (`mValuePoolDeltas[NSMBundleId]`).
+    ///
+    /// Returns the raw signed NSM value pool delta for a V7 transaction, or zero if absent or
+    /// before V7. Valid removals from circulation have a negative delta (`-zip233_amount`): value
+    /// leaves the transparent transaction value pool and enters the NSM reserve (leaves
+    /// circulation).
+    ///
+    /// [ZIP 233]: https://zips.z.cash/zip-0233
+    pub fn nsm_value_balance(&self) -> ValueBalance<NegativeAllowed> {
+        let balance = self
+            .0
+            .value_pool_deltas()
+            .value_delta(zp_tx::zip248::BundleType::ZIP233_NSM)
+            .unwrap_or(ZatBalance::zero());
+
+        let amount: Amount<NegativeAllowed> = Amount::try_from(i64::from(balance))
+            .expect("NSM value balance should be a valid Amount");
+
+        ValueBalance::from_nsm_amount(amount)
+    }
+
+    /// Returns the value this transaction removes from circulation ([ZIP 233]).
+    ///
+    /// For a V7 transaction with a nonpositive NSM value pool delta (`bundleType = 6`), this is
+    /// the negated delta. Returns zero if the delta is absent, positive (invalid under consensus),
+    /// or if this is a pre-V7 transaction.
+    ///
+    /// [ZIP 233]: https://zips.z.cash/zip-0233
+    pub fn zip233_amount(&self) -> Amount<NonNegative> {
+        self.0
+            .value_pool_deltas()
+            .zip233_amount()
+            .map(|amount| {
+                Amount::try_from(u64::from(amount))
+                    .expect("ZIP 233 amount from valid Zatoshis is a valid Amount")
+            })
+            .unwrap_or_else(Amount::zero)
+    }
+
     /// Returns `true` if the Orchard bundle's Halo2 proof has the canonical size for its
     /// action count, or if there is no Orchard bundle.
     ///
@@ -812,8 +851,9 @@ impl Transaction {
         let sapling = self.sapling_value_balance();
         let orchard = self.orchard_value_balance();
         let ironwood = self.ironwood_value_balance();
+        let nsm = self.nsm_value_balance();
 
-        transparent + sprout + sapling + orchard + ironwood
+        transparent + sprout + sapling + orchard + ironwood + nsm
     }
 
     /// Returns the [`transparent::CoinbaseSpendRestriction`] for this transaction,

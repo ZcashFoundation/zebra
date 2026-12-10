@@ -754,9 +754,9 @@ pub const MIN_TRANSPARENT_TX_V5_SIZE: u64 = MIN_TRANSPARENT_TX_SIZE + 4 + 4;
 ///
 /// No other V7 transaction that follows the V7 rules is smaller. A coinbase transaction needs
 /// an output, and a shielded output is much larger than a transparent one. The rules also count
-/// an amount that [ZIP 233] removes from circulation in place of an output, but that ZIP is not
-/// deployed, so Zebra rejects it. A coinbase transaction with that amount and no
-/// output would need two value pool deltas of 10 bytes each, which makes it 57 bytes. A
+/// an amount that [ZIP 233] removes from circulation in place of an output. A coinbase
+/// transaction with that amount and no output needs two value pool deltas of 10 bytes each,
+/// which makes it 57 bytes. A
 /// transaction with no coinbase bundle spends a transparent output or a shielded note, and is
 /// larger than [`MIN_TRANSPARENT_TX_SIZE`].
 ///

@@ -155,6 +155,90 @@ impl V7Coinbase {
 
         Ok(Amount::try_from(i64::from(payout))?)
     }
+
+    /// Builds a transparent-only V7 coinbase transaction that also removes `zip233_amount`
+    /// from circulation ([ZIP 233]).
+    ///
+    /// `zcash_primitives`'s `Builder::set_zip233_amount` is gated behind the `zip-233` feature
+    /// and `zcash_unstable = "zip233"`, so this constructs the transaction directly from
+    /// [`TransactionData::from_parts_with_value_pool_deltas`].
+    ///
+    /// [ZIP 233]: https://zips.z.cash/zip-0233
+    pub fn build_transparent_with_zip233(
+        &self,
+        network: &Network,
+        zip233_amount: Amount<NonNegative>,
+    ) -> Result<Transaction, BoxError> {
+        use zcash_primitives::transaction::zip248::{BundleId, BundleType, BundleVariant};
+        use zcash_protocol::value::ZatBalance;
+
+        let config = self.config()?;
+        let height = compat::height_to_block_height(self.height);
+        let fees = config.transaction_fees();
+        let coinbase_delta = config.bundle().value_pool_delta(fees);
+        let zip233_zats = zats(zip233_amount)?;
+
+        let vout: Vec<TxOut<Zatoshis>> = self
+            .transparent_outputs
+            .iter()
+            .map(|(address, value)| {
+                compat::output_to_txout(&transparent::Output::new(*value, address.script()))
+            })
+            .collect();
+        let transparent_total: i64 = vout
+            .iter()
+            .map(|output| i64::try_from(u64::from(output.value())))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum();
+        let transparent_delta = ZatBalance::from_i64(-transparent_total)?;
+
+        let transparent_bundle = (!vout.is_empty()).then(|| {
+            Bundle::from_parts(
+                Vec::new(),
+                vout,
+                Vec::new(),
+                Vec::new(),
+                zcash_transparent::bundle::Authorized,
+            )
+        });
+
+        let deltas = ValuePoolDeltas::from_entries([
+            (
+                BundleId::new(BundleType::TRANSPARENT, BundleVariant::DEFAULT),
+                transparent_delta,
+            ),
+            (
+                BundleId::new(BundleType::COINBASE, BundleVariant::DEFAULT),
+                coinbase_delta,
+            ),
+            (
+                BundleId::new(BundleType::FEE, BundleVariant::DEFAULT),
+                ZatBalance::from(fees),
+            ),
+            (
+                BundleId::new(BundleType::ZIP233_NSM, BundleVariant::DEFAULT),
+                -zip233_zats,
+            ),
+        ])?;
+
+        let data = TransactionData::<Authorized>::from_parts_with_value_pool_deltas(
+            TxVersion::V7,
+            BranchId::for_height(network, height),
+            0,
+            height,
+            deltas,
+            transparent_bundle,
+            None,
+            None,
+            None,
+            None,
+            Some(config.bundle().clone()),
+            Default::default(),
+        )?;
+
+        Ok(Transaction(data.freeze()?))
+    }
 }
 
 /// Converts a Zebra amount to the amount type of `zcash_protocol`.
@@ -278,7 +362,15 @@ impl Transaction {
         inputs: &[(transparent::OutPoint, transparent::Output)],
         outputs: &[(transparent::Address, Amount<NonNegative>)],
     ) -> Result<Self, BoxError> {
-        Self::signed_transparent_with_version(network, target_height, key, inputs, outputs, None)
+        Self::signed_transparent_with_version(
+            network,
+            target_height,
+            key,
+            inputs,
+            outputs,
+            None,
+            Amount::zero(),
+        )
     }
 
     /// Builds and signs a V7 transaction ([ZIP 248]) like [`Transaction::signed_transparent`].
@@ -299,11 +391,43 @@ impl Transaction {
             inputs,
             outputs,
             Some(TxVersion::V7),
+            Amount::zero(),
+        )
+    }
+
+    /// Builds and signs a V7 transaction ([ZIP 248]) that spends `inputs` to `outputs` and
+    /// removes `zip233_amount` from circulation ([ZIP 233]). NU8 must be active at `target_height`.
+    ///
+    /// Pays the ZIP-317 conventional fee. When `inputs` leave value after `outputs`,
+    /// `zip233_amount`, and the fee, sends the remainder back to `key` as a non-dust change
+    /// output. When `inputs` equal `outputs + zip233_amount + fee` and either `outputs` or
+    /// `zip233_amount` is non-empty/nonzero, omits the change output, allowing a removal-only
+    /// transaction with zero transparent outputs.
+    ///
+    /// [ZIP 233]: https://zips.z.cash/zip-0233
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn signed_transparent_v7_with_zip233(
+        network: &Network,
+        target_height: Height,
+        key: &TransparentSigningKey,
+        inputs: &[(transparent::OutPoint, transparent::Output)],
+        outputs: &[(transparent::Address, Amount<NonNegative>)],
+        zip233_amount: Amount<NonNegative>,
+    ) -> Result<Self, BoxError> {
+        Self::signed_transparent_with_version(
+            network,
+            target_height,
+            key,
+            inputs,
+            outputs,
+            Some(TxVersion::V7),
+            zip233_amount,
         )
     }
 
     /// Builds and signs the transaction of [`Transaction::signed_transparent`] with the given
-    /// version, or with the version that `zcash_primitives` suggests for `target_height`.
+    /// version (or with the version that `zcash_primitives` suggests for `target_height`) and
+    /// ZIP 233 removal amount.
     fn signed_transparent_with_version(
         network: &Network,
         target_height: Height,
@@ -311,35 +435,59 @@ impl Transaction {
         inputs: &[(transparent::OutPoint, transparent::Output)],
         outputs: &[(transparent::Address, Amount<NonNegative>)],
         version: Option<TxVersion>,
+        zip233_amount: Amount<NonNegative>,
     ) -> Result<Self, BoxError> {
         let target_height = compat::height_to_block_height(target_height);
 
-        // The change output counts towards the fee, so it is always added below.
-        let fee = FeeRule::standard()
-            .fee_required(
-                network,
-                target_height,
-                inputs.iter().map(|_| InputSize::STANDARD_P2PKH),
-                std::iter::repeat_n(P2PKH_STANDARD_OUTPUT_SIZE, outputs.len() + 1),
-                0,
-                0,
-                0,
-                0,
-            )
-            .map_err(|err| format!("{err:?}"))?;
+        let fee_for = |output_count: usize| -> Result<Zatoshis, BoxError> {
+            FeeRule::standard()
+                .fee_required(
+                    network,
+                    target_height,
+                    inputs.iter().map(|_| InputSize::STANDARD_P2PKH),
+                    std::iter::repeat_n(P2PKH_STANDARD_OUTPUT_SIZE, output_count),
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .map_err(|err| format!("{err:?}").into())
+        };
 
         let input_total: i64 = inputs
             .iter()
             .map(|(_, output)| output.value().zatoshis())
             .sum();
         let output_total: i64 = outputs.iter().map(|(_, value)| value.zatoshis()).sum();
-        let change = input_total - output_total - i64::try_from(u64::from(fee))?;
-        if change <= 0 {
-            return Err(format!(
-                "inputs ({input_total}) must exceed outputs ({output_total}) plus fee ({fee:?})"
-            )
-            .into());
-        }
+        let zip233_zats = zip233_amount.zatoshis();
+        let zip233_zatoshis = zats(zip233_amount)?;
+
+        // Check whether inputs match outputs + zip233_amount + fee with no change output
+        // (e.g. a ZIP 233 removal-only transaction with zero transparent outputs).
+        let fee_without_change = fee_for(outputs.len())?;
+        let exact_without_change = (!outputs.is_empty() || !zip233_amount.is_zero())
+            && input_total - output_total - zip233_zats
+                == i64::try_from(u64::from(fee_without_change))?;
+
+        let (fee, change_output) = if exact_without_change {
+            (fee_without_change, None)
+        } else {
+            // The change output counts towards the fee, so compute the fee for outputs.len() + 1.
+            let fee = fee_for(outputs.len() + 1)?;
+            let change = input_total - output_total - zip233_zats - i64::try_from(u64::from(fee))?;
+            if change <= 0 {
+                return Err(format!(
+                    "inputs ({input_total}) must exceed outputs ({output_total}) plus zip233 ({zip233_zats}) plus fee ({fee:?})"
+                )
+                .into());
+            }
+            let change_output = (key.address(network.kind()), Amount::try_from(change)?);
+            // The mempool rejects dust outputs as non-standard.
+            if transparent::Output::new(change_output.1, change_output.0.script()).is_dust() {
+                return Err(format!("change ({change}) would be a dust output").into());
+            }
+            (fee, Some(change_output))
+        };
 
         let mut signing_set = TransparentSigningSet::new();
         let pubkey = signing_set.add_key(key.secret);
@@ -353,12 +501,7 @@ impl Transaction {
             )?;
         }
 
-        let change_output = (key.address(network.kind()), Amount::try_from(change)?);
-        // The mempool rejects dust outputs as non-standard.
-        if transparent::Output::new(change_output.1, change_output.0.script()).is_dust() {
-            return Err(format!("change ({change}) would be a dust output").into());
-        }
-        for (address, value) in outputs.iter().chain(std::iter::once(&change_output)) {
+        for (address, value) in outputs.iter().chain(change_output.iter()) {
             builder.add_output(
                 &(*address).try_into()?,
                 Zatoshis::from_u64(u64::from(*value))?,
@@ -379,6 +522,7 @@ impl Transaction {
             bundle,
             inputs,
             fee,
+            zip233_zatoshis,
         )?;
         let sighash_data = PrecomputedSighashData::new(unauthed_tx, &())?;
         let signed_bundle = sighash_data
@@ -403,6 +547,7 @@ impl Transaction {
             signed_bundle,
             inputs,
             fee,
+            zip233_zatoshis,
         )?
         .freeze()?;
 
@@ -412,8 +557,8 @@ impl Transaction {
 
 /// Returns the data of a transaction that has only a transparent bundle and no lock time.
 ///
-/// A V7 transaction states how much value leaves the transparent pool, which is `fee`, the
-/// value of the `spent` outputs that `bundle` does not send to its outputs.
+/// A V7 transaction states how much value leaves the transparent pool, which is `fee + zip233_amount`,
+/// the value of the `spent` outputs that `bundle` does not send to its outputs.
 fn transparent_only<A: Authorization>(
     version: TxVersion,
     branch_id: BranchId,
@@ -421,20 +566,23 @@ fn transparent_only<A: Authorization>(
     bundle: zcash_transparent::bundle::Bundle<A::TransparentAuth, Zatoshis>,
     spent: &[(transparent::OutPoint, transparent::Output)],
     fee: Zatoshis,
+    zip233_amount: Zatoshis,
 ) -> Result<TransactionData<A>, BoxError> {
     if version == TxVersion::V7 {
+        let transparent_balance =
+            (fee + zip233_amount).ok_or("fee + zip233_amount overflowed Zatoshis")?;
         return Ok(TransactionData::from_parts_v7_balanced(
             branch_id,
             0,
             expiry_height,
-            fee.into(),
+            transparent_balance.into(),
             |prevout| {
                 let (_, output) = spent.iter().find(|(outpoint, _)| {
                     (&outpoint.hash.0, outpoint.index) == (prevout.hash(), prevout.n())
                 })?;
                 Zatoshis::from_u64(output.value().into()).ok()
             },
-            Zatoshis::ZERO,
+            zip233_amount,
             Some(bundle),
             None,
             None,

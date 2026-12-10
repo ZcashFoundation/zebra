@@ -350,15 +350,20 @@ impl Block {
         }
 
         if let Some(height) = height {
-            chain_value_pool_change.set_nsm_amount(
-                subsidy::nsm_value_balance_change(
-                    height,
-                    network,
-                    previous_value_pools,
-                    transaction_fees,
-                )
-                .map_err(ValueBalanceError::Nsm)?,
-            );
+            let nsm_change = subsidy::nsm_value_balance_change(
+                height,
+                network,
+                previous_value_pools,
+                transaction_fees,
+            )
+            .map_err(ValueBalanceError::Nsm)?;
+
+            // Each transaction's value balance includes its NSM delta, so the negated sum's NSM
+            // field is already the block's total ZIP 233 removal, `NSMFields(height)`.
+            let zip233_removed = chain_value_pool_change.nsm_amount();
+
+            chain_value_pool_change
+                .set_nsm_amount((nsm_change + zip233_removed).map_err(ValueBalanceError::Nsm)?);
         }
 
         Ok((

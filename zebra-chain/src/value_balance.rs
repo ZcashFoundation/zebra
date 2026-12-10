@@ -87,6 +87,14 @@ where
         }
     }
 
+    /// Creates a [`ValueBalance`] from the given NSM amount.
+    pub fn from_nsm_amount(nsm_amount: Amount<C>) -> Self {
+        ValueBalance {
+            nsm: nsm_amount,
+            ..ValueBalance::zero()
+        }
+    }
+
     /// Get the transparent amount from the [`ValueBalance`].
     pub fn transparent_amount(&self) -> Amount<C> {
         self.transparent
@@ -252,15 +260,20 @@ impl ValueBalance<NegativeAllowed> {
     ///
     /// Design: <https://github.com/ZcashFoundation/zebra/blob/main/book/src/dev/rfcs/0012-value-pools.md#definitions>
     pub fn remaining_transaction_value(&self) -> Result<Amount<NonNegative>, amount::Error> {
-        // Calculated by summing the transparent, sprout, sapling, orchard, and ironwood value
-        // balances, as specified in:
+        // Calculated by summing the transparent, sprout, sapling, orchard, ironwood, and ZIP 233
+        // NSM value balances, as specified in:
         // https://zebra.zfnd.org/dev/rfcs/0012-value-pools.html#definitions
         //
         // The ironwood bundle (NU6.3 onward) contributes to the transaction value pool exactly
         // like the orchard bundle; it is zero for transactions without an ironwood bundle.
         //
+        // From NU8 onward, a V7 transaction's ZIP 233 NSM delta is nonpositive (`-zip233_amount`):
+        // value removed from circulation leaves the transparent transaction value pool and is not
+        // available as a miner fee. It is zero before V7, preserving the existing checked `Amount`
+        // prefix-sum behavior for pre-V7 transactions.
+        //
         // This will error if the remaining value in the transaction value pool is negative.
-        (self.transparent + self.sprout + self.sapling + self.orchard + self.ironwood)?
+        (self.transparent + self.sprout + self.sapling + self.orchard + self.ironwood + self.nsm)?
             .constrain::<NonNegative>()
     }
 }
@@ -303,7 +316,9 @@ impl ValueBalance<NonNegative> {
         let sapling = tx.sapling_value_balance();
         let orchard = tx.orchard_value_balance();
         let ironwood = tx.ironwood_value_balance();
-        let chain_value_pool_change = (transparent + sprout + sapling + orchard + ironwood)?.neg();
+        let nsm = tx.nsm_value_balance();
+        let chain_value_pool_change =
+            (transparent + sprout + sapling + orchard + ironwood + nsm)?.neg();
 
         self.add_chain_value_pool_change(chain_value_pool_change)
     }
