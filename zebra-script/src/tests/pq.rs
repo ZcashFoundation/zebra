@@ -1118,12 +1118,13 @@ fn a_pq_body_refuses_the_160_bit_hashes_and_keeps_sha256() {
     }
 }
 
-/// A spend that Zebra signs and verifies also verifies under the independent PQ spend verifier
-/// of `zcash_transparent`, which computes the commitment, applies the `ZcashT` context and
-/// checks the Bonsai signature with its own code. A flipped byte in the signature fails both.
+/// A spend that Zebra signs also verifies under the PQ spend verifier of `zcash_transparent`,
+/// and a flipped byte in its signature fails both verifiers.
 ///
-/// The signature hash still comes from `zcash_primitives` on both sides, so this doesn't check
-/// it independently.
+/// That verifier has its own commitment, signing context and signature checker. It shares the
+/// script evaluator of `zcash_script`, the Bonsai implementation of `zpq-blake2-160` and the
+/// signature hash with Zebra, so this test checks none of those independently. The
+/// `zip248_pq_vectors` test of `zebra-chain` checks the signature hash.
 #[test]
 fn a_zebra_signed_pq_spend_verifies_under_zcash_transparent() {
     use zcash_transparent::bundle::pq::{
