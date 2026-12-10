@@ -45,6 +45,8 @@ unit_tests:
   # zebrad's metric catalog tests read the dashboards, alert rules, and catalog here.
   - "docker/observability/**"
   - ".github/workflows/tests-unit.yml"
+  # The tier commands are cargo aliases.
+  - ".cargo/config.toml"
   - ".github/actions/setup-zebra-build/**"
   - ".github/scripts/apt-install.sh"
   - ".github/path-filters.yml"

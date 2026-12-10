@@ -1,4 +1,4 @@
-name: Unit Tests
+name: Tests
 
 on:
   pull_request:
@@ -84,8 +84,6 @@ jobs:
       JUNIT_REPORT: target/nextest/ci/junit.xml
       JUNIT_UNIT_REPORT: target/nextest/ci/junit-unit.xml
       JUNIT_INDEXER_REPORT: target/nextest/ci/junit-indexer.xml
-      # Compile feature-gated tests so their selectors can be checked too.
-      TEST_FEATURES: default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -116,7 +114,7 @@ jobs:
           echo "Running the tests on $cpus CPUs"
           rm -f "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
           status=0
-          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features "$TEST_FEATURES" || status=$?
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo test-integration --profile ci --cargo-profile ci-test || status=$?
           if [ -f "$JUNIT_REPORT" ]; then
             mv "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
           fi
@@ -127,7 +125,6 @@ jobs:
         run: |
           python3 - <<'PY'
           import json
-          import os
           import re
           import subprocess
           import tomllib
@@ -142,9 +139,13 @@ jobs:
               for expression in filters:
                   selectors.update(re.findall(r"\btest\(\s*=\s*([^\s)]+)\s*\)", expression))
 
+          # List with the features of the tier aliases, so the listing reuses the test build.
+          with open(".cargo/config.toml", "rb") as config_file:
+              alias = tomllib.load(config_file)["alias"]["test-tier"]
+          features = alias[alias.index("--features") + 1]
           inventory = json.loads(subprocess.check_output([
               "cargo", "nextest", "list", "--profile", "ci", "--cargo-profile", "ci-test",
-              "--locked", "--features", os.environ["TEST_FEATURES"], "--run-ignored=all",
+              "--locked", "--features", features, "--run-ignored=all",
               "--ignore-default-filter", "--message-format", "json",
           ]))
           tests = {name for suite in inventory["rust-suites"].values() for name in suite["testcases"]}
