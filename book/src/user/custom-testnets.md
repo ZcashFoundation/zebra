@@ -60,8 +60,9 @@ The default schedule switches from `MajorGrants` (ZCG) to
 `FutureDevAndLegalDefenseFund` at NU8 and runs it to the third halving, as
 ZIP 1018 specifies. Configured funding streams make the same switch when their
 third group, the post-NU6.1 streams, leaves out `height_range`. Zebra refuses
-to start if that group already pays the fund, or if NU8 splits it and it also
-pays ECC or ZF, because it can't tell how those recipients continue.
+to start if the switch would apply to a group that already pays the fund, or
+if NU8 splits the group and it also pays ECC or ZF, because it can't tell how
+those recipients continue.
 
 A group with a configured `height_range` stays as configured, so a ZCG group
 configured to span NU8 continues paying ZCG through its range. To make the
