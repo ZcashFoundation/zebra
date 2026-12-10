@@ -56,11 +56,15 @@ or, when no legacy fields are present, the network defaults.
 The legacy `post_nu6_funding_streams` field uses post-NU6 defaults even when
 `pre_nu6_funding_streams` is omitted.
 
-To switch from `MajorGrants` (ZCG) to `FutureDevAndLegalDefenseFund` at NU8,
-end the ZCG group at the activation height and start a new group at that
-height with the fund’s share and the original expiry. Include any continuing
-recipients in both groups. Both lockboxes accept an empty address list.
-A ZCG group configured to span NU8 continues paying ZCG through its range.
+Without configured funding streams, the default schedule switches from
+`MajorGrants` (ZCG) to `FutureDevAndLegalDefenseFund` at NU8 and runs it to the
+third halving, as ZIP 1018 specifies.
+
+To make that switch in configured funding streams, end the ZCG group at the
+activation height and start a new group at that height with the fund’s share
+and the original expiry. Include any continuing recipients in both groups.
+Both lockboxes accept an empty address list. A ZCG group configured to span NU8
+continues paying ZCG through its range.
 
 Regtest skips public DNS seeders before resolving initial peers. Explicitly
 configured local peers remain supported.

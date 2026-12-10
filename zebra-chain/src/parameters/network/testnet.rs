@@ -24,8 +24,9 @@ use crate::{
             },
             cumulative_scheduled_issuance_zatoshis, funding_stream_address_period,
             height_for_halving, nsm_reissuance_crossing_height, nu7_funding_stream_end_height,
-            scheduled_block_subsidy, FundingStreamReceiver, FundingStreamRecipient, FundingStreams,
-            ParameterSubsidy, LN2_SCALED, TESTNET_INITIAL_NSM_VALUE_BALANCE,
+            scheduled_block_subsidy, with_fdldf_split, FundingStreamReceiver,
+            FundingStreamRecipient, FundingStreams, ParameterSubsidy, LN2_SCALED,
+            TESTNET_INITIAL_NSM_VALUE_BALANCE,
         },
         ConsensusBranchId, Network, NetworkKind, NetworkUpgrade,
     },
@@ -1089,7 +1090,7 @@ impl ParametersBuilder {
             activation_heights,
             slow_start_interval,
             funding_streams,
-            should_lock_funding_stream_address_period: _,
+            should_lock_funding_stream_address_period: has_configured_funding_streams,
             target_difficulty_limit,
             disable_pow,
             should_allow_unshielded_coinbase_spends,
@@ -1101,6 +1102,18 @@ impl ParametersBuilder {
             checkpoints,
             temporary_orchard_disabling_soft_fork_height,
         } = self;
+
+        // ZIP 1018 moves the default Major Grants share to its lockbox at NU8. Configured
+        // funding streams stay as configured.
+        let funding_streams = if has_configured_funding_streams {
+            funding_streams
+        } else {
+            let nu8_activation = activation_heights
+                .iter()
+                .find_map(|(&height, &upgrade)| (upgrade >= NetworkUpgrade::Nu8).then_some(height));
+            with_fdldf_split(funding_streams, nu8_activation)
+        };
+
         Parameters {
             network_name,
             network_magic,
@@ -1142,9 +1155,10 @@ impl ParametersBuilder {
         let mut network = self.to_network_unchecked();
         self.validate_halving_interval(&network)?;
 
-        // Final check that the configured funding streams will be valid for these Testnet parameters.
-        check_funding_streams(&self.funding_streams)?;
-        for fs in &self.funding_streams {
+        // Final check that the funding streams will be valid for these Testnet parameters. These are
+        // the network's streams, which include the default FDLDF split.
+        check_funding_streams(network.all_funding_streams())?;
+        for fs in network.all_funding_streams() {
             check_funding_stream_address_period(fs, &network)?;
         }
 

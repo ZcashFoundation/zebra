@@ -7,8 +7,8 @@ use crate::parameters::{
     network::{Amount, Height, NonNegative},
     subsidy::{
         constants::POST_NU6_FUNDING_STREAM_NUM_BLOCKS, funding_stream_address_period,
-        nu7_funding_stream_end_height, FundingStreamReceiver, FundingStreamRecipient,
-        FundingStreams,
+        nu7_funding_stream_end_height, with_fdldf_split, FundingStreamReceiver,
+        FundingStreamRecipient, FundingStreams,
     },
     Network, NetworkUpgrade,
 };
@@ -209,8 +209,11 @@ lazy_static! {
     /// - [ZIP-1015](https://zips.z.cash/zip-1015)
     /// - [ZIP-214#funding-streams](https://zips.z.cash/zip-0214#funding-streams)
     ///
+    /// From NU8, [ZIP-1018](https://zips.z.cash/zip-1018) moves the Major Grants share to its
+    /// lockbox, see [`with_fdldf_split`].
+    ///
     /// [7.10.1]: https://zips.z.cash/protocol/protocol.pdf#zip214fundingstreams
-    pub(crate) static ref FUNDING_STREAMS: Vec<FundingStreams> = vec![
+    pub(crate) static ref FUNDING_STREAMS: Vec<FundingStreams> = with_fdldf_split(vec![
         FundingStreams {
             height_range: Height(1_046_400)..Height(2_726_400),
             recipients: [
@@ -268,7 +271,7 @@ lazy_static! {
             .into_iter()
             .collect(),
         },
-    ];
+    ], NetworkUpgrade::Nu8.activation_height(&Network::Mainnet));
 
 }
 

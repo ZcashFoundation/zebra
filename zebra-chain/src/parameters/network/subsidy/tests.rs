@@ -315,6 +315,64 @@ fn nu7_funding_addresses_change_at_the_stretched_period_boundary() -> Result<(),
     Ok(())
 }
 
+/// From NU8 to the third halving, the default Testnet streams pay the Major Grants share into the
+/// FDLDF lockbox. Configured streams stay as configured.
+#[test]
+fn nu8_moves_the_default_major_grants_share_to_the_fdldf_lockbox() -> Result<(), Report> {
+    use FundingStreamReceiver::{Deferred, FutureDevAndLegalDefenseFund, MajorGrants};
+
+    let nu8 = 4_470_000;
+    let builder = Parameters::build().with_activation_heights(ConfiguredActivationHeights {
+        nu8: Some(nu8),
+        ..Network::new_default_testnet().activation_list().into()
+    })?;
+    let network = builder.clone().to_network()?;
+    let third_halving = height_for_halving(3, &network).expect("Testnet has a third halving");
+
+    for (height, receiver) in [
+        (Height(nu8 - 1), MajorGrants),
+        (Height(nu8), FutureDevAndLegalDefenseFund),
+        (third_halving.previous()?, FutureDevAndLegalDefenseFund),
+    ] {
+        let subsidy = scheduled_block_subsidy(height, &network)?;
+        let values = funding_stream_values(height, &network, subsidy)?;
+
+        assert_eq!(values.len(), 2, "{height:?}");
+        assert!(values.contains_key(&Deferred), "{height:?}");
+        assert_eq!(
+            values[&receiver].zatoshis(),
+            subsidy.zatoshis() * 8 / 100,
+            "{height:?}"
+        );
+    }
+    assert!(network.funding_streams(third_halving).is_none());
+
+    let configured = builder
+        .with_funding_streams(
+            constants::testnet::FUNDING_STREAMS
+                .iter()
+                .map(Into::into)
+                .collect(),
+        )
+        .to_network()?;
+    let streams = configured
+        .funding_streams(Height(nu8))
+        .expect("the configured streams span NU8");
+    assert!(streams.recipient(MajorGrants).is_some());
+    assert!(streams.recipient(FutureDevAndLegalDefenseFund).is_none());
+
+    // The address check counts the split streams. With only an NU8 height, the unsplit Major
+    // Grants range would need more addresses than the defaults provide.
+    Parameters::build()
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu8: Some(4_400_000),
+            ..Default::default()
+        })?
+        .to_network()?;
+
+    Ok(())
+}
+
 #[test]
 fn cumulative_issuance_matches_the_schedule() -> Result<(), Report> {
     assert_eq!(

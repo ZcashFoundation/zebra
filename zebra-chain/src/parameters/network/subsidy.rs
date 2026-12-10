@@ -163,6 +163,49 @@ impl FundingStreams {
     }
 }
 
+/// Applies [ZIP 1018] at NU8 activation `A` to the last of `funding_streams`, the streams that run
+/// to the third halving: their Major Grants share ends at `A`, and from `A` to the end of their
+/// range the same share goes to [`FundingStreamReceiver::FutureDevAndLegalDefenseFund`]. The other
+/// recipients don't change.
+///
+/// The last streams end at `A` if they span it, followed by the FDLDF streams from `A`. Without
+/// NU8 or a Major Grants recipient, or with `A` at or after their end, nothing changes. With `A`
+/// at or before their start, their whole range pays FDLDF.
+///
+/// [ZIP 1018]: https://zips.z.cash/zip-1018
+pub(super) fn with_fdldf_split(
+    mut funding_streams: Vec<FundingStreams>,
+    nu8_activation: Option<Height>,
+) -> Vec<FundingStreams> {
+    let Some(last) = funding_streams.last_mut() else {
+        return funding_streams;
+    };
+    let (Some(nu8_activation), Some(numerator)) = (
+        nu8_activation.filter(|activation| *activation < last.height_range.end),
+        last.recipient(FundingStreamReceiver::MajorGrants)
+            .map(FundingStreamRecipient::numerator),
+    ) else {
+        return funding_streams;
+    };
+
+    let mut fdldf_recipients = last.recipients.clone();
+    fdldf_recipients.remove(&FundingStreamReceiver::MajorGrants);
+    fdldf_recipients.insert(
+        FundingStreamReceiver::FutureDevAndLegalDefenseFund,
+        FundingStreamRecipient::new::<[&str; 0], &str>(numerator, []),
+    );
+
+    if nu8_activation <= last.height_range.start {
+        last.recipients = fdldf_recipients;
+    } else {
+        let fdldf = FundingStreams::new(nu8_activation..last.height_range.end, fdldf_recipients);
+        last.height_range.end = nu8_activation;
+        funding_streams.push(fdldf);
+    }
+
+    funding_streams
+}
+
 /// A funding stream recipient as specified in [protocol specification §7.10.1][7.10.1]
 ///
 /// [7.10.1]: https://zips.z.cash/protocol/protocol.pdf#zip214fundingstreams

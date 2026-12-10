@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: Checked FDLDF lockbox deposits in coinbase transactions. The FDLDF funding stream needs no output, counts toward the coinbase's total output, and is lockbox 1 in V7 coinbase deposits. From NU8, the built-in Mainnet and default Testnet schedules pay the Major Grants share into the FDLDF lockbox until the third halving.
+time: 2026-12-10T20:00:00.000000000Z

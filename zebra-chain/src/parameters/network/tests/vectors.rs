@@ -361,7 +361,8 @@ fn implicit_nu7_activation_matches_explicit_nu7() -> Result<(), ParametersBuilde
         nu8: Some(nu8),
         ..(&Network::new_default_testnet().activation_list()).into()
     };
-    let funding_stream_ranges = |activation_heights| -> Result<_, ParametersBuilderError> {
+    // NU7 moves the end of the last streams. NU8 also splits them for ZIP 1018, at its own height.
+    let funding_stream_end = |activation_heights| -> Result<_, ParametersBuilderError> {
         let Network::Testnet(params) = testnet::Parameters::build()
             .with_activation_heights(activation_heights)?
             .to_network()?
@@ -370,12 +371,11 @@ fn implicit_nu7_activation_matches_explicit_nu7() -> Result<(), ParametersBuilde
         };
         Ok(params
             .funding_streams()
-            .iter()
-            .map(|streams| streams.height_range().clone())
-            .collect::<Vec<_>>())
+            .last()
+            .map(|streams| streams.height_range().end))
     };
 
-    let explicit = funding_stream_ranges(with_nu7_and_nu8(Some(nu7), nu7 + 1))?;
+    let explicit = funding_stream_end(with_nu7_and_nu8(Some(nu7), nu7 + 1))?;
     for implicit in [
         // NU8 at NU7's height replaces NU7's entry in the activation list.
         with_nu7_and_nu8(Some(nu7), nu7),
@@ -385,7 +385,7 @@ fn implicit_nu7_activation_matches_explicit_nu7() -> Result<(), ParametersBuilde
             NetworkUpgrade::Nu7.activation_height(&test_networks::with_activations(implicit)),
             Some(Height(nu7)),
         );
-        assert_eq!(funding_stream_ranges(implicit)?, explicit, "{implicit:?}");
+        assert_eq!(funding_stream_end(implicit)?, explicit, "{implicit:?}");
 
         testnet::Parameters::build()
             .with_activation_heights(implicit)?
