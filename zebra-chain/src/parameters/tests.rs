@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 
+use zcash_protocol::consensus::BranchId;
+
 use crate::block;
 
 use super::*;
@@ -180,7 +182,6 @@ fn nu7_branch_id_and_transaction_formats() {
         serialization::{ZcashDeserializeInto, ZcashSerialize},
         transaction::{HashType, Transaction},
     };
-    use zcash_protocol::consensus::BranchId;
 
     let branch_id = Nu7.branch_id().expect("NU7 has an assigned branch ID");
     assert_eq!(u32::from(branch_id), 0x7719_0ad9);
@@ -238,13 +239,12 @@ fn nu7_branch_id_and_transaction_formats() {
     }
 }
 
-/// NU8 follows NU7 with its own branch ID, is unscheduled on public networks, and can be
-/// configured on Regtest, where it keeps NU7's block spacing and averaging window.
+/// NU8 has its own branch ID and activates on Regtest at the configured height.
 #[test]
 fn nu8_branch_id_and_configured_activation() {
     use chrono::Duration;
 
-    use super::{test_networks, testnet::ConfiguredActivationHeights};
+    use super::testnet::ConfiguredActivationHeights;
 
     let _init_guard = zebra_test::init();
 
@@ -261,13 +261,15 @@ fn nu8_branch_id_and_configured_activation() {
         Nu8
     );
 
-    for network in test_networks::public() {
-        assert_eq!(Nu8.activation_height(&network), None, "{network}");
-    }
-
     let activation_heights: ConfiguredActivationHeights =
         serde_json::from_str(r#"{ "NU7": 10, "NU8": 20 }"#).unwrap();
     assert_eq!(activation_heights.nu8, Some(20));
+
+    let without_nu8 = test_networks::with_activations(ConfiguredActivationHeights {
+        nu8: None,
+        ..activation_heights
+    });
+    assert_eq!(Nu8.activation_height(&without_nu8), None);
 
     let regtest = test_networks::with_activations(activation_heights);
     let nu8_height = block::Height(20);
@@ -290,11 +292,34 @@ fn nu8_branch_id_and_configured_activation() {
     assert_eq!(Nu8.averaging_window(), Nu7.averaging_window());
 }
 
+/// Public Testnet switches consensus and transaction signing to NU8 at its agreed height.
+#[test]
+fn public_testnet_nu8_activation() -> Result<(), color_eyre::Report> {
+    let _test_guard = zebra_test::init();
+    let activation = block::Height(4_726_000);
+
+    for network in [
+        Network::new_default_testnet(),
+        testnet::Parameters::build().to_network()?,
+    ] {
+        assert_eq!(Nu8.activation_height(&network), Some(activation));
+
+        for (height, upgrade, branch) in [
+            (activation.previous()?, Nu7, BranchId::Nu7),
+            (activation, Nu8, BranchId::Nu8),
+        ] {
+            assert_eq!(NetworkUpgrade::current(&network, height), upgrade);
+            assert_eq!(BranchId::for_height(&network, height.0.into()), branch);
+        }
+    }
+
+    Ok(())
+}
+
 /// Public Testnet changes consensus and SDK transaction signing together at ZIP 259's height.
 #[test]
 fn public_testnet_nu7_activation() -> Result<(), color_eyre::Report> {
     use chrono::Duration;
-    use zcash_protocol::consensus::BranchId;
 
     use crate::{
         amount::Amount,
