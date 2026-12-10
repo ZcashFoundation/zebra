@@ -5,7 +5,7 @@
 //! [tower-balance]: https://github.com/tower-rs/tower/tree/master/tower/src/balance
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -574,7 +574,7 @@ async fn limit_initial_peers(
     // Initial peers are limited because:
     // - the number of initial peers is limited
     // - this code runs at startup, then at most once every
-    //   `MIN_INITIAL_PEER_RECOVERY_INTERVAL` while the node has no outbound peers
+    //   `MIN_INITIAL_PEER_RECOVERY_INTERVAL` while the node has no established outbound peers
     //
     // # Correctness
     //
@@ -1066,9 +1066,12 @@ enum CrawlerAction {
     DemandCrawlFinished,
     /// Clear a finished TimerCrawl, with `ready_candidates` candidates ready after crawling.
     TimerCrawlFinished { ready_candidates: usize },
-    /// Clear a finished re-add of the initial peers, which left `ready_candidates`
-    /// candidates ready to dial.
-    InitialPeersReadded { ready_candidates: usize },
+    /// Clear a finished re-add of the initial peers, with the chosen `recovered_peers`
+    /// and the number of `ready_candidates` left ready to dial.
+    InitialPeersReadded {
+        recovered_peers: HashSet<PeerSocketAddr>,
+        ready_candidates: usize,
+    },
 }
 
 /// Given a channel `demand_rx` that signals a need for new peers, try to find
@@ -1091,8 +1094,8 @@ enum CrawlerAction {
 /// permanent internal error. Transient errors and individual peer errors should
 /// be handled within the crawler.
 ///
-/// If a timer crawl finishes with no established outbound connections and either no ready
-/// candidates or no established outbound connections for at least
+/// If a timer crawl finishes with no ready candidates and no outbound connections or
+/// handshakes, or with no established outbound connections for at least
 /// [`constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL`], re-add the initial peers to the
 /// address book, at most once every [`constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL`].
 /// This resolves the DNS seeders and reloads the disk cache again, and makes failed
@@ -1172,6 +1175,7 @@ where
     let has_initial_peer_sources = !config.initial_peer_hostnames().is_empty()
         || (config.cache_dir.is_enabled() && !config.network.local_initial_peers_only());
     let mut last_initial_peer_readd: Option<Instant> = None;
+    let mut pending_recovered_peers: VecDeque<PeerSocketAddr> = VecDeque::new();
     let mut disconnected_since: Option<Instant> =
         (active_outbound_connections.open_count() == 0).then(Instant::now);
 
@@ -1228,12 +1232,14 @@ where
             // Spawned tasks
             Ok(DemandHandshakeOrCrawl) => {
                 let mut next_peer_service = next_peer_service.clone();
+                let address_book_service = address_book_service.clone();
                 let crawl_service = crawl_service.clone();
                 let outbound_connector = outbound_connector.clone();
                 let peerset_tx = peerset_tx.clone();
                 let address_book_updater = address_book_updater.clone();
                 let demand_tx = demand_tx.clone();
                 let network = config.network.clone();
+                let recovered_peer = pending_recovered_peers.pop_front();
 
                 // Increment the connection count before we spawn the connection.
                 let outbound_connection_tracker = active_outbound_connections.track_connection();
@@ -1249,11 +1255,42 @@ where
                 // rate-limited. So the next peer pacing is awaited inside the spawned task.
                 handshakes.spawn(
                     async move {
-                        // Try to get the next available peer for a handshake.
+                        // Prefer a recovered initial peer ahead of untried gossiped peers,
+                        // while still enforcing bans and reconnection delays via the address book.
+                        let mut candidate = None;
+                        if let Some(addr) = recovered_peer {
+                            candidate = match address_book_service
+                                .oneshot(AddressBookRequest::AttemptReconnectPeer(addr))
+                                .boxed()
+                                .await
+                            {
+                                Ok(
+                                    crate::address_book_updater::AddressBookResponse::NextReconnectPeer(
+                                        peer,
+                                    ),
+                                ) => peer,
+                                Ok(_) => unreachable!(
+                                    "AttemptReconnectPeer always returns NextReconnectPeer"
+                                ),
+                                Err(error) => {
+                                    debug!(
+                                        ?error,
+                                        ?addr,
+                                        "error checking recovered initial peer, is Zebra shutting down?"
+                                    );
+                                    None
+                                }
+                            };
+                        }
+
+                        // Otherwise try to get the next available peer for a handshake.
                         //
                         // The next peer request is served by the address book updater
                         // task, so it shouldn't hang.
-                        let candidate = next_reconnect_peer(&mut next_peer_service).await;
+                        let candidate = match candidate {
+                            Some(candidate) => Some(candidate),
+                            None => next_reconnect_peer(&mut next_peer_service).await,
+                        };
 
                         if let Some(candidate) = candidate {
                             // we don't need to spawn here, because there's nothing running concurrently
@@ -1351,11 +1388,9 @@ where
                 // interval with no established outbound connections (even if unverified
                 // gossiped candidates are still ready or being dialed).
                 let idle_without_peers = ready_candidates == 0 && total_outbound_connections == 0;
-                let stuck_without_established_peers =
-                    established_outbound_connections == 0 && stuck_disconnected;
                 if has_initial_peer_sources
                     && readd_is_due
-                    && (idle_without_peers || stuck_without_established_peers)
+                    && (idle_without_peers || stuck_disconnected)
                 {
                     warn!(
                         ?ready_candidates,
@@ -1372,28 +1407,42 @@ where
                         async move {
                             // Resolving DNS retries until it finds a peer when there are no
                             // cached peers, so stop it before the next re-add.
-                            let re_add = tokio::time::timeout(
+                            let recovered_peers = match tokio::time::timeout(
                                 constants::INITIAL_PEER_RECOVERY_TIMEOUT,
                                 limit_initial_peers(&config, &address_book_service),
                             )
-                            .await;
-                            if re_add.is_err() {
-                                info!(
-                                    timeout = ?constants::INITIAL_PEER_RECOVERY_TIMEOUT,
-                                    "timed out resolving the initial peers, \
-                                     retrying after the next recovery interval",
-                                );
-                            }
+                            .await
+                            {
+                                Ok(peers) => peers,
+                                Err(_elapsed) => {
+                                    info!(
+                                        timeout = ?constants::INITIAL_PEER_RECOVERY_TIMEOUT,
+                                        "timed out resolving the initial peers, \
+                                         retrying after the next recovery interval",
+                                    );
+                                    HashSet::new()
+                                }
+                            };
 
                             let ready_candidates = ready_peer_count(&address_book_service).await;
 
-                            Ok(InitialPeersReadded { ready_candidates })
+                            Ok(InitialPeersReadded {
+                                recovered_peers,
+                                ready_candidates,
+                            })
                         }
                         .in_current_span(),
                     );
                 }
             }
-            Ok(InitialPeersReadded { ready_candidates }) => {
+            Ok(InitialPeersReadded {
+                recovered_peers,
+                ready_candidates,
+            }) => {
+                // Queue recovered initial peers ahead of untried gossiped peers for the
+                // next outbound dials, even if all outbound slots are currently busy.
+                pending_recovered_peers = recovered_peers.into_iter().collect();
+
                 // Recompute spare capacity after DNS resolution finishes so dials that
                 // failed while resolving initial peers don't suppress recovery demand.
                 let spare_capacity = config

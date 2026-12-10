@@ -183,7 +183,8 @@ pub const FIND_BUSY_SERVING_PEER_WAIT_TIMEOUT: Duration = Duration::from_millis(
 pub const DEFAULT_CRAWL_NEW_PEER_INTERVAL: Duration = Duration::from_secs(61);
 
 /// The minimum time between re-adds of the initial peers, while the peer crawler has
-/// no outbound connections and no candidates ready to dial.
+/// no outbound connections or handshakes and no candidates ready to dial, or has had
+/// no established outbound connections for at least this interval.
 ///
 /// Each re-add resolves the DNS seeders and reloads the disk cache, and lets failed
 /// initial peers be attempted again after [`MIN_PEER_RECONNECTION_DELAY`].

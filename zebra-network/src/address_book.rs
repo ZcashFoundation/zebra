@@ -726,6 +726,39 @@ impl AddressBook {
         !same_ip_peer.has_connection_recently_responded(chrono_now)
     }
 
+    /// Returns `true` if `peer` is currently eligible for a reconnection attempt.
+    fn is_reconnection_peer(
+        &self,
+        peer: &MetaAddr,
+        instant_now: Instant,
+        chrono_now: chrono::DateTime<Utc>,
+    ) -> bool {
+        !peer.is_inbound()
+            && !self.bans.is_banned(peer.addr.ip())
+            && peer.is_ready_for_connection_attempt(instant_now, chrono_now, &self.network)
+            && self.is_ready_for_connection_attempt_with_ip(&peer.addr.ip(), chrono_now)
+    }
+
+    /// If `addr` is in the address book and eligible for a reconnection attempt,
+    /// mark it as [`AttemptPending`](crate::PeerAddrState::AttemptPending) and return it.
+    pub(crate) fn attempt_reconnect_peer(
+        &mut self,
+        addr: PeerSocketAddr,
+        instant_now: Instant,
+        chrono_now: chrono::DateTime<Utc>,
+    ) -> Option<MetaAddr> {
+        let is_eligible = {
+            let _guard = self.span.enter();
+            self.by_addr
+                .get(&addr)
+                .is_some_and(|peer| self.is_reconnection_peer(peer, instant_now, chrono_now))
+        };
+        if !is_eligible {
+            return None;
+        }
+        self.update(MetaAddr::new_reconnect(addr))
+    }
+
     /// Return an iterator over peers that are due for a reconnection attempt,
     /// in reconnection attempt order.
     pub fn reconnection_peers(
@@ -739,12 +772,7 @@ impl AddressBook {
         // The peers are already stored in sorted order.
         self.by_addr
             .values()
-            .filter(move |peer| {
-                !peer.is_inbound()
-                    && !self.bans.is_banned(peer.addr.ip())
-                    && peer.is_ready_for_connection_attempt(instant_now, chrono_now, &self.network)
-                    && self.is_ready_for_connection_attempt_with_ip(&peer.addr.ip(), chrono_now)
-            })
+            .filter(move |peer| self.is_reconnection_peer(peer, instant_now, chrono_now))
             .cloned()
     }
 

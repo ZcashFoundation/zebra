@@ -83,6 +83,11 @@ pub enum AddressBookRequest {
     /// The returned count is a snapshot: candidates can become ready or be
     /// attempted by other tasks immediately afterwards.
     ReadyPeerCount,
+
+    /// Attempt a reconnection to a specific `addr` if it is currently eligible
+    /// for a connection attempt, marking it as
+    /// [`AttemptPending`](crate::PeerAddrState::AttemptPending) atomically.
+    AttemptReconnectPeer(crate::PeerSocketAddr),
 }
 
 /// A response from the address book updater task.
@@ -252,6 +257,12 @@ impl AddressBookHandler {
                     .count();
 
                 AddressBookResponse::ReadyPeerCount(ready_peer_count)
+            }
+
+            AddressBookRequest::AttemptReconnectPeer(addr) => {
+                let peer = address_book.attempt_reconnect_peer(addr, Instant::now(), Utc::now());
+
+                AddressBookResponse::NextReconnectPeer(peer)
             }
         }
     }

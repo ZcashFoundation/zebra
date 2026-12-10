@@ -1182,6 +1182,99 @@ async fn crawler_readds_failed_initial_peers_while_stuck_with_unreachable_gossip
     stop_crawler(crawl_task_handle).await;
 }
 
+/// Test that recovered initial peers are dialed directly ahead of untried gossiped
+/// peers when spare outbound capacity is available after `MIN_INITIAL_PEER_RECOVERY_INTERVAL`.
+#[tokio::test(start_paused = true)]
+async fn crawler_dials_recovered_initial_peers_ahead_of_untried_gossiped_peers() {
+    let _init_guard = zebra_test::init();
+
+    const PEER_COUNT: usize = 2;
+    const UNREACHABLE_GOSSIPED_PEERS: u8 = 100;
+
+    let initial_addrs = initial_peer_addrs(PEER_COUNT);
+    let initial_dials = Arc::new(AtomicUsize::new(0));
+    let gossip_dials = Arc::new(AtomicUsize::new(0));
+    let outbound_connector = {
+        let initial_addrs = initial_addrs.clone();
+        let initial_dials = initial_dials.clone();
+        let gossip_dials = gossip_dials.clone();
+        service_fn(move |req: OutboundConnectorRequest| {
+            let is_initial = initial_addrs.contains(&req.addr);
+            let initial_dials = initial_dials.clone();
+            let gossip_dials = gossip_dials.clone();
+            let _tracker = req.connection_tracker;
+            async move {
+                let _tracker = _tracker;
+                if is_initial {
+                    initial_dials.fetch_add(1, Ordering::SeqCst);
+                    return Err::<(PeerSocketAddr, peer::Client), BoxError>(
+                        "test initial peer rejected connection".into(),
+                    );
+                }
+
+                // Hold 4 of the 6 outbound slots across recovery, and let the other 2
+                // slots turn over every 30s so a slot frees up right after recovery while
+                // many untried gossiped peers remain ready in the address book.
+                let dial_num = gossip_dials.fetch_add(1, Ordering::SeqCst);
+                if dial_num < 4 {
+                    tokio::time::sleep(constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL * 2).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                Err("test gossiped peer timed out".into())
+            }
+        })
+    };
+
+    // Start without initial peers in the address book so they are immediately eligible
+    // once recovery adds them, while untried gossiped peers with recent timestamps
+    // would otherwise sort ahead of them in `MetaAddr::cmp`.
+    let (address_book, _peerset_rx, crawl_task_handle) = spawn_crawler_with_initial_peers(
+        PEER_COUNT,
+        false,
+        CRAWLER_TEST_CRAWL_NEW_PEER_INTERVAL,
+        outbound_connector,
+    )
+    .await;
+
+    {
+        let mut book = address_book
+            .lock()
+            .expect("panic in previous thread while accessing the address book");
+        let now = zebra_chain::serialization::DateTime32::now();
+        for i in 1..=UNREACHABLE_GOSSIPED_PEERS {
+            let addr: PeerSocketAddr =
+                SocketAddr::new(Ipv4Addr::new(127, 1, 2, i).into(), 55894).into();
+            book.update(
+                MetaAddr::new_gossiped_meta_addr(addr, PeerServices::NODE_NETWORK, now)
+                    .new_gossiped_change()
+                    .expect("gossiped peer has services"),
+            );
+        }
+    }
+
+    tokio::time::sleep(constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL + Duration::from_secs(60))
+        .await;
+
+    let remaining_ready_gossip = address_book
+        .lock()
+        .expect("panic in previous thread while accessing the address book")
+        .reconnection_peers(std::time::Instant::now(), chrono::Utc::now())
+        .filter(|peer| !initial_addrs.contains(&peer.addr))
+        .count();
+    assert!(
+        remaining_ready_gossip > 0,
+        "expected untried gossiped peers to still be ready in the address book",
+    );
+    assert_eq!(
+        initial_dials.load(Ordering::SeqCst),
+        PEER_COUNT,
+        "expected recovered initial peers to be dialed directly ahead of untried gossip",
+    );
+
+    stop_crawler(crawl_task_handle).await;
+}
+
 /// Test that the crawler does not re-add failed initial peers when one outbound connection
 /// is established and another dial task is still unfinished after dropping its tracker.
 #[tokio::test(start_paused = true)]
