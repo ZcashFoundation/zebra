@@ -1,6 +1,6 @@
 //! Randomised property tests for Zcash blocks.
 
-use std::{env, io::ErrorKind};
+use std::{env, io::ErrorKind, ops::Range};
 
 use proptest::{prelude::*, test_runner::Config};
 
@@ -9,8 +9,17 @@ use hex::{FromHex, ToHex};
 use zebra_test::prelude::*;
 
 use crate::{
-    parameters::GENESIS_PREVIOUS_BLOCK_HASH,
+    parameters::{
+        subsidy::{block_subsidy_with_parent_pools, FundingStreamReceiver},
+        testnet::{
+            ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
+            ConfiguredFundingStreams, RegtestParameters,
+        },
+        NetworkKind, GENESIS_PREVIOUS_BLOCK_HASH,
+    },
     serialization::{SerializationError, ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
+    tests::partition_total,
+    transaction::LockTime,
 };
 
 use super::super::{
@@ -395,4 +404,162 @@ proptest! {
         };
         super::vectors::assert_parallel_decode_matches_serial(&block.zcash_serialize_to_vec()?);
     }
+}
+
+proptest! {
+    /// Inside its range, FDLDF earns its share of the subsidy including any NSM reissuance.
+    #[test]
+    fn fdldf_active_block_delta(
+        (range, height) in fdldf_range().prop_flat_map(|range| {
+            let inside = prop_oneof![Just(range.start), Just(range.end - 1), range.clone()];
+            (Just(range), inside)
+        }),
+        funding in any::<FundingInputs>(),
+        nsm_amount in nsm_reserve(),
+        reissuance_height in prop::option::of(2_u32..=128),
+    ) {
+        let _test_guard = zebra_test::init();
+
+        let network = funding.network(range, reissuance_height.unwrap_or(height));
+        let mut parent = ValueBalance::zero();
+        parent.set_nsm_amount(nsm_amount);
+        let height = Height(height);
+
+        let subsidy = block_subsidy_with_parent_pools(height, &network, parent)?;
+
+        let delta = fdldf_block_delta(height, &network, parent)?;
+
+        let expected = subsidy.zatoshis() * funding.fdldf_share / 100;
+        prop_assert_eq!(delta.zatoshis(), expected);
+    }
+}
+
+/// Generates short, nonempty funding intervals before the first Regtest halving.
+fn fdldf_range() -> impl Strategy<Value = Range<u32>> {
+    (10_u32..100, 1_u32..16).prop_map(|(start, length)| start..start + length)
+}
+
+/// The other receivers' independent ranges and the five receivers' subsidy shares.
+#[derive(Debug)]
+struct FundingInputs {
+    other_ranges: [Range<u32>; 4],
+    other_shares: [i64; 4],
+    fdldf_share: i64,
+}
+
+impl Arbitrary for FundingInputs {
+    type Parameters = ();
+    type Strategy = BoxedStrategy<Self>;
+
+    fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
+        let shares = prop_oneof![Just(100_i64), 0_i64..=100]
+            .prop_flat_map(|total| partition_total(total, 5));
+
+        (prop::array::uniform4(fdldf_range()), shares)
+            .prop_map(|(other_ranges, shares)| {
+                let [ecc, foundation, grants, deferred, fdldf_share] = shares
+                    .try_into()
+                    .expect("five receiver shares were requested");
+                FundingInputs {
+                    other_ranges,
+                    other_shares: [ecc, foundation, grants, deferred],
+                    fdldf_share,
+                }
+            })
+            .boxed()
+    }
+}
+
+impl FundingInputs {
+    /// Splits overlapping receiver ranges at their endpoints into disjoint schedule entries.
+    fn network(&self, fdldf_range: Range<u32>, reissuance_height: u32) -> Network {
+        let receivers = [
+            FundingStreamReceiver::Ecc,
+            FundingStreamReceiver::ZcashFoundation,
+            FundingStreamReceiver::MajorGrants,
+            FundingStreamReceiver::Deferred,
+            FundingStreamReceiver::FutureDevAndLegalDefenseFund,
+        ];
+        let ranges = self.other_ranges.iter().chain([&fdldf_range]);
+        let shares = self.other_shares.into_iter().chain([self.fdldf_share]);
+        let streams: Vec<_> = ranges.zip(receivers).zip(shares).collect();
+        let mut endpoints: Vec<_> = streams
+            .iter()
+            .flat_map(|((range, _), _)| [range.start, range.end])
+            .collect();
+        endpoints.sort_unstable();
+        endpoints.dedup();
+
+        let address = transparent::Address::from_pub_key_hash(NetworkKind::Testnet, [0; 20]);
+        let entries = endpoints.windows(2).map(|bounds| {
+            let recipients = streams
+                .iter()
+                .filter(|((range, _), _)| range.contains(&bounds[0]))
+                .map(|((_, receiver), share)| ConfiguredFundingStreamRecipient {
+                    receiver: *receiver,
+                    numerator: u64::try_from(*share).expect("partition shares are nonnegative"),
+                    addresses: match receiver {
+                        FundingStreamReceiver::Deferred
+                        | FundingStreamReceiver::FutureDevAndLegalDefenseFund => None,
+                        _ => Some(vec![address.to_string()]),
+                    },
+                })
+                .collect();
+            ConfiguredFundingStreams {
+                height_range: Some(Height(bounds[0])..Height(bounds[1])),
+                recipients: Some(recipients),
+            }
+        });
+
+        Network::new_regtest(RegtestParameters {
+            activation_heights: ConfiguredActivationHeights {
+                nu7: Some(1),
+                ..Default::default()
+            },
+            nsm_reissuance_height: Some(Height(reissuance_height)),
+            extend_funding_stream_addresses_as_required: Some(true),
+            funding_streams: Some(entries.collect()),
+            ..Default::default()
+        })
+    }
+}
+
+/// Samples the full reserve range and explicitly exercises zero and one zatoshi.
+fn nsm_reserve() -> impl Strategy<Value = Amount<NonNegative>> {
+    prop_oneof![
+        Just(Amount::zero()),
+        Just(Amount::new(1)),
+        any::<Amount<NonNegative>>()
+    ]
+}
+
+/// Reads the pool delta from a coinbase-only block at the query height.
+fn fdldf_block_delta(
+    height: Height,
+    network: &Network,
+    parent: ValueBalance<NonNegative>,
+) -> Result<Amount<NegativeAllowed>, ValueBalanceError> {
+    let coinbase = Transaction::test_v1(
+        vec![transparent::Input::Coinbase {
+            height,
+            data: vec![0],
+            sequence: u32::MAX,
+        }],
+        vec![],
+        LockTime::unlocked(),
+    );
+
+    let block = Block {
+        header: Arc::new(super::generate::block_header().0),
+        transactions: vec![Arc::new(coinbase)],
+    };
+
+    Ok(block
+        .chain_value_pool_change(
+            &HashMap::<_, transparent::Utxo>::new(),
+            DeferredPoolBalanceChange::zero(),
+            network,
+            parent,
+        )?
+        .fdldf_amount())
 }
