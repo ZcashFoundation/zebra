@@ -1,4 +1,4 @@
 project: zebrad
 kind: Changed
-body: Upgraded the state database to v30 to store the FDLDF lockbox balance and post-quantum transparent coins. Existing v29 caches are reused without a resync. Back up the v29 cache for rollback and upgrade direct database readers with the writer.
+body: Upgraded the state database to v30 to store the FDLDF lockbox balance and post-quantum transparent coins. Existing v29 caches are reused without a resync. Back up the v29 cache for rollback and upgrade direct database readers with the writer. A read-only reader can''t open a v30 cache that an earlier v30 release wrote until this release has started once as the writer, which adds the post-quantum column family.
 time: 2026-12-08T20:52:55.304441747Z

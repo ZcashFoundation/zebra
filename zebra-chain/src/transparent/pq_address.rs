@@ -43,8 +43,7 @@
 //! that is not defined, so a key with an unknown scheme holds no coins. [`PqLookup::lock`]
 //! returns no lock for that key, and an address RPC reports a zero balance for it.
 //!
-//! The draft ZIP *Post-Quantum Transparent Protocol* (zcash/zips#1518) assigns typecode
-//! `0x04` provisionally. Every lookup string changes if the ZIP assigns another typecode.
+//! [ZIP 273] assigns typecode `0x04` to the PQ P2SH receiver.
 //!
 //! # The canonical string
 //!
@@ -67,13 +66,12 @@
 //! receiver, which make a lookup string invalid. This module therefore decodes the Bech32m
 //! string, inverts F4Jumble and parses the items itself.
 //!
-//! The rule follows the `pq_lookup` module of `zcash_address` in librustzcash, and this
-//! module passes the same test vectors.
+//! The test vectors were written for a lookup string parser in `zcash_address` that the
+//! published crate doesn't have, by an encoder independent of both parsers.
 //!
+//! [ZIP 273]: https://zips.z.cash/zip-0273
 //! [ZIP 316]: https://zips.z.cash/zip-0316
 //! [BIP 350]: https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki
-
-// TODO(zcash/zips#1518): Link the ZIP once it has a number, and drop "draft".
 
 use bech32::{
     primitives::decode::{
@@ -104,7 +102,7 @@ pub const MAX_LENGTH: usize = 256;
 /// The length in bytes of a PQ P2SH commitment.
 pub const COMMITMENT_LEN: usize = 32;
 
-/// The typecode of a PQ P2SH receiver, which the draft ZIP assigns provisionally.
+/// The typecode of a PQ P2SH receiver ([ZIP 273](https://zips.z.cash/zip-0273)).
 const PQ_P2SH_TYPECODE: u32 = 0x04;
 
 /// The PQ output format of the lock that a PQ P2SH receiver names.

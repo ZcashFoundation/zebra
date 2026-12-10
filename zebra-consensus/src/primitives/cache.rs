@@ -155,8 +155,11 @@ impl From<orchard::ValuePool> for ShieldedPool {
 /// so neither the transaction ID nor the input's own spent output is enough.
 ///
 /// The script of a post-quantum (PQ) input of a V7 transaction also reads the PQ coins that the
-/// transaction spends, and the kind of network that its signatures sign for. Its context digest
-/// commits to those and to the input kind, so a PQ input never shares a key with a legacy input.
+/// transaction spends. Its signatures sign with the context `ZcashT` on every network
+/// ([ZIP 273]), so the network is not part of the key. Its context digest commits to the coins
+/// and to the input kind, so a PQ input never shares a key with a legacy input.
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273#signed-message
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum CacheKey {
     /// A shielded bundle.

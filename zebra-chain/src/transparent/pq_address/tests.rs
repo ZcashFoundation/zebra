@@ -19,8 +19,9 @@ use crate::{
     transparent::{PqFormat, PqLock, PqScheme},
 };
 
-/// The shared lookup string vectors from the `pq_lookup` module of `zcash_address` in
-/// librustzcash. An encoder independent of both parsers wrote them from the specifications.
+/// Lookup string vectors written for a lookup string parser in `zcash_address` that the
+/// published crate doesn't have. An encoder independent of both parsers wrote them from the
+/// specifications.
 const VECTORS_JSON: &str = include_str!("pq_ua_lookup_vectors.json");
 
 /// Every network kind, in the order of the vector network names `main`, `test` and

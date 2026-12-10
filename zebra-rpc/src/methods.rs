@@ -3776,9 +3776,11 @@ where
                             .expect("using data already decoded as valid");
                     p2sh = Some(addr.payment_address().unwrap_or_default());
                 }
-                // `zcash_address` reads a post-quantum receiver as an unknown receiver, and the
-                // response has no field for either.
-                _ => (),
+                // The response has no field for a post-quantum (PQ) P2SH receiver or an unknown
+                // receiver. A PQ receiver names a PQ key, not a transparent address
+                // (see `transparent::pq_address`).
+                zcash_address::unified::Receiver::PqP2sh(_)
+                | zcash_address::unified::Receiver::Unknown { .. } => (),
             }
         }
 

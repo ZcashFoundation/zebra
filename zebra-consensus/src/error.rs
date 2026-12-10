@@ -320,7 +320,11 @@ pub enum TransactionError {
     /// coin in the best chain.
     ///
     /// Relay policy: the mempool doesn't let a PQ input spend an unmined coin, so it never looks
-    /// for the coin in the mempool. Blocks have no such rule.
+    /// for the coin in the mempool. Blocks have no such rule. This is stricter than the relay
+    /// policy of [ZIP 273], which says nodes SHOULD accept such a spend under the rules for
+    /// unmined legacy spends.
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273
     #[error(
         "post-quantum transparent input {pq_input_index} doesn't spend an unspent coin in the \
          best chain"
