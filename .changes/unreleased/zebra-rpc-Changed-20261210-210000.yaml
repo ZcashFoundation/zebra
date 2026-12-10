@@ -1,4 +1,0 @@
-project: zebra-rpc
-kind: Changed
-body: Allowed block templates from NU8 to include V7 transactions that remove value from circulation under ZIP 233. The template's own coinbase still removes no value.
-time: 2026-12-10T21:00:00.000000000Z

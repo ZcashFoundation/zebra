@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Changed
-body: '`transaction::zip317::conventional_actions`, and the conventional fee that it sets, counts the post-quantum (PQ) inputs and outputs of a V7 transaction as transparent inputs and outputs. A PQ input counts its outpoint, sequence number, 2-byte `TransparentSighashInfo` and length-prefixed input script, and a PQ output counts 42 bytes. A single-key Bonsai spend counts 53 logical actions.'
-time: 2026-12-08T08:00:00.000000000Z

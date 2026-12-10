@@ -1,4 +1,0 @@
-project: zebra-state
-kind: Changed
-body: "Upgraded the state database to v30 to store the Future Dev and Legal Defense Fund (FDLDF) lockbox balance. Existing v29 caches are reused without a resync. Downgrading is not supported, so back up the v29 cache before upgrading, and upgrade direct database readers with the writer."
-time: 2026-12-08T20:52:55.304438185Z

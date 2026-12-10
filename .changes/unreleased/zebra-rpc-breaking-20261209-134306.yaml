@@ -1,4 +1,0 @@
-project: zebra-rpc
-kind: breaking
-body: 'Updated `zcash_keys` to 0.18.0-pre.0, whose `address::Address` is returned by `MinerParams::addr`, `zcash_address` to 0.15.0-pre.0, whose `ZcashAddress` is in `config::mining::Config`, and `zcash_protocol` to 0.12.0-pre.0, whose `MemoBytes` is returned by `MinerParams::memo`.'
-time: 2026-12-09T13:43:06.000000000Z

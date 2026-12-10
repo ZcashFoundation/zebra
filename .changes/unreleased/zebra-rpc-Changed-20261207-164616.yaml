@@ -1,4 +1,0 @@
-project: zebra-rpc
-kind: Changed
-body: Changed `TransactionTemplate::new_coinbase()` to skip the Sapling receiver of the miner address from NU8, which the draft [ZIP 219](https://zips.z.cash/zip-0219) closes to coinbase outputs, and to return an error naming ZIP 219 when the address has no other receiver. Added `MinerParams::is_sapling_only()`.
-time: 2026-12-07T16:46:16.19028961Z

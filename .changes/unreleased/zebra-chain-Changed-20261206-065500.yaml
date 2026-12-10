@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Changed
-body: '`Transaction::sighash`, `Transaction::sighasher` and `transaction::SigHasher::new` return `Error::Conversion` for a V5 or later transaction with transparent inputs when the number of previous outputs differs from the number of inputs. They used to return a hasher for the outputs they were given.'
-time: 2026-12-06T06:55:00.000000000Z

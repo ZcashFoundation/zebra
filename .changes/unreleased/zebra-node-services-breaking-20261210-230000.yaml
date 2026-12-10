@@ -1,4 +1,0 @@
-project: zebra-node-services
-kind: breaking
-body: 'Updated to the new major version of `zebra-chain`, whose types appear in the public API.'
-time: 2026-12-10T23:00:00.000000000Z

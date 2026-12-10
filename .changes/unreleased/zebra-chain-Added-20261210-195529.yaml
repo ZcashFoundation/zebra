@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Added
-body: Exposed subsidy::lockbox_id for looking up the ZIP 248 identifier of a funding stream receiver.
-time: 2026-12-10T19:55:29.170128016Z

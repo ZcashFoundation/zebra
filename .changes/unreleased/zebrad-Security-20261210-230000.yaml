@@ -1,4 +1,0 @@
-project: zebrad
-kind: Security
-body: 'Updated `serde_json` to 1.0.157 to fix RUSTSEC-2026-0649 and RUSTSEC-2026-0650. The second one let a client that is allowed to call the JSON-RPC server crash Zebra with a crafted request ([#12768](https://github.com/ZcashFoundation/zebra/pull/12768)).'
-time: 2026-12-10T23:00:00.000000000Z

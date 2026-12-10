@@ -1,4 +1,0 @@
-project: zebra-network
-kind: Fixed
-body: Re-added initial peers when a node stays without established outbound connections for the recovery interval, even if unreachable gossiped peers are still ready or being dialed.
-time: 2026-12-10T13:06:55.601868695Z

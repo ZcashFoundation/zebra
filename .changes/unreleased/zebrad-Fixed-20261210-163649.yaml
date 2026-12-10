@@ -1,4 +1,0 @@
-project: zebrad
-kind: Fixed
-body: Re-added and dialed initial peers when a node stays without established outbound connections for the recovery interval, even if unreachable gossiped peers are still ready or being dialed.
-time: 2026-12-10T16:36:49.935131308Z

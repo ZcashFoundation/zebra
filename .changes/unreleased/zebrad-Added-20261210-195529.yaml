@@ -1,4 +1,0 @@
-project: zebrad
-kind: Added
-body: Reported the FDLDF lockbox balance in getblockchaininfo and verbose getblock, and its per-block contribution in getblocksubsidy.
-time: 2026-12-10T19:55:29.151013663Z

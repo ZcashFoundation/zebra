@@ -1,4 +1,0 @@
-project: zebrad
-kind: Changed
-body: The mempool no longer penalizes a peer that relays a transaction with the consensus branch ID of a later network upgrade that has no activation height on this network, such as NU8 on Mainnet, because another node can activate it before this release does.
-time: 2026-12-09T14:02:04.000000000Z

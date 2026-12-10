@@ -1,4 +1,0 @@
-project: zebra-rpc
-kind: Added
-body: Added `pqvin` and `pqvout` to verbose v7 transaction objects, listing post-quantum transparent inputs and outputs, and `PqInput`, `PqScriptSig` and `PqOutput`; both fields are omitted when empty. At `getblock` verbosity 3, each `pqvin` entry has a `prevout` (`PqPrevout`) with the PQ coin it spends. `zebra_rpc::client` re-exports `PqInput`, `PqScriptSig`, `PqOutput`, `PqPrevout` and `UtxoAddress`.
-time: 2026-12-08T10:00:00.000000000Z

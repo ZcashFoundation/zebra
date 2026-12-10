@@ -1,4 +1,0 @@
-project: zebra-script
-kind: Changed
-body: '`CachedFfiTransaction::new` returns an error for a V5 or later transaction with transparent inputs when the number of previous outputs differs from the number of inputs, instead of a transaction whose `is_valid` returns `Error::TxIndex`.'
-time: 2026-12-06T06:55:00.000000000Z
