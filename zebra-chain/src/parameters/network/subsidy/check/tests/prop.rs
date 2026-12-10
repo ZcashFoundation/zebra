@@ -7,7 +7,7 @@ use crate::{
     amount::{Amount, DeferredPoolBalanceChange},
     block::Height,
     parameters::{
-        subsidy::{miner_fees_are_valid, CoinbaseTransactionError},
+        subsidy::{miner_fees_are_valid, CoinbaseTransactionError, SubsidyError},
         NetworkUpgrade,
     },
     transaction::{LockTime, Transaction},
@@ -23,6 +23,22 @@ proptest! {
         let _guard = zebra_test::init();
 
         prop_assert_eq!(case.verify_miner_fees_for_outputs(&[case.miner_reward()]), Ok(()));
+    }
+
+    /// Paying out the FDLDF deposit is invalid, including in a separate miner output.
+    #[test]
+    fn fdldf_rejects_miner_claim_on_deposit(
+        // Every weight is at least 1%, so a subsidy of 100 guarantees a positive deposit.
+        case in CoinbaseFeeCase::with_subsidy_and_fees((100_u64..1_000_000, 0_u64..10_000)),
+    ) {
+        let _guard = zebra_test::init();
+
+        let reward = case.miner_reward();
+        let deposit = case.fdldf_deposit();
+        let invalid = Err(CoinbaseTransactionError::Subsidy(SubsidyError::InvalidMinerFees));
+
+        prop_assert_eq!(case.verify_miner_fees_for_outputs(&[reward + deposit]), invalid.clone());
+        prop_assert_eq!(case.verify_miner_fees_for_outputs(&[reward, deposit]), invalid);
     }
 }
 
