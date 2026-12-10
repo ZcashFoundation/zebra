@@ -220,7 +220,9 @@ fn rebuilding_a_v7_transaction_keeps_its_pq_entries() {
     let pq_inputs = tx.pq_inputs();
     let pq_outputs = tx.pq_outputs();
 
-    let with_outputs = tx.clone().with_transparent_outputs(vec![output(1), output(2)]);
+    let with_outputs = tx
+        .clone()
+        .with_transparent_outputs(vec![output(1), output(2)]);
     assert_eq!(with_outputs.outputs(), vec![output(1), output(2)]);
     assert_eq!(with_outputs.pq_inputs(), pq_inputs);
     assert_eq!(with_outputs.pq_outputs(), pq_outputs);

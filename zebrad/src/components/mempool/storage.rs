@@ -357,9 +357,10 @@ impl Storage {
 
         // Rule: post-quantum (PQ) input scripts must be within the standard PQ size limit. The
         // legacy size and push-only rules above don't apply to PQ inputs.
-        if transaction.pq_inputs().iter().any(|input| {
-            input.unlock_script.as_raw_bytes().len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE
-        }) {
+        if transaction
+            .pq_unlock_scripts()
+            .any(|script| script.len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE)
+        {
             return self.reject_non_standard(tx, NonStandardTransactionError::ScriptSigTooLarge);
         }
 

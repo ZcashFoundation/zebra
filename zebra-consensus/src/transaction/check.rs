@@ -1041,6 +1041,9 @@ pub fn mempool_standard_input_scripts(
 ///
 /// `pq_spent_outputs` must contain the PQ coin spent by each PQ input, in PQ input order.
 ///
+/// Returns the signature checks of the PQ inputs, which
+/// [`zebra_script::pq_sigop_count`] would also return, from the same scan of their scripts.
+///
 /// Each PQ input script must reveal the body that its coin commits to, and be at most
 /// [`MAX_STANDARD_PQ_SCRIPTSIG_SIZE`] bytes. The legacy scriptSig size and push-only rules don't
 /// apply: one Bonsai signature is larger than the legacy size limit, and consensus already
@@ -1053,31 +1056,39 @@ pub fn mempool_standard_input_scripts(
 ///   verification returns. No honest peer relays such an input, so its peer gets the misbehavior
 ///   score of an invalid script.
 /// - An input script above the size limit fails with [`TransactionError::NonStandardInputs`].
+/// - Coins that aren't paired with the PQ inputs, in order, fail with [`TransactionError::Other`]:
+///   that is a bug in the caller, not a fault of the transaction.
 pub fn mempool_standard_pq_inputs(
     tx: &Transaction,
     pq_spent_outputs: &[(transparent::OutPoint, transparent::PqOutput)],
-) -> Result<(), TransactionError> {
-    let pq_inputs = tx.pq_inputs();
-    if pq_inputs.len() != pq_spent_outputs.len() {
+) -> Result<u32, TransactionError> {
+    let pq_input_count = tx.pq_spent_outpoints().count();
+    let paired = pq_input_count == pq_spent_outputs.len()
+        && tx
+            .pq_spent_outpoints()
+            .zip(pq_spent_outputs)
+            .all(|(spent, (outpoint, _))| spent == *outpoint);
+    if !paired {
         return Err(TransactionError::Other(format!(
-            "pq_spent_outputs must align with transaction PQ inputs: pq_inputs={}, \
-             pq_spent_outputs={}",
-            pq_inputs.len(),
+            "pq_spent_outputs must pair one coin with each transaction PQ input, in order: \
+             pq_inputs={pq_input_count}, pq_spent_outputs={}",
             pq_spent_outputs.len(),
         )));
     }
 
-    for (input, (_outpoint, coin)) in pq_inputs.iter().zip(pq_spent_outputs) {
+    let mut sigops: u32 = 0;
+    for (unlock_script, (_, coin)) in tx.pq_unlock_scripts().zip(pq_spent_outputs) {
         // Consensus rule: the input script reveals the body that the coin commits to.
-        zebra_script::authenticate_pq_input(input, coin)?;
+        let input_sigops = zebra_script::authenticate_pq_input(unlock_script, coin)?;
+        sigops = sigops.saturating_add(input_sigops);
 
         // Rule: the input script must be within the standard PQ size limit.
-        if input.unlock_script.as_raw_bytes().len() > MAX_STANDARD_PQ_SCRIPTSIG_SIZE {
+        if unlock_script.len() > MAX_STANDARD_PQ_SCRIPTSIG_SIZE {
             return Err(TransactionError::NonStandardInputs);
         }
     }
 
-    Ok(())
+    Ok(sigops)
 }
 
 /// Checks the `nConsensusBranchId` field.

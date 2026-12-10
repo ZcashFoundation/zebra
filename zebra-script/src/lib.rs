@@ -167,7 +167,12 @@ impl CachedFfiTransaction {
         // commit to.
         let outputs_match = !cached.transaction.is_coinbase()
             && cached.all_previous_outputs.len() == cached.vin().len()
-            && cached.pq_spent_outputs.len() == cached.pq_vin().len();
+            && cached.pq_spent_outputs.len() == cached.pq_vin().len()
+            && cached
+                .pq_vin()
+                .iter()
+                .zip(cached.pq_spent_outputs.iter())
+                .all(|(input, (outpoint, _))| spends_outpoint(input, outpoint));
         if outputs_match && !cached.vin().is_empty() {
             cached.context_digest = cached.digest_context(branch_id, InputKind::Legacy);
         }
@@ -351,11 +356,16 @@ impl CachedFfiTransaction {
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     /// [ZIP 273]: https://zips.z.cash/zip-0273#signed-message
     pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
+        if self.transaction.is_coinbase() {
+            return Err(Error::TxCoinbase);
+        }
+
         let input = self.pq_vin().get(pq_input_index).ok_or(Error::TxIndex)?;
-        let (_outpoint, coin) = self
+        let (_, coin) = self
             .pq_spent_outputs
             .get(pq_input_index)
             .filter(|_| self.pq_spent_outputs.len() == self.pq_vin().len())
+            .filter(|(outpoint, _)| spends_outpoint(input, outpoint))
             .ok_or(Error::TxIndex)?;
         let spend = authenticate_pq_spend(&input.script_sig().0 .0, &coin.lock)?;
         let sighash = self
@@ -546,18 +556,21 @@ fn authenticate_pq_spend<'a>(
     Ok(spend)
 }
 
-/// Checks that post-quantum (PQ) input `input` reveals the body that `coin` commits to, in an
-/// input script that is push-only and within the consensus size limits. It doesn't run the body
+/// Checks that the post-quantum (PQ) input with `unlock_script` reveals the body that `coin`
+/// commits to, in an input script that is push-only and within the consensus size limits. It doesn't run the body
 /// or check any signature.
+///
+/// Returns the signature checks of the input, like [`pq_input_sigop_count`], so a caller that
+/// needs both scans the script and hashes its body once.
 ///
 /// [`CachedFfiTransaction::is_valid_pq`] runs this check first, and returns the same error for
 /// an input that fails it. The mempool runs it before the signature checks, so that an input that
 /// can never be valid fails with a script error.
 pub fn authenticate_pq_input(
-    input: &transparent::PqInput,
+    unlock_script: &[u8],
     coin: &transparent::PqOutput,
-) -> Result<(), Error> {
-    authenticate_pq_spend(input.unlock_script.as_raw_bytes(), &coin.lock).map(|_| ())
+) -> Result<u32, Error> {
+    authenticate_pq_spend(unlock_script, &coin.lock).map(|spend| spend.sigop_count(BONSAI_SIZES))
 }
 
 /// Checks the Bonsai signatures and the lock time of a post-quantum (PQ) input.
@@ -613,7 +626,8 @@ fn pq_script_sigop_count(unlock_script: &[u8], lock: &transparent::PqLock) -> u3
 /// [`pq_input_sigop_count`].
 ///
 /// `pq_spent_outputs` holds the outpoint and PQ coin that each PQ input spends, in PQ input
-/// order. A PQ input without one counts nothing here, and verification rejects its transaction.
+/// order. If it doesn't pair one coin with each PQ input, in order, or `tx` is a coinbase
+/// transaction, this counts nothing, and verification rejects the transaction.
 pub fn pq_sigop_count(
     tx: &zebra_chain::transaction::Transaction,
     pq_spent_outputs: &[(transparent::OutPoint, transparent::PqOutput)],
@@ -621,15 +635,30 @@ pub fn pq_sigop_count(
     let Some(bundle) = tx.transparent_bundle() else {
         return 0;
     };
+    let inputs = bundle.pq_inputs();
 
-    bundle
-        .pq_inputs()
+    let paired = inputs.len() == pq_spent_outputs.len()
+        && inputs
+            .iter()
+            .zip(pq_spent_outputs)
+            .all(|(input, (outpoint, _))| spends_outpoint(input, outpoint));
+    if tx.is_coinbase() || !paired {
+        return 0;
+    }
+
+    inputs
         .iter()
         .zip(pq_spent_outputs)
-        .map(|(input, (_outpoint, coin))| {
-            pq_script_sigop_count(&input.script_sig().0 .0, &coin.lock)
-        })
+        .map(|(input, (_, coin))| pq_script_sigop_count(&input.script_sig().0 .0, &coin.lock))
         .fold(0, u32::saturating_add)
+}
+
+/// Returns whether the PQ `input` spends `outpoint`.
+fn spends_outpoint(
+    input: &zp_transparent::pq::Input<zp_transparent::Authorized>,
+    outpoint: &transparent::OutPoint,
+) -> bool {
+    input.prevout().hash() == &outpoint.hash.0 && input.prevout().n() == outpoint.index
 }
 
 /// Trait for counting the number of transparent signature operations in the transparent inputs and

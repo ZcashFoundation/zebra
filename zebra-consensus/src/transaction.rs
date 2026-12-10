@@ -578,7 +578,7 @@ where
             // Reject post-quantum (PQ) input scripts above the standard size limit, and fail
             // PQ inputs that don't reveal the body of their coin with a script error, also before
             // verifying any signature.
-            check::mempool_standard_pq_inputs(tx.as_ref(), &pq_spent_outputs)?;
+            let pq_sigops = check::mempool_standard_pq_inputs(tx.as_ref(), &pq_spent_outputs)?;
 
             // Reject transactions above the standard sigop limit before script verification
             // checks every one of their signatures, in the same order as zcashd:
@@ -588,8 +588,8 @@ where
             // `CachedFfiTransaction::p2sh_sigops` does for block verification. Blocks that reuse
             // this verification count `p2sh_sigops`, so the two counts must agree.
             let sigops = tx.sigops();
-            let p2sh_sigops = zebra_script::p2sh_sigop_count(tx.as_ref(), &spent_outputs)
-                .saturating_add(zebra_script::pq_sigop_count(tx.as_ref(), &pq_spent_outputs));
+            let p2sh_sigops =
+                zebra_script::p2sh_sigop_count(tx.as_ref(), &spent_outputs).saturating_add(pq_sigops);
             let total_sigops = sigops.saturating_add(p2sh_sigops);
             if total_sigops > check::MAX_STANDARD_TX_SIGOPS {
                 return Err(TransactionError::NonStandardSigops { sigops: total_sigops });

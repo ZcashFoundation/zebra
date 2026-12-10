@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::{
     amount::{Amount, NonNegative},
     block::MAX_BLOCK_BYTES,
-    serialization::ZcashSerialize,
+    serialization::{CompactSize64, ZcashSerialize},
     transaction::{Transaction, UnminedTx},
     transparent,
 };
@@ -152,8 +152,11 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         .inputs()
         .iter()
         .map(|input| input.zcash_serialized_size())
-        .chain(transaction.pq_inputs().iter().map(|input| {
-            PQ_INPUT_SIZE_WITHOUT_SCRIPT + input.unlock_script.zcash_serialized_size()
+        .chain(transaction.pq_unlock_scripts().map(|script| {
+            let script_len = u64::try_from(script.len()).expect("script lengths fit in u64");
+            PQ_INPUT_SIZE_WITHOUT_SCRIPT
+                + CompactSize64::from(script_len).zcash_serialized_size()
+                + script.len()
         }))
         .sum();
 
@@ -164,7 +167,7 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         .iter()
         .map(|output| output.zcash_serialized_size())
         .sum::<usize>()
-        + transaction.pq_outputs().len() * pq_output_size;
+        + transaction.pq_output_count() * pq_output_size;
 
     let n_join_split = transaction.joinsplit_count();
     let n_spends_sapling = transaction.sapling_spends_count();

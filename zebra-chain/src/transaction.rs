@@ -289,6 +289,28 @@ impl Transaction {
             })
     }
 
+    /// Returns the unlock scripts of the post-quantum inputs of a V7 transparent bundle, in PQ
+    /// input order.
+    ///
+    /// Unlike [`Self::pq_inputs`], this doesn't copy the scripts, which can each be 174,080
+    /// bytes.
+    pub fn pq_unlock_scripts(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.0
+            .transparent_bundle()
+            .into_iter()
+            .flat_map(|bundle| bundle.pq_inputs())
+            .map(|input| input.script_sig().0 .0.as_slice())
+    }
+
+    /// Returns the number of post-quantum outputs of a V7 transparent bundle.
+    ///
+    /// Unlike [`Self::pq_outputs`], this doesn't convert the outputs.
+    pub fn pq_output_count(&self) -> usize {
+        self.0
+            .transparent_bundle()
+            .map_or(0, |bundle| bundle.pq_outputs().len())
+    }
+
     /// Get the post-quantum outputs of a V7 transparent bundle, converted to Zebra types.
     ///
     /// Post-quantum output `j` has the output index `self.outputs().len() + j`. Other

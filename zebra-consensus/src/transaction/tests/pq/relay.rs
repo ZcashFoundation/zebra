@@ -270,7 +270,7 @@ fn pq_inputs_count_their_signature_checks_and_are_standard() {
     assert_eq!(cached.is_valid_pq(0), Ok(()));
     assert_eq!(
         check::mempool_standard_pq_inputs(&transaction, &spend.pq_spent()),
-        Ok(())
+        Ok(1)
     );
 
     let mut unrevealed = spend.clone();
@@ -294,8 +294,45 @@ fn a_pq_input_with_twenty_checks_is_standard() {
     assert_eq!(spend.cached(transaction.clone()).p2sh_sigops(), 20);
     assert_eq!(
         check::mempool_standard_pq_inputs(&transaction, &spend.pq_spent()),
-        Ok(())
+        Ok(20)
     );
+}
+
+/// Coins that name a different outpoint from the PQ input they are paired with are a caller
+/// bug: the checks refuse them instead of reading the coin as the input's.
+#[test]
+fn pq_checks_refuse_coins_paired_with_the_wrong_outpoint() {
+    let _init_guard = zebra_test::init();
+
+    let spend = Spend::signed();
+    let transaction = spend.transaction();
+    let mut misaligned = spend.pq_spent();
+    misaligned[0].0.index += 1;
+
+    assert!(matches!(
+        check::mempool_standard_pq_inputs(&transaction, &misaligned),
+        Err(TransactionError::Other(_))
+    ));
+    assert_eq!(zebra_script::pq_sigop_count(&transaction, &misaligned), 0);
+
+    // The signature hashes pair the coins with the inputs too, so a verifier can't be built.
+    let coins = spend.coins();
+    let legacy = transaction
+        .inputs()
+        .iter()
+        .map(|input| {
+            coins[&input.outpoint().expect("a previous output")]
+                .output
+                .clone()
+        })
+        .collect();
+    assert!(zebra_script::CachedFfiTransaction::new(
+        Arc::new(transaction),
+        Arc::new(legacy),
+        Arc::new(misaligned),
+        NetworkUpgrade::Nu8,
+    )
+    .is_err());
 }
 
 /// The mempool accepts a signed 20-of-20 threshold spend. The threshold, 20, needs a minimal push
@@ -337,7 +374,8 @@ async fn the_mempool_bounds_a_pq_input_script_before_verifying_it() {
     ] {
         let spend = padded_to(Spend::signed(), size);
         assert_eq!(
-            check::mempool_standard_pq_inputs(&spend.transaction(), &spend.pq_spent()),
+            check::mempool_standard_pq_inputs(&spend.transaction(), &spend.pq_spent())
+                .map(|_sigops| ()),
             expected,
             "{size} bytes",
         );
