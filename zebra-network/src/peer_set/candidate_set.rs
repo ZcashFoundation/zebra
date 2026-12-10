@@ -184,7 +184,7 @@ where
 /// until the rate-limit has passed.
 ///
 /// [`Responded`]: crate::PeerAddrState::Responded
-#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn next_reconnect_peer(
     next_peer_service: &mut NextPeerService,
 ) -> Option<MetaAddr> {
