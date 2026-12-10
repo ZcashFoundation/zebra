@@ -1418,6 +1418,19 @@
       }
     },
     {
+      "name": "state.finalized.value_pool.fdldf",
+      "kind": "gauge",
+      "unit": "count",
+      "description": "Future Dev and Legal Defense Fund lockbox balance at the finalized tip, in zatoshis.",
+      "labels": [],
+      "prometheus": {
+        "type": "gauge",
+        "series": [
+          "state_finalized_value_pool_fdldf"
+        ]
+      }
+    },
+    {
       "name": "state.finalized.value_pool.ironwood",
       "kind": "gauge",
       "unit": "count",
