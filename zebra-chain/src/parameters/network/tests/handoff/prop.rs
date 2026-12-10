@@ -194,18 +194,23 @@ proptest! {
 
 /// Generates expired public Testnet heights on either side of NU8.
 fn expired_testnet_height() -> impl Strategy<Value = Height> {
-    const FIRST_EXPIRED_HEIGHT: u32 = 4_497_948;
     const POST_ACTIVATION_BLOCKS: u32 = 10_000;
 
+    let first_expired = Network::new_default_testnet()
+        .all_funding_streams()
+        .last()
+        .expect("public Testnet has funding streams")
+        .height_range()
+        .end
+        .0;
     let nu8 = activation_heights::testnet::NU8.0;
-    let last_nu7 = nu8 - 1;
 
+    // The boundary heights are listed so that every run covers them.
     prop_oneof![
-        Just(FIRST_EXPIRED_HEIGHT),
-        Just(last_nu7),
+        Just(first_expired),
+        Just(nu8 - 1),
         Just(nu8),
-        (FIRST_EXPIRED_HEIGHT + 1)..last_nu7,
-        (nu8 + 1)..=(nu8 + POST_ACTIVATION_BLOCKS),
+        first_expired..=(nu8 + POST_ACTIVATION_BLOCKS),
     ]
     .prop_map(Height)
 }
