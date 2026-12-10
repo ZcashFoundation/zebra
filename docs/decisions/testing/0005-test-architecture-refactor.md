@@ -92,6 +92,8 @@ Modules are grouped by network, then named after the chain disk. Builders live i
 
 Each `e2e` test runs on its own copy of its starting disk. Separate copies let a runner run the tests in parallel. They also stop one test from seeing another test's changes. Several readers change their disk: for example, `sync_past_mandatory_checkpoint` adds 33,457 blocks, so a second test on the same disk would start from the wrong height.
 
+A reader whose name ends in `sync_update` also saves the disk it synced to the tip. Later runs then start their readers closer to the tip, between the weekly builder runs.
+
 ### How CI selects tests
 
 - **One test binary**, as in the April 2026 decision.
@@ -105,7 +107,14 @@ Each `e2e` test runs on its own copy of its starting disk. Separate copies let a
 
 A runner gets the test image, a nextest profile, a module filter, a network, and, for `e2e`, a disk. `docker/entrypoint.sh` already accepts the profile and the filter.
 
-The End-to-End Tests workflow lists the tests in a module with `cargo nextest list`, and starts one job per listed test, each with a new disk copy. Each job selects its test by the name the listing returned, so a new test in the module gets its own job without a workflow edit. A repository variable chooses where the jobs run: GCP virtual machines today, and Kubernetes Jobs once validated. A fork can point the variable at its own cluster, or leave it unset to skip `e2e`.
+The End-to-End Tests workflow lists the tests in a module with `cargo nextest list`, and starts one job per listed test, each with a new disk copy. Each job selects its test by the name the listing returned, so a new test in the module gets its own job without a workflow edit. A repository variable chooses where the jobs run: GCP virtual machines today, and Kubernetes once validated. A fork can point the variable at its own cluster, or leave it unset to skip `e2e`.
+
+The runner depends on whether the test needs a chain disk:
+
+- **No chain disk.** The test runs on a GitHub-hosted runner, with a kind or k3d cluster when it needs several processes. Every fork runs these tests without setup.
+- **A chain disk.** The test runs on a self-hosted runner in a Kubernetes cluster, managed by the Actions Runner Controller, and mounts its own clone of a volume snapshot of the disk. These runners never run code from an untrusted pull request.
+
+A fork seeds its tip disks from the public snapshots at snapshots.zfnd.org.
 
 ### Required checks
 
@@ -129,6 +138,7 @@ The shared test helpers stay in `zebrad/tests/common/` instead of the `zebra-tes
 
 ## Revision History
 
+- 2026-12-07. Chose runners by whether a test needs a chain disk, and let forks seed tip disks from the public snapshots.
 - 2026-12-06. Replaced the `stateful::` and `e2e::` tiers with tiers named after what a test needs: `unit`, `integration`, `live`, and `e2e`. Split `e2e` into builders and readers, with one disk copy per test. CI jobs now select whole modules, never single tests.
 - 2026-12-02. Removed the lightwalletd and zcashd-compat suite enable flags, and moved the live Mainnet handshake to scheduled advisory CI.
 - 2026-04-08. Replaced `acceptance.rs` and 23 single-test nextest profiles with one test binary and the `unit::`, `integration::`, `stateful::`, and `e2e::` modules.
