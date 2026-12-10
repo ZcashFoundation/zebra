@@ -3590,12 +3590,18 @@ where
             block_subsidy(height, &net).map_misc_error()?
         };
 
-        let (lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
+        let (mut lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
             funding_stream_values(height, &net, subsidy)
                 .map_misc_error()?
                 .into_iter()
-                // Separate the funding streams into deferred and non-deferred streams
-                .partition(|(receiver, _)| matches!(receiver, FundingStreamReceiver::Deferred));
+                // Separate the funding streams into lockbox and non-lockbox streams
+                .partition(|(receiver, _)| {
+                    matches!(
+                        receiver,
+                        FundingStreamReceiver::Deferred
+                            | FundingStreamReceiver::FutureDevAndLegalDefenseFund
+                    )
+                });
 
         let [lockbox_total, funding_streams_total] =
             [&lockbox_streams, &funding_streams].map(|streams| {
@@ -3606,6 +3612,9 @@ where
                     .map(Zec::from)
                     .map_misc_error()
             });
+
+        // List the lockboxes in lockbox ID order, the deferred pool before FDLDF.
+        lockbox_streams.sort_by_key(|(receiver, _)| *receiver != FundingStreamReceiver::Deferred);
 
         // Use the same funding stream order as zcashd
         funding_streams.sort_by_key(|(receiver, _funding_stream)| {
