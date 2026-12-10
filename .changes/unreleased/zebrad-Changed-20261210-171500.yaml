@@ -1,4 +1,4 @@
 project: zebrad
 kind: Changed
-body: 'This release stops around 15 December 2026, 07:00 UTC, after Mainnet block 3,678,627, about 13 hours after 7.3.0. It logs an end of support warning for the last day, from about 14 December (after block 3,675,171). Upgrade to the next release before it stops.'
+body: 'This release stops around 15 December 2026, 19:00 UTC, after Mainnet block 3,680,355, about a day after 7.3.0. It logs an end of support warning for the last day, from about 14 December (after block 3,676,899). Upgrade to the next release before it stops.'
 time: 2026-12-10T17:15:00.000000000Z
