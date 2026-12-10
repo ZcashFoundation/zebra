@@ -3759,10 +3759,7 @@ where
             // with the same height across different forks would be identical.
             rpc.gbt.randomize_coinbase_data();
 
-            let block_template = rpc
-                .get_block_template(None)
-                .await
-                .map_error(server::error::LegacyCode::default())?;
+            let block_template = rpc.get_block_template(None).await?;
 
             let GetBlockTemplateResponse::TemplateMode(block_template) = block_template else {
                 return Err(ErrorObject::borrowed(
@@ -3785,10 +3782,7 @@ where
                     .map_error(server::error::LegacyCode::default())?,
             );
 
-            let r = rpc
-                .submit_block(hex_proposal_block, None)
-                .await
-                .map_error(server::error::LegacyCode::default())?;
+            let r = rpc.submit_block(hex_proposal_block, None).await?;
             match r {
                 SubmitBlockResponse::Accepted => { /* pass */ }
                 SubmitBlockResponse::ErrorResponse(response) => {

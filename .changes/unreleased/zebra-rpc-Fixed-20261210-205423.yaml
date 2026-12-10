@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Fixed
+body: Preserved the original error code and message when `generate` or `generatetoaddress` fails in its internal `getblocktemplate` or `submitblock` call, instead of returning code -1 with a formatted `ErrorObject` string.
+time: 2026-12-10T20:54:23.461728083Z
