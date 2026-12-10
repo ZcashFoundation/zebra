@@ -1,6 +1,7 @@
 //! Tests for reporting the issued pools and their changes through RPC.
 
 mod prop;
+mod vectors;
 
 use proptest::prelude::*;
 use serde_json::Value;
