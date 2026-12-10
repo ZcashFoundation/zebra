@@ -1191,7 +1191,7 @@ fn miner_addresses_with_a_pq_receiver_are_paid_only_at_their_other_receivers() {
         ..Default::default()
     });
 
-    let (network_type, _, default_ua) = unified::Address::decode(&default_miner_address(
+    let (network_type, _, default_ua) = unified::Address::decode(default_miner_address(
         net.kind(),
         &MinerAddressType::Unified,
     ))
