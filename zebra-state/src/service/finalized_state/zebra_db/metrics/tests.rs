@@ -16,10 +16,14 @@ use zebra_chain::{
 
 use super::block_precommit_metrics;
 
-/// A recorder that only keeps the count of spent transparent outputs.
-struct PrevoutRecorder(Arc<AtomicU64>);
+/// Records the counter or gauge with the selected name.
+#[derive(Default)]
+struct SingleMetricRecorder {
+    name: &'static str,
+    value: Arc<AtomicU64>,
+}
 
-impl Recorder for PrevoutRecorder {
+impl Recorder for SingleMetricRecorder {
     fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
 
     fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
@@ -27,15 +31,19 @@ impl Recorder for PrevoutRecorder {
     fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
 
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-        if key.name() == "state.finalized.cumulative.transparent_prevouts" {
-            Counter::from_arc(self.0.clone())
+        if key.name() == self.name {
+            Counter::from_arc(self.value.clone())
         } else {
             Counter::noop()
         }
     }
 
-    fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
-        Gauge::noop()
+    fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
+        if key.name() == self.name {
+            Gauge::from_arc(self.value.clone())
+        } else {
+            Gauge::noop()
+        }
     }
 
     fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
@@ -121,12 +129,15 @@ fn transparent_prevouts_leave_out_the_coinbase_input() {
             header: regtest_genesis_block().header.clone(),
             transactions,
         };
-        let prevouts = Arc::new(AtomicU64::new(0));
+        let recorder = SingleMetricRecorder {
+            name: "state.finalized.cumulative.transparent_prevouts",
+            ..Default::default()
+        };
 
-        metrics::with_local_recorder(&PrevoutRecorder(prevouts.clone()), || {
+        metrics::with_local_recorder(&recorder, || {
             block_precommit_metrics(&block, block.hash(), height)
         });
 
-        assert_eq!(prevouts.load(Ordering::Relaxed), expected, "{name}");
+        assert_eq!(recorder.value.load(Ordering::Relaxed), expected, "{name}");
     }
 }
