@@ -1,0 +1,25 @@
+---
+source: zebra-rpc/src/methods/tests/lockboxes/vectors.rs
+expression: response
+---
+{
+  "lockboxstreams": [
+    {
+      "recipient": "Lockbox NU6",
+      "specification": "https://zips.z.cash/zip-1015",
+      "value": 0.24999999,
+      "valueZat": 24999999
+    },
+    {
+      "recipient": "Future Dev and Legal Defense Fund Lockbox",
+      "specification": "https://zips.z.cash/zip-1018",
+      "value": 0.16666666,
+      "valueZat": 16666666
+    }
+  ],
+  "miner": 1.66666668,
+  "founders": 0.0,
+  "fundingstreamstotal": 0.0,
+  "lockboxtotal": 0.41666665,
+  "totalblocksubsidy": 2.08333333
+}
