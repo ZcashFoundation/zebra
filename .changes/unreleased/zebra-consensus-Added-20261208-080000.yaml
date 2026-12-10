@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Added
+body: 'Added `transaction::check::MAX_STANDARD_PQ_SCRIPTSIG_SIZE` (166,912 bytes) and `transaction::check::mempool_standard_pq_inputs`, which the mempool transaction verifier applies to post-quantum (PQ) inputs before it verifies any signature, and which returns their signature checks. A PQ input that does not reveal the body of its coin fails with `TransactionError::Script`, whose misbehavior score is 100, and a PQ input script above the limit fails with `TransactionError::NonStandardInputs`, whose score is 0.'
+time: 2026-12-08T08:00:00.000000000Z

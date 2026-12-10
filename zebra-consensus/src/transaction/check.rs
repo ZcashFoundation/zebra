@@ -22,7 +22,7 @@ use zebra_chain::{
     block::Height,
     parameters::{Network, NetworkUpgrade},
     primitives::zcash_note_encryption,
-    transaction::{LockTime, Transaction},
+    transaction::{LockTime, Transaction, TxVersion},
     transparent,
 };
 
@@ -340,68 +340,6 @@ pub fn coinbase_sapling_outputs_empty(
         && tx.sapling_outputs().next().is_some()
     {
         return Err(TransactionError::CoinbaseHasSaplingOutputs);
-    }
-
-    Ok(())
-}
-
-/// Rejects a transaction with post-quantum (PQ) transparent inputs or outputs.
-///
-/// Zebra parses them, but doesn't verify PQ spends or track PQ coins yet. The transaction may be
-/// valid, so the error is not scored.
-pub(crate) fn no_pq_transparent_data(tx: &Transaction) -> Result<(), TransactionError> {
-    if tx.has_pq_transparent_data() {
-        return Err(TransactionError::PqTransparentUnsupported);
-    }
-
-    Ok(())
-}
-
-/// Checks that the transparent value pool delta that a V7 transaction states is the value that
-/// it really moves: the total value of `spent_outputs`, the outputs that its transparent inputs
-/// spend, minus the total value of its transparent outputs. A missing delta is zero.
-///
-/// Earlier transaction versions state no delta, so they always pass.
-///
-/// # Consensus
-///
-/// > A full validator MUST verify that the value pool delta for `bundleType = 0` equals the
-/// > total value of the transparent inputs minus the total value of the transparent outputs.
-/// > (The input values are not encoded in the transaction itself; they are obtained from the
-/// > UTXOs being spent.)
-///
-/// <https://zips.z.cash/zip-0248#transparent-bundle>
-///
-/// `zcash_primitives` checks that the stated deltas of a V7 transaction, its fee included, sum
-/// to zero, but it can't see the spent outputs. So the stated fee is the fee that the
-/// transaction pays only if this check passes. Zebra calculates fees from the spent outputs.
-pub fn v7_transparent_delta_matches_spent_values(
-    tx: &Transaction,
-    spent_outputs: &[transparent::Output],
-) -> Result<(), TransactionError> {
-    let is_v7 = tx.tx_version() == zebra_chain::transaction::TxVersion::V7;
-
-    if !is_v7 {
-        return Ok(());
-    }
-
-    // A total of valid amounts can be larger than any valid amount. The fee calculation rejects
-    // such a total; this check only compares the totals, so it adds them in a wider type.
-    let total_value = |outputs: &[transparent::Output]| {
-        outputs.iter().try_fold(0_i128, |total, output| {
-            total.checked_add(output.value().zatoshis().into())
-        })
-    };
-    let spent_minus_created = total_value(spent_outputs)
-        .zip(total_value(&tx.outputs()))
-        .and_then(|(spent, created)| spent.checked_sub(created));
-    let stated_delta = tx
-        .value_pool_deltas()
-        .value_delta(BundleType::TRANSPARENT)
-        .map_or(0, i64::from);
-
-    if spent_minus_created != Some(stated_delta.into()) {
-        return Err(TransactionError::SpentValueDeltaMismatch);
     }
 
     Ok(())
@@ -790,13 +728,77 @@ pub fn tx_transparent_coinbase_spends_maturity(
     let spend_restriction = tx.coinbase_spend_restriction(network, height);
 
     for spend in tx.spent_outpoints() {
+        // The spent coin loaders return an error for a missing coin, but don't rely on the order
+        // the checks run in.
         let utxo = block_new_outputs
             .get(&spend)
             .map(|ordered_utxo| ordered_utxo.utxo.clone())
             .or_else(|| spent_utxos.get(&spend).cloned())
-            .expect("load_spent_utxos_fut.await should return an error if a utxo is missing");
+            .ok_or(TransactionError::TransparentInputNotFound)?;
 
         zebra_state::check::transparent_coinbase_spend(spend, spend_restriction, &utxo)?;
+    }
+
+    Ok(())
+}
+
+/// Checks that the transparent value pool delta of a V7 `tx` equals the value of the coins that
+/// its legacy and post-quantum (PQ) inputs spend, less the value of its legacy and PQ outputs.
+/// Earlier transaction versions state no value pool deltas.
+///
+/// `spent_utxos` must hold the coin of every legacy and PQ input of `tx`.
+///
+/// # Consensus
+///
+/// > A full validator MUST verify that the value pool delta for `bundleType = 0` equals the
+/// > total value of the transparent inputs minus the total value of the transparent outputs.
+/// > (The input values are not encoded in the transaction itself; they are obtained from the
+/// > UTXOs being spent.)
+///
+/// <https://zips.z.cash/zip-0248#transparent-bundle>
+///
+/// Transparent inputs and outputs include both kinds. `zcash_primitives` checks that the stated
+/// deltas of a V7 transaction, its fee included, sum to zero, but it can't see the spent coins.
+/// So the stated fee is the fee that the transaction pays only if this check passes. Zebra
+/// calculates fees from the spent coins.
+///
+/// The spent coins and the outputs fix the delta, so a mismatch never depends on the chain tip.
+pub fn transparent_delta_matches_spent_coins(
+    tx: &Transaction,
+    spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
+) -> Result<(), TransactionError> {
+    if tx.tx_version() != TxVersion::V7 {
+        return Ok(());
+    }
+
+    // Each value is at most `MAX_MONEY`, and a transaction has at most 2^17 inputs and fits in a
+    // block, so the sums can't overflow an `i128`.
+    let mut spent: i128 = 0;
+    for outpoint in tx.spent_outpoints() {
+        let utxo = spent_utxos
+            .get(&outpoint)
+            .ok_or(TransactionError::TransparentInputNotFound)?;
+        spent += i128::from(utxo.output.value().zatoshis());
+    }
+    let created: i128 = tx
+        .outputs()
+        .iter()
+        .map(|output| i128::from(output.value().zatoshis()))
+        .chain(
+            tx.pq_outputs()
+                .iter()
+                .map(|output| i128::from(output.value().zatoshis())),
+        )
+        .sum();
+
+    let delta = tx
+        .value_pool_deltas()
+        .value_delta(BundleType::TRANSPARENT)
+        .map_or(0, i64::from);
+    let spent_less_created = spent - created;
+
+    if i128::from(delta) != spent_less_created {
+        return Err(TransactionError::SpentValueDeltaMismatch);
     }
 
     Ok(())
@@ -820,6 +822,17 @@ pub const MAX_STANDARD_TX_SIGOPS: u32 = 4000;
 /// This is zcashd's `MAX_STANDARD_SCRIPTSIG_SIZE` standardness (policy) constant:
 /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L92-L99>
 pub const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1650;
+
+/// The maximum size in bytes of the input script of a standard post-quantum (PQ) input: 163 KiB.
+///
+/// Twenty signature pushes and the largest pushed body take 166,303 bytes. Rounding up to the
+/// next KiB leaves 609 bytes for other arguments, such as the empty signature slot of a 20-of-21
+/// threshold spend. Consensus allows 174,080 bytes, so this limit can rise without a network
+/// upgrade.
+///
+/// This is the relay policy of the draft post-quantum transparent ZIP:
+/// <https://github.com/zcash/zips/pull/1518>
+pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize = 163 * 1024;
 
 /// Classify a script using the `zcash_script` solver.
 ///
@@ -1021,6 +1034,61 @@ pub fn mempool_standard_input_scripts(
     }
 
     Ok(())
+}
+
+/// Standardness (policy) checks on a mempool transaction's post-quantum (PQ) inputs, applied
+/// *before* script verification, like [`mempool_standard_input_scripts`] for legacy inputs.
+///
+/// `pq_spent_outputs` must contain the PQ coin spent by each PQ input, in PQ input order.
+///
+/// Returns the signature checks of the PQ inputs, which
+/// [`zebra_script::pq_sigop_count`] would also return, from the same scan of their scripts.
+///
+/// Each PQ input script must reveal the body that its coin commits to, and be at most
+/// [`MAX_STANDARD_PQ_SCRIPTSIG_SIZE`] bytes. The legacy scriptSig size and push-only rules don't
+/// apply: one Bonsai signature is larger than the legacy size limit, and consensus already
+/// requires a PQ input script to be push-only. Consensus also limits a PQ input to 20 signature
+/// checks, so this policy adds no check limit.
+///
+/// # Errors
+///
+/// - An input that doesn't reveal the body of its coin fails with the script error that block
+///   verification returns. No honest peer relays such an input, so its peer gets the misbehavior
+///   score of an invalid script.
+/// - An input script above the size limit fails with [`TransactionError::NonStandardInputs`].
+/// - Coins that aren't paired with the PQ inputs, in order, fail with [`TransactionError::Other`]:
+///   that is a bug in the caller, not a fault of the transaction.
+pub fn mempool_standard_pq_inputs(
+    tx: &Transaction,
+    pq_spent_outputs: &[(transparent::OutPoint, transparent::PqOutput)],
+) -> Result<u32, TransactionError> {
+    let pq_input_count = tx.pq_spent_outpoints().count();
+    let paired = pq_input_count == pq_spent_outputs.len()
+        && tx
+            .pq_spent_outpoints()
+            .zip(pq_spent_outputs)
+            .all(|(spent, (outpoint, _))| spent == *outpoint);
+    if !paired {
+        return Err(TransactionError::Other(format!(
+            "pq_spent_outputs must pair one coin with each transaction PQ input, in order: \
+             pq_inputs={pq_input_count}, pq_spent_outputs={}",
+            pq_spent_outputs.len(),
+        )));
+    }
+
+    let mut sigops: u32 = 0;
+    for (unlock_script, (_, coin)) in tx.pq_unlock_scripts().zip(pq_spent_outputs) {
+        // Consensus rule: the input script reveals the body that the coin commits to.
+        let input_sigops = zebra_script::authenticate_pq_input(unlock_script, coin)?;
+        sigops = sigops.saturating_add(input_sigops);
+
+        // Rule: the input script must be within the standard PQ size limit.
+        if unlock_script.len() > MAX_STANDARD_PQ_SCRIPTSIG_SIZE {
+            return Err(TransactionError::NonStandardInputs);
+        }
+    }
+
+    Ok(sigops)
 }
 
 /// Checks the `nConsensusBranchId` field.

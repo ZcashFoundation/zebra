@@ -331,3 +331,48 @@ pub(crate) fn transaction_data_from_parts(
         .expect("only v7 needs explicit value pool accounting")
     }
 }
+
+/// Rebuilds `data` with a different branch ID, expiry height, transparent bundle and Orchard
+/// bundle, keeping its other parts.
+///
+/// Unlike [`transaction_data_from_parts`], this also rebuilds a v7 transaction: it keeps the
+/// stated value pool deltas, the coinbase bundle and the retained bundles. The deltas are kept
+/// as stated, so a new transparent or Orchard bundle can leave them unbalanced.
+#[cfg(any(test, feature = "proptest-impl"))]
+pub(crate) fn rebuild_transaction_data(
+    data: &zp_tx::TransactionData<zp_tx::Authorized>,
+    branch_id: zcash_protocol::consensus::BranchId,
+    expiry_height: zcash_protocol::consensus::BlockHeight,
+    transparent_bundle: Option<TransparentBundle>,
+    orchard_bundle: Option<OrchardBundle>,
+) -> zp_tx::TransactionData<zp_tx::Authorized> {
+    if data.version() == zp_tx::TxVersion::V7 {
+        return zp_tx::TransactionData::from_parts_with_value_pool_deltas(
+            data.version(),
+            branch_id,
+            data.lock_time(),
+            expiry_height,
+            data.value_pool_deltas().clone(),
+            transparent_bundle,
+            data.sprout_bundle().cloned(),
+            data.sapling_bundle().cloned(),
+            orchard_bundle,
+            data.ironwood_bundle().cloned(),
+            data.coinbase_bundle().cloned(),
+            data.uninterpreted_bundles().clone(),
+        )
+        .expect("the parts of a valid v7 transaction stay consistent when a bundle is replaced");
+    }
+
+    transaction_data_from_parts(
+        data.version(),
+        branch_id,
+        data.lock_time(),
+        expiry_height,
+        transparent_bundle,
+        data.sprout_bundle().cloned(),
+        data.sapling_bundle().cloned(),
+        orchard_bundle,
+        data.ironwood_bundle().cloned(),
+    )
+}

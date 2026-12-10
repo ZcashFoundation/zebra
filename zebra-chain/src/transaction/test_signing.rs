@@ -5,7 +5,7 @@
 
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sapling_crypto::prover::mock::{MockOutputProver, MockSpendProver};
-use secp256k1::{PublicKey, SecretKey};
+use secp256k1::{Message, PublicKey, SecretKey};
 use zcash_primitives::transaction::{
     builder::default_tx_expiry_delta,
     fees::{
@@ -13,7 +13,7 @@ use zcash_primitives::transaction::{
         zip317::{FeeRule, P2PKH_STANDARD_OUTPUT_SIZE},
         FeeRule as _,
     },
-    sighash::{PrecomputedSighashData, SignableInput},
+    sighash::{PrecomputedSighashData, SignableInput, V7SighashData, V7SignatureContext},
     Authorization, Authorized, TransactionData, TxVersion, Unauthorized,
 };
 use zcash_primitives::transaction::{
@@ -36,7 +36,7 @@ use crate::{
     amount::{Amount, NonNegative},
     block::Height,
     parameters::{Network, NetworkKind},
-    transaction::{compat, Transaction},
+    transaction::{compat, HashType, SigHasher, Transaction},
     transparent, BoxError,
 };
 
@@ -68,6 +68,43 @@ impl TransparentSigningKey {
             }
             _ => unreachable!("a public key always hashes to a P2PKH address"),
         }
+    }
+
+    /// Returns the unlock script of legacy input `index` of the transaction that `sighasher`
+    /// hashes, which spends `spent_output`, a pay-to-public-key-hash output of this key: a
+    /// `SIGHASH_ALL` signature of this key, then its public key.
+    ///
+    /// Use it for transactions that [`Transaction::signed_transparent`] can't build, such as
+    /// V7 transactions with post-quantum inputs.
+    ///
+    /// # Panics
+    ///
+    /// If the transaction has no legacy input `index`.
+    pub fn p2pkh_unlock_script(
+        &self,
+        sighasher: &SigHasher,
+        index: usize,
+        spent_output: &transparent::Output,
+    ) -> transparent::Script {
+        let sighash = sighasher.sighash(
+            HashType::ALL,
+            Some((index, spent_output.lock_script.as_raw_bytes().to_vec())),
+        );
+        let mut signature = self
+            .secret
+            .sign_ecdsa(Message::from_digest(sighash.0))
+            .serialize_der()
+            .to_vec();
+        signature.push(u8::try_from(HashType::ALL.bits()).expect("hash types fit in a byte"));
+        let public_key = self.public.serialize();
+
+        let mut script = Vec::new();
+        for push in [&signature[..], &public_key[..]] {
+            script.push(u8::try_from(push.len()).expect("signatures and keys are short pushes"));
+            script.extend_from_slice(push);
+        }
+
+        transparent::Script::new(&script)
     }
 }
 
@@ -350,6 +387,54 @@ impl Transaction {
         Ok(Self(data.freeze()?))
     }
 
+    /// Returns a V7 coinbase transaction ([ZIP 248]) for a block at `height` on `network`, whose
+    /// outputs are the legacy outputs `outputs`, then the post-quantum (PQ) outputs `pq_outputs`.
+    /// NU8 must be active at `height` on `network`.
+    ///
+    /// It states no subsidy, fees or value pool deltas, so it is well formed but doesn't balance
+    /// against a block's subsidy. `zcash_primitives` doesn't build PQ outputs, so this
+    /// transaction is made from its parts.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn test_v7_coinbase_with_pq_outputs(
+        network: &Network,
+        height: Height,
+        outputs: Vec<transparent::Output>,
+        pq_outputs: Vec<transparent::PqOutput>,
+    ) -> Result<Self, BoxError> {
+        let height = compat::height_to_block_height(height);
+        let coinbase =
+            CoinbaseBundle::from_parts(height, Zatoshis::ZERO, Vec::new(), Vec::new(), None)
+                .ok_or("a coinbase bundle has a height above zero")?;
+        let pq_outputs = pq_outputs
+            .into_iter()
+            .map(|output| output.try_into())
+            .collect::<Result<_, transparent::UnsupportedPqFormat>>()?;
+
+        let data = TransactionData::<Authorized>::from_parts_with_value_pool_deltas(
+            TxVersion::V7,
+            BranchId::for_height(network, height),
+            0,
+            height,
+            ValuePoolDeltas::empty(),
+            Some(Bundle::from_parts(
+                Vec::new(),
+                outputs.iter().map(compat::output_to_txout).collect(),
+                Vec::new(),
+                pq_outputs,
+                zcash_transparent::bundle::Authorized,
+            )),
+            None,
+            None,
+            None,
+            None,
+            Some(coinbase),
+            Default::default(),
+        )?;
+
+        Ok(Self(data.freeze()?))
+    }
+
     /// Builds and signs a transparent-only transaction that spends `inputs`, which must all be
     /// P2PKH outputs owned by `key`, to `outputs`.
     ///
@@ -524,21 +609,43 @@ impl Transaction {
             fee,
             zip233_zatoshis,
         )?;
-        let sighash_data = PrecomputedSighashData::new(unauthed_tx, &())?;
-        let signed_bundle = sighash_data
-            .tx()
-            .transparent_bundle()
-            .expect("bundle was just added")
-            .clone()
-            .apply_signatures(
-                |input| {
-                    *sighash_data
-                        .signature_hash(&SignableInput::transparent(version, input))
-                        .expect("the input is from this transaction")
-                        .as_ref()
-                },
-                &signing_set,
-            )?;
+        // A V7 transaction signs the ZIP 248 hash of each input, and earlier versions sign the
+        // ZIP 143 or ZIP 244 hash.
+        let signed_bundle = if version == TxVersion::V7 {
+            let sighash_data = V7SighashData::from_authorizing_context(&unauthed_tx, &())?;
+            unauthed_tx
+                .transparent_bundle()
+                .expect("bundle was just added")
+                .clone()
+                .apply_signatures(
+                    |input| {
+                        let context = V7SignatureContext::Transparent {
+                            index: *input.index(),
+                        };
+                        *sighash_data
+                            .signature_hash(&context)
+                            .expect("the input is from this transaction")
+                            .as_ref()
+                    },
+                    &signing_set,
+                )?
+        } else {
+            let sighash_data = PrecomputedSighashData::new(unauthed_tx, &())?;
+            sighash_data
+                .tx()
+                .transparent_bundle()
+                .expect("bundle was just added")
+                .clone()
+                .apply_signatures(
+                    |input| {
+                        *sighash_data
+                            .signature_hash(&SignableInput::Transparent(input))
+                            .expect("the input is from this transaction")
+                            .as_ref()
+                    },
+                    &signing_set,
+                )?
+        };
 
         let signed_tx = transparent_only::<Authorized>(
             version,

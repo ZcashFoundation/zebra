@@ -1,0 +1,4 @@
+project: zebra-script
+kind: breaking
+body: '`CachedFfiTransaction::new` takes the outpoints and post-quantum (PQ) coins that the PQ inputs of the transaction spend, because the signature hash of every V7 input commits to them, and `CachedFfiTransaction::context_digest` commits to them too. The new `CachedFfiTransaction::new_legacy` takes no PQ coins, and returns the new `Error::PqCoinsMissing` for a transaction with a PQ input.'
+time: 2026-12-08T05:00:00.000000000Z

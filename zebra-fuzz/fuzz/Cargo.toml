@@ -44,9 +44,6 @@ sapling-crypto = { workspace = true }
 chrono = { workspace = true }
 # equihash_fuzz multi-param oracle
 equihash = { workspace = true }
-# script_flag_matrix_fuzz: below-zebra-script FFI flag matrix
-libzcash_script = { workspace = true }
-zcash_script = { workspace = true, features = ["signature-validation"] }
 hex = { workspace = true }
 # p2p_*/addr_message_fuzz: wire Codec Decoder/Encoder traits + BytesMut buffer
 bytes = { workspace = true }
@@ -70,12 +67,6 @@ doc = false
 [[bin]]
 name = "script_verify_fuzz"
 path = "fuzz_targets/script_verify_fuzz.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "script_flag_matrix_fuzz"
-path = "fuzz_targets/script_flag_matrix_fuzz.rs"
 test = false
 doc = false
 

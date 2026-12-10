@@ -5271,6 +5271,25 @@ async fn rpc_z_validateaddress() {
         z_validate_address.is_valid,
         "Unified address should be valid on Mainnet"
     );
+
+    // ZIP 273 Unified Addresses with a post-quantum (PQ) receiver, beside an Orchard receiver
+    // and alone: valid
+    for address in [
+        "tu1kjsmnuw0fw36t0ngxqv8jnskcp6dqk3tgc8ky9ss3zgztxk36m3auxcm9ttuddqjjeg7p5mwst8az8seq8p40d50j308t7vf8aqlpnky4phf7hf4wjzyadty3f3pjmylzrsqgmazasf5pf29qvfu3vc0qcklt8se",
+        "tu1hnmn9q9pe082wu2r7d68ku52rgt5z72w9nqk0fh66xslchlzmurtegc9pta7k3h3shyncqeh04qs563e9vx077ay",
+    ] {
+        let z_validate_address = rpc
+            .z_validate_address(address.to_string())
+            .await
+            .expect("We should have a validate_address::Response");
+
+        assert!(z_validate_address.is_valid, "{address}");
+        assert_eq!(
+            z_validate_address.address_type,
+            Some(crate::client::ZValidateAddressType::Unified),
+            "{address}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5382,7 +5401,7 @@ fn tex_addresses_are_rejected_by_the_address_index() {
 
     // The underlying P2PKH address is still accepted, including alongside other addresses.
     GetAddressBalanceRequest::new(vec![P2PKH.to_string()])
-        .valid_addresses()
+        .valid_addresses(NetworkKind::Mainnet)
         .expect("a P2PKH address should be accepted");
 
     for addresses in [
@@ -5391,7 +5410,7 @@ fn tex_addresses_are_rejected_by_the_address_index() {
         vec![P2PKH.to_string(), TEX.to_string()],
     ] {
         let error = GetAddressBalanceRequest::new(addresses.clone())
-            .valid_addresses()
+            .valid_addresses(NetworkKind::Mainnet)
             .expect_err("a TEX address must be rejected");
 
         assert_eq!(
@@ -6738,7 +6757,12 @@ async fn mine_block_templates_across_nu8(
     let miner = match miner_pool {
         "ironwood" => Address::Unified(unified),
         "sapling" => {
-            let (sapling, transparent) = (unified.sapling(), unified.transparent());
+            let (sapling, transparent) = (
+                unified.sapling(),
+                unified
+                    .transparent()
+                    .and_then(zcash_keys::address::TransparentReceiver::legacy),
+            );
             let receivers = zcash_keys::address::UnifiedAddress::from_receivers(
                 None,
                 sapling.cloned(),
@@ -6748,7 +6772,12 @@ async fn mine_block_templates_across_nu8(
             );
             Address::Unified(Box::new(receivers.unwrap()))
         }
-        _ => Address::from(*unified.transparent().unwrap()),
+        _ => Address::from(
+            *unified
+                .transparent()
+                .and_then(zcash_keys::address::TransparentReceiver::legacy)
+                .unwrap(),
+        ),
     };
 
     let (state, read_state, tip, _) =

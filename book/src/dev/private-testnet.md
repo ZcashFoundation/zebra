@@ -35,6 +35,8 @@ prepare the public snapshot with a v30-compatible writer before forking.
 The writer automatically moves compatible v29 state into `state/v30` when
 there is no existing v30 database. Stop Zebra before copying the upgraded
 snapshot and keep it and any non-finalized blocks below private activation.
+Legacy coin records keep their v29 bytes. A v29 reader cannot read the
+post-quantum (PQ) coins that v30 writes after NU8 activates.
 
 Keep a v29 backup outside the cache if rollback is needed. Disabling
 `state.delete_old_database` still allows the upgrade to move the directory.

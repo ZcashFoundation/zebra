@@ -315,11 +315,7 @@ async fn test_populated_state_responds_correctly(
                 for (index, output) in transaction.outputs().iter().cloned().enumerate() {
                     let outpoint = transparent::OutPoint::from_usize(transaction_hash, index);
 
-                    let utxo = transparent::Utxo {
-                        output,
-                        height,
-                        from_coinbase,
-                    };
+                    let utxo = transparent::Utxo::new(output, height, from_coinbase);
 
                     transcript.push((Request::AwaitUtxo(outpoint), Ok(Response::Utxo(utxo))));
                 }

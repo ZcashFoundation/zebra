@@ -153,6 +153,10 @@ skip-tree = [
 
     # wait for derive_builder to update
     { name = "darling", version = "0.20.11" },
+
+    # zcash_encoding 0.5.x pulled by zcash_history 0.6.0; 0.6.x by the other librustzcash crates.
+    # remove once zcash_history updates zcash_encoding.
+    { name = "zcash_encoding", version = "=0.5.1" },
 ]
 
 # This section is considered when running `cargo deny check sources`.
@@ -174,11 +178,7 @@ required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 # List of URLs for allowed Git repositories.
-# Remove these exceptions with the librustzcash patches once the supporting crates are released.
-allow-git = [
-    "https://github.com/zcash/librustzcash",
-    "https://github.com/ZcashFoundation/zcash_script",
-]
+allow-git = []
 
 [sources.allow-org]
 github = [

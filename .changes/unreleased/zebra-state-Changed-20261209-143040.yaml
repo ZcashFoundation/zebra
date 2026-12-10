@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Changed
+body: Raised the MSRV to 1.91.
+time: 2026-12-09T14:30:40.341229669Z

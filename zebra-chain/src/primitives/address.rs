@@ -115,6 +115,12 @@ impl zcash_address::TryFromAddress for Address {
                 unified::Receiver::P2sh(data) => {
                     transparent = Some(transparent::Address::from_script_hash(network, data));
                 }
+                // A post-quantum (PQ) receiver is valid in a Unified Address ([ZIP 273]), but
+                // this type has no field for it, so it is skipped. A PQ-only address converts
+                // to a Unified Address without receivers that this type can name.
+                //
+                // [ZIP 273]: https://zips.z.cash/zip-0273
+                unified::Receiver::PqP2sh(_) => {}
                 unified::Receiver::Unknown { .. } => {
                     return Err(BoxError::from("Unsupported receiver in a Unified Address.").into());
                 }
@@ -204,5 +210,64 @@ impl From<NetworkKind> for NetworkType {
 impl From<&NetworkKind> for NetworkType {
     fn from(network: &NetworkKind) -> Self {
         (*network).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zcash_address::{
+        unified::{self, Container, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision},
+        ZcashAddress,
+    };
+
+    use super::Address;
+
+    /// A Mainnet Unified Address with an Orchard receiver, from the `z_validateaddress` tests.
+    const ORCHARD_UA: &str = "u1c4ndwzy9hx70zjdtq4qt4x3c7zm0fnh85g9thsc8sunjcpk905w898pdvw82gdpj2p0mggs9tm23u6mzwk3xn4q25fq4czglssz5l6rlj268wfamxn7z4pvmgxwfl55xf0ua2u03afw66579fplkh8mvx2tp6t8er3zvvvtvf8e43mjv7n32st3zpvamfpvmxdrnzesakax8jrq3l3e";
+
+    /// Returns a Mainnet Revision 2 Unified Address with `items`.
+    fn encode(items: Vec<Receiver>) -> String {
+        let items = items.into_iter().map(unified::Uitem::Data).collect();
+        unified::Address::try_from_items(Revision::R2, items)
+            .expect("the items make a valid Unified Address")
+            .encode(&zcash_protocol::consensus::NetworkType::Main)
+    }
+
+    /// ZIP 273 allows a Unified Address with a post-quantum (PQ) receiver, alone or beside an
+    /// Orchard receiver. The conversion keeps the Orchard receiver and skips the PQ one.
+    #[test]
+    fn a_unified_address_with_a_pq_receiver_converts() {
+        let _init_guard = zebra_test::init();
+
+        let (_, _, orchard_ua) =
+            unified::Address::decode(ORCHARD_UA).expect("the test vector is a Unified Address");
+        let orchard = orchard_ua
+            .items()
+            .into_iter()
+            .find(|item| matches!(item, Receiver::Orchard(_)))
+            .expect("the test vector has an Orchard receiver");
+        let pq = Receiver::PqP2sh(PqP2shReceiver::from_parts(PqScheme::BONSAI, [7; 32]));
+
+        for (items, has_orchard) in [(vec![orchard, pq.clone()], true), (vec![pq], false)] {
+            let encoded = encode(items);
+            let address = encoded
+                .parse::<ZcashAddress>()
+                .expect("the address parses")
+                .convert::<Address>()
+                .expect("the address converts");
+
+            let Address::Unified {
+                orchard,
+                sapling,
+                transparent,
+                ..
+            } = address
+            else {
+                panic!("a Unified Address converts to Address::Unified: {encoded}");
+            };
+            assert_eq!(orchard.is_some(), has_orchard, "{encoded}");
+            assert!(sapling.is_none(), "{encoded}");
+            assert!(transparent.is_none(), "{encoded}");
+        }
     }
 }

@@ -214,33 +214,37 @@ impl<C: Constraint + Copy + std::fmt::Debug> AddressBalanceLocationInner<C> {
     }
 
     /// Updates the current balance by adding the supplied output's value.
-    #[allow(clippy::unwrap_in_result)]
     pub fn receive_output(
         &mut self,
         unspent_output: &transparent::Output,
     ) -> Result<(), amount::Error> {
-        self.balance = (self
-            .balance
-            .zatoshis()
-            .checked_add(unspent_output.value().zatoshis()))
-        .expect("ops handling taddr balances must not overflow")
-        .try_into()?;
-        self.received = self.received.saturating_add(unspent_output.value().into());
+        self.receive_value(unspent_output.value())
+    }
+
+    /// Updates the current balance and received balance by adding `value`.
+    #[allow(clippy::unwrap_in_result)]
+    pub fn receive_value(&mut self, value: Amount<NonNegative>) -> Result<(), amount::Error> {
+        self.balance = (self.balance.zatoshis().checked_add(value.zatoshis()))
+            .expect("ops handling taddr balances must not overflow")
+            .try_into()?;
+        self.received = self.received.saturating_add(value.into());
         Ok(())
     }
 
     /// Updates the current balance by subtracting the supplied output's value.
-    #[allow(clippy::unwrap_in_result)]
     pub fn spend_output(
         &mut self,
         spent_output: &transparent::Output,
     ) -> Result<(), amount::Error> {
-        self.balance = (self
-            .balance
-            .zatoshis()
-            .checked_sub(spent_output.value().zatoshis()))
-        .expect("ops handling taddr balances must not underflow")
-        .try_into()?;
+        self.spend_value(spent_output.value())
+    }
+
+    /// Updates the current balance by subtracting `value`.
+    #[allow(clippy::unwrap_in_result)]
+    pub fn spend_value(&mut self, value: Amount<NonNegative>) -> Result<(), amount::Error> {
+        self.balance = (self.balance.zatoshis().checked_sub(value.zatoshis()))
+            .expect("ops handling taddr balances must not underflow")
+            .try_into()?;
 
         Ok(())
     }
@@ -293,6 +297,13 @@ pub enum AddressBalanceLocationUpdates {
     /// A set of full [`AddressBalanceLocation`]s that should be inserted as the new values in the database.
     Insert(HashMap<transparent::Address, AddressBalanceLocation>),
 }
+
+/// The full balance locations of post-quantum (PQ) lookup keys, to insert as the new values in
+/// the database.
+///
+/// Unlike address balances, PQ key balances are never merged. No format upgrade writes them, so
+/// a block write is their only writer.
+pub type PqKeyBalanceLocationUpdates = HashMap<transparent::PqLock, AddressBalanceLocation>;
 
 impl From<HashMap<transparent::Address, AddressBalanceLocation>> for AddressBalanceLocationUpdates {
     fn from(value: HashMap<transparent::Address, AddressBalanceLocation>) -> Self {
@@ -657,6 +668,43 @@ impl FromDisk for transparent::Address {
     }
 }
 
+/// A post-quantum (PQ) lock is stored as its 34-byte lookup key: format, scheme and commitment.
+impl IntoDisk for transparent::PqLock {
+    type Bytes = [u8; transparent::PQ_LOOKUP_KEY_BYTES];
+
+    fn as_bytes(&self) -> Self::Bytes {
+        self.lookup_key()
+    }
+}
+
+#[cfg(any(test, feature = "proptest-impl"))]
+impl FromDisk for transparent::PqLock {
+    fn from_bytes(disk_bytes: impl AsRef<[u8]>) -> Self {
+        let lookup_key = disk_bytes
+            .as_ref()
+            .try_into()
+            .expect("stored PQ lookup keys are 34 bytes");
+
+        stored_pq_lock(lookup_key)
+    }
+}
+
+/// Returns the lock that a stored lookup key names, whether or not consensus rules define its
+/// format and scheme pair.
+///
+/// A checkpointed block skips the rule that refuses an undefined pair, and a later network
+/// upgrade can define another pair. Reading such a coin must not panic: spending it fails the
+/// spend check instead.
+fn stored_pq_lock(lookup_key: &[u8; transparent::PQ_LOOKUP_KEY_BYTES]) -> transparent::PqLock {
+    let [format, scheme, commitment @ ..] = lookup_key;
+
+    transparent::PqLock {
+        format: transparent::PqFormat::from_u8(*format),
+        scheme: transparent::PqScheme::from_u8(*scheme),
+        commitment: *commitment,
+    }
+}
+
 impl<C: Constraint> IntoDisk for Amount<C> {
     type Bytes = [u8; BALANCE_DISK_BYTES];
 
@@ -828,6 +876,110 @@ impl IntoDisk for transparent::Output {
 impl FromDisk for transparent::Output {
     fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
         bytes.as_ref().zcash_deserialize_into().unwrap()
+    }
+}
+
+/// The bit of a stored coin's first eight bytes that marks a post-quantum (PQ) coin.
+///
+/// A legacy coin is stored as its [`transparent::Output`] encoding. Its first eight bytes are its
+/// little-endian value, which is at most `MAX_MONEY`, so a legacy row never sets this bit.
+const PQ_COIN_FLAG: u64 = 1 << 63;
+
+/// The value of a `utxo_by_out_loc` row: an unspent output and, for a post-quantum (PQ) coin, its
+/// lock.
+///
+/// A legacy coin keeps the encoding of earlier database versions, so existing rows need no
+/// rewrite. A PQ coin is its value with [`PQ_COIN_FLAG`] set, as eight little-endian bytes, then
+/// its 34-byte lookup key: format, scheme and commitment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCoin {
+    /// The output. For a PQ coin, it holds the coin's value and the
+    /// [`transparent::PQ_COIN_LEGACY_SCRIPT`] placeholder.
+    pub output: transparent::Output,
+
+    /// The lock of a PQ coin, or `None` for a legacy coin.
+    pub pq_lock: Option<transparent::PqLock>,
+}
+
+impl StoredCoin {
+    /// Returns the coin as the UTXO that was created at `output_location`.
+    pub fn into_ordered_utxo(self, output_location: OutputLocation) -> transparent::OrderedUtxo {
+        let height = output_location.height();
+        let tx_index_in_block = output_location.transaction_index().as_usize();
+
+        match self.pq_lock {
+            None => transparent::OrderedUtxo::new(self.output, height, tx_index_in_block),
+            Some(lock) => transparent::OrderedUtxo::new_pq(
+                transparent::PqOutput::new(self.output.value, lock),
+                height,
+                tx_index_in_block,
+            ),
+        }
+    }
+}
+
+/// Returns the `utxo_by_out_loc` value of a coin with `output` and, for a PQ coin, `pq_lock`.
+fn stored_coin_bytes(
+    output: &transparent::Output,
+    pq_lock: Option<&transparent::PqLock>,
+) -> Vec<u8> {
+    let Some(lock) = pq_lock else {
+        return output.as_bytes();
+    };
+
+    let value = u64::from(output.value);
+    assert_eq!(value & PQ_COIN_FLAG, 0, "values are at most MAX_MONEY");
+
+    let mut bytes = (value | PQ_COIN_FLAG).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&lock.lookup_key());
+    bytes
+}
+
+impl IntoDisk for StoredCoin {
+    type Bytes = Vec<u8>;
+
+    fn as_bytes(&self) -> Self::Bytes {
+        stored_coin_bytes(&self.output, self.pq_lock.as_ref())
+    }
+}
+
+/// Writes a UTXO as a [`StoredCoin`], without copying its output.
+impl IntoDisk for transparent::Utxo {
+    type Bytes = Vec<u8>;
+
+    fn as_bytes(&self) -> Self::Bytes {
+        stored_coin_bytes(&self.output, self.pq_lock.as_deref())
+    }
+}
+
+impl FromDisk for StoredCoin {
+    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        let bytes = bytes.as_ref();
+        let (value, lookup_key) = bytes
+            .split_first_chunk::<8>()
+            .expect("a stored coin starts with an eight-byte value");
+        let value = u64::from_le_bytes(*value);
+
+        if value & PQ_COIN_FLAG == 0 {
+            return Self {
+                output: transparent::Output::from_bytes(bytes),
+                pq_lock: None,
+            };
+        }
+
+        let lookup_key = lookup_key
+            .try_into()
+            .expect("a stored PQ coin has a 34-byte lookup key");
+        let lock = stored_pq_lock(lookup_key);
+        let value = Amount::try_from(value & !PQ_COIN_FLAG).expect("stored values are valid");
+
+        Self {
+            output: transparent::Output::new(
+                value,
+                transparent::Script::new(&transparent::PQ_COIN_LEGACY_SCRIPT),
+            ),
+            pq_lock: Some(lock),
+        }
     }
 }
 

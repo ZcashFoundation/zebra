@@ -12,7 +12,7 @@ use zebra_chain::{
 };
 use zebra_script::CachedFfiTransaction;
 
-use super::{Request, Verifier, VERIFIER};
+use super::{InputKind, Request, Verifier, VERIFIER};
 
 /// Calling the script `Verifier` with an `input_index` past the end of the transaction's
 /// inputs must return an error instead of panicking.
@@ -46,7 +46,7 @@ async fn verifier_returns_error_for_out_of_range_input_index() {
         .collect();
 
     let cached = Arc::new(
-        CachedFfiTransaction::new(
+        CachedFfiTransaction::new_legacy(
             tx.clone(),
             Arc::new(previous_outputs),
             NetworkUpgrade::Sapling,
@@ -58,6 +58,7 @@ async fn verifier_returns_error_for_out_of_range_input_index() {
     let result = Verifier
         .oneshot(Request {
             cached_ffi_transaction: cached,
+            kind: InputKind::Legacy,
             input_index: out_of_range,
         })
         .await;
@@ -134,9 +135,10 @@ fn request(
 ) -> Request {
     Request {
         cached_ffi_transaction: Arc::new(
-            CachedFfiTransaction::new(Arc::new(tx.clone()), Arc::new(spent.to_vec()), nu)
+            CachedFfiTransaction::new_legacy(Arc::new(tx.clone()), Arc::new(spent.to_vec()), nu)
                 .expect("the transaction and network upgrade are consistent"),
         ),
+        kind: InputKind::Legacy,
         input_index,
     }
 }
@@ -206,7 +208,7 @@ async fn cached_script_success_needs_the_same_transaction_spent_outputs_and_inpu
     // Spent outputs that don't match the inputs are rejected instead of panicking.
     let mut extra = spent.clone();
     extra.push(spent[0].clone());
-    CachedFfiTransaction::new(Arc::new(tx), Arc::new(extra), nu)
+    CachedFfiTransaction::new_legacy(Arc::new(tx), Arc::new(extra), nu)
         .expect_err("spent outputs must match the inputs");
 }
 
@@ -233,4 +235,59 @@ async fn cached_v4_script_success_needs_the_same_consensus_branch() {
         1,
         "the other branch must reach the script verifier"
     );
+}
+
+/// A remembered success of a post-quantum (PQ) input answers only a PQ request for the same
+/// transaction, PQ coins and input. The legacy input at the same index has its own entry.
+#[tokio::test]
+async fn cached_pq_script_success_needs_the_same_input_kind_and_pq_coins() {
+    use crate::transaction::tests::pq::{pq_coin, Spend};
+
+    let _init_guard = zebra_test::init();
+
+    let request = |spend: &Spend, kind| Request {
+        cached_ffi_transaction: Arc::new(spend.cached(spend.transaction())),
+        kind,
+        input_index: 0,
+    };
+    let spend = Spend::signed();
+    let cache = VERIFIER.isolated();
+
+    for _ in 0..2 {
+        cache
+            .clone()
+            .oneshot(request(&spend, InputKind::Pq))
+            .await
+            .expect("the PQ input is signed");
+    }
+    assert_eq!(cache.inner_calls_for(&request(&spend, InputKind::Pq)), 1);
+
+    // The legacy input spends an `OP_TRUE` coin, so it is valid too, but its success is verified
+    // and remembered separately.
+    cache
+        .clone()
+        .oneshot(request(&spend, InputKind::Legacy))
+        .await
+        .expect("the legacy input spends an OP_TRUE coin");
+    assert_eq!(
+        cache.inner_calls_for(&request(&spend, InputKind::Legacy)),
+        1
+    );
+
+    // The PQ signature commits to the value of the PQ coin, so the same transaction is invalid
+    // when it spends another value.
+    let mut other_coin = spend.clone();
+    other_coin.pq_coins[0] = pq_coin(100_001);
+    for attempt in 1..=2 {
+        cache
+            .clone()
+            .oneshot(request(&other_coin, InputKind::Pq))
+            .await
+            .expect_err("the signature doesn't sign for this coin");
+        assert_eq!(
+            cache.inner_calls_for(&request(&other_coin, InputKind::Pq)),
+            attempt,
+            "every failure must reach the script verifier"
+        );
+    }
 }

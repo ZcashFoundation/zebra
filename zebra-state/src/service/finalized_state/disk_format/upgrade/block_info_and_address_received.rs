@@ -99,23 +99,24 @@ impl DiskFormatUpgrade for Upgrade {
                     let mut utxos = HashMap::new();
                     let mut address_balance_changes = HashMap::new();
                     for tx in &block.transactions {
-                        for input in tx.inputs() {
-                            if let Some(outpoint) = input.outpoint() {
-                                let (tx, h, _) = db
-                                    .transaction(outpoint.hash)
-                                    .expect("transaction should be in the database");
-                                let outputs = tx.outputs();
-                                let output = outputs
-                                    .get(outpoint.index as usize)
-                                    .expect("output should exist");
+                        // Legacy and post-quantum inputs spend from the one UTXO set.
+                        for outpoint in tx.spent_outpoints() {
+                            let (tx, h, _) = db
+                                .transaction(outpoint.hash)
+                                .expect("transaction should be in the database");
 
-                                let utxo = Utxo {
-                                    output: output.clone(),
-                                    height: h,
-                                    from_coinbase: tx.is_coinbase(),
-                                };
-                                utxos.insert(outpoint, utxo);
-                            }
+                            // Only a coinbase transaction is first in its block, and
+                            // `created_utxo` reads nothing else from the index.
+                            let tx_index_in_block = if tx.is_coinbase() { 0 } else { 1 };
+                            let utxo = transparent::created_utxo(
+                                &tx,
+                                outpoint.index,
+                                h,
+                                tx_index_in_block,
+                            )
+                            .expect("output should exist")
+                            .utxo;
+                            utxos.insert(outpoint, utxo);
                         }
 
                         for output in tx.outputs() {

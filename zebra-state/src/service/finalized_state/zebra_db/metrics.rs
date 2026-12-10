@@ -15,6 +15,7 @@ mod tests;
 /// but before writing its batch to the state.
 pub(crate) fn block_precommit_metrics(block: &Block, hash: block::Hash, height: block::Height) {
     let transaction_count = block.transactions.len();
+    // Legacy and post-quantum inputs spend previous outputs. Coinbase inputs don't.
     let transparent_prevout_count = block
         .transactions
         .iter()
@@ -25,8 +26,8 @@ pub(crate) fn block_precommit_metrics(block: &Block, hash: block::Hash, height: 
     let transparent_newout_count = block
         .transactions
         .iter()
-        .flat_map(|t| t.outputs().into_iter())
-        .count();
+        .map(|t| t.outputs().len() + t.pq_outputs().len())
+        .sum::<usize>();
 
     let sprout_nullifier_count = block.sprout_nullifiers().count();
     let sapling_nullifier_count = block.sapling_nullifiers().count();

@@ -136,6 +136,57 @@ fn unscheduled_later_branch_id_has_no_mempool_score() {
     assert_eq!(score(NetworkUpgrade::Nu6_2), 100);
 }
 
+/// A V7 transaction with a post-quantum (PQ) output, relayed one block before NU8, fails with
+/// `WrongConsensusBranchId`, which scores 100, but the mempool gives its peer no score: the
+/// transaction becomes valid at NU8. At NU8 a stale NU7 branch ID outside the grace period keeps
+/// its score.
+#[test]
+fn v7_pq_transaction_one_block_before_nu8_has_no_mempool_score() {
+    let nu8 = Height(1_000);
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu7: Some(1),
+            nu8: Some(nu8.0),
+            ..Default::default()
+        });
+    let pq_output = transparent::PqOutput::new(
+        Amount::try_from(1_000).expect("valid amount"),
+        transparent::PqLock {
+            format: transparent::PqFormat::ZERO,
+            scheme: transparent::PqScheme::BONSAI,
+            commitment: [7; transparent::PQ_COMMITMENT_LEN],
+        },
+    );
+    let transaction = Transaction::test_v7(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![pq_output],
+        zebra_chain::transaction::LockTime::unlocked(),
+        Height(nu8.0 + 20),
+    );
+    let transaction_upgrade = transaction.network_upgrade();
+    assert_eq!(transaction_upgrade, Some(NetworkUpgrade::Nu8));
+
+    let error = TransactionError::WrongConsensusBranchId;
+    assert_eq!(error.mempool_misbehavior_score(), 100);
+
+    let before_nu8 = nu8.previous().expect("NU8 activates above Height::MIN");
+    assert_eq!(
+        adjusted_mempool_misbehavior_score(&error, transaction_upgrade, before_nu8, &network),
+        0,
+    );
+    assert_eq!(
+        adjusted_mempool_misbehavior_score(
+            &error,
+            Some(NetworkUpgrade::Nu7),
+            Height(nu8.0 + 1_000),
+            &network,
+        ),
+        100,
+    );
+}
+
 /// A v4 Sapling deposit has no peer score from NU8, like any other v4 transaction from NU7, so a
 /// peer that hasn't reached NU7 can relay one. A deposit with a branch ID keeps its score.
 #[test]
@@ -1173,6 +1224,105 @@ async fn mempool_cancel_mined() -> Result<(), Report> {
         mempool_change,
         MempoolChange::invalidated([txid].into_iter().collect())
     );
+
+    Ok(())
+}
+
+/// The mempool clears its transactions when the next block is the first NU8 block. It verifies
+/// transactions against the next block, and NU8 activates post-quantum (PQ) transparent inputs
+/// and outputs, so the first NU8 block only gets transactions checked under NU8's rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mempool_clears_when_the_next_block_activates_nu8() -> Result<(), Report> {
+    let _init_guard = zebra_test::init();
+
+    let nu8 = 10;
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu8: Some(nu8),
+            ..Default::default()
+        });
+
+    // The mempool follows a chain tip that this test sets. The state answers the mempool's
+    // retries of the cleared transactions.
+    let (mut tips, latest_chain_tip, chain_tip_change) =
+        zebra_state::ChainTipSender::new(None, &network);
+    let (state, _, _, _) =
+        zebra_state::init(StateConfig::ephemeral(), &network, Height::MAX, 0).await;
+    let peer_set: MockPeerSet = MockService::build().for_unit_tests();
+    let tx_verifier: MockTxVerifier = MockService::build().for_unit_tests();
+    let (sync_status, mut recent_syncs) = SyncStatus::new();
+    let (misbehavior_tx, _misbehavior_rx) = tokio::sync::mpsc::channel(1);
+    let (mut mempool, mempool_transaction_subscriber, _transaction_verified) = Mempool::new(
+        &network,
+        &mempool::Config::default(),
+        Buffer::new(BoxService::new(peer_set), 1),
+        ServiceBuilder::new().buffer(10).service(state),
+        Buffer::new(BoxService::new(tx_verifier), 1),
+        sync_status,
+        latest_chain_tip,
+        chain_tip_change,
+        misbehavior_tx,
+    );
+    let mut mempool_changes = mempool_transaction_subscriber.subscribe();
+    tokio::spawn(async move { while mempool_changes.recv().await.is_ok() {} });
+
+    let mut set_tip = |height: u32| {
+        tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+            hash: block::Hash([height as u8; 32]),
+            height: Height(height),
+            time: chrono::Utc::now(),
+            transactions: Vec::new(),
+            transaction_hashes: Arc::from([]),
+            previous_block_hash: block::Hash([height as u8 - 1; 32]),
+        })
+    };
+
+    set_tip(nu8 - 3);
+    mempool.enable(&mut recent_syncs).await;
+    assert!(mempool.is_enabled());
+
+    // A Bonsai lock: format 0, scheme 1, then the commitment.
+    let mut lookup_key = [1; transparent::PQ_LOOKUP_KEY_BYTES];
+    lookup_key[..2].copy_from_slice(&[0, 1]);
+    let bonsai_lock =
+        transparent::PqLock::from_lookup_key(&lookup_key).expect("format 0 and Bonsai are defined");
+    let pq_spend = VerifiedUnminedTx::new(
+        Arc::new(Transaction::test_v7(
+            Vec::new(),
+            Vec::new(),
+            vec![transparent::PqInput {
+                outpoint: OutPoint {
+                    hash: zebra_chain::transaction::Hash([1; 32]),
+                    index: 0,
+                },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[0; 8_000]),
+            }],
+            vec![transparent::PqOutput::new(
+                Amount::try_from(10_000)?,
+                bonsai_lock,
+            )],
+            zebra_chain::transaction::LockTime::unlocked(),
+            Height(1_000),
+        ))
+        .into(),
+        Amount::try_from(1_000_000)?,
+        0,
+        1,
+        Arc::new(Vec::new()),
+    )?;
+    let id = pq_spend.transaction.id;
+    mempool.storage().insert(pq_spend, Vec::new(), None)?;
+
+    // The next block is below NU8, so the mempool keeps its transactions.
+    set_tip(nu8 - 2);
+    mempool.dummy_call().await;
+    assert!(mempool.storage().contains_transaction_exact(&id.mined_id()));
+
+    // The next block is the first NU8 block, so the mempool clears its transactions.
+    set_tip(nu8 - 1);
+    mempool.dummy_call().await;
+    assert_eq!(mempool.storage().transaction_count(), 0);
 
     Ok(())
 }

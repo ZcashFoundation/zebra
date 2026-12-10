@@ -54,13 +54,13 @@ orchard = "=0.17.0-pre.0"
 # Used to build Orchard/Ironwood bundles in test helpers; must match orchard's version.
 nonempty = "0.11"
 sapling-crypto = "=0.10.0-pre.0"
-zcash_address = "0.14.0"
+zcash_address = "=0.15.0-pre.0"
 zcash_history = "0.6.0"
-zcash_keys = "0.17.0"
-zcash_primitives = "0.31.1"
-zcash_proofs = "0.31.0"
-zcash_transparent = "0.12.0"
-zcash_protocol = "0.11.0"
+zcash_keys = "=0.18.0-pre.0"
+zcash_primitives = "=0.32.0-pre.0"
+zcash_proofs = "=0.32.0-pre.0"
+zcash_transparent = "=0.13.0-pre.0"
+zcash_protocol = "=0.12.0-pre.0"
 abscissa_core = "0.7"
 base64 = "0.22.1"
 bech32 = "0.11.0"
@@ -87,6 +87,7 @@ derive-new = "0.5"
 dirs = "6.0"
 ed25519-zebra = "5.0.0"
 equihash = { version = "0.3.1", features = ["unsafe-verifier"] }
+f4jumble = "0.1.2"
 futures = "0.3.32"
 futures-core = "0.3.31"
 futures-util = "0.3.31"
@@ -114,7 +115,6 @@ jsonrpsee-proc-macros = "0.24.9"
 jsonrpsee-types = "0.24.9"
 jubjub = "0.11"
 lazy_static = "1.4"
-libzcash_script = "0.2"
 log = "0.4.27"
 memchr = "2.8"
 metrics = "0.24"
@@ -191,7 +191,10 @@ uint = "0.10"
 vergen-git2 = { version = "9", default-features = false }
 x25519-dalek = "3.0.0"
 zcash_note_encryption = "0.5.1"
-zcash_script = "0.6.1"
+zcash_script = "=0.7.0-pre.0"
+# The Bonsai signature scheme of post-quantum transparent inputs. The exact pin keeps a later
+# release candidate from changing which signatures verify.
+zpq-blake2-160 = { version = "=0.4.0-rc.2", default-features = false }
 config = { version = "0.15.14", default-features = false, features = ["toml"] }
 which = "8.0.0"
 
@@ -309,6 +312,20 @@ overflow-checks = false
 incremental = false
 codegen-units = 16
 
+[profile.dev.package.zpq-blake2-160]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+incremental = false
+codegen-units = 16
+
+[profile.dev.package.blake2]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+incremental = false
+codegen-units = 16
+
 [profile.release]
 panic = "abort"
 
@@ -420,22 +437,3 @@ unwrap_in_result = "warn"
 
 # TODOs: fix this lint eventually
 result_large_err = "allow"
-
-# Build against the librustzcash `main` commit with the final v7 transaction format: ZIP 248
-# (zcash/librustzcash#2271) and its post-quantum transparent lists (zcash/librustzcash#3465).
-# When the supporting crates are released, remove these and raise the version requirements above.
-[patch.crates-io]
-# zcash_script `master`, for the `SigHashAllOnly` interpreter flag (ZcashFoundation/zcash_script#323).
-# It also has ZcashFoundation/zcash_script#316, which rejects script builders' unusable outputs.
-# Remove this when zcash_script 0.7 is released and librustzcash uses it.
-zcash_script = { git = "https://github.com/ZcashFoundation/zcash_script", rev = "a8bcc1bccb24f17dce3757b09db3bfcf8809b620" }
-equihash = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
-f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
-zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
-zcash_history = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
-zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }

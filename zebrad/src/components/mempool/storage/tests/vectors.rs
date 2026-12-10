@@ -9,8 +9,9 @@ use color_eyre::eyre::Result;
 use transparent::OutPoint;
 use zebra_chain::{
     amount::{Amount, NonNegative},
-    block::Block,
+    block::{Block, Height},
     parameters::{test_networks, Network},
+    transaction::LockTime,
 };
 
 use zebra_chain::transparent;
@@ -514,5 +515,197 @@ fn standard_script_kind_rejects_nonstandard() {
     assert!(
         kind.is_none(),
         "non-standard script should be classified as None"
+    );
+}
+
+// ---- Post-quantum (PQ) relay policy ----
+
+/// Returns the Bonsai lock with every commitment byte set to `byte`.
+fn bonsai_lock(byte: u8) -> transparent::PqLock {
+    let mut key = [byte; transparent::PQ_LOOKUP_KEY_BYTES];
+    key[..2].copy_from_slice(&[0, 1]);
+    transparent::PqLock::from_lookup_key(&key).expect("format 0 and Bonsai are defined")
+}
+
+/// Returns a verified V7 transaction that spends the post-quantum (PQ) coin at `outpoint` with
+/// a `script_len`-byte input script, into one PQ output of `pq_value` zatoshis. Its PQ input
+/// checks one signature, and it pays a fee of 1,000,000 zatoshis, which is above the ZIP 317
+/// fee of the largest input script here.
+fn verified_pq_spend(
+    outpoint: OutPoint,
+    script_len: usize,
+    pq_value: u64,
+    expiry_height: u32,
+) -> VerifiedUnminedTx {
+    let transaction = Transaction::test_v7(
+        Vec::new(),
+        Vec::new(),
+        vec![transparent::PqInput {
+            outpoint,
+            sequence: u32::MAX,
+            unlock_script: transparent::Script::new(&vec![0; script_len]),
+        }],
+        vec![transparent::PqOutput::new(
+            pq_value.try_into().expect("a valid amount"),
+            bonsai_lock(0),
+        )],
+        LockTime::unlocked(),
+        Height(expiry_height),
+    );
+
+    VerifiedUnminedTx::new(
+        Arc::new(transaction).into(),
+        Amount::try_from(1_000_000).expect("a valid amount"),
+        0,
+        1,
+        Arc::new(Vec::new()),
+    )
+    .expect("the transaction pays its ZIP 317 fee")
+}
+
+/// The PQ coin that the PQ spends in these tests name.
+const PQ_OUTPOINT: OutPoint = OutPoint {
+    hash: transaction::Hash([0x33; 32]),
+    index: 0,
+};
+
+/// Returns the standardness error of inserting `tx` into an empty mempool, if any.
+fn insert_error(tx: VerifiedUnminedTx) -> Option<MempoolError> {
+    Storage::new(&config::Config::default())
+        .insert(tx, Vec::new(), None)
+        .err()
+}
+
+/// The mempool stores a PQ input script of up to 166,912 bytes, and rejects one byte more.
+/// The legacy scriptSig limit of 1,650 bytes doesn't apply to PQ inputs.
+#[test]
+fn mempool_limit_pq_input_script_size() {
+    let _init_guard = zebra_test::init();
+
+    assert_eq!(policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE, 166_912);
+    assert_eq!(
+        insert_error(verified_pq_spend(PQ_OUTPOINT, 166_912, 10_000, 100)),
+        None
+    );
+    assert_eq!(
+        insert_error(verified_pq_spend(PQ_OUTPOINT, 166_913, 10_000, 100)),
+        Some(MempoolError::NonStandardTransaction(
+            NonStandardTransactionError::ScriptSigTooLarge
+        )),
+    );
+}
+
+/// A PQ output below 57 zatoshis is dust: the legacy dust formula applied to its 42 bytes.
+#[test]
+fn mempool_reject_dust_pq_output() {
+    let _init_guard = zebra_test::init();
+
+    for dust in [0, 56] {
+        assert_eq!(
+            insert_error(verified_pq_spend(PQ_OUTPOINT, 1_000, dust, 100)),
+            Some(MempoolError::NonStandardTransaction(
+                NonStandardTransactionError::IsDust
+            )),
+            "{dust} zatoshis",
+        );
+    }
+    assert_eq!(
+        insert_error(verified_pq_spend(PQ_OUTPOINT, 1_000, 57, 100)),
+        None
+    );
+
+    // The mempool checks outputs before it verifies a transaction, with the same function.
+    let dust = verified_pq_spend(PQ_OUTPOINT, 1_000, 56, 100);
+    assert_eq!(
+        check_standard_outputs(
+            &dust.transaction.transaction,
+            config::DEFAULT_MAX_DATACARRIER_BYTES
+        ),
+        Err(NonStandardTransactionError::IsDust),
+    );
+}
+
+/// The sigop limit counts the signature checks of a transaction without legacy inputs, such as
+/// one whose inputs are all PQ. The verifier counts PQ checks as P2SH sigops.
+#[test]
+fn mempool_reject_too_many_sigops_without_legacy_spent_outputs() {
+    let _init_guard = zebra_test::init();
+
+    let mut tx = verified_pq_spend(PQ_OUTPOINT, 1_000, 10_000, 100);
+    assert!(tx.spent_outputs.is_empty());
+    tx.p2sh_sigop_count = policy::MAX_STANDARD_TX_SIGOPS;
+    assert_eq!(insert_error(tx.clone()), None);
+
+    tx.p2sh_sigop_count += 1;
+    assert_eq!(
+        insert_error(tx),
+        Some(MempoolError::NonStandardTransaction(
+            NonStandardTransactionError::TooManySigops
+        )),
+    );
+}
+
+/// Two mempool transactions can't spend one coin, whether their inputs are PQ, or one is legacy
+/// and one is PQ. A mined transaction whose PQ input spends the coin removes the mempool
+/// transaction that spends it.
+#[test]
+fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
+    let _init_guard = zebra_test::init();
+
+    let first_pq = verified_pq_spend(PQ_OUTPOINT, 1_000, 10_000, 100);
+    let rival_pq = verified_pq_spend(PQ_OUTPOINT, 1_000, 10_000, 101);
+    let mined_pq = verified_pq_spend(PQ_OUTPOINT, 1_000, 10_000, 102);
+
+    let legacy_rival = VerifiedUnminedTx::new(
+        Arc::new(Transaction::test_v7(
+            vec![transparent::Input::PrevOut {
+                outpoint: PQ_OUTPOINT,
+                unlock_script: transparent::Script::new(&[0x51, 0x51]),
+                sequence: u32::MAX,
+            }],
+            vec![transparent::Output::new(
+                Amount::try_from(10_000).expect("a valid amount"),
+                p2pkh_lock_script(&[0x22; 20]),
+            )],
+            Vec::new(),
+            Vec::new(),
+            LockTime::unlocked(),
+            Height(200),
+        ))
+        .into(),
+        Amount::try_from(10_000).expect("a valid amount"),
+        1,
+        0,
+        Arc::new(vec![transparent::Output::new(
+            Amount::try_from(20_000).expect("a valid amount"),
+            p2pkh_lock_script(&[0x23; 20]),
+        )]),
+    )
+    .expect("the transaction pays its ZIP 317 fee");
+
+    let mut storage = Storage::new(&config::Config::default());
+    assert_eq!(
+        storage.insert(first_pq.clone(), Vec::new(), None),
+        Ok(first_pq.transaction.id),
+    );
+
+    for rival in [rival_pq, legacy_rival] {
+        assert_eq!(
+            storage.insert(rival, Vec::new(), None),
+            Err(SameEffectsTipRejectionError::SpendConflict.into()),
+        );
+    }
+
+    let removed = storage.reject_and_remove_same_effects(
+        &HashSet::new(),
+        vec![mined_pq.transaction.transaction.clone()],
+    );
+    assert_eq!(
+        removed.invalidated,
+        HashSet::from([first_pq.transaction.id])
+    );
+    assert_eq!(
+        storage.rejection_error(&first_pq.transaction.id),
+        Some(SameEffectsChainRejectionError::DuplicateSpend.into()),
     );
 }

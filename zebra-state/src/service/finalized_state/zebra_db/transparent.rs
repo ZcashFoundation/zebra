@@ -1,7 +1,8 @@
 //! Provides high-level access to database:
 //! - unspent [`transparent::Output`]s (UTXOs),
-//! - spent [`transparent::Output`]s, and
-//! - transparent address indexes.
+//! - spent [`transparent::Output`]s,
+//! - transparent address indexes, and
+//! - the post-quantum (PQ) key index, in [`pq_index`].
 //!
 //! This module makes sure that:
 //! - all disk writes happen inside a RocksDB transaction, and
@@ -24,7 +25,7 @@ use zebra_chain::{
     block::Height,
     parameters::Network,
     transaction::{self, Transaction},
-    transparent::{self, Input},
+    transparent,
 };
 
 use crate::{
@@ -35,7 +36,7 @@ use crate::{
             transparent::{
                 AddressBalanceLocation, AddressBalanceLocationChange, AddressBalanceLocationInner,
                 AddressBalanceLocationUpdates, AddressLocation, AddressTransaction,
-                AddressUnspentOutput, OutputLocation,
+                AddressUnspentOutput, OutputLocation, PqKeyBalanceLocationUpdates, StoredCoin,
             },
             TransactionLocation,
         },
@@ -45,6 +46,10 @@ use crate::{
 };
 
 use super::super::TypedColumnFamily;
+
+pub(crate) mod pq_index;
+
+pub use pq_index::BALANCE_BY_PQ_KEY;
 
 /// The name of the transaction hash by spent outpoints column family.
 pub const TX_LOC_BY_SPENT_OUT_LOC: &str = "tx_loc_by_spent_out_loc";
@@ -174,15 +179,9 @@ impl ZebraDb {
     ) -> Option<transparent::OrderedUtxo> {
         let utxo_by_out_loc = self.db.cf_handle("utxo_by_out_loc").unwrap();
 
-        let output = self.db.zs_get(&utxo_by_out_loc, &output_location)?;
+        let coin: StoredCoin = self.db.zs_get(&utxo_by_out_loc, &output_location)?;
 
-        let utxo = transparent::OrderedUtxo::new(
-            output,
-            output_location.height(),
-            output_location.transaction_index().as_usize(),
-        );
-
-        Some(utxo)
+        Some(coin.into_ordered_utxo(output_location))
     }
 
     /// Returns the unspent transparent outputs for a [`transparent::Address`] in the finalized
@@ -376,19 +375,25 @@ impl ZebraDb {
         &self,
         addresses: &HashSet<transparent::Address>,
     ) -> (Amount<NonNegative>, u64) {
-        let balance: amount::Result<(Amount<NonNegative>, u64)> = addresses
-            .iter()
-            .filter_map(|address| self.address_balance(address))
-            .try_fold(
-                (Amount::zero(), 0),
-                |(a_balance, a_received): (Amount<NonNegative>, u64), (b_balance, b_received)| {
-                    let received = a_received.saturating_add(b_received);
-                    Ok(((a_balance + b_balance)?, received))
-                },
-            );
-
-        balance.expect(
+        self.try_partial_finalized_transparent_balance(addresses)
+            .expect(
             "unexpected amount overflow: value balances are valid, so partial sum should be valid",
+        )
+    }
+
+    /// Returns the total transparent balance and received balance for `addresses` in the
+    /// finalized chain, or an error if the balances add up to more than `MAX_MONEY`.
+    ///
+    /// The total can only exceed `MAX_MONEY` if a block commit changed some of the balances
+    /// during the read, so callers should check the finalized tip and retry.
+    pub(crate) fn try_partial_finalized_transparent_balance(
+        &self,
+        addresses: &HashSet<transparent::Address>,
+    ) -> amount::Result<(Amount<NonNegative>, u64)> {
+        try_sum_balances(
+            addresses
+                .iter()
+                .filter_map(|address| self.address_balance(address)),
         )
     }
 
@@ -474,8 +479,25 @@ impl ZebraDb {
     }
 }
 
+/// Returns the total of finalized `balances` and received totals, or an error if the balances
+/// add up to more than `MAX_MONEY`.
+///
+/// The received total saturates at `u64::MAX`, because coins sent back to the same address or
+/// key count again each time.
+fn try_sum_balances(
+    balances: impl IntoIterator<Item = (Amount<NonNegative>, u64)>,
+) -> amount::Result<(Amount<NonNegative>, u64)> {
+    balances.into_iter().try_fold(
+        (Amount::zero(), 0),
+        |(a_balance, a_received): (Amount<NonNegative>, u64), (b_balance, b_received)| {
+            let received = a_received.saturating_add(b_received);
+            Ok(((a_balance + b_balance)?, received))
+        },
+    )
+}
+
 /// Drops the last entries of `set` until it has at most `limit`, so memory and lookups stay
-/// bounded by the limit across all addresses, not just per address.
+/// bounded by the limit across all addresses or keys, not just per address or key.
 fn truncate_to_limit<T: Ord>(set: &mut BTreeSet<T>, limit: Option<usize>) {
     if let Some(limit) = limit {
         while set.len() > limit {
@@ -487,6 +509,10 @@ fn truncate_to_limit<T: Ord>(set: &mut BTreeSet<T>, limit: Option<usize>) {
 impl DiskWriteBatch {
     /// Prepare a database batch containing `finalized.block`'s transparent transaction indexes,
     /// and return it (without actually writing anything).
+    ///
+    /// The indexes are the address index, the spender index, and the post-quantum (PQ) key
+    /// index. `address_balances` and `pq_key_balances` hold the balances of the addresses and
+    /// PQ keys that the block changes, before the block.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_transparent_transaction_batch(
         &mut self,
@@ -501,6 +527,7 @@ impl DiskWriteBatch {
             OutputLocation,
         >,
         mut address_balances: AddressBalanceLocationUpdates,
+        pq_key_balances: PqKeyBalanceLocationUpdates,
     ) {
         let db = &zebra_db.db;
         let FinalizedBlock { block, height, .. } = finalized;
@@ -550,6 +577,17 @@ impl DiskWriteBatch {
         }
 
         self.prepare_transparent_balances_batch(db, address_balances);
+
+        // Index the PQ coins this block creates and spends, by key.
+        self.prepare_pq_key_index_batch(
+            db,
+            *height,
+            &block.transactions,
+            new_outputs_by_out_loc,
+            spent_utxos_by_outpoint,
+            spent_utxos_by_out_loc,
+            pq_key_balances,
+        );
     }
 
     /// Update `address_balances` in memory for the transparent transfers in `transactions`,
@@ -586,8 +624,8 @@ impl DiskWriteBatch {
         ) {
             for (tx_index, transaction) in transactions.iter().enumerate() {
                 // Debit transparent inputs first. Coinbase inputs have no outpoint, so
-                // `filter_map(Input::outpoint)` skips them.
-                for spent_outpoint in transaction.inputs().iter().filter_map(Input::outpoint) {
+                // `spent_outpoints()` skips them. Post-quantum coins have no address.
+                for spent_outpoint in transaction.spent_outpoints() {
                     let spent_utxo = spent_utxos_by_outpoint
                         .get(&spent_outpoint)
                         .expect("spent outpoint must already be resolved");
@@ -704,10 +742,11 @@ impl DiskWriteBatch {
                 self.zs_insert(&tx_loc_by_transparent_addr_loc, address_transaction, ());
             }
 
-            // Use the OutputLocation to store a copy of the new Output in the database.
+            // Use the OutputLocation to store a copy of the new Output in the database, with
+            // the lock of a post-quantum coin.
             // (For performance reasons, we don't want to deserialize the whole transaction
             // to get an output.)
-            self.zs_insert(&utxo_by_out_loc, new_output_location, unspent_output);
+            self.zs_insert(&utxo_by_out_loc, new_output_location, utxo);
         }
     }
 
@@ -800,10 +839,11 @@ impl DiskWriteBatch {
         let tx_loc_by_transparent_addr_loc =
             db.cf_handle("tx_loc_by_transparent_addr_loc").unwrap();
 
-        // Index the transparent addresses that spent in this transaction.
+        // Index the transparent addresses that spent in this transaction, and the spenders of
+        // its legacy and post-quantum inputs. Post-quantum coins have no address.
         //
         // Coinbase inputs represent new coins, so there are no UTXOs to mark as spent.
-        for spent_outpoint in transaction.inputs().iter().filter_map(Input::outpoint) {
+        for spent_outpoint in transaction.spent_outpoints() {
             let spent_utxo = spent_utxos_by_outpoint
                 .get(&spent_outpoint)
                 .expect("unexpected missing spent output");

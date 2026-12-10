@@ -20,6 +20,7 @@ zcash_script = { workspace = true }
 zcash_primitives = { workspace = true }
 zcash_transparent = { workspace = true }
 zebra-chain = { path = "../zebra-chain", version = "17.0.0" }
+zpq-blake2-160 = { workspace = true }
 
 thiserror = { workspace = true }
 
@@ -31,6 +32,8 @@ secp256k1 = { workspace = true }
 sha2 = { workspace = true }
 # The V7 tests build transactions with `zcash_primitives`, which takes these types.
 zcash_protocol = { workspace = true }
+# The PQ tests also check a spend with the PQ verifier of `zcash_transparent`.
+zcash_transparent = { workspace = true, features = ["pq-verification"] }
 zebra-test = { path = "../zebra-test" }
 
 # The tests build transactions with `Transaction::test_v*`, which are gated behind this feature.

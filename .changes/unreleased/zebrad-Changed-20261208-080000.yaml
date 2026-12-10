@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'The mempool applies relay policy to post-quantum (PQ) transparent spends from NU8: it rejects a PQ input script above 166,912 bytes and a PQ output below 57 zatoshis as non-standard, and counts the signature checks of PQ inputs in the 4,000-sigop limit, also for a transaction without legacy inputs. The legacy scriptSig size and push-only limits do not apply to PQ inputs. The ZIP 317 conventional fee counts PQ inputs and outputs, so a single-key PQ spend pays for 53 logical actions.'
+time: 2026-12-08T08:00:00.000000000Z

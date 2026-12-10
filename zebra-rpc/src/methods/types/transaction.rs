@@ -283,7 +283,9 @@ impl TransactionTemplate<NegativeOrZero> {
                         .and_then(|addr| add_sapling_reward(&mut builder, addr))
                 })
                 .or_else(|| {
+                    // A coinbase transaction can't pay a post-quantum P2SH receiver yet.
                     addr.transparent()
+                        .and_then(zcash_keys::address::TransparentReceiver::legacy)
                         .and_then(|addr| add_transparent_reward(&mut builder, addr))
                 }),
 
@@ -416,6 +418,18 @@ pub struct TransactionObject {
     /// Transparent outputs of the transaction.
     #[serde(rename = "vout")]
     pub(crate) outputs: Vec<Output>,
+
+    /// Post-quantum (PQ) transparent inputs of a v7 transaction, in encoding order,
+    /// omitted when the transaction has none.
+    #[serde(rename = "pqvin", default, skip_serializing_if = "Vec::is_empty")]
+    #[new(default)]
+    pub(crate) pq_inputs: Vec<PqInput>,
+
+    /// Post-quantum (PQ) transparent outputs of a v7 transaction, in encoding order,
+    /// omitted when the transaction has none.
+    #[serde(rename = "pqvout", default, skip_serializing_if = "Vec::is_empty")]
+    #[new(default)]
+    pub(crate) pq_outputs: Vec<PqOutput>,
 
     /// Sapling spends of the transaction.
     #[serde(rename = "vShieldedSpend")]
@@ -853,6 +867,170 @@ pub struct ScriptSig {
     hex: Script,
 }
 
+/// A post-quantum (PQ) transparent input of a v7 transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqInput {
+    /// The id of the transaction that created the spent PQ output.
+    txid: String,
+    /// The output index of the spent PQ output.
+    vout: u32,
+    /// The script that the input's authorizing data carries.
+    #[serde(rename = "scriptSig")]
+    script_sig: PqScriptSig,
+    /// The input's sequence number.
+    sequence: u32,
+    /// The PQ output being spent, only present at `getblock` verbosity 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prevout: Option<Box<PqPrevout>>,
+}
+
+impl PqInput {
+    fn from_input(input: zebra_chain::transparent::PqInput) -> Self {
+        Self {
+            txid: input.outpoint.hash.encode_hex(),
+            vout: input.outpoint.index,
+            script_sig: PqScriptSig {
+                hex: input.unlock_script,
+            },
+            sequence: input.sequence,
+            prevout: None,
+        }
+    }
+}
+
+/// The post-quantum (PQ) output that a PQ input spends.
+///
+/// Only present at `getblock` verbosity 3, like [`Prevout`]. A PQ output has no script, so this
+/// shows its lock as [`PqOutput`] does.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqPrevout {
+    /// Whether the output being spent was created by a coinbase transaction.
+    #[getter(copy)]
+    generated: bool,
+    /// The height of the block that created the output being spent.
+    #[getter(copy)]
+    height: u32,
+    /// The value of the output being spent in ZEC.
+    #[getter(copy)]
+    value: f64,
+    /// The name of the parameter set that the output's format and scheme select, eg `bonsai`,
+    /// or `unknown` when consensus rules define no such set.
+    #[serde(rename = "parameterSet")]
+    parameter_set: String,
+    /// The output's format byte.
+    format: u8,
+    /// The output's scheme byte.
+    scheme: u8,
+    /// The commitment to the script that may spend the output, as hex.
+    #[serde(with = "arrayhex")]
+    commitment: [u8; zebra_chain::transparent::PQ_COMMITMENT_LEN],
+}
+
+impl PqPrevout {
+    fn from_utxo(output: &zebra_chain::transparent::PqOutput, utxo: &Utxo) -> Self {
+        let lock = &output.lock;
+        Self {
+            generated: utxo.from_coinbase,
+            height: utxo.height.0,
+            value: Zec::from(output.value).lossy_zec(),
+            parameter_set: parameter_set_name(lock).to_string(),
+            format: lock.format.to_u8(),
+            scheme: lock.scheme.to_u8(),
+            commitment: lock.commitment,
+        }
+    }
+}
+
+/// Returns the name of the parameter set that `lock`'s format and scheme select, or `unknown`
+/// when consensus rules define no such set.
+///
+/// Each defined pair is named here, so a pair that a later network upgrade defines reads as
+/// `unknown` until it is added.
+fn parameter_set_name(lock: &zebra_chain::transparent::PqLock) -> &'static str {
+    use zebra_chain::transparent::{PqFormat, PqScheme};
+
+    match (lock.format, lock.scheme) {
+        (PqFormat::ZERO, PqScheme::BONSAI) => "bonsai",
+        _ => "unknown",
+    }
+}
+
+/// The scriptSig of a post-quantum (PQ) input.
+///
+/// It has no `asm`: the asm renderer rejects pushes over 520 bytes, and every PQ
+/// signature is larger.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqScriptSig {
+    /// The hex.
+    hex: Script,
+}
+
+/// A post-quantum (PQ) transparent output of a v7 transaction.
+///
+/// A PQ output has no script. It names a format and a scheme, and commits to the script that
+/// may spend it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqOutput {
+    /// The value in ZEC.
+    value: f64,
+    /// The value in zats.
+    #[serde(rename = "valueZat")]
+    value_zat: i64,
+    /// The output index, which follows the legacy outputs: PQ output `j` of a
+    /// transaction with `k` legacy outputs has the index `k + j`.
+    n: u32,
+    /// The name of the parameter set that the output's format and scheme select, eg `bonsai`,
+    /// or `unknown` when consensus rules define no such set.
+    #[serde(rename = "parameterSet")]
+    parameter_set: String,
+    /// The output's format byte.
+    format: u8,
+    /// The output's scheme byte.
+    scheme: u8,
+    /// The commitment to the script that may spend the output, as hex.
+    #[serde(with = "arrayhex")]
+    commitment: [u8; zebra_chain::transparent::PQ_COMMITMENT_LEN],
+}
+
+impl PqOutput {
+    fn from_output(output: &zebra_chain::transparent::PqOutput, n: u32) -> Self {
+        let lock = &output.lock;
+        Self {
+            value: Zec::from(output.value).lossy_zec(),
+            value_zat: output.value.zatoshis(),
+            n,
+            parameter_set: parameter_set_name(lock).to_string(),
+            format: lock.format.to_u8(),
+            scheme: lock.scheme.to_u8(),
+            commitment: lock.commitment,
+        }
+    }
+}
+
+/// The PQ outputs of `tx` as verbose RPC objects.
+///
+/// PQ output `j` has the index `k + j`, where `k` is the number of legacy outputs, because
+/// that is its outpoint index.
+fn pq_output_objects(tx: &Transaction) -> Vec<PqOutput> {
+    if tx.pq_output_count() == 0 {
+        return Vec::new();
+    }
+    let legacy_outputs = tx
+        .transparent_bundle()
+        .map_or(0, |bundle| bundle.vout().len());
+
+    tx.pq_outputs()
+        .iter()
+        .enumerate()
+        .map(|(j, output)| {
+            let n = (legacy_outputs + j)
+                .try_into()
+                .expect("a decoded transaction has fewer than 2^32 outputs");
+            PqOutput::from_output(output, n)
+        })
+        .collect()
+}
+
 /// A Sprout JoinSplit of a transaction.
 #[allow(clippy::too_many_arguments)]
 #[serde_with::serde_as]
@@ -1103,6 +1281,8 @@ impl Default for TransactionObject {
             fee: None,
             inputs: Vec::new(),
             outputs: Vec::new(),
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
             shielded_spends: Vec::new(),
             shielded_outputs: Vec::new(),
             joinsplits: Vec::new(),
@@ -1215,6 +1395,12 @@ impl TransactionObject {
                     script_pub_key: ScriptPubKey::from_output(output, network),
                 })
                 .collect(),
+            pq_inputs: tx
+                .pq_inputs()
+                .into_iter()
+                .map(PqInput::from_input)
+                .collect(),
+            pq_outputs: pq_output_objects(&tx),
             shielded_spends: tx
                 .sapling_spends()
                 .map(|spend| {
@@ -1358,7 +1544,7 @@ impl TransactionObject {
     ///
     /// `spent_utxos` maps each spent outpoint to the output it spends. Coinbase transactions
     /// spend no outputs and have no fee, so they are left unchanged. A `prevout` object is set
-    /// for every input whose spent output is present in `spent_utxos`; the `fee` is only set when
+    /// for every legacy or post-quantum input whose spent output is present in `spent_utxos`; the `fee` is only set when
     /// every spent output is present, because the value balance is otherwise incomplete.
     pub fn add_prevouts(
         &mut self,
@@ -1387,6 +1573,17 @@ impl TransactionObject {
                 Zec::from(utxo.output.value).lossy_zec(),
                 ScriptPubKey::from_output(&utxo.output, network),
             )));
+        }
+
+        // A PQ input spends a PQ coin, which has a lock in place of a script.
+        for (input, outpoint) in self.pq_inputs.iter_mut().zip(tx.pq_spent_outpoints()) {
+            let Some(utxo) = spent_utxos.get(&outpoint) else {
+                continue;
+            };
+            let Some(output) = utxo.pq_output() else {
+                continue;
+            };
+            input.prevout = Some(Box::new(PqPrevout::from_utxo(&output, utxo)));
         }
 
         // The fee needs every spent output to complete the value balance.
@@ -1852,3 +2049,6 @@ mod tests {
         assert!(TransactionObject::default().joinsplits.is_empty());
     }
 }
+
+#[cfg(test)]
+mod v7_tests;

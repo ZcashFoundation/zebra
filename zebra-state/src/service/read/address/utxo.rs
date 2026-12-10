@@ -32,6 +32,8 @@ use crate::{
     BoxError, OutputLocation, TransactionLocation,
 };
 
+use super::IndexKeys;
+
 /// The full range of address heights.
 ///
 /// The genesis coinbase transactions are ignored by a consensus rule,
@@ -120,7 +122,7 @@ impl AddressUtxos {
 /// the caller asks for, rather than by the size of the addresses' UTXO sets.
 pub fn address_utxos<C>(
     network: &Network,
-    mut latest_chain: impl FnMut() -> Option<C>,
+    latest_chain: impl FnMut() -> Option<C>,
     db: &ZebraDb,
     addresses: HashSet<transparent::Address>,
     query_height_range: RangeInclusive<Height>,
@@ -129,8 +131,56 @@ pub fn address_utxos<C>(
 where
     C: AsRef<Chain>,
 {
+    let (utxos, tx_ids, last_height_and_hash) = best_chain_utxos(
+        latest_chain,
+        db,
+        &addresses,
+        query_height_range,
+        max_entries,
+    )?;
+
+    Ok(AddressUtxos::new(
+        network,
+        utxos,
+        tx_ids,
+        last_height_and_hash,
+    ))
+}
+
+/// The unspent outputs of an index read, the IDs of their transactions, and the last height
+/// and hash that the read queried.
+pub(crate) type IndexUtxos<O> = (
+    BTreeMap<OutputLocation, O>,
+    BTreeMap<TransactionLocation, transaction::Hash>,
+    Option<(block::Height, block::Hash)>,
+);
+
+/// Returns the unspent outputs (UTXOs) of `keys` in the finalized `db` and the best
+/// non-finalized chain, in `query_height_range`, in chain order, at most `max_entries` of them;
+/// the transaction IDs for the transactions containing those UTXOs; and the last height and hash
+/// that the read queried.
+///
+/// Each attempt takes a new snapshot of the best non-finalized chain from `latest_chain`, so a
+/// retry sees the chain that replaced a fork finalization dropped.
+///
+/// If the keys do not exist in the non-finalized chain or finalized `db`, returns an empty
+/// list.
+///
+/// Both limits are applied to the index scan, so the work this query does is bounded by what
+/// the caller asks for, rather than by the size of the keys' UTXO sets.
+pub(crate) fn best_chain_utxos<C, K>(
+    mut latest_chain: impl FnMut() -> Option<C>,
+    db: &ZebraDb,
+    keys: &K,
+    query_height_range: RangeInclusive<Height>,
+    max_entries: Option<usize>,
+) -> Result<IndexUtxos<K::Output>, BoxError>
+where
+    C: AsRef<Chain>,
+    K: IndexKeys,
+{
     let mut utxo_error = None;
-    let address_count = addresses.len();
+    let key_count = keys.key_count();
 
     // Retry the finalized UTXO query if it was interrupted by a finalizing block,
     // and the non-finalized chain doesn't overlap the changed heights, or if finalization
@@ -138,7 +188,7 @@ where
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
     for attempt in 0..=FINALIZED_STATE_QUERY_RETRIES {
-        debug!(?attempt, ?address_count, "starting address UTXO query");
+        debug!(?attempt, ?key_count, "starting UTXO query");
 
         // Take the snapshot before reading the finalized state, so the finalized tip the read
         // sees is at or above the snapshot's.
@@ -146,32 +196,23 @@ where
 
         // The non-finalized chain can spend UTXOs that the finalized query returns, so a limited
         // finalized query has to over-fetch by that many entries, or a full page of results can
-        // arrive short and look like the end of the address' UTXOs.
+        // arrive short and look like the end of the keys' UTXOs.
         let finalized_limit = max_entries.map(|max_entries| {
             let chain_spent_count = chain
                 .as_ref()
-                .map(|chain| {
-                    chain
-                        .as_ref()
-                        .partial_transparent_spent_utxo_count(&addresses)
-                })
+                .map(|chain| keys.chain_spent_utxo_count(chain.as_ref()))
                 .unwrap_or(0);
 
             finalized_scan_limit(max_entries, chain_spent_count)
         });
 
         let (finalized_utxos, finalized_tip_range, finalized_tip) =
-            finalized_address_utxos(db, &addresses, query_height_range.clone(), finalized_limit);
+            finalized_utxos(db, keys, query_height_range.clone(), finalized_limit);
 
         let chain = match chain_extending_finalized_tip(chain, finalized_tip) {
             Ok(chain) => chain,
             Err(chain_error) => {
-                debug!(
-                    ?chain_error,
-                    ?address_count,
-                    ?attempt,
-                    "chain address UTXO response"
-                );
+                debug!(?chain_error, ?key_count, ?attempt, "chain UTXO response");
 
                 utxo_error = Some(Err(chain_error));
                 continue;
@@ -181,15 +222,15 @@ where
         debug!(
             finalized_utxo_count = ?finalized_utxos.len(),
             ?finalized_tip_range,
-            ?address_count,
+            ?key_count,
             ?attempt,
-            "finalized address UTXO response",
+            "finalized UTXO response",
         );
 
         // Apply the non-finalized UTXO changes.
         let chain_utxo_changes = chain_transparent_utxo_changes(
             chain.as_ref(),
-            &addresses,
+            keys,
             finalized_tip_range,
             &query_height_range,
             max_entries,
@@ -201,9 +242,9 @@ where
                 debug!(
                     chain_utxo_count = ?created_chain_utxos.len(),
                     chain_utxo_spent = ?spent_chain_utxos.len(),
-                    ?address_count,
+                    ?key_count,
                     ?attempt,
-                    "chain address UTXO response",
+                    "chain UTXO response",
                 );
 
                 let utxos = apply_utxo_changes(
@@ -219,9 +260,9 @@ where
                 debug!(
                     full_utxo_count = ?utxos.len(),
                     tx_id_count = ?tx_ids.len(),
-                    ?address_count,
+                    ?key_count,
                     ?attempt,
-                    "full address UTXO response",
+                    "full UTXO response",
                 );
 
                 // Get the matching hash for the given height, if any
@@ -234,20 +275,15 @@ where
                     )
                 });
 
-                return Ok(AddressUtxos::new(
-                    network,
-                    utxos,
-                    tx_ids,
-                    last_height_and_hash,
-                ));
+                return Ok((utxos, tx_ids, last_height_and_hash));
             }
 
             Err(chain_utxo_error) => {
                 debug!(
                     ?chain_utxo_error,
-                    ?address_count,
+                    ?key_count,
                     ?attempt,
-                    "chain address UTXO response",
+                    "chain UTXO response",
                 );
 
                 utxo_error = Some(Err(chain_utxo_error))
@@ -258,30 +294,31 @@ where
     utxo_error.expect("unexpected missing error: attempts should set error or return")
 }
 
-/// Returns the unspent transparent outputs (UTXOs) for `addresses` in the finalized chain,
+/// Returns the unspent transparent outputs (UTXOs) for `keys` in the finalized chain,
 /// the finalized tip heights the UTXOs were queried at, and the last finalized tip.
 ///
-/// If the addresses do not exist in the finalized `db`, returns an empty list.
+/// If the keys do not exist in the finalized `db`, returns an empty list.
 //
 // TODO: turn the return type into a struct?
-fn finalized_address_utxos(
+#[allow(clippy::type_complexity)]
+fn finalized_utxos<K: IndexKeys>(
     db: &ZebraDb,
-    addresses: &HashSet<transparent::Address>,
+    keys: &K,
     query_height_range: RangeInclusive<Height>,
     limit: Option<usize>,
 ) -> (
-    BTreeMap<OutputLocation, transparent::Output>,
+    BTreeMap<OutputLocation, K::Output>,
     Option<RangeInclusive<Height>>,
     Option<(Height, block::Hash)>,
 ) {
     // # Correctness
     //
-    // The StateService can commit additional blocks while we are querying address UTXOs.
+    // The StateService can commit additional blocks while we are querying UTXOs.
 
     // Check if the finalized state changed while we were querying it
     let start_finalized_tip = db.finalized_tip_height();
 
-    let finalized_utxos = db.partial_finalized_address_utxos(addresses, query_height_range, limit);
+    let finalized_utxos = keys.finalized_utxos(db, query_height_range, limit);
 
     let end_finalized_tip = db.tip();
 
@@ -297,7 +334,7 @@ fn finalized_address_utxos(
     (finalized_utxos, finalized_tip_range, end_finalized_tip)
 }
 
-/// Returns the UTXO changes (created and spent) for `addresses` in the
+/// Returns the UTXO changes (created and spent) for `keys` in the
 /// non-finalized chain, matching or overlapping the UTXOs for the
 /// `finalized_tip_range`. Also returns the height of the last block in which
 /// the changes were located, or None if the state is empty.
@@ -305,19 +342,20 @@ fn finalized_address_utxos(
 /// Only returns the created UTXOs in `query_height_range` that the chain doesn't spend,
 /// at most `max_entries` of them. See [`Chain::partial_transparent_utxo_changes`] for details.
 ///
-/// If the addresses do not exist in the non-finalized `chain`, returns an empty
+/// If the keys do not exist in the non-finalized `chain`, returns an empty
 /// list.
 //
 // TODO: turn the return type into a struct?
-fn chain_transparent_utxo_changes<C>(
+#[allow(clippy::type_complexity)]
+fn chain_transparent_utxo_changes<C, K>(
     chain: Option<C>,
-    addresses: &HashSet<transparent::Address>,
+    keys: &K,
     finalized_tip_range: Option<RangeInclusive<Height>>,
     query_height_range: &RangeInclusive<Height>,
     max_entries: Option<usize>,
 ) -> Result<
     (
-        BTreeMap<OutputLocation, transparent::Output>,
+        BTreeMap<OutputLocation, K::Output>,
         BTreeSet<OutputLocation>,
         Option<Height>,
     ),
@@ -325,8 +363,9 @@ fn chain_transparent_utxo_changes<C>(
 >
 where
     C: AsRef<Chain>,
+    K: IndexKeys,
 {
-    let address_count = addresses.len();
+    let key_count = keys.key_count();
 
     let finalized_tip_range = match finalized_tip_range {
         Some(finalized_tip_range) => finalized_tip_range,
@@ -338,8 +377,8 @@ where
 
             debug!(
                 ?finalized_tip_range,
-                ?address_count,
-                "chain address UTXO query: state is empty, no UTXOs available",
+                ?key_count,
+                "chain UTXO query: state is empty, no UTXOs available",
             );
 
             return Ok(Default::default());
@@ -371,8 +410,8 @@ where
                 ?finalized_tip_status,
                 ?required_min_non_finalized_root,
                 ?finalized_tip_range,
-                ?address_count,
-                "chain address UTXO query: \
+                ?key_count,
+                "chain UTXO query: \
                  finalized chain is consistent, and non-finalized chain is empty",
             );
 
@@ -388,8 +427,8 @@ where
                 ?finalized_tip_status,
                 ?required_min_non_finalized_root,
                 ?finalized_tip_range,
-                ?address_count,
-                "chain address UTXO query: \
+                ?key_count,
+                "chain UTXO query: \
                  finalized tip query was inconsistent, but non-finalized chain is empty",
             );
 
@@ -420,8 +459,8 @@ where
                     ?non_finalized_tip,
                     ?finalized_tip_status,
                     ?finalized_tip_range,
-                    ?address_count,
-                    "chain address UTXO query: \
+                    ?key_count,
+                    "chain UTXO query: \
                      non-finalized blocks have all been finalized, no new UTXO changes",
                 );
 
@@ -442,8 +481,8 @@ where
                     ?non_finalized_tip,
                     ?finalized_tip_status,
                     ?finalized_tip_range,
-                    ?address_count,
-                    "chain address UTXO query: \
+                    ?key_count,
+                    "chain UTXO query: \
                      finalized tip query was inconsistent, \
                      and some inconsistent blocks are missing from the non-finalized chain",
                 );
@@ -464,18 +503,17 @@ where
             );
         }
     }
-    let (created, spent) =
-        chain.partial_transparent_utxo_changes(addresses, query_height_range, max_entries);
+    let (created, spent) = keys.chain_utxo_changes(chain, query_height_range, max_entries);
     Ok((created, spent, Some(non_finalized_tip)))
 }
 
 /// The number of UTXOs a limited finalized query has to ask for, when the caller wants
 /// `max_entries` of them and the non-finalized chain spends `chain_spent_count` of the
-/// addresses' UTXOs.
+/// keys' UTXOs.
 ///
 /// Any of the UTXOs the finalized query returns can turn out to be spent by the chain, so the
 /// query has to over-fetch by as many entries as the chain spends. Otherwise a full page comes
-/// back short, and a caller paging by count reads that as the end of the addresses' UTXOs.
+/// back short, and a caller paging by count reads that as the end of the keys' UTXOs.
 ///
 /// The result is an over-approximation: it can make the query read entries that are then
 /// discarded, but never too few to fill the page.
@@ -485,13 +523,13 @@ fn finalized_scan_limit(max_entries: usize, chain_spent_count: usize) -> usize {
 
 /// Combines the supplied finalized and non-finalized UTXOs, removes the spent UTXOs and the
 /// UTXOs outside `query_height_range`, truncates the result to `max_entries`, and returns it.
-fn apply_utxo_changes(
-    finalized_utxos: BTreeMap<OutputLocation, transparent::Output>,
-    created_chain_utxos: BTreeMap<OutputLocation, transparent::Output>,
+fn apply_utxo_changes<O>(
+    finalized_utxos: BTreeMap<OutputLocation, O>,
+    created_chain_utxos: BTreeMap<OutputLocation, O>,
     spent_chain_utxos: BTreeSet<OutputLocation>,
     query_height_range: &RangeInclusive<Height>,
     max_entries: Option<usize>,
-) -> BTreeMap<OutputLocation, transparent::Output> {
+) -> BTreeMap<OutputLocation, O> {
     // Correctness: combine the created UTXOs, then remove spent UTXOs,
     // to compensate for overlapping finalized and non-finalized blocks.
     //
@@ -521,10 +559,10 @@ fn apply_utxo_changes(
 /// # Panics
 ///
 /// If any UTXO is not in the supplied state.
-fn lookup_tx_ids_for_utxos<C>(
+fn lookup_tx_ids_for_utxos<C, O>(
     chain: Option<C>,
     db: &ZebraDb,
-    utxos: &BTreeMap<OutputLocation, transparent::Output>,
+    utxos: &BTreeMap<OutputLocation, O>,
 ) -> BTreeMap<TransactionLocation, transaction::Hash>
 where
     C: AsRef<Chain>,
@@ -537,7 +575,7 @@ where
 
     // First try the in-memory chain, then the disk database.
     //
-    // Look up each location, rather than all the addresses' chain transactions, so the work
+    // Look up each location, rather than all the keys' chain transactions, so the work
     // done here is bounded by the number of UTXOs.
     transaction_locations
         .iter()

@@ -227,13 +227,25 @@ fn nu7_branch_id_and_transaction_formats() {
         assert_eq!(transaction.hash().0, expected_digest);
         assert_eq!(
             transaction
-                .sighash(Nu7, HashType::ALL, Arc::new(Vec::new()), None)
+                .sighash(
+                    Nu7,
+                    HashType::ALL,
+                    Arc::new(Vec::new()),
+                    Arc::new(Vec::new()),
+                    None
+                )
                 .unwrap()
                 .0,
             expected_digest,
         );
         assert!(matches!(
-            transaction.sighash(Nu6_3, HashType::ALL, Arc::new(Vec::new()), None),
+            transaction.sighash(
+                Nu6_3,
+                HashType::ALL,
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+                None
+            ),
             Err(crate::Error::InvalidConsensusBranchId)
         ));
     }

@@ -696,7 +696,7 @@ fn inner_calls(
     let lock_script = transparent::Script::new(&lock_script().0 .0);
     let spent_output = transparent::Output::new(SPENT_VALUE.try_into().unwrap(), lock_script);
     let spent_outputs = vec![spent_output; transaction.inputs().len()];
-    let cached = zebra_script::CachedFfiTransaction::new(
+    let cached = zebra_script::CachedFfiTransaction::new_legacy(
         transaction.clone(),
         Arc::new(spent_outputs),
         zebra_chain::parameters::NetworkUpgrade::Nu8,

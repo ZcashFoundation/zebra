@@ -33,7 +33,7 @@ use zebra_chain::{
 };
 use zebra_db::{
     chain::BLOCK_INFO,
-    transparent::{BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
+    transparent::{BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
 };
 
 use crate::{
@@ -108,6 +108,9 @@ pub const STATE_COLUMN_FAMILIES_IN_CODE: &[&str] = &[
     "utxo_by_out_loc",
     "utxo_loc_by_transparent_addr_loc",
     TX_LOC_BY_SPENT_OUT_LOC,
+    // Post-quantum (PQ) key balances. PQ key location rows share the address location column
+    // families above.
+    BALANCE_BY_PQ_KEY,
     // Sprout
     "sprout_nullifiers",
     "sprout_anchors",

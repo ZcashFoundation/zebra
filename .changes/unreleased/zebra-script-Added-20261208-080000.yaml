@@ -1,0 +1,4 @@
+project: zebra-script
+kind: Added
+body: Added `authenticate_pq_input`, which checks that the script of a post-quantum (PQ) input reveals the body that its coin commits to, without checking signatures, fails with the error of `CachedFfiTransaction::is_valid_pq`, and returns the input''s signature checks.
+time: 2026-12-08T08:00:00.000000000Z

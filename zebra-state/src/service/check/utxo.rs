@@ -16,7 +16,7 @@ use crate::{
     SemanticallyVerifiedBlock,
     ValidateContextError::{
         self, DuplicateTransparentSpend, EarlyTransparentSpend, ImmatureTransparentCoinbaseSpend,
-        MissingTransparentOutput, UnshieldedTransparentCoinbaseSpend,
+        MissingTransparentOutput, TransparentSpendKindMismatch, UnshieldedTransparentCoinbaseSpend,
     },
 };
 
@@ -36,8 +36,11 @@ use crate::{
 /// - spends of UTXOs that were never created in this chain,
 ///
 /// Invalid spends:
+/// - a legacy input that spends a post-quantum (PQ) coin, or a PQ input that spends a legacy coin,
 /// - spends of an immature transparent coinbase output,
 /// - unshielded spends of a transparent coinbase output.
+///
+/// The returned UTXOs include the PQ coins that PQ inputs spend.
 pub fn transparent_spend(
     semantically_verified: &SemanticallyVerifiedBlock,
     non_finalized_chain: &Chain,
@@ -51,8 +54,19 @@ pub fn transparent_spend(
     {
         // Coinbase inputs represent new coins,
         // so there are no UTXOs to mark as spent.
-        let inputs = transaction.inputs();
-        let spends = inputs.iter().filter_map(transparent::Input::outpoint);
+        //
+        // Legacy and PQ inputs spend from one UTXO set. Each spend is paired with `true` if a
+        // PQ input makes it.
+        let spends = transaction
+            .inputs()
+            .into_iter()
+            .filter_map(|input| input.outpoint())
+            .map(|outpoint| (outpoint, false))
+            .chain(
+                transaction
+                    .pq_spent_outpoints()
+                    .map(|outpoint| (outpoint, true)),
+            );
 
         // The restriction depends only on the transaction, network and height, so compute it
         // once per transaction rather than once per spend: it inspects the transaction's
@@ -60,7 +74,7 @@ pub fn transparent_spend(
         let spend_restriction = transaction
             .coinbase_spend_restriction(&finalized_state.network(), semantically_verified.height);
 
-        for spend in spends {
+        for (spend, pq_input) in spends {
             let utxo = transparent_spend_chain_order(
                 spend,
                 spend_tx_index_in_block,
@@ -69,6 +83,18 @@ pub fn transparent_spend(
                 non_finalized_chain_spent_utxos,
                 finalized_state,
             )?;
+
+            // A legacy input may spend only a legacy coin, and a PQ input only a PQ coin.
+            //
+            // An input cannot show the kind of the coin it names, so the state records the
+            // kind when it creates the coin. Without this check, a legacy input with any
+            // script could spend a PQ coin, and the PQ signature check would never run.
+            if utxo.utxo.is_pq() != pq_input {
+                return Err(TransparentSpendKindMismatch {
+                    outpoint: spend,
+                    pq_input,
+                });
+            }
 
             // The state service returns UTXOs from pending blocks,
             // which can be rejected by later contextual checks.

@@ -46,11 +46,16 @@ use crate::{
     service::finalized_state::{
         disk_db::{DiskDb, DiskWriteBatch, ReadDisk, WriteDisk},
         disk_format::{
-            upgrade::DbFormatChange, IntoDisk, OutputLocation, RawBytes, TransactionLocation,
+            transparent::AddressBalanceLocation, upgrade::DbFormatChange, IntoDisk, OutputLocation,
+            RawBytes, TransactionLocation,
         },
-        zebra_db::chain::{BLOCK_INFO, CHAIN_VALUE_POOLS},
+        zebra_db::{
+            chain::{BLOCK_INFO, CHAIN_VALUE_POOLS},
+            transparent::BALANCE_BY_PQ_KEY,
+        },
         FinalizedState, ZebraDb, STATE_COLUMN_FAMILIES_IN_CODE,
     },
+    tests::setup::pq_lock,
     Config,
 };
 
@@ -65,6 +70,7 @@ const EMPTY_AFTER_GENESIS_BLOCKS_CFS: &[&str] = &[
     "ironwood_nullifiers",
     "ironwood_note_commitment_subtree",
     "tx_loc_by_spent_out_loc",
+    BALANCE_BY_PQ_KEY,
 ];
 
 /// Ironwood column families introduced in state format v28.
@@ -767,6 +773,7 @@ fn state_column_families_are_unique_registered_and_exercised() {
     exercise_history_tree(db, &network);
     exercise_nullifier_columns(db);
     exercise_note_commitment_subtree_columns(db);
+    exercise_pq_key_balance_column(db);
     #[cfg(feature = "indexer")]
     exercise_spent_output_column(db, &network, &block_0, &block_1);
     #[cfg(not(feature = "indexer"))]
@@ -1004,6 +1011,28 @@ fn exercise_note_commitment_subtree_columns(db: &ZebraDb) {
     );
 }
 
+fn exercise_pq_key_balance_column(db: &ZebraDb) {
+    let key = pq_lock(0x33);
+    let mut balance = AddressBalanceLocation::new(OutputLocation::from_usize(Height(1), 0, 1));
+    *balance.balance_mut() = 5_000.try_into().expect("valid amount");
+    *balance.received_mut() = 5_000;
+
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(
+        &db.cf_handle(BALANCE_BY_PQ_KEY)
+            .expect("balance_by_pq_key CF must exist"),
+        key,
+        balance,
+    );
+    db.write_batch(batch)
+        .expect("writing balance_by_pq_key batch should succeed");
+    assert_eq!(
+        db.pq_key_balance_location(&key),
+        Some(balance),
+        "typed read on balance_by_pq_key must return the written balance"
+    );
+}
+
 #[cfg(feature = "indexer")]
 fn exercise_spent_output_column(db: &ZebraDb, network: &Network, block_0: &Block, block_1: &Block) {
     let spent_out_loc = OutputLocation::from_usize(Height(0), 0, 0);
@@ -1012,11 +1041,7 @@ fn exercise_spent_output_column(db: &ZebraDb, network: &Network, block_0: &Block
         hash: coinbase_tx.hash(),
         index: 0,
     };
-    let spent_utxo = transparent::Utxo {
-        output: coinbase_tx.outputs()[0].clone(),
-        height: Height(0),
-        from_coinbase: true,
-    };
+    let spent_utxo = transparent::Utxo::new(coinbase_tx.outputs()[0].clone(), Height(0), true);
     let finalized = finalized_spending_block(block_1, spent_outpoint);
 
     let new_outputs_by_out_loc = BTreeMap::new();
@@ -1041,6 +1066,7 @@ fn exercise_spent_output_column(db: &ZebraDb, network: &Network, block_0: &Block
         &spent_utxos_by_out_loc,
         &out_loc_by_outpoint,
         AddressBalanceLocationUpdates::Insert(address_balances),
+        HashMap::new(),
     );
     db.write_batch(batch)
         .expect("writing transparent spend batch should succeed");

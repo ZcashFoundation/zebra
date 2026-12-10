@@ -153,6 +153,13 @@ impl From<orchard::ValuePool> for ShieldedPool {
 /// branch ID, and the value and `scriptPubKey` of every spent output in input order: a v5 or v6
 /// signature can commit to other inputs' spent outputs, and a v4 sighash to the consensus branch,
 /// so neither the transaction ID nor the input's own spent output is enough.
+///
+/// The script of a post-quantum (PQ) input of a V7 transaction also reads the PQ coins that the
+/// transaction spends. Its signatures sign with the context `ZcashT` on every network
+/// ([ZIP 273]), so the network is not part of the key. Its context digest commits to the coins
+/// and to the input kind, so a PQ input never shares a key with a legacy input.
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273#signed-message
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum CacheKey {
     /// A shielded bundle.
@@ -170,11 +177,12 @@ pub(crate) enum CacheKey {
 
     /// A transparent input's script.
     Transparent {
-        /// The [`zebra_script::CachedFfiTransaction::context_digest`] the script was verified
-        /// with.
+        /// The [`zebra_script::CachedFfiTransaction::context_digest`] of a legacy input, or the
+        /// [`zebra_script::CachedFfiTransaction::pq_context_digest`] of a PQ input, that the
+        /// script was verified with.
         context: [u8; 32],
 
-        /// The index of the verified input.
+        /// The index of the verified input among the inputs of its kind.
         input_index: usize,
     },
 }

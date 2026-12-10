@@ -83,15 +83,30 @@ pub struct SigHasher {
 impl SigHasher {
     /// Create a new SigHasher for the given transaction.
     ///
+    /// `all_previous_outputs` holds the output that each transparent input spends, in input
+    /// order. `pq_spent_outputs` holds the outpoint and post-quantum (PQ) coin that each PQ input
+    /// spends, in PQ input order. Every V7 signature hash, of a transparent input, a PQ input or
+    /// a shielded signature, commits to the PQ coins ([ZIP 248]). Returns an error if an outpoint
+    /// isn't the one its PQ input names, so a coin can't sign for another input.
+    ///
     /// Returns an error if `nu` doesn't match the transaction's consensus branch ID or has none,
-    /// or if a V5 or later transaction isn't given one previous output for each transparent input.
+    /// or if a V5 or later transaction isn't given one previous output for each transparent input
+    /// and one PQ coin for each PQ input.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#s-4b-pq_spent_outputs_digest
     pub fn new(
         trans: &Transaction,
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
     ) -> Result<Self, Error> {
         Ok(SigHasher {
-            precomputed_tx_data: PrecomputedTxData::new(trans, nu, all_previous_outputs)?,
+            precomputed_tx_data: PrecomputedTxData::new(
+                trans,
+                nu,
+                all_previous_outputs,
+                pq_spent_outputs,
+            )?,
         })
     }
 
@@ -165,6 +180,19 @@ impl SigHasher {
         &self,
     ) -> Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>> {
         self.precomputed_tx_data.sapling_bundle()
+    }
+
+    /// Returns the sighash of post-quantum (PQ) input `index` of a V7 transaction ([ZIP 248]).
+    ///
+    /// It is the message that each Bonsai signature of the input signs, with the context
+    /// `ZcashT`, which is the same on every network ([ZIP 273]).
+    ///
+    /// Returns `None` if the transaction is not V7 or has no PQ input `index`.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    /// [ZIP 273]: https://zips.z.cash/zip-0273#signed-message
+    pub fn v7_pq_input_sighash(&self, index: usize) -> Option<SigHash> {
+        self.precomputed_tx_data.v7_pq_input_sighash(index)
     }
 
     /// Returns the sighash of each Sapling spend of a V7 transaction, in the order of the
