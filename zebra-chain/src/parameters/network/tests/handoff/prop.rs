@@ -6,6 +6,7 @@ use super::{check_handoff, HandoffCase};
 use crate::{
     block::Height,
     parameters::{
+        constants::activation_heights,
         subsidy::{
             funding_stream_address, funding_stream_values,
             FundingStreamReceiver::{
@@ -21,6 +22,18 @@ use crate::{
 };
 
 proptest! {
+    /// NU8 leaves the expired public Testnet funding streams empty.
+    #[test]
+    fn public_testnet_funding_stays_expired_across_nu8(height in expired_testnet_height()) {
+        let _test_guard = zebra_test::init();
+        let network = Network::new_default_testnet();
+        let subsidy = 10_000_i64.try_into().unwrap();
+
+        let values = funding_stream_values(height, &network, subsidy)?;
+
+        prop_assert!(values.is_empty(), "funding streams at {height:?}: {values:?}");
+    }
+
     /// Scheduling NU8 preserves every historical recipient, address and value.
     #[test]
     fn pre_nu8_streams(
@@ -177,6 +190,24 @@ proptest! {
         let parameters = network.parameters().unwrap();
         prop_assert_eq!(parameters.funding_streams().as_slice(), &[original]);
     }
+}
+
+/// Generates expired public Testnet heights on either side of NU8.
+fn expired_testnet_height() -> impl Strategy<Value = Height> {
+    const FIRST_EXPIRED_HEIGHT: u32 = 4_497_948;
+    const POST_ACTIVATION_BLOCKS: u32 = 10_000;
+
+    let nu8 = activation_heights::testnet::NU8.0;
+    let last_nu7 = nu8 - 1;
+
+    prop_oneof![
+        Just(FIRST_EXPIRED_HEIGHT),
+        Just(last_nu7),
+        Just(nu8),
+        (FIRST_EXPIRED_HEIGHT + 1)..last_nu7,
+        (nu8 + 1)..=(nu8 + POST_ACTIVATION_BLOCKS),
+    ]
+    .prop_map(Height)
 }
 
 /// Builds a Regtest network with a single ZCG stream that spans NU8.
