@@ -1069,17 +1069,21 @@ async fn crawler_readds_failed_initial_peers_while_stuck_with_unreachable_gossip
 
     let initial_addrs = initial_peer_addrs(PEER_COUNT);
     let initial_dials = Arc::new(AtomicUsize::new(0));
+    let release_initial_failures = Arc::new(tokio::sync::Notify::new());
     let outbound_connector = {
         let initial_addrs = initial_addrs.clone();
         let initial_dials = initial_dials.clone();
+        let release_initial_failures = release_initial_failures.clone();
         service_fn(move |req: OutboundConnectorRequest| {
             let is_initial = initial_addrs.contains(&req.addr);
             let initial_dials = initial_dials.clone();
+            let release_initial_failures = release_initial_failures.clone();
             let _tracker = req.connection_tracker;
             async move {
                 let _tracker = _tracker;
                 if is_initial {
                     initial_dials.fetch_add(1, Ordering::SeqCst);
+                    release_initial_failures.notified().await;
                     return Err::<(PeerSocketAddr, peer::Client), BoxError>(
                         "test initial peer rejected connection".into(),
                     );
@@ -1102,8 +1106,12 @@ async fn crawler_readds_failed_initial_peers_while_stuck_with_unreachable_gossip
     )
     .await;
 
-    // Add unreachable gossiped peers before the initial peers finish failing, so
-    // `ready_candidates` stays > 0 even after all initial peers fail.
+    // Wait for both initial dials to start before inserting gossiped peers, so the
+    // initial peers are dialed first and enter `Failed` while gossiped peers remain ready.
+    while initial_dials.load(Ordering::SeqCst) < PEER_COUNT {
+        tokio::time::sleep(CRAWLER_TEST_CRAWL_NEW_PEER_INTERVAL).await;
+    }
+
     {
         let mut book = address_book
             .lock()
@@ -1119,14 +1127,20 @@ async fn crawler_readds_failed_initial_peers_while_stuck_with_unreachable_gossip
             );
         }
     }
-
-    while initial_dials.load(Ordering::SeqCst) < PEER_COUNT {
-        tokio::time::sleep(CRAWLER_TEST_CRAWL_NEW_PEER_INTERVAL).await;
-    }
+    release_initial_failures.notify_waiters();
 
     // Before the recovery interval elapses, the failed initial peers stay Failed
-    // because gossiped candidates are still being tried.
+    // because gossiped candidates are still ready and being dialed.
     tokio::time::sleep(constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL / 2).await;
+    let ready_before_recovery = address_book
+        .lock()
+        .expect("panic in previous thread while accessing the address book")
+        .reconnection_peers(std::time::Instant::now(), chrono::Utc::now())
+        .count();
+    assert!(
+        ready_before_recovery > 0,
+        "expected ready gossiped candidates to remain before recovery",
+    );
     for peer in initial_peers_in_address_book(&address_book, PEER_COUNT) {
         assert_eq!(
             peer.expect("initial peers stay in the address book")
@@ -1143,6 +1157,15 @@ async fn crawler_readds_failed_initial_peers_while_stuck_with_unreachable_gossip
         constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL + CRAWLER_TEST_CRAWL_NEW_PEER_INTERVAL,
     )
     .await;
+    let ready_at_recovery = address_book
+        .lock()
+        .expect("panic in previous thread while accessing the address book")
+        .reconnection_peers(std::time::Instant::now(), chrono::Utc::now())
+        .count();
+    assert!(
+        ready_at_recovery > 0,
+        "expected ready gossiped candidates to remain when recovery triggered",
+    );
     for peer in initial_peers_in_address_book(&address_book, PEER_COUNT) {
         let peer = peer.expect("initial peers stay in the address book");
         assert_eq!(
