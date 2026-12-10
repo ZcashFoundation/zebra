@@ -1,5 +1,6 @@
 //! Coinbase template properties for the FDLDF funding stream.
 
+mod deposits;
 mod ironwood;
 
 use std::ops::Range;
