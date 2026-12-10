@@ -325,45 +325,54 @@ pub fn lwd_integration_test(test_type: TestType) -> Result<()> {
     // Store the state version message so we can wait for the upgrade later if needed.
     let state_version_message = wait_for_state_version_message(&mut zebrad)?;
 
-    if test_type.needs_zebra_cached_state() {
-        zebrad
-            .expect_stdout_line_matches(r"loaded Zebra state cache .*tip.*=.*Height\([0-9]{7}\)")?;
+    let state_loaded_regex = if test_type.needs_zebra_cached_state() {
+        r"loaded Zebra state cache .*tip.*=.*Height\([0-9]{7}\)"
     } else {
         // Timeout the test if we're somehow accidentally using a cached state
-        zebrad.expect_stdout_line_matches("loaded Zebra state cache .*tip.*=.*None")?;
-    }
+        "loaded Zebra state cache .*tip.*=.*None"
+    };
 
-    // Wait for the state to upgrade and the RPC port, if the upgrade is short.
+    // Wait for the state to load, for the RPC port, and for a short state upgrade.
+    //
+    // An upgrade without a migration is marked as done before the state finishes loading,
+    // so these logs can appear in any order. Each ordered check discards the earlier
+    // lines that don't match it, so they must all be checked together.
     //
     // If incompletely upgraded states get written to the CI cache,
     // change DATABASE_FORMAT_UPGRADE_IS_LONG to true.
-    let zebra_rpc_address = if test_type.launches_lightwalletd() {
-        let address = if DATABASE_FORMAT_UPGRADE_IS_LONG {
-            read_listen_addr_from_logs(&mut zebrad, OPENED_RPC_ENDPOINT_MSG)?
-        } else {
-            let startup_logs = wait_for_state_version_upgrade(
+    let zebra_rpc_address = if DATABASE_FORMAT_UPGRADE_IS_LONG {
+        zebrad.expect_stdout_line_matches(state_loaded_regex)?;
+
+        if test_type.launches_lightwalletd() {
+            Some(read_listen_addr_from_logs(
                 &mut zebrad,
-                &state_version_message,
-                state_database_format_version_in_code(),
-                [OPENED_RPC_ENDPOINT_MSG.to_string()],
-            )?;
+                OPENED_RPC_ENDPOINT_MSG,
+            )?)
+        } else {
+            None
+        }
+    } else {
+        let mut required_logs = vec![state_loaded_regex.to_string()];
+        if test_type.launches_lightwalletd() {
+            required_logs.push(OPENED_RPC_ENDPOINT_MSG.to_string());
+        }
+
+        let startup_logs = wait_for_state_version_upgrade(
+            &mut zebrad,
+            &state_version_message,
+            state_database_format_version_in_code(),
+            required_logs,
+        )?;
+
+        if test_type.launches_lightwalletd() {
             let rpc_log = startup_logs
                 .iter()
                 .find(|line| line.contains(OPENED_RPC_ENDPOINT_MSG))
                 .expect("the RPC endpoint log was matched");
-            parse_listen_addr(rpc_log, OPENED_RPC_ENDPOINT_MSG)?
-        };
-        Some(address)
-    } else {
-        if !DATABASE_FORMAT_UPGRADE_IS_LONG {
-            wait_for_state_version_upgrade(
-                &mut zebrad,
-                &state_version_message,
-                state_database_format_version_in_code(),
-                None,
-            )?;
+            Some(parse_listen_addr(rpc_log, OPENED_RPC_ENDPOINT_MSG)?)
+        } else {
+            None
         }
-        None
     };
 
     // Wait for zebrad to sync the genesis block before launching lightwalletd,
