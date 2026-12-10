@@ -156,7 +156,7 @@ impl GetBlockchainInfoBalance {
                 value_balance.ironwood_amount(),
                 delta_balance.map(|b| b.ironwood_amount()),
             ),
-            Self::fdldf(Amount::zero(), None),
+            Self::fdldf(value_balance.fdldf_amount(), None),
         ]
     }
 
