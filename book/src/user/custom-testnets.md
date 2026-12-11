@@ -56,15 +56,19 @@ or, when no legacy fields are present, the network defaults.
 The legacy `post_nu6_funding_streams` field uses post-NU6 defaults even when
 `pre_nu6_funding_streams` is omitted.
 
-To switch from `MajorGrants` (ZCG) to `FutureDevAndLegalDefenseFund` at NU8,
-end the ZCG group at the activation height and start a new group at that
-height with the fund’s share and the original expiry. Include any continuing
-recipients in both groups. Both lockboxes accept an empty address list.
-At heights that use a v7 coinbase, templates include each nonzero deposit
-under its lockbox ID (0 for Deferred and 1 for the Future Dev and Legal
-Defense Fund). Each deposit is calculated from the block subsidy and
-reduces the miner payout by that amount.
-A ZCG group configured to span NU8 continues paying ZCG through its range.
+When a custom Testnet inherits the post-NU6.1 funding stream height range and
+activates NU8 before that stream ends, Zebra automatically splits the
+`MajorGrants` (ZCG) share into `FutureDevAndLegalDefenseFund` at NU8 activation
+until the stream's scheduled expiry, per ZIP 1018. To configure the same switch
+with explicit custom funding stream height ranges, end the ZCG group at the
+activation height and start a new group at that height with the fund’s share
+and the original expiry. Include any continuing recipients in both groups. Both
+lockboxes accept an empty address list. At heights that use a v7 coinbase,
+templates include each nonzero deposit under its lockbox ID (0 for Deferred and
+1 for the Future Dev and Legal Defense Fund). Each deposit is calculated from
+the block subsidy and reduces the miner payout by that amount. A ZCG group
+configured with an explicit height range spanning NU8 continues paying ZCG
+through its range.
 
 Regtest skips public DNS seeders before resolving initial peers. Explicitly
 configured local peers remain supported.

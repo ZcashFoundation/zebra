@@ -139,6 +139,54 @@ impl FundingStreams {
         self.height_range.end = end;
     }
 
+    /// Applies [ZIP 1018] at NU8 activation `A`: the [`FundingStreamReceiver::MajorGrants`] share
+    /// ends at `A`, and from `A` to the end of this range the same share goes to
+    /// [`FundingStreamReceiver::FutureDevAndLegalDefenseFund`].
+    ///
+    /// Apply after adjusting the end height for NU7. Without NU8 or a `MajorGrants` recipient, when
+    /// `FutureDevAndLegalDefenseFund` or another addressed recipient is already configured, or when
+    /// `A` is at or after the end, nothing changes. When `A` is at or before the start, the entire
+    /// range pays `FutureDevAndLegalDefenseFund`.
+    ///
+    /// [ZIP 1018]: https://zips.z.cash/zip-1018
+    pub(super) fn with_fdldf_split(self, nu8_activation: Option<Height>) -> (Self, Option<Self>) {
+        if self.height_range.is_empty()
+            || self
+                .recipient(FundingStreamReceiver::FutureDevAndLegalDefenseFund)
+                .is_some()
+            || self.recipients.keys().any(|receiver| {
+                receiver.requires_address() && *receiver != FundingStreamReceiver::MajorGrants
+            })
+        {
+            return (self, None);
+        }
+
+        let (Some(nu8_activation), Some(numerator)) = (
+            nu8_activation.filter(|&activation| activation < self.height_range.end),
+            self.recipient(FundingStreamReceiver::MajorGrants)
+                .map(FundingStreamRecipient::numerator),
+        ) else {
+            return (self, None);
+        };
+
+        let mut fdldf_recipients = self.recipients.clone();
+        fdldf_recipients.remove(&FundingStreamReceiver::MajorGrants);
+        fdldf_recipients.insert(
+            FundingStreamReceiver::FutureDevAndLegalDefenseFund,
+            FundingStreamRecipient::new::<[&str; 0], &str>(numerator, []),
+        );
+
+        if nu8_activation <= self.height_range.start {
+            return (Self::new(self.height_range, fdldf_recipients), None);
+        }
+
+        let fdldf = Self::new(nu8_activation..self.height_range.end, fdldf_recipients);
+        let mut grants = self;
+        grants.height_range.end = nu8_activation;
+
+        (grants, Some(fdldf))
+    }
+
     /// Returns recipients of these [`FundingStreams`].
     pub fn recipients(&self) -> &HashMap<FundingStreamReceiver, FundingStreamRecipient> {
         &self.recipients

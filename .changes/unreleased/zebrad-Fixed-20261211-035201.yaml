@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: 'Fixed custom Testnets that inherit the default post-NU6.1 funding stream continuing to pay Zcash Community Grants after an early NU8 activation instead of redirecting that 8% share to the Future Dev and Legal Defense Fund lockbox per [ZIP 1018](https://zips.z.cash/zip-1018).'
+time: 2026-12-11T03:52:01.000000000Z
