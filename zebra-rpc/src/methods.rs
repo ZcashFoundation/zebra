@@ -4418,7 +4418,10 @@ pub struct GetBlockchainInfoResponse {
     /// Whether this node is pruned, currently always false in Zebra.
     pruned: bool,
 
-    /// The estimated size of the block and undo files on disk
+    /// The estimated size of the state database's files on disk, in bytes.
+    ///
+    /// Zebra reports a cached estimate. A primary node refreshes it about every 30 seconds,
+    /// and a read-only secondary refreshes it each time it catches up with the primary.
     size_on_disk: u64,
 
     /// The current number of note commitments in the commitment tree
