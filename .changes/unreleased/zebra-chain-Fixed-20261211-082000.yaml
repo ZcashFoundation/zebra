@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Fixed
-body: 'Fixed `Transaction::auth_digest` and `Transaction::unmined_id` for V7 transactions with transparent or post-quantum inputs: their transparent authorizing data is now hashed under the `ZTxAuthTransH_v7` personalization, as [ZIP 248](https://zips.z.cash/zip-0248) now specifies, so their `WtxId` and the authorizing data root of their block change. Transaction IDs and signature hashes do not change.'
-time: 2026-12-11T08:20:00.000000000Z

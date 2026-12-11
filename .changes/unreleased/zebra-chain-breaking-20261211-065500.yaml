@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: breaking
-body: 'Updated `zcash_primitives` to 0.32.0-pre.1, `zcash_transparent` to 0.13.0-pre.1, `zcash_protocol` to 0.12.0-pre.1 and `zcash_address` to 0.15.0-pre.1, whose types appear in the public API.'
-time: 2026-12-11T06:55:00.000000000Z

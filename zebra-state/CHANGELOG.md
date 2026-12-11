@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [21.0.0] - 2026-12-11
+
+### Fixed
+
+- Fixed a panic when invalidating a block at or below the height where its chain last forked with the `progress-bar` feature enabled.
+
 ## [20.0.0] - 2026-12-10
 
 ### Breaking Changes

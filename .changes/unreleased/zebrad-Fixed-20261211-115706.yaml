@@ -1,4 +1,0 @@
-project: zebrad
-kind: Fixed
-body: Fixed a node abort when `invalidateblock` removes a block at or below the height where its chain last forked.
-time: 2026-12-11T11:57:06.334271362Z

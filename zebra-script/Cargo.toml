@@ -1,6 +1,6 @@
 [package]
 name = "zebra-script"
-version = "18.0.0"
+version = "19.0.0"
 authors.workspace = true
 description = "Zebra transparent script verification with the Rust zcash_script interpreter"
 license.workspace = true
@@ -19,7 +19,7 @@ categories = ["cryptography::cryptocurrencies"]
 zcash_script = { workspace = true }
 zcash_primitives = { workspace = true }
 zcash_transparent = { workspace = true }
-zebra-chain = { path = "../zebra-chain", version = "18.0.0" }
+zebra-chain = { path = "../zebra-chain", version = "19.0.0" }
 zpq-blake2-160 = { workspace = true }
 
 thiserror = { workspace = true }
@@ -37,7 +37,7 @@ zcash_transparent = { workspace = true, features = ["pq-verification"] }
 zebra-test = { path = "../zebra-test" }
 
 # The tests build transactions with `Transaction::test_v*`, which are gated behind this feature.
-zebra-chain = { path = "../zebra-chain", version = "18.0.0", features = ["proptest-impl"] }
+zebra-chain = { path = "../zebra-chain", version = "19.0.0", features = ["proptest-impl"] }
 
 [lints]
 workspace = true
