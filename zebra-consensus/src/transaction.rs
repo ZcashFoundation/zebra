@@ -579,6 +579,15 @@ where
                 &shielded_pool_freezes,
             )?;
 
+            // Reject transactions above the ZIP 273 standard size limit after cheap structural
+            // consensus checks (so consensus-invalid oversized transactions still penalize peers)
+            // and before any state lookup, mempool output wait, or script/proof verification.
+            if unmined_tx.size > check::MAX_STANDARD_TX_SIZE {
+                return Err(TransactionError::NonStandardTransactionSize {
+                    size: unmined_tx.size,
+                });
+            }
+
             tracing::trace!(?tx_id, "passed quick checks");
 
             // Mempool transactions are checked against the next median-time-past from state.
