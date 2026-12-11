@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'Rejected unmined transactions above 320,000 serialized bytes from the mempool as non-standard ([ZIP 273](https://zips.z.cash/zip-0273)), without penalizing peers. Blocks up to 2,000,000 bytes remain valid.'
+time: 2026-12-11T03:39:00.000000000Z

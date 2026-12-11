@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: breaking
+body: 'Added `error::TransactionError::NonStandardTransactionSize { size }` and `transaction::check::MAX_STANDARD_TX_SIZE` (320,000 bytes), which the mempool transaction verifier enforces after structural consensus checks and before state lookups or signature verification ([ZIP 273](https://zips.z.cash/zip-0273)), with a peer misbehavior score of 0. Exhaustive matches on `TransactionError` must handle the new variant.'
+time: 2026-12-11T04:00:00.000000000Z

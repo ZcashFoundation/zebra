@@ -623,3 +623,81 @@ async fn mempool_consensus_invalid_pq_input_reports_script_error_not_non_standar
         assert!(is_script_failure(&result), "{case}: {result:?}");
     }
 }
+
+/// The mempool transaction verifier accepts a signed transaction of 320,000 bytes and rejects one
+/// of 320,001 bytes as non-standard (with zero misbehavior score) after structural consensus
+/// checks and before state lookups, while block verification still accepts the 320,001-byte
+/// transaction.
+#[tokio::test]
+async fn the_mempool_limits_whole_transaction_size_to_320_000_bytes() {
+    use zebra_chain::{serialization::ZcashSerialize as _, transparent};
+
+    let _init_guard = zebra_test::init();
+
+    assert_eq!(check::MAX_STANDARD_TX_SIZE, 320_000);
+
+    let mut body = vec![OP_2DROP; 10];
+    body.extend(KEY.body());
+    let lock = lock_to(&body);
+    let coin = transparent::PqOutput::new(amount(50_000_000), lock);
+    let second_outpoint = OutPoint {
+        hash: zebra_chain::transaction::Hash([0x88; 32]),
+        index: 1,
+    };
+
+    let spend_of_size = |target_size: usize| -> Spend {
+        let mut spend = standard_pq_spend();
+        spend.parts.inputs.clear();
+        spend.legacy_coins.clear();
+        spend.pq_coins = vec![coin, coin];
+        spend.parts.pq_inputs = vec![
+            super::pq_input(super::PQ_OUTPOINT),
+            super::pq_input(second_outpoint),
+        ];
+        spend.parts.outputs = vec![output(85_000_000, &super::p2pkh_script([0x21; 20]))];
+        spend.parts.transparent_delta = 15_000_000;
+
+        let sig0 = spend.signature(0);
+        let sig1 = spend.signature(1);
+        let script_with_tail = |sig: &[u8], last_filler: usize| {
+            let args = signature_and_fillers(sig.to_vec(), 20, last_filler);
+            let refs: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+            let script = pq_unlock_script(&refs, &body);
+            assert!(script.as_raw_bytes().len() <= check::MAX_STANDARD_PQ_SCRIPTSIG_SIZE);
+            script
+        };
+
+        let first_tail = 3_500;
+        let probe_tail = 3_500;
+        spend.parts.pq_inputs[0].unlock_script = script_with_tail(&sig0, first_tail);
+        spend.parts.pq_inputs[1].unlock_script = script_with_tail(&sig1, probe_tail);
+        let probe_size = spend.transaction().zcash_serialized_size();
+        let second_tail = if target_size >= probe_size {
+            probe_tail + (target_size - probe_size)
+        } else {
+            probe_tail - (probe_size - target_size)
+        };
+        spend.parts.pq_inputs[1].unlock_script = script_with_tail(&sig1, second_tail);
+        assert_eq!(spend.transaction().zcash_serialized_size(), target_size);
+        spend
+    };
+
+    let at_limit = spend_of_size(check::MAX_STANDARD_TX_SIZE);
+    let oversized = spend_of_size(check::MAX_STANDARD_TX_SIZE + 1);
+
+    verify_mempool(&at_limit, NU8)
+        .await
+        .expect("the mempool accepts a 320,000-byte transaction");
+    verify_block(&at_limit, NU8)
+        .await
+        .expect("a block accepts a 320,000-byte transaction");
+
+    let error = TransactionError::NonStandardTransactionSize {
+        size: check::MAX_STANDARD_TX_SIZE + 1,
+    };
+    assert_eq!(verify_mempool(&oversized, NU8).await, Err(error.clone()));
+    assert_eq!(error.mempool_misbehavior_score(), 0);
+    verify_block(&oversized, NU8)
+        .await
+        .expect("a block accepts a 320,001-byte transaction");
+}
