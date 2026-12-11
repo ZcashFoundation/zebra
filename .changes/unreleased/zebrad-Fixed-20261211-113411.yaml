@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: '`getaddressbalance`, `getaddresstxids` and `getaddressutxos` now read transparent addresses and post-quantum lookup strings from the same chain snapshot. Before, a request that named both kinds could combine two chains if `invalidateblock` and `reconsiderblock` switched the best chain away and back during the call, or if a standalone `zebra-rpc` caught up with Zebra''s state between the reads ([#12840](https://github.com/ZcashFoundation/zebra/issues/12840)).'
+time: 2026-12-11T11:34:11.594074338Z

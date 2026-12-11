@@ -1726,13 +1726,15 @@ pub enum ReadRequest {
     /// Looks up the total balance of the post-quantum (PQ) coins locked to the provided PQ
     /// keys, in the best chain.
     ///
-    /// Returns [`ReadResponse::PqKeyBalance`] with the balance and the total received funds.
+    /// Returns [`ReadResponse::PqKeyBalance`] with the balance, the total received funds, and
+    /// the tip of the chain snapshot that was queried.
     PqKeyBalance(HashSet<transparent::PqLock>),
 
     /// Looks up the IDs of the best chain transactions that send to or spend from the
     /// provided PQ keys, in an inclusive height range, returning at most `max_entries` of them.
     ///
-    /// Returns [`ReadResponse::PqKeysTransactionIds`] with the transaction IDs in chain order.
+    /// Returns [`ReadResponse::PqKeysTransactionIds`] with the transaction IDs in chain order,
+    /// and the tip of the chain snapshot that was queried.
     TransactionIdsByPqKeys {
         /// The requested PQ keys.
         keys: HashSet<transparent::PqLock>,
@@ -1748,8 +1750,8 @@ pub enum ReadRequest {
     /// Looks up the unspent PQ coins locked to the provided PQ keys, in the provided height
     /// range, returning at most `max_entries` of them.
     ///
-    /// Returns [`ReadResponse::PqKeyUtxos`] with the coins in chain order, and the IDs of the
-    /// transactions that create them.
+    /// Returns [`ReadResponse::PqKeyUtxos`] with the coins in chain order, the IDs of the
+    /// transactions that create them, and the tip of the chain snapshot that was queried.
     UtxosByPqKeys {
         /// The PQ keys to look up coins for.
         keys: HashSet<transparent::PqLock>,

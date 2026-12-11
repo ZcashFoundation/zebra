@@ -640,21 +640,33 @@ pub enum ReadResponse {
     /// Response to [`ReadRequest::UtxosByAddresses`] with found utxos and transaction data.
     AddressUtxos(AddressUtxos),
 
-    /// Response to [`ReadRequest::PqKeyBalance`] with the total balance of the PQ keys, and
-    /// the total received funds, including change.
+    /// Response to [`ReadRequest::PqKeyBalance`] with the total balance of the PQ keys, the
+    /// total received funds (including change), and the tip height and hash of the chain
+    /// snapshot that was queried.
     PqKeyBalance {
         /// The total balance of the PQ keys.
         balance: Amount<NonNegative>,
         /// The total received funds in zatoshis, including change.
         received: u64,
+        /// The tip height and hash of the chain snapshot that produced `balance` and `received`,
+        /// or `None` if the state is empty.
+        tip: Option<(block::Height, block::Hash)>,
     },
 
     /// Response to [`ReadRequest::TransactionIdsByPqKeys`] with the transaction IDs, in the
-    /// order they appear in blocks.
-    PqKeysTransactionIds(BTreeMap<TransactionLocation, transaction::Hash>),
+    /// order they appear in blocks, and the tip height and hash of the chain snapshot that was
+    /// queried.
+    PqKeysTransactionIds {
+        /// The transaction IDs in chain order.
+        tx_ids: BTreeMap<TransactionLocation, transaction::Hash>,
+        /// The tip height and hash of the chain snapshot that produced `tx_ids`,
+        /// or `None` if the state is empty.
+        tip: Option<(block::Height, block::Hash)>,
+    },
 
-    /// Response to [`ReadRequest::UtxosByPqKeys`] with the unspent PQ coins and the IDs of
-    /// the transactions that create them.
+    /// Response to [`ReadRequest::UtxosByPqKeys`] with the unspent PQ coins, the IDs of the
+    /// transactions that create them, and the tip height and hash of the chain snapshot that
+    /// was queried.
     PqKeyUtxos(PqKeyUtxos),
 
     /// Response to [`ReadRequest::CheckBestChainTipNullifiersAndAnchors`].
@@ -810,7 +822,7 @@ impl TryFrom<ReadResponse> for Response {
             | ReadResponse::AddressesTransactionIds { .. }
             | ReadResponse::AddressUtxos(_)
             | ReadResponse::PqKeyBalance { .. }
-            | ReadResponse::PqKeysTransactionIds(_)
+            | ReadResponse::PqKeysTransactionIds { .. }
             | ReadResponse::PqKeyUtxos(_)
             | ReadResponse::ChainInfo(_)
             | ReadResponse::MiningCandidate(_)

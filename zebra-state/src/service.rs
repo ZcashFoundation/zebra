@@ -2151,9 +2151,13 @@ impl Service<ReadRequest> for ReadStateService {
             .map(ReadResponse::AddressUtxos),
 
             ReadRequest::PqKeyBalance(keys) => {
-                let (balance, received) =
+                let ((balance, received), tip) =
                     read::pq_key_balance(|| state.latest_best_chain(), &state.db, keys)?;
-                Ok(ReadResponse::PqKeyBalance { balance, received })
+                Ok(ReadResponse::PqKeyBalance {
+                    balance,
+                    received,
+                    tip,
+                })
             }
 
             ReadRequest::TransactionIdsByPqKeys {
@@ -2167,7 +2171,7 @@ impl Service<ReadRequest> for ReadStateService {
                 height_range,
                 max_entries,
             )
-            .map(ReadResponse::PqKeysTransactionIds),
+            .map(|(tx_ids, tip)| ReadResponse::PqKeysTransactionIds { tx_ids, tip }),
 
             ReadRequest::UtxosByPqKeys {
                 keys,
