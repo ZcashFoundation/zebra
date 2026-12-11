@@ -609,7 +609,7 @@ impl GenesisPeer {
             .enable_all()
             .build()?;
 
-        let (peer_set, address_book, misbehavior_tx, _advertiser) =
+        let (peer_set, address_book, misbehavior_tx, _advertiser, _) =
             runtime.block_on(zebra_network::init(
                 config,
                 inbound_service,

@@ -163,6 +163,11 @@ pub struct Config {
     /// Enable cookie-based authentication for RPCs.
     ///
     /// Ignored when static credentials are configured, see [`Self::rpc_user`].
+    ///
+    /// # Security
+    ///
+    /// Without authentication, `getnodeaddresses` refuses `verbose`, which lists the node's peer
+    /// history.
     pub enable_cookie_auth: bool,
 
     /// Username for static HTTP Basic RPC authentication.
@@ -174,6 +179,9 @@ pub struct Config {
     /// # Security
     ///
     /// HTTP Basic authentication sends the password unencrypted with every request.
+    ///
+    /// Without authentication, `getnodeaddresses` refuses `verbose`, which lists the node's peer
+    /// history.
     pub rpc_user: Option<String>,
 
     /// Password for static HTTP Basic RPC authentication.

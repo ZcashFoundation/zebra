@@ -155,6 +155,7 @@ pub mod constants;
 pub mod metrics;
 
 mod address_book;
+mod address_book_reader;
 mod address_book_updater;
 mod ban_list;
 mod connection_metrics;
@@ -192,6 +193,7 @@ pub use crate::{
 pub use crate::{
     address_book::AddressBook,
     address_book_peers::AddressBookPeers,
+    address_book_reader::{AddressBookReader, AddressBookSnapshot},
     ban_list::{BanList, MisbehaviorReport},
     config::{CacheDir, Config},
     isolated::{connect_isolated, connect_isolated_tcp_direct},

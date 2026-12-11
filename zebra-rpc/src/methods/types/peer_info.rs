@@ -24,7 +24,8 @@ pub struct PeerInfo {
     /// The ban score for misbehavior
     pub(crate) banscore: u32,
 
-    /// The peer's user agent string (e.g. "/Zebra:2.1.0/" or "/MagicBean:5.8.0/")
+    /// The peer's user agent string (e.g. "/Zebra:2.1.0/" or "/MagicBean:5.8.0/"). It keeps only
+    /// the ASCII letters, digits and ` .-/:` of the agent the peer sent, as zcashd's does.
     pub(crate) subver: String,
 
     /// The negotiated protocol version
@@ -45,6 +46,16 @@ pub struct PeerInfo {
 /// Response type for the `getpeerinfo` RPC method.
 pub type GetPeerInfoResponse = Vec<PeerInfo>;
 
+/// Returns `user_agent` with only its ASCII letters, digits and ` .-/:`, as zcashd prints
+/// `subver` (`SAFE_CHARS_SUBVERSION`). Peers write their own user agents, so this removes quotes,
+/// escapes, control and bidirectional characters, and JSON never needs to escape the result.
+pub(crate) fn clean_subver(user_agent: &str) -> String {
+    user_agent
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '/' | ':'))
+        .collect()
+}
+
 impl PeerInfo {
     /// Builds a [`PeerInfo`] from an address book entry and the misbehavior
     /// score of its peer group.
@@ -62,7 +73,7 @@ impl PeerInfo {
 
         let connection_state = meta_addr.last_connection_state().to_string();
 
-        let subver = meta_addr.user_agent().unwrap_or("").to_string();
+        let subver = clean_subver(meta_addr.user_agent().unwrap_or(""));
 
         let version = meta_addr.negotiated_version().map(|v| v.0).unwrap_or(0);
 

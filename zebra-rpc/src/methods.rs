@@ -85,7 +85,9 @@ use zebra_chain::{
     },
 };
 use zebra_consensus::{router::service_trait::BlockVerifierService, RouterError};
-use zebra_network::{address_book_peers::AddressBookPeers, types::PeerServices, PeerSocketAddr};
+use zebra_network::{
+    address_book_peers::AddressBookPeers, types::PeerServices, AddressBookReader, PeerSocketAddr,
+};
 use zebra_node_services::mempool::{self, CreatedOrSpent, MempoolService, MempoolTxSubscriber};
 use zebra_state::{
     AnyTx, HashOrHeight, OutputLocation, ReadRequest, ReadResponse, ReadState as ReadStateService,
@@ -129,6 +131,7 @@ use types::{
     get_standard_fee::{standard_fee, GetStandardFeeResponse},
     long_poll::{LongPollId, LongPollInput},
     network_info::{GetNetworkInfoResponse, NetworkInfo},
+    node_address::{address_network, BookEntry, GetNodeAddressesResponse, NodeAddress},
     peer_info::PeerInfo,
     submit_block::{
         SubmitBlockErrorResponse, SubmitBlockParameters, SubmitBlockResponse, SUBMIT_BLOCK_TIMEOUT,
@@ -146,7 +149,7 @@ include!(concat!(env!("OUT_DIR"), "/rpc_openrpc.rs"));
 // TODO: Review the parameter descriptions below, and update them as needed:
 // https://github.com/ZcashFoundation/zebra/issues/10320
 pub(super) const PARAM_VERBOSE_DESC: &str =
-    "Boolean flag to indicate verbosity, true for a json object, false for hex encoded data.";
+    "Boolean flag to indicate verbosity. The method description says what each value returns.";
 pub(super) const PARAM_POOL_DESC: &str =
     "The pool from which subtrees should be returned. Either \"sapling\" or \"orchard\".";
 pub(super) const PARAM_START_INDEX_DESC: &str =
@@ -174,6 +177,10 @@ pub(super) const PARAM_VERBOSITY_DESC: &str = "Whether to include verbose output
 pub(super) const PARAM_N_DESC: &str = "The output index in the transaction.";
 pub(super) const PARAM_INCLUDE_MEMPOOL_DESC: &str =
     "Whether to include mempool transactions in the response.";
+pub(super) const PARAM_COUNT_DESC: &str =
+    "The maximum number of addresses to return, 1 by default. 0 returns every address.";
+pub(super) const PARAM_NETWORK_DESC: &str = "Only return addresses of this network: \"ipv4\" or \"ipv6\", \
+    or every network by default. \"onion\" (or \"tor\"), \"i2p\" and \"cjdns\" return no addresses.";
 
 /// The `z_gettreestate` error for a block that isn't in the main chain, or that left it while the
 /// request was answered.
@@ -690,11 +697,62 @@ pub trait Rpc {
 
     /// Returns data about each connected network node.
     ///
+    /// Each `subver` keeps only the ASCII letters, digits and ` .-/:` of the peer's user agent,
+    /// as zcashd's does.
+    ///
     /// zcashd reference: [`getpeerinfo`](https://zcash.github.io/rpc/getpeerinfo.html)
     /// method: post
     /// tags: network
     #[method(name = "getpeerinfo")]
     async fn get_peer_info(&self) -> Result<Vec<PeerInfo>>;
+
+    /// Returns the pool of peer addresses that this node gossips from, as bitcoind's
+    /// `getnodeaddresses` does, or with `verbose`, every address book entry with its state.
+    ///
+    /// zcashd reference: none
+    /// bitcoind reference: [`getnodeaddresses`](https://bitcoincore.org/en/doc/28.0.0/rpc/network/getnodeaddresses/)
+    /// method: post
+    /// tags: network
+    ///
+    /// # Parameters
+    ///
+    /// - `count`: (numeric, optional, default=1) The maximum number of addresses to return. 0 returns every address.
+    /// - `network`: (string, optional, default=every network) Only return addresses of this network: "ipv4" or "ipv6". "onion" (or "tor"), "i2p" and "cjdns" return an empty list. Names are not case-sensitive.
+    /// - `verbose`: (boolean, optional, default=false) Zebra only. true for every address book entry with its state, false for the pool this node gossips from.
+    ///
+    /// # Notes
+    ///
+    /// By default, the result has bitcoind's fields, and lists the whole pool that this node's
+    /// `addr` answers are drawn from, in random order: the entries active in the last 3 hours and
+    /// the node's own listener, with last seen times rounded down, without the entries that
+    /// inbound connections created.
+    ///
+    /// With `verbose`, the result lists every address book entry, sorted by address. Each entry
+    /// has `address`, `port`, `network`, and Zebra's `connection_state`, `inbound` and `source`.
+    /// The other fields are left out when they are unknown.
+    ///
+    /// Both read an address book snapshot that is at most 30 seconds old.
+    ///
+    /// # Security
+    ///
+    /// The default answer needs no authentication, and shows more than peers see: they get a
+    /// random half of the pool, at most 1,000 entries, cached for 10 minutes. Last seen times are
+    /// rounded down to 30 minutes, but a caller who polls can tell within 30 seconds when this
+    /// node has just heard from an address.
+    ///
+    /// With `verbose`, the result is the node's peer history: past inbound peers and the ports
+    /// they connected from, the addresses the node dialled with the times of its attempts and
+    /// failures, and its peers' user agents and protocol versions. `subver` is text written by
+    /// peers, cleaned as in `getpeerinfo`. So `verbose` is refused when the RPC server has no
+    /// authentication. To use it, set `rpc.enable_cookie_auth`, or `rpc.rpc_user` with
+    /// `rpc.rpc_password_file`.
+    #[method(name = "getnodeaddresses")]
+    async fn get_node_addresses(
+        &self,
+        count: Option<u32>,
+        network: Option<String>,
+        verbose: Option<bool>,
+    ) -> Result<GetNodeAddressesResponse>;
 
     /// Requests that a ping be sent to all other nodes, to measure ping time.
     ///
@@ -966,6 +1024,10 @@ where
     /// The maximum number of results the address RPCs return before rejecting the query.
     max_address_query_results: usize,
 
+    /// Whether `getnodeaddresses` answers `verbose` requests: only when the RPC server requires
+    /// authentication.
+    verbose_node_addresses_allowed: bool,
+
     // Services
     //
     /// A handle to the mempool service.
@@ -987,6 +1049,9 @@ where
 
     /// Peer address book.
     address_book: AddressBook,
+
+    /// A reader of every address book entry, for `getnodeaddresses`, which fails without it.
+    address_book_reader: Option<AddressBookReader>,
 
     /// The last warning or error event logged by the server.
     last_warn_error_log_rx: LoggedLastEvent,
@@ -1163,12 +1228,14 @@ where
             debug_force_finished_sync,
             end_of_support_height: None,
             max_address_query_results: MAX_ADDRESS_QUERY_RESULTS,
+            verbose_node_addresses_allowed: false,
             mempool: mempool.clone(),
             state: state.clone(),
             read_state: read_state.clone(),
             latest_chain_tip: latest_chain_tip.clone(),
             queue_sender,
             address_book,
+            address_book_reader: None,
             last_warn_error_log_rx,
             gbt,
             first_template_tip: Default::default(),
@@ -1399,6 +1466,20 @@ where
     /// When unset, or set to `None`, `getdeprecationinfo` omits the `end_of_service` object.
     pub fn with_end_of_support_height(mut self, end_of_support_height: Option<Height>) -> Self {
         self.end_of_support_height = end_of_support_height;
+        self
+    }
+
+    /// Sets the address book reader that `getnodeaddresses` reads.
+    ///
+    /// Without one, `getnodeaddresses` returns an internal error.
+    pub fn with_address_book_reader(mut self, reader: AddressBookReader) -> Self {
+        self.address_book_reader = Some(reader);
+        self
+    }
+
+    /// Sets whether `getnodeaddresses` answers `verbose` requests.
+    pub(crate) fn with_verbose_node_addresses(mut self, allowed: bool) -> Self {
+        self.verbose_node_addresses_allowed = allowed;
         self
     }
 
@@ -3567,6 +3648,86 @@ where
                 .collect()
         })
         .await
+    }
+
+    async fn get_node_addresses(
+        &self,
+        count: Option<u32>,
+        network: Option<String>,
+        verbose: Option<bool>,
+    ) -> Result<GetNodeAddressesResponse> {
+        let verbose = verbose.unwrap_or(false);
+
+        // Checked first, so a refused call never causes a refresh.
+        if verbose && !self.verbose_node_addresses_allowed {
+            return Err(
+                "verbose needs RPC authentication: set rpc.enable_cookie_auth, \
+                 or rpc.rpc_user with rpc.rpc_password_file",
+            )
+            .map_error(server::error::LegacyCode::InvalidParameter);
+        }
+
+        // As in bitcoind, names are not case-sensitive, "tor" is "onion", and an unknown name is
+        // repeated as the caller wrote it.
+        let network = match network {
+            None => None,
+            Some(name) => match name.to_ascii_lowercase().as_str() {
+                "ipv4" => Some("ipv4"),
+                "ipv6" => Some("ipv6"),
+                // Zebra has no addresses on these bitcoind networks.
+                "onion" | "tor" | "i2p" | "cjdns" => {
+                    return Ok(if verbose {
+                        GetNodeAddressesResponse::Verbose(Vec::new())
+                    } else {
+                        GetNodeAddressesResponse::Default(Vec::new())
+                    });
+                }
+                _ => {
+                    return Err(format!("Network not recognized: {name}"))
+                        .map_error(server::error::LegacyCode::InvalidParameter);
+                }
+            },
+        };
+
+        let reader = self.address_book_reader.as_ref().ok_or_error(
+            ErrorCode::InternalError,
+            "the address book is not available to this RPC server",
+        )?;
+
+        // As in bitcoind, 0 returns every address.
+        let count = match count.unwrap_or(1) {
+            0 => usize::MAX,
+            count => usize::try_from(count).unwrap_or(usize::MAX),
+        };
+
+        let is_in_network =
+            |addr: PeerSocketAddr| network.is_none_or(|network| address_network(addr) == network);
+
+        if verbose {
+            let snapshot = reader.full_book().await.map_misc_error()?;
+
+            let entries = snapshot
+                .entries()
+                .iter()
+                .filter(|entry| is_in_network(entry.addr()))
+                .take(count)
+                .map(|entry| BookEntry::from_snapshot_entry(entry, &snapshot))
+                .collect();
+
+            Ok(GetNodeAddressesResponse::Verbose(entries))
+        } else {
+            let addresses = reader
+                .gossiped(Utc::now())
+                .await
+                .map_misc_error()?
+                .iter()
+                .filter(|entry| is_in_network(entry.addr()))
+                .take(count)
+                .map(NodeAddress::from_sanitized)
+                .collect();
+
+            Ok(GetNodeAddressesResponse::Default(addresses))
+        }
     }
 
     async fn ping(&self) -> Result<()> {

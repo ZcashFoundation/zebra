@@ -554,22 +554,21 @@ impl MetaAddr {
     }
 
     /// Returns the unverified "last seen time" gossiped by the remote peer that
-    /// sent us this address.
+    /// sent us this address, or our own time at the handshake of a peer that advertised it.
+    ///
+    /// ## Security
+    ///
+    /// Gossiped times can be skewed, or crafted by buggy or malicious peers.
     ///
     /// See the [`MetaAddr::last_seen`] method for details.
-    //
-    // TODO: pub(in crate::address_book) - move meta_addr into address_book
-    pub(crate) fn untrusted_last_seen(&self) -> Option<DateTime32> {
+    pub fn untrusted_last_seen(&self) -> Option<DateTime32> {
         self.untrusted_last_seen
     }
 
     /// Returns the last time we received a message from this peer.
     ///
     /// See the [`MetaAddr::last_seen`] method for details.
-    //
-    // TODO: pub(in crate::address_book) - move meta_addr into address_book
-    #[allow(dead_code)]
-    pub(crate) fn last_response(&self) -> Option<DateTime32> {
+    pub fn last_response(&self) -> Option<DateTime32> {
         self.last_response
     }
 

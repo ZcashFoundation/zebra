@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use chrono::Utc;
 use futures::{channel::mpsc, stream, StreamExt};
 use indexmap::IndexSet;
 use tokio::{net::TcpListener, time::timeout};
@@ -294,7 +295,7 @@ async fn dropping_network_handles_stops_owned_tasks() {
         peerset_initial_target_size: 1,
         ..Config::default()
     };
-    let (network, address_book, misbehavior, advertiser) = timeout(
+    let (network, address_book, misbehavior, advertiser, _) = timeout(
         SHUTDOWN_BOUND,
         crate::init(config, inbound, NoChainTip, "lifecycle test".to_owned()),
     )
@@ -367,4 +368,103 @@ async fn dropping_network_handles_stops_owned_tasks() {
         "listener, peer connection and crawler-owned inbound service must stop with runtime alive",
     );
     drop(advertiser);
+}
+
+/// Returns the config of a network that listens on localhost and dials no peers.
+fn local_only_config() -> Config {
+    Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        initial_mainnet_peers: IndexSet::new(),
+        initial_testnet_peers: IndexSet::new(),
+        cache_dir: CacheDir::disabled(),
+        peerset_initial_target_size: 1,
+        ..Config::default()
+    }
+}
+
+/// Dropping every address book reader stops its refresher, but not the network: the peer set
+/// fails when one of its background tasks exits, and the refresher is not one of them.
+#[tokio::test]
+async fn dropping_every_address_book_reader_keeps_the_network_running() {
+    let _init_guard = zebra_test::init();
+    let inbound = service_fn(|request| async move {
+        Ok::<_, BoxError>(match request {
+            Request::Peers => Response::Peers(Vec::new()),
+            _ => Response::Nil,
+        })
+    });
+    let (network, _address_book, misbehavior, advertiser, reader) = timeout(
+        SHUTDOWN_BOUND,
+        crate::init(
+            local_only_config(),
+            inbound,
+            NoChainTip,
+            "lifecycle test".to_owned(),
+        ),
+    )
+    .await
+    .expect("local-only initialization must finish");
+
+    // The gossiped addresses include the local listener.
+    let listen_addr = timeout(SHUTDOWN_BOUND, reader.gossiped(Utc::now()))
+        .await
+        .expect("a read waits at most its refresh timeout, which is SHUTDOWN_BOUND")
+        .expect("the address book updater is running")
+        .iter()
+        .map(|entry| entry.addr())
+        .find(|addr| addr.ip().is_loopback())
+        .expect("the gossiped addresses include the local listener");
+    drop(reader);
+
+    let _connected_peer = timeout(
+        SHUTDOWN_BOUND,
+        crate::connect_isolated_tcp_direct_with_inbound(
+            &Network::Mainnet,
+            listen_addr,
+            "lifecycle peer".to_owned(),
+            service_fn(|_| async { Ok::<_, BoxError>(Response::Peers(Vec::new())) }),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Check twice, so the peer set has time to see a background task exit.
+    for _ in 0..2 {
+        timeout(SHUTDOWN_BOUND, network.clone().oneshot(Request::Peers))
+            .await
+            .expect("the network must still route requests after every reader is dropped")
+            .expect("the real connected peer must respond successfully");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    drop((network, misbehavior, advertiser));
+}
+
+/// Shutdown aborts the address book reader's refresher, so later reads fail at once.
+#[tokio::test]
+async fn address_book_reader_fails_after_network_shutdown() {
+    let _init_guard = zebra_test::init();
+    let inbound = service_fn(|_| async { Ok::<_, BoxError>(Response::Nil) });
+    let (network, _address_book, misbehavior, advertiser, reader) = timeout(
+        SHUTDOWN_BOUND,
+        crate::init(
+            local_only_config(),
+            inbound,
+            NoChainTip,
+            "lifecycle test".to_owned(),
+        ),
+    )
+    .await
+    .expect("local-only initialization must finish");
+    // Releasing the last owning handle aborts the network's tasks.
+    drop(network);
+
+    let error = timeout(SHUTDOWN_BOUND, reader.full_book())
+        .await
+        .expect("a read after shutdown must not wait for the refresh timeout")
+        .expect_err("a read after shutdown has no refresher to answer it");
+    assert_eq!(error.to_string(), "the address book refresher has stopped");
+
+    drop((misbehavior, advertiser));
 }

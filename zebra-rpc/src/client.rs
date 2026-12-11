@@ -26,6 +26,7 @@ pub use crate::methods::{
         get_mining_info::GetMiningInfoResponse,
         get_raw_mempool::{GetRawMempoolResponse, MempoolObject},
         network_info::GetNetworkInfoResponse,
+        node_address::{BookEntry, GetNodeAddressesResponse, NodeAddress},
         peer_info::{GetPeerInfoResponse, PeerInfo},
         submit_block::{SubmitBlockErrorResponse, SubmitBlockResponse},
         subsidy::{BlockSubsidy, FundingStream, GetBlockSubsidyResponse},

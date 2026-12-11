@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: 'Added the `getnodeaddresses` RPC method. By default it lists, as bitcoind''s method does, the whole pool of peer addresses that Zebra''s `addr` answers to peers are drawn from. Each of those answers is a random half of the pool, at most 1,000 addresses, cached for 10 minutes, so the RPC method shows more than peers see. With `verbose` set to `true`, it lists every address book entry with its state, including past inbound peers and peer user agents, so `verbose` needs RPC authentication.'
+time: 2026-12-11T08:00:00.000000000Z
