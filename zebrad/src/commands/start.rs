@@ -452,7 +452,7 @@ impl StartCmd {
                     ),
             );
 
-        let (peer_set, address_book, misbehavior_sender, block_advertiser, _address_book_reader) =
+        let (peer_set, address_book, misbehavior_sender, block_advertiser, address_book_reader) =
             zebra_network::init_with_block_gossip_peer_ips(
                 config.network.clone(),
                 inbound,
@@ -550,9 +550,11 @@ impl StartCmd {
             Some(submit_block_channel.sender()),
             config.mempool.reject_shielded_pools.clone(),
         );
-        let rpc_impl = rpc_impl.with_end_of_support_height(
-            sync::end_of_support::end_of_support_height(&config.network.network),
-        );
+        let rpc_impl = rpc_impl
+            .with_end_of_support_height(sync::end_of_support::end_of_support_height(
+                &config.network.network,
+            ))
+            .with_address_book_reader(address_book_reader);
 
         // Keep a block template ready for the `getblocktemplate` RPC, if this node is configured
         // for mining, and something can actually ask for a template. Without the RPC server and

@@ -45,6 +45,16 @@ pub struct PeerInfo {
 /// Response type for the `getpeerinfo` RPC method.
 pub type GetPeerInfoResponse = Vec<PeerInfo>;
 
+/// Returns `user_agent` with only its ASCII letters, digits and ` .-/:`, as zcashd prints
+/// `subver` (`SAFE_CHARS_SUBVERSION`). Peers write their own user agents, so this removes quotes,
+/// escapes, control and bidirectional characters, and JSON never needs to escape the result.
+pub(crate) fn clean_subver(user_agent: &str) -> String {
+    user_agent
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '/' | ':'))
+        .collect()
+}
+
 impl PeerInfo {
     /// Builds a [`PeerInfo`] from an address book entry and the misbehavior
     /// score of its peer group.

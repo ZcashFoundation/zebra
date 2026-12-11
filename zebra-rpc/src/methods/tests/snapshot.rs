@@ -44,6 +44,7 @@ use zebra_consensus::Request;
 use zebra_network::{
     address_book_peers::MockAddressBookPeers,
     types::{MetaAddr, PeerServices},
+    AddressBookReader,
 };
 use zebra_node_services::{mempool, BoxError};
 use zebra_state::{GetBlockTemplateChainInfo, ReadRequest, ReadResponse, MAX_ON_DISK_HEIGHT};
@@ -55,6 +56,7 @@ use crate::methods::{
     types::{
         get_block_template::{BlockProposalResponse, GetBlockTemplateRequestMode},
         long_poll::{LongPollId, LONG_POLL_ID_LENGTH},
+        node_address::GetNodeAddressesResponse,
         peer_info::PeerInfo,
         subsidy::GetBlockSubsidyResponse,
     },
@@ -966,6 +968,86 @@ fn snapshot_rpc_getpeerinfo(
     });
 }
 
+/// Returns an address book reader with one entry of each kind, on `network`'s port.
+fn snapshot_address_book_reader(network: &Network) -> AddressBookReader {
+    let port = network.default_port();
+    let addr = |ip: &str, port| -> zebra_network::PeerSocketAddr {
+        SocketAddr::new(ip.parse().expect("the test addresses are valid"), port).into()
+    };
+    let services = PeerServices::NODE_NETWORK;
+    let version = zebra_network::constants::CURRENT_NETWORK_PROTOCOL_VERSION;
+
+    let instant_now = Instant::now();
+    let now = chrono::Utc::now();
+    let now32 = DateTime32::try_from(now).expect("the current time fits in 32 bits until 2106");
+
+    let connected = |addr, is_inbound, user_agent: &str| {
+        MetaAddr::new_connected(addr, &services, is_inbound, user_agent.to_string(), version)
+            .into_new_meta_addr(instant_now, now32)
+    };
+    let gossiped = |ip| MetaAddr::new_gossiped_meta_addr(addr(ip, port), services, now32);
+
+    let book = vec![
+        // An outbound peer.
+        connected(addr("198.51.100.1", port), false, "/Zebra:7.3.0/"),
+        // An inbound peer that has disconnected, with the port it connected from.
+        MetaAddr::new_shutdown(addr("198.51.100.2", 51734))
+            .apply_to_meta_addr(
+                connected(addr("198.51.100.2", 51734), true, "/MagicBean:6.10.0/"),
+                instant_now,
+                now,
+            )
+            .expect("a shutdown applies to a connected peer"),
+        // A gossiped address that was never tried.
+        gossiped("203.0.113.3"),
+        // A gossiped address that this node is connecting to.
+        MetaAddr::new_reconnect(addr("203.0.113.4", port))
+            .apply_to_meta_addr(gossiped("203.0.113.4"), instant_now, now)
+            .expect("an attempt applies to a gossiped address"),
+        // An initial peer that was never tried, so its services are unknown.
+        MetaAddr::new_initial_peer(addr("192.0.2.5", port)).into_new_meta_addr(instant_now, now32),
+        // A gossiped IPv6 address.
+        gossiped("2001:db8::6"),
+    ];
+
+    let listen_addr = SocketAddr::new(Ipv4Addr::new(192, 0, 2, 1).into(), port);
+
+    AddressBookReader::from_entries(book, network.clone(), listen_addr)
+}
+
+/// Snapshot the default and verbose `getnodeaddresses` responses, sorted by address, using
+/// `cargo insta` and JSON serialization.
+fn snapshot_rpc_getnodeaddresses(
+    get_node_addresses: GetNodeAddressesResponse,
+    get_node_addresses_verbose: GetNodeAddressesResponse,
+    settings: &insta::Settings,
+) {
+    // The default answer is in random order, so sort it as the verbose answer is sorted.
+    let GetNodeAddressesResponse::Default(mut get_node_addresses) = get_node_addresses else {
+        panic!("a call without verbose gets the default answer: {get_node_addresses:?}");
+    };
+    get_node_addresses.sort_by_key(|address| {
+        SocketAddr::new(
+            address.address.parse().expect("answers hold IP addresses"),
+            address.port,
+        )
+    });
+
+    settings.bind(|| {
+        insta::assert_json_snapshot!("get_node_addresses", get_node_addresses, {
+            "[].time" => "[time]",
+        });
+        insta::assert_json_snapshot!("get_node_addresses_verbose", get_node_addresses_verbose, {
+            "[].time" => "[time]",
+            "[].last_response" => "[time]",
+            "[].untrusted_last_seen" => "[time]",
+            "[].last_attempt" => "[time]",
+            "[].last_failure" => "[time]",
+            "[].version" => "[version]",
+        });
+    });
+}
+
 /// Snapshot `getnetworksolps` response, using `cargo insta` and JSON serialization.
 fn snapshot_rpc_getnetworksolps(get_network_sol_ps: u64, settings: &insta::Settings) {
     settings.bind(|| insta::assert_json_snapshot!("get_network_sol_ps", get_network_sol_ps));
@@ -1217,6 +1299,21 @@ pub async fn test_mining_rpcs<State, ReadState>(
         zebra_network::Version::min_remote_for_height(network, fake_tip_height),
         &settings,
     );
+
+    // `getnodeaddresses`
+    let node_addresses_rpc = rpc
+        .clone()
+        .with_address_book_reader(snapshot_address_book_reader(network))
+        .with_verbose_node_addresses(true);
+    let get_node_addresses = node_addresses_rpc
+        .get_node_addresses(Some(0), None, None)
+        .await
+        .expect("the reader answers");
+    let get_node_addresses_verbose = node_addresses_rpc
+        .get_node_addresses(Some(0), None, Some(true))
+        .await
+        .expect("verbose is allowed, and the reader answers");
+    snapshot_rpc_getnodeaddresses(get_node_addresses, get_node_addresses_verbose, &settings);
 
     // `getnetworksolps` (and `getnetworkhashps`)
     //
