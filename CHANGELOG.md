@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [Zebra 8.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0) - 2026-12-11
+
+### Changed
+
+- From NU8 activation, mempool relay, mempool eviction, and `getblocktemplate` transaction selection apply [ZIP 317](https://zips.z.cash/zip-0317) Revision 3 ([zcash/zips#1553](https://github.com/zcash/zips/pull/1553)): transparent input logical actions divide by 160 bytes instead of 150 across all transaction versions, and V7 legacy transparent inputs ([ZIP 248](https://zips.z.cash/zip-0248)) include their 2-byte `TransparentSighashInfo`. A single-key post-quantum spend ([ZIP 273](https://zips.z.cash/zip-0273)) now counts 50 logical actions instead of 53.
+- Accepted the all-uppercase form of the Bech32 and Bech32m Sapling, TEX and Unified Address strings that `validateaddress`, `z_validateaddress` and the `mining.miner_address` setting already accept. Mixed-case strings are still rejected. These also now parse a Revision 0 Unified Address that holds a post-quantum P2SH receiver beside an Orchard receiver.
+
+### Fixed
+
+- Rejected trailing bytes after a transaction in `sendrawtransaction` and lightwalletd `SendTransaction` with deserialization error code `-22` instead of silently dropping them.
+- Fixed the authorizing data commitment of V7 transactions that spend transparent or post-quantum inputs, which [ZIP 248](https://zips.z.cash/zip-0248) now hashes under the `ZTxAuthTransH_v7` personalization. Their `authdigest` changes in `getrawtransaction`, `getblock` and `getblocktemplate`, and so do the block commitments of the NU8 blocks that contain them. NU8 is already active on Testnet, and Zebra 8.0.0-rc.0 stops following Testnet at the first NU8 block that holds such a transaction, so upgrade from 8.0.0-rc.0. This release still stops running on Mainnet after block 3,680,355, about 15 December.
+- Fixed a node abort when `invalidateblock` removes a block at or below the height where its chain last forked.
+
 ## [Zebra 8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) - 2026-12-10
 
 ### Network Upgrade

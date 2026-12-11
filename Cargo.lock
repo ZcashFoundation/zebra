@@ -7474,7 +7474,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-network"
-version = "19.0.1"
+version = "20.0.0"
 dependencies = [
  "bitflags",
  "byteorder",
@@ -7513,7 +7513,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-node-services"
-version = "17.0.1"
+version = "18.0.0"
 dependencies = [
  "jsonrpsee-types",
  "reqwest 0.12.28",
@@ -7593,7 +7593,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-script"
-version = "18.0.1"
+version = "19.0.0"
 dependencies = [
  "hex",
  "lazy_static",
@@ -7612,7 +7612,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-state"
-version = "20.0.1"
+version = "21.0.0"
 dependencies = [
  "bincode",
  "chrono",
@@ -7707,7 +7707,7 @@ dependencies = [
 
 [[package]]
 name = "zebrad"
-version = "8.0.0-rc.1"
+version = "8.0.0"
 dependencies = [
  "abscissa_core",
  "bytes",

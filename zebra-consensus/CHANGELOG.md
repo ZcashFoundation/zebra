@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [23.0.0] - 2026-12-11
+
+### Breaking Changes
+
+- Updated `zcash_primitives` to 0.32.0-pre.1 and `zcash_transparent` to 0.13.0-pre.1, whose `builder::Error` types convert to `error::TransactionError`, and `zcash_protocol` to 0.12.0-pre.1, whose types appear in `halo2::Item::new`.
+
 ## [22.0.0] - 2026-12-10
 
 ### Breaking Changes

@@ -1,4 +1,0 @@
-project: zebra-rpc
-kind: breaking
-body: 'Updated `zcash_keys` to 0.18.0-pre.1, whose `address::Address` is returned by `MinerParams::addr`, `zcash_address` to 0.15.0-pre.1, whose `ZcashAddress` is in `config::mining::Config`, and `zcash_protocol` to 0.12.0-pre.1, whose `MemoBytes` is returned by `MinerParams::memo`. The `authdigest` of a V7 transaction with transparent or post-quantum inputs changes in `getrawtransaction`, `getblock` and `getblocktemplate`, following the updated [ZIP 248](https://zips.z.cash/zip-0248).'
-time: 2026-12-11T06:55:02.000000000Z
