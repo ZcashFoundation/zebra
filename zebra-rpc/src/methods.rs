@@ -483,29 +483,37 @@ pub trait Rpc {
     ///         - `addresses`: (array of strings, required) The addresses to get transactions from.
     ///         - `start`: (numeric, optional) The lower height to start looking for transactions (inclusive).
     ///         - `end`: (numeric, optional) The upper height to stop looking for transactions (inclusive).
+    ///         - `chainInfo`: (boolean, optional, default=false) Include chain info (`hash` and `height`) with results.
     ///
     /// Example of the object form:
     /// ```json
     /// {
     ///   "addresses": ["tmYXBYJj1K7vhejSec5osXK2QsGa5MTisUQ"],
     ///   "start": 1000,
-    ///   "end": 2000
+    ///   "end": 2000,
+    ///   "chainInfo": true
     /// }
     /// ```
     ///
     /// # Notes
     ///
-    /// - Only the multi-argument format is used by lightwalletd and this is what we currently support:
-    /// <https://github.com/zcash/lightwalletd/blob/631bb16404e3d8b045e74a7c5489db626790b2f6/common/common.go#L97-L102>
+    /// - When `chainInfo` is `false` or omitted, returns an array of transaction ID strings.
+    ///   When `chainInfo` is `true`, returns `{ "txids": [...], "hash": "<tip hash>", "height": <height> }`
+    ///   captured from the same chain snapshot as the index read.
     /// - It is recommended that users call the method with start/end heights such that the response can't be too large.
     /// - At most 10,000 addresses are accepted, and a query matching more than 100,000
     ///   transactions is rejected; narrow the height range instead.
     /// - The addresses can include post-quantum (PQ) lookup strings, as in `getaddressbalance`.
     ///   The response lists each transaction once, in chain order, even when it touches
     ///   addresses of both kinds. The address limit and the transaction limit count both kinds
-    ///   together.
+    ///   together. With `chainInfo`, the `hash` and `height` come from the transparent index
+    ///   snapshot. The PQ index is read separately, and Zebra checks that the best chain tip is
+    ///   the same before and after the reads.
     #[method(name = "getaddresstxids")]
-    async fn get_address_tx_ids(&self, request: GetAddressTxIdsRequest) -> Result<Vec<String>>;
+    async fn get_address_tx_ids(
+        &self,
+        request: GetAddressTxIdsRequest,
+    ) -> Result<GetAddressTxIdsResponse>;
 
     /// Returns all unspent outputs for a list of addresses.
     ///
@@ -2740,47 +2748,53 @@ where
         }
     }
 
-    async fn get_address_tx_ids(&self, request: GetAddressTxIdsRequest) -> Result<Vec<String>> {
+    async fn get_address_tx_ids(
+        &self,
+        request: GetAddressTxIdsRequest,
+    ) -> Result<GetAddressTxIdsResponse> {
+        const MAX_ADDRESS_TX_IDS_TIP_RETRIES: usize = 3;
+
         let latest_chain_tip = self.latest_chain_tip.clone();
 
-        let height_range = build_height_range(
-            request.start,
-            request.end,
-            best_chain_tip_height(&latest_chain_tip)?,
-        )?;
-
         let ValidAddresses { transparent, pq } = request.valid_addresses(self.network.kind())?;
+        // The transparent answer holds the tip for `chainInfo`, so a request for chain info
+        // reads the transparent index even without a transparent address.
+        let transparent = (reads_transparent_index(&request, &transparent) || request.chain_info)
+            .then_some(&transparent);
+        let mut tip_height = best_chain_tip_height(&latest_chain_tip)?;
 
         // Ask each index for one more than the cap, so an oversized result can be detected.
         let cap = self.max_address_query_results;
         let max_entries = Some(cap.saturating_add(1));
-        let mut requests = Vec::new();
-        if reads_transparent_index(&request, &transparent) {
-            requests.push(ReadRequest::TransactionIdsByAddresses {
-                addresses: transparent,
-                height_range: height_range.clone(),
+
+        let mut snapshot = None;
+        for _ in 0..=MAX_ADDRESS_TX_IDS_TIP_RETRIES {
+            let query_range =
+                build_address_tx_ids_query_range(request.start, request.end, tip_height)?;
+            let (tx_ids, tip) = read_address_tx_ids(
+                &self.read_state,
+                transparent,
+                &pq,
+                query_range.clone(),
                 max_entries,
-            });
-        }
-        if !pq.is_empty() {
-            requests.push(ReadRequest::TransactionIdsByPqKeys {
-                keys: pq,
-                height_range,
-                max_entries,
-            });
+            )
+            .await?;
+
+            // Re-check clamping against the exact snapshot tip before checking the result cap,
+            // so a stale clamp from a moving tip isn't rejected for hitting too many results.
+            if let Some(snapshot_height) =
+                stale_address_tx_ids_tip_height(request.start, request.end, &query_range, tip)?
+            {
+                tip_height = snapshot_height;
+                continue;
+            }
+
+            snapshot = Some((tx_ids, tip));
+            break;
         }
 
-        // A transaction that spends a legacy coin into a PQ coin is in both answers, at the
-        // same location, so the map keeps it once. The map is in location order, which is
-        // chain order.
-        let mut tx_ids = BTreeMap::new();
-        for response in read_at_one_tip(&self.read_state, requests).await? {
-            match response {
-                ReadResponse::AddressesTransactionIds(answer)
-                | ReadResponse::PqKeysTransactionIds(answer) => tx_ids.extend(answer),
-                _ => unreachable!("unmatched response to a transaction IDs request"),
-            }
-        }
+        let (tx_ids, tip) = snapshot
+            .ok_or_misc_error("state tip changed repeatedly during getaddresstxids query")?;
 
         // Each answer holds the first matches in chain order, so the merged map holds more
         // than `cap` transactions exactly when more than `cap` transactions match.
@@ -2791,7 +2805,21 @@ where
             .map_error(server::error::LegacyCode::InvalidParameter);
         }
 
-        Ok(tx_ids.values().map(ToString::to_string).collect())
+        let txids = tx_ids.values().map(ToString::to_string).collect();
+
+        if !request.chain_info {
+            return Ok(GetAddressTxIdsResponse::TxIds(txids));
+        }
+
+        let (height, hash) = tip.ok_or_misc_error("No blocks in state")?;
+
+        Ok(GetAddressTxIdsResponse::TxIdsAndChainInfo(
+            GetAddressTxIdsResponseObject {
+                txids,
+                hash,
+                height,
+            },
+        ))
     }
 
     async fn get_address_utxos(
@@ -5527,10 +5555,19 @@ pub struct GetAddressTxIdsRequest {
     /// A list of addresses. The RPC method will get transactions IDs that sent or received
     /// funds to or from these addresses.
     addresses: Vec<String>,
-    // The height to start looking for transactions.
+    /// The height to start looking for transactions.
     start: Option<u32>,
-    // The height to end looking for transactions.
+    /// The height to end looking for transactions.
     end: Option<u32>,
+    /// Whether to return chain info along with the transaction IDs.
+    #[new(default)]
+    #[getter(copy)]
+    #[serde(
+        default,
+        rename = "chainInfo",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    chain_info: bool,
 }
 
 impl GetAddressTxIdsRequest {
@@ -5541,7 +5578,14 @@ impl GetAddressTxIdsRequest {
             addresses,
             start: Some(start),
             end: Some(end),
+            chain_info: false,
         }
+    }
+
+    /// Sets whether to include chain info (`hash` and `height`) in the response.
+    pub fn with_chain_info(mut self, chain_info: bool) -> Self {
+        self.chain_info = chain_info;
+        self
     }
 
     /// Returns the contents of [`GetAddressTxIdsRequest`].
@@ -5561,15 +5605,18 @@ impl From<DGetAddressTxIdsRequest> for GetAddressTxIdsRequest {
                 addresses: vec![addr],
                 start: None,
                 end: None,
+                chain_info: false,
             },
             DGetAddressTxIdsRequest::Object {
                 addresses,
                 start,
                 end,
+                chain_info,
             } => GetAddressTxIdsRequest {
                 addresses,
                 start,
                 end,
+                chain_info,
             },
         }
     }
@@ -5581,7 +5628,7 @@ impl From<DGetAddressTxIdsRequest> for GetAddressTxIdsRequest {
 enum DGetAddressTxIdsRequest {
     /// A single address string.
     Single(String),
-    /// A full request object with address list and optional height range.
+    /// A full request object with address list, optional height range, and optional chainInfo flag.
     Object {
         /// A list of addresses to get transactions from.
         addresses: Vec<String>,
@@ -5589,6 +5636,9 @@ enum DGetAddressTxIdsRequest {
         start: Option<u32>,
         /// The height to end looking for transactions.
         end: Option<u32>,
+        /// Whether to return chain info along with the transaction IDs.
+        #[serde(default, rename = "chainInfo")]
+        chain_info: bool,
     },
 }
 
@@ -5596,6 +5646,30 @@ impl ValidateAddresses for GetAddressTxIdsRequest {
     fn addresses(&self) -> &[String] {
         &self.addresses
     }
+}
+
+/// Response to a `getaddresstxids` RPC request.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum GetAddressTxIdsResponse {
+    /// Response when `chainInfo` is false or not provided.
+    TxIds(Vec<String>),
+    /// Response when `chainInfo` is true.
+    TxIdsAndChainInfo(GetAddressTxIdsResponseObject),
+}
+
+/// Response to a `getaddresstxids` RPC request, when `chainInfo` is true.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+pub struct GetAddressTxIdsResponseObject {
+    /// The transaction IDs in chain order.
+    txids: Vec<String>,
+    /// The hash of the best chain tip block used for the query, in RPC byte order.
+    #[serde(with = "hex")]
+    #[getter(copy)]
+    hash: block::Hash,
+    /// The height of the best chain tip block used for the query.
+    #[getter(copy)]
+    height: block::Height,
 }
 
 /// Information about the sapling and orchard note commitment trees if any.
@@ -5755,13 +5829,14 @@ fn build_height_range(
     chain_height: Height,
 ) -> Result<RangeInclusive<Height>> {
     // Convert optional values to Height, using 0 (as Height(0)) when missing.
-    // If start is above chain_height, clamp it to chain_height.
-    let start = Height(start.unwrap_or(0)).min(chain_height);
+    // Clamp raw u32 values before constructing `Height` so values above `Height::MAX`
+    // don't exceed `Height`'s invariant.
+    let start = Height(start.unwrap_or(0).min(chain_height.0));
 
     // For `end`, treat a zero value or missing value as `chain_height`:
     let end = match end {
         Some(0) | None => chain_height,
-        Some(val) => Height(val).min(chain_height),
+        Some(val) => Height(val.min(chain_height.0)),
     };
 
     if start > end {
@@ -5773,6 +5848,109 @@ fn build_height_range(
     }
 
     Ok(start..=end)
+}
+
+/// Builds the state query height range for `getaddresstxids`.
+///
+/// Validates `start`/`end` against `tip_height` using `zcashd`-compatible clamping,
+/// and leaves `end` unclamped to `tip_height` when `start <= tip_height` so advancing
+/// tips can be served in a single state read.
+fn build_address_tx_ids_query_range(
+    start: Option<u32>,
+    end: Option<u32>,
+    tip_height: Height,
+) -> Result<RangeInclusive<Height>> {
+    let clamped_range = build_height_range(start, end, tip_height)?;
+
+    let raw_start = start.unwrap_or(0);
+    if raw_start <= tip_height.0 {
+        let query_end = match end {
+            Some(0) | None => Height::MAX,
+            Some(val) => Height(val.min(Height::MAX.0)),
+        };
+        Ok(Height(raw_start)..=query_end)
+    } else {
+        Ok(clamped_range)
+    }
+}
+
+/// Returns `Ok(Some(snapshot_height))` when `query_range` no longer matches `zcashd`
+/// clamping at the snapshot tip returned by state, signaling that the caller should retry.
+fn stale_address_tx_ids_tip_height(
+    start: Option<u32>,
+    end: Option<u32>,
+    query_range: &RangeInclusive<Height>,
+    tip: Option<(Height, block::Hash)>,
+) -> Result<Option<Height>> {
+    let Some((snapshot_height, _snapshot_hash)) = tip else {
+        return Ok(None);
+    };
+
+    let expected_range = build_height_range(start, end, snapshot_height)?;
+    let range_matches_snapshot = *query_range.start() == *expected_range.start()
+        && (*query_range.end()).min(snapshot_height) == *expected_range.end();
+
+    if range_matches_snapshot {
+        Ok(None)
+    } else {
+        Ok(Some(snapshot_height))
+    }
+}
+
+/// Reads the transaction IDs in `height_range` at one best chain tip, from the transparent
+/// index when `transparent` is `Some`, and from the post-quantum (PQ) index when `pq` is not
+/// empty. Each index returns at most `max_entries` transaction IDs.
+///
+/// Returns the transaction IDs in chain order, and the tip of the transparent index snapshot
+/// if that index was read.
+async fn read_address_tx_ids<ReadState>(
+    read_state: &ReadState,
+    transparent: Option<&HashSet<Address>>,
+    pq: &HashSet<transparent::PqLock>,
+    height_range: RangeInclusive<Height>,
+    max_entries: Option<usize>,
+) -> Result<(
+    BTreeMap<zebra_state::TransactionLocation, transaction::Hash>,
+    Option<(Height, block::Hash)>,
+)>
+where
+    ReadState: ReadStateService,
+{
+    let mut requests = Vec::new();
+    if let Some(addresses) = transparent {
+        requests.push(ReadRequest::TransactionIdsByAddresses {
+            addresses: addresses.clone(),
+            height_range: height_range.clone(),
+            max_entries,
+        });
+    }
+    if !pq.is_empty() {
+        requests.push(ReadRequest::TransactionIdsByPqKeys {
+            keys: pq.clone(),
+            height_range,
+            max_entries,
+        });
+    }
+
+    // A transaction that spends a legacy coin into a PQ coin is in both answers, at the same
+    // location, so the map keeps it once. The map is in location order, which is chain order.
+    let mut tx_ids = BTreeMap::new();
+    let mut tip = None;
+    for response in read_at_one_tip(read_state, requests).await? {
+        match response {
+            ReadResponse::AddressesTransactionIds {
+                tx_ids: answer,
+                tip: snapshot_tip,
+            } => {
+                tx_ids.extend(answer);
+                tip = snapshot_tip;
+            }
+            ReadResponse::PqKeysTransactionIds(answer) => tx_ids.extend(answer),
+            _ => unreachable!("unmatched response to a transaction IDs request"),
+        }
+    }
+
+    Ok((tx_ids, tip))
 }
 
 /// Given a potentially negative index, find the corresponding `Height`.

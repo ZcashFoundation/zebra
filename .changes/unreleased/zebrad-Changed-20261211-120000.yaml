@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: '`getaddresstxids` now reads a height range that reaches past the chain tip up to the tip of the state snapshot it reads, instead of the tip the RPC server last saw, and returns a `state tip changed repeatedly` error if the tip keeps moving during the request.'
+time: 2026-12-11T12:00:00.000000000Z

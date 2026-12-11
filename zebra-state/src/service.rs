@@ -2104,7 +2104,7 @@ impl Service<ReadRequest> for ReadStateService {
                 height_range,
                 max_entries,
             )
-            .map(ReadResponse::AddressesTransactionIds),
+            .map(|(tx_ids, tip)| ReadResponse::AddressesTransactionIds { tx_ids, tip }),
 
             // For the get_address_utxos RPC.
             ReadRequest::UtxosByAddresses {
