@@ -42,7 +42,7 @@ use crate::{
         },
         zebra_db::ZebraDb,
     },
-    FromDisk, IntoDisk,
+    BoxError, FromDisk, IntoDisk,
 };
 
 use super::super::TypedColumnFamily;
@@ -324,14 +324,35 @@ impl ZebraDb {
         &self,
         transaction_locations: BTreeSet<TransactionLocation>,
     ) -> BTreeMap<TransactionLocation, transaction::Hash> {
+        self.try_tx_ids_by_locations(transaction_locations)
+            .expect("transactions whose locations are stored must exist")
+    }
+
+    /// Returns the transaction IDs at `transaction_locations`, or an error if a read-only
+    /// secondary database has not yet replayed `hash_by_tx_loc` for an indexed location.
+    ///
+    /// Secondary WAL catch-up is not atomic across column families, so
+    /// `tx_loc_by_transparent_addr_loc` can expose locations before `hash_by_tx_loc` has their
+    /// hashes. Primary write batches are atomic across column families, so a missing hash on the
+    /// primary database still panics.
+    pub(crate) fn try_tx_ids_by_locations(
+        &self,
+        transaction_locations: BTreeSet<TransactionLocation>,
+    ) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, BoxError> {
         transaction_locations
             .into_iter()
             .map(|tx_loc| {
-                (
-                    tx_loc,
+                let tx_id = if self.db.is_read_only() {
+                    self.tx_id_by_location(tx_loc).ok_or_else(|| -> BoxError {
+                        "unable to get tx IDs: secondary database is missing transaction hash"
+                            .into()
+                    })?
+                } else {
                     self.tx_id_by_location(tx_loc)
-                        .expect("transactions whose locations are stored must exist"),
-                )
+                        .expect("transactions whose locations are stored must exist")
+                };
+
+                Ok((tx_loc, tx_id))
             })
             .collect()
     }
@@ -463,6 +484,19 @@ impl ZebraDb {
         query_height_range: RangeInclusive<Height>,
         limit: Option<usize>,
     ) -> BTreeMap<TransactionLocation, transaction::Hash> {
+        self.try_partial_finalized_transparent_tx_ids(addresses, query_height_range, limit)
+            .expect("transactions whose locations are stored must exist")
+    }
+
+    /// Returns the transaction IDs that sent or received funds to `addresses` in the finalized
+    /// chain `query_height_range`, at most `limit` of them in total, the first in chain order, or
+    /// an error if a read-only secondary database has not yet replayed `hash_by_tx_loc`.
+    pub(crate) fn try_partial_finalized_transparent_tx_ids(
+        &self,
+        addresses: &HashSet<transparent::Address>,
+        query_height_range: RangeInclusive<Height>,
+        limit: Option<usize>,
+    ) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, BoxError> {
         // Truncate the locations before looking up hashes, so the lookups are bounded by
         // `limit` across all addresses.
         let mut transaction_locations = BTreeSet::new();
@@ -475,7 +509,7 @@ impl ZebraDb {
             truncate_to_limit(&mut transaction_locations, limit);
         }
 
-        self.tx_ids_by_locations(transaction_locations)
+        self.try_tx_ids_by_locations(transaction_locations)
     }
 }
 

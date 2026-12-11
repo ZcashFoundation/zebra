@@ -16,7 +16,7 @@ use zebra_chain::{
 
 use crate::{
     service::{finalized_state::ZebraDb, non_finalized_state::Chain},
-    OutputLocation, TransactionLocation,
+    BoxError, OutputLocation, TransactionLocation,
 };
 
 pub mod balance;
@@ -72,13 +72,14 @@ pub(crate) trait IndexKeys {
     fn chain_spent_utxo_count(&self, chain: &Chain) -> usize;
 
     /// Returns the transactions that send to or spend from the keys, in the finalized chain
-    /// `query_height_range`, at most `limit` of them, the first in chain order.
+    /// `query_height_range`, at most `limit` of them, the first in chain order, or an error if a
+    /// read-only secondary database has not yet replayed `hash_by_tx_loc`.
     fn finalized_tx_ids(
         &self,
         db: &ZebraDb,
         query_height_range: RangeInclusive<Height>,
         limit: Option<usize>,
-    ) -> BTreeMap<TransactionLocation, transaction::Hash>;
+    ) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, BoxError>;
 
     /// Returns the transactions that send to or spend from the keys in `chain`, within
     /// `query_height_range`, at most `max_entries` of them, the first in chain order.
@@ -139,8 +140,8 @@ impl IndexKeys for HashSet<transparent::Address> {
         db: &ZebraDb,
         query_height_range: RangeInclusive<Height>,
         limit: Option<usize>,
-    ) -> BTreeMap<TransactionLocation, transaction::Hash> {
-        db.partial_finalized_transparent_tx_ids(self, query_height_range, limit)
+    ) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, BoxError> {
+        db.try_partial_finalized_transparent_tx_ids(self, query_height_range, limit)
     }
 
     fn chain_tx_ids(
