@@ -1070,7 +1070,11 @@ impl Transaction {
 
 impl PartialEq for Transaction {
     fn eq(&self, other: &Self) -> bool {
-        self.0.txid() == other.0.txid()
+        // V5 and later transactions commit only their effecting data to `txid`, while
+        // `auth_digest` commits to their authorizing data (including V7 shielded anchors
+        // and post-quantum unlock scripts). Pre-V5 transactions hash all serialized bytes
+        // into `txid` and return `None` for `auth_digest`.
+        self.0.txid() == other.0.txid() && self.auth_digest() == other.auth_digest()
     }
 }
 
