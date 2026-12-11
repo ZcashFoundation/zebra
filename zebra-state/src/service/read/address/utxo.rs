@@ -207,7 +207,20 @@ where
         });
 
         let (finalized_utxos, finalized_tip_range, finalized_tip) =
-            finalized_utxos(db, keys, query_height_range.clone(), finalized_limit);
+            match finalized_utxos(db, keys, query_height_range.clone(), finalized_limit) {
+                Ok(finalized) => finalized,
+                Err(finalized_utxo_error) => {
+                    debug!(
+                        ?finalized_utxo_error,
+                        ?key_count,
+                        ?attempt,
+                        "finalized UTXO response",
+                    );
+
+                    utxo_error = Some(Err(finalized_utxo_error));
+                    continue;
+                }
+            };
 
         let chain = match chain_extending_finalized_tip(chain, finalized_tip) {
             Ok(chain) => chain,
@@ -255,7 +268,20 @@ where
                     max_entries,
                 );
 
-                let tx_ids = lookup_tx_ids_for_utxos(chain.as_ref(), db, &utxos);
+                let tx_ids = match lookup_tx_ids_for_utxos(chain.as_ref(), db, &utxos) {
+                    Ok(tx_ids) => tx_ids,
+                    Err(tx_id_error) => {
+                        debug!(
+                            ?tx_id_error,
+                            ?key_count,
+                            ?attempt,
+                            "UTXO transaction hash lookup response",
+                        );
+
+                        utxo_error = Some(Err(tx_id_error));
+                        continue;
+                    }
+                };
 
                 debug!(
                     full_utxo_count = ?utxos.len(),
@@ -306,11 +332,14 @@ fn finalized_utxos<K: IndexKeys>(
     keys: &K,
     query_height_range: RangeInclusive<Height>,
     limit: Option<usize>,
-) -> (
-    BTreeMap<OutputLocation, K::Output>,
-    Option<RangeInclusive<Height>>,
-    Option<(Height, block::Hash)>,
-) {
+) -> Result<
+    (
+        BTreeMap<OutputLocation, K::Output>,
+        Option<RangeInclusive<Height>>,
+        Option<(Height, block::Hash)>,
+    ),
+    BoxError,
+> {
     // # Correctness
     //
     // The StateService can commit additional blocks while we are querying UTXOs.
@@ -322,16 +351,25 @@ fn finalized_utxos<K: IndexKeys>(
 
     let end_finalized_tip = db.tip();
 
-    let finalized_tip_range = if let (Some(start_finalized_tip), Some((end_finalized_tip, _))) =
-        (start_finalized_tip, end_finalized_tip)
-    {
-        Some(start_finalized_tip..=end_finalized_tip)
-    } else {
-        // State is empty
-        None
+    let finalized_tip_range = match (start_finalized_tip, end_finalized_tip) {
+        (Some(start_finalized_tip), Some((end_finalized_tip, _)))
+            if start_finalized_tip <= end_finalized_tip =>
+        {
+            Some(start_finalized_tip..=end_finalized_tip)
+        }
+        (None, None) if finalized_utxos.is_empty() => {
+            // State is empty
+            None
+        }
+        _ => {
+            return Err(
+                "unable to get UTXOs: state was committing a block to an empty finalized state"
+                    .into(),
+            );
+        }
     };
 
-    (finalized_utxos, finalized_tip_range, end_finalized_tip)
+    Ok((finalized_utxos, finalized_tip_range, end_finalized_tip))
 }
 
 /// Returns the UTXO changes (created and spent) for `keys` in the
@@ -554,16 +592,17 @@ fn apply_utxo_changes<O>(
 }
 
 /// Returns the [`transaction::Hash`]es containing the supplied UTXOs,
-/// from the non-finalized `chain` and finalized `db`.
+/// from the non-finalized `chain` and finalized `db`, or an error if a read-only
+/// secondary database has not yet replayed `hash_by_tx_loc`.
 ///
 /// # Panics
 ///
-/// If any UTXO is not in the supplied state.
+/// If `db` is a primary database and any UTXO is not in the supplied state.
 fn lookup_tx_ids_for_utxos<C, O>(
     chain: Option<C>,
     db: &ZebraDb,
     utxos: &BTreeMap<OutputLocation, O>,
-) -> BTreeMap<TransactionLocation, transaction::Hash>
+) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, BoxError>
 where
     C: AsRef<Chain>,
 {
@@ -578,18 +617,24 @@ where
     // Look up each location, rather than all the keys' chain transactions, so the work
     // done here is bounded by the number of UTXOs.
     transaction_locations
-        .iter()
+        .into_iter()
         .map(|tx_loc| {
-            (
-                *tx_loc,
-                chain
-                    .as_ref()
-                    .and_then(|chain| chain.as_ref().transaction_hash_by_loc(*tx_loc).copied())
-                    .unwrap_or_else(|| {
-                        db.transaction_hash(*tx_loc)
-                            .expect("unexpected inconsistent UTXO indexes")
-                    }),
-            )
+            let tx_hash = match chain
+                .as_ref()
+                .and_then(|chain| chain.as_ref().transaction_hash_by_loc(tx_loc).copied())
+            {
+                Some(tx_hash) => tx_hash,
+                None if db.is_read_only() => {
+                    db.transaction_hash(tx_loc).ok_or_else(|| -> BoxError {
+                        "unable to get UTXOs: secondary database is missing transaction hash".into()
+                    })?
+                }
+                None => db
+                    .transaction_hash(tx_loc)
+                    .expect("unexpected inconsistent UTXO indexes"),
+            };
+
+            Ok((tx_loc, tx_hash))
         })
         .collect()
 }
