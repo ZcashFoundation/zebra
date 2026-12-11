@@ -701,3 +701,353 @@ async fn the_mempool_limits_whole_transaction_size_to_320_000_bytes() {
         .await
         .expect("a block accepts a 320,001-byte transaction");
 }
+
+/// Scanning post-quantum (PQ) unlock scripts, hashing their revealed bodies with BLAKE2b-256,
+/// counting sigops, and preparing sighash/cache-key digests must run on the Rayon worker pool off
+/// the Tokio async worker thread for both the mempool (up to the 320,000-byte standard size cap)
+/// and block (up to 2 MB) transaction verifiers, while transactions without PQ inputs avoid extra
+/// Rayon channel hops.
+#[tokio::test]
+async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
+    use crate::transaction::{tests::PQ_OFFLOAD_THREADS, BlockRequest, BlockTxVerifier};
+    use std::{future::Future, sync::Mutex, thread::ThreadId};
+    use tower::Service;
+    use zebra_chain::{
+        serialization::{DateTime32, ZcashSerialize},
+        transaction::{Hash, UnminedTx},
+        transparent::{OrderedUtxo, PqInput, PqOutput},
+    };
+
+    async fn record_offloads<F: Future>(future: F) -> (F::Output, Vec<(ThreadId, Option<usize>)>) {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let output = PQ_OFFLOAD_THREADS.scope(recorded.clone(), future).await;
+        let threads = recorded
+            .lock()
+            .expect("test thread recorder mutex is not poisoned")
+            .clone();
+        (output, threads)
+    }
+
+    let _init_guard = zebra_test::init();
+    let tokio_thread = std::thread::current().id();
+    assert_eq!(
+        rayon::current_thread_index(),
+        None,
+        "Tokio test thread is not a Rayon worker"
+    );
+
+    // Build 10,000-byte (`pq::MAX_BODY_BYTES`) valid PQ script bodies with 20 skipped PQ signature
+    // checks so each ~10 KB unlock script pays a check budget of `floor(len / 7_812) == 1` sigop
+    // without needing slow Bonsai key signing across dozens or hundreds of inputs.
+    let build_max_body = |drop_one_filler: bool| {
+        let mut body = if drop_one_filler {
+            vec![OP_DROP, OP_0, OP_IF]
+        } else {
+            vec![OP_0, OP_IF]
+        };
+        for push_idx in 0..19u8 {
+            body.extend(minimal_push(&[push_idx.wrapping_add(1); 520]));
+        }
+        let tail_len = if drop_one_filler { 37 } else { 38 };
+        body.extend(minimal_push(&vec![0x77; tail_len]));
+        body.extend([OP_CHECKPQSIG; 20]);
+        body.extend([OP_ENDIF, OP_1]);
+        assert_eq!(body.len(), pq::MAX_BODY_BYTES);
+        body
+    };
+
+    let build_multi_pq_spend =
+        |input_count: usize, outpoint_tag: u8, filler_len: Option<usize>| -> Spend {
+            let base_body = build_max_body(filler_len.is_some());
+            let first_push_offset = if filler_len.is_some() { 6 } else { 5 };
+            let coin_value: u64 = 4_000_000;
+            let mut pq_inputs = Vec::with_capacity(input_count);
+            let mut pq_coins = Vec::with_capacity(input_count);
+            let filler = filler_len.map(|len| vec![0x33; len]);
+
+            for idx in 0..input_count {
+                let index = u32::try_from(idx).expect("input index fits in u32");
+                let index_bytes = index.to_le_bytes();
+                let mut varied_body = base_body.clone();
+                // Vary bytes inside the first 520-byte push so every coin has a distinct commitment.
+                varied_body[first_push_offset] = index_bytes[0];
+                varied_body[first_push_offset + 1] = index_bytes[1];
+                let lock = lock_to(&varied_body);
+                let unlock_script = match filler.as_deref() {
+                    Some(arg) => pq_unlock_script(&[arg], &varied_body),
+                    None => pq_unlock_script(&[], &varied_body),
+                };
+                pq_inputs.push(PqInput {
+                    outpoint: OutPoint {
+                        hash: Hash([outpoint_tag; 32]),
+                        index,
+                    },
+                    sequence: u32::MAX,
+                    unlock_script,
+                });
+                pq_coins.push(PqOutput::new(amount(coin_value), lock));
+            }
+
+            let total_in = u64::try_from(input_count)
+                .expect("input count fits in u64")
+                .checked_mul(coin_value)
+                .expect("input value total fits in u64");
+            let fee: u64 = 100_000_000;
+            Spend {
+                parts: super::V7Parts::new(
+                    Vec::new(),
+                    vec![output(total_in - fee, &super::p2pkh_script([0x21; 20]))],
+                    pq_inputs,
+                    Vec::new(),
+                    i64::try_from(fee).expect("fee fits in i64"),
+                ),
+                legacy_coins: Vec::new(),
+                pq_coins,
+            }
+        };
+
+    // Maxed-out 320,000-byte (`check::MAX_STANDARD_TX_SIZE`) 31-input V7 PQ transaction for
+    // `MempoolTxVerifier`: pad the final input's dropped filler push so the serialized transaction
+    // hits the exact 320,000-byte mempool relay cap while every input stays at 1 PQ sigop.
+    let mempool_input_count: usize = 31;
+    let base_filler_len: usize = 268;
+    let mut mempool_spend = build_multi_pq_spend(mempool_input_count, 0x41, Some(base_filler_len));
+    let probe_size = mempool_spend.transaction().zcash_serialized_size();
+    let last_filler_len = if check::MAX_STANDARD_TX_SIZE >= probe_size {
+        base_filler_len + (check::MAX_STANDARD_TX_SIZE - probe_size)
+    } else {
+        base_filler_len - (probe_size - check::MAX_STANDARD_TX_SIZE)
+    };
+    assert!(
+        (256..=pq::MAX_ARGUMENT_BYTES).contains(&last_filler_len),
+        "adjusted filler push stays a 3-byte OP_PUSHDATA2 within MAX_ARGUMENT_BYTES: {last_filler_len}"
+    );
+    let mut last_body = build_max_body(true);
+    let last_idx_bytes = u32::try_from(mempool_input_count - 1)
+        .expect("input index fits in u32")
+        .to_le_bytes();
+    last_body[6] = last_idx_bytes[0];
+    last_body[7] = last_idx_bytes[1];
+    mempool_spend.parts.pq_inputs[mempool_input_count - 1].unlock_script =
+        pq_unlock_script(&[&vec![0x33; last_filler_len]], &last_body);
+
+    let mempool_tx = Arc::new(mempool_spend.transaction());
+    assert_eq!(
+        mempool_tx.zcash_serialized_size(),
+        check::MAX_STANDARD_TX_SIZE,
+        "mempool fixture exercises the exact 320,000-byte maximum standard V7 PQ transaction"
+    );
+    let mempool_unmined_tx = UnminedTx::from(mempool_tx.clone());
+    let mempool_coins = Arc::new(mempool_spend.coins());
+    let ready_mempool_state = || {
+        let coins = mempool_coins.clone();
+        tower::util::BoxCloneService::new(service_fn(move |request: zs::Request| {
+            let response = match &request {
+                zs::Request::UnspentBestChainUtxo(outpoint) => Some(
+                    zs::Response::UnspentBestChainUtxo(coins.get(outpoint).cloned()),
+                ),
+                zs::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                    Some(zs::Response::ValidBestChainTipNullifiersAndAnchors)
+                }
+                zs::Request::BestChainNextMedianTimePast => {
+                    Some(zs::Response::BestChainNextMedianTimePast(DateTime32::MAX))
+                }
+                _ => None,
+            };
+            let result =
+                response.ok_or_else(|| -> BoxError { format!("unexpected: {request:?}").into() });
+            async move { result }
+        }))
+    };
+
+    // Near-2 MB (~1.96 MB, 195-input) V7 PQ transaction for `BlockTxVerifier`.
+    let block_input_count: usize = 195;
+    let fee: u64 = 100_000_000;
+    let block_spend = build_multi_pq_spend(block_input_count, 0x42, None);
+    let block_tx = Arc::new(block_spend.transaction());
+    assert!(
+        block_tx.zcash_serialized_size() > 1_900_000,
+        "block fixture exercises a near-2 MB multi-input V7 PQ transaction"
+    );
+    let block_tx_hash = block_tx.hash();
+    let block_unmined_tx = UnminedTx::from(block_tx.clone());
+    let block_known_utxos: Arc<HashMap<OutPoint, OrderedUtxo>> = Arc::new(
+        block_spend
+            .pq_spent()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (op, pq_out))| (op, OrderedUtxo::new_pq(pq_out, Height(1), idx + 1)))
+            .collect(),
+    );
+    let mempool_known_utxos: Arc<HashMap<OutPoint, OrderedUtxo>> = Arc::new(
+        mempool_spend
+            .pq_spent()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (op, pq_out))| (op, OrderedUtxo::new_pq(pq_out, Height(1), idx + 1)))
+            .collect(),
+    );
+    let net = network();
+
+    // 1. Valid 320,000-byte (31-input) V7 PQ transaction in `MempoolTxVerifier` must offload PQ
+    //    script scanning, BLAKE2b body hashing, sigop counting, and sighash preparation onto a
+    //    Rayon worker thread.
+    let mut mempool_verifier = MempoolTxVerifier::new_for_tests(&net, ready_mempool_state());
+    mempool_verifier
+        .ready()
+        .await
+        .expect("mempool verifier is ready");
+    let (mempool_result, mempool_threads) = record_offloads(async {
+        mempool_verifier
+            .call(MempoolRequest {
+                transaction: mempool_unmined_tx.clone(),
+                height: NU8,
+            })
+            .await
+    })
+    .await;
+    let mempool_response = mempool_result.expect("valid 320 KB V7 PQ transaction passes mempool");
+    assert_eq!(
+        mempool_threads.len(),
+        1,
+        "MempoolTxVerifier must offload PQ preparation to Rayon"
+    );
+    assert!(
+        mempool_threads
+            .iter()
+            .all(|(tid, rayon_idx)| *tid != tokio_thread && rayon_idx.is_some()),
+        "PQ preparation must execute on a Rayon worker thread, not Tokio: {mempool_threads:?}"
+    );
+    // 31 PQ checks (1 per input) + 1 legacy `OP_CHECKSIG` in the P2PKH output.
+    assert_eq!(mempool_response.transaction.legacy_sigop_count, 1);
+    assert_eq!(mempool_response.transaction.p2sh_sigop_count, 31);
+    assert_eq!(mempool_response.transaction.block_sigop_count(), 32);
+
+    // 2. Valid ~1.96 MB (195-input) V7 PQ transaction in `BlockTxVerifier` (plus the 320 KB
+    //    mempool transaction with cached script checks) must offload both digest preparation and
+    //    `p2sh_sigops` onto Rayon, and agree on total sigops with the mempool.
+    let mut block_verifier = BlockTxVerifier::new(&net, super::no_state());
+    block_verifier
+        .ready()
+        .await
+        .expect("block verifier is ready");
+    let (mempool_in_block_result, mempool_in_block_threads) = record_offloads(async {
+        block_verifier
+            .call(BlockRequest {
+                transaction_hash: mempool_tx.hash(),
+                transaction: mempool_tx.clone(),
+                known_utxos: mempool_known_utxos,
+                height: NU8,
+                time: chrono::DateTime::<Utc>::MAX_UTC,
+            })
+            .await
+    })
+    .await;
+    let mempool_in_block =
+        mempool_in_block_result.expect("320 KB V7 PQ transaction passes block verification");
+    assert_eq!(mempool_in_block_threads.len(), 2);
+    assert_eq!(
+        mempool_in_block.sigops,
+        mempool_response.transaction.block_sigop_count()
+    );
+
+    block_verifier
+        .ready()
+        .await
+        .expect("block verifier is ready");
+    let (block_result, block_threads) = record_offloads(async {
+        block_verifier
+            .call(BlockRequest {
+                transaction_hash: block_tx_hash,
+                transaction: block_tx.clone(),
+                known_utxos: block_known_utxos,
+                height: NU8,
+                time: chrono::DateTime::<Utc>::MAX_UTC,
+            })
+            .await
+    })
+    .await;
+    let block_response =
+        block_result.expect("valid ~1.96 MB V7 PQ transaction passes block verification");
+    assert_eq!(
+        block_threads.len(),
+        2,
+        "BlockTxVerifier must offload PQ digest preparation and PQ sigop counting to Rayon"
+    );
+    assert!(
+        block_threads
+            .iter()
+            .all(|(tid, rayon_idx)| *tid != tokio_thread && rayon_idx.is_some()),
+        "Block PQ preparation and sigop counting must execute on Rayon, not Tokio: {block_threads:?}"
+    );
+    assert_eq!(block_response.tx_id, block_unmined_tx.id);
+    assert_eq!(block_response.miner_fee, Some(amount(fee)));
+    assert_eq!(block_response.sigops, 196);
+
+    // 3. Early rejections inside `mempool_standard_pq_inputs` (bad body commitment -> score 100;
+    //    oversized >166,912-byte PQ script -> score 0) on <= 320 KB transactions also run on Rayon
+    //    off Tokio and preserve exact error mappings and misbehavior scores before reaching
+    //    `script::Verifier`.
+    let mut bad_commitment = mempool_spend.clone();
+    bad_commitment.parts.pq_inputs[mempool_input_count - 1].unlock_script =
+        pq_unlock_script(&[], &[OP_TRUE]);
+    let (bad_result, bad_threads) = record_offloads(verify_in_mempool(
+        &net,
+        &bad_commitment.transaction(),
+        ready_mempool_state(),
+        NU8,
+    ))
+    .await;
+    assert_eq!(bad_threads.len(), 1);
+    assert!(bad_threads
+        .iter()
+        .all(|(tid, rayon_idx)| *tid != tokio_thread && rayon_idx.is_some()));
+    let bad_err = bad_result.expect_err("uncommitted PQ body must fail");
+    assert_eq!(
+        bad_err,
+        TransactionError::Script(zebra_script::Error::PqCommitmentMismatch)
+    );
+    assert_eq!(bad_err.mempool_misbehavior_score(), 100);
+
+    let oversized = padded_to(
+        standard_pq_spend(),
+        check::MAX_STANDARD_PQ_SCRIPTSIG_SIZE + 1,
+    );
+    let (oversized_result, oversized_threads) = record_offloads(verify_in_mempool(
+        &net,
+        &oversized.transaction(),
+        state(oversized.coins()),
+        NU8,
+    ))
+    .await;
+    assert_eq!(oversized_threads.len(), 1);
+    assert!(oversized_threads
+        .iter()
+        .all(|(tid, rayon_idx)| *tid != tokio_thread && rayon_idx.is_some()));
+    let oversized_err = oversized_result.expect_err("oversized PQ input must fail standardness");
+    assert_eq!(oversized_err, TransactionError::NonStandardInputs);
+    assert_eq!(oversized_err.mempool_misbehavior_score(), 0);
+
+    // 4. Non-PQ transactions (including V7 funding transactions without PQ inputs) skip extra
+    //    Rayon preparation channel hops in both mempool and block verification.
+    let non_pq = pq_funding();
+    let (non_pq_mempool, non_pq_mempool_threads) = record_offloads(verify_in_mempool(
+        &net,
+        &non_pq.transaction(),
+        state(non_pq.coins()),
+        NU8,
+    ))
+    .await;
+    assert_eq!(non_pq_mempool, Err(TransactionError::NonStandardInputs));
+    assert!(
+        non_pq_mempool_threads.is_empty(),
+        "mempool transactions without PQ inputs must not incur extra Rayon preparation hops"
+    );
+
+    let (non_pq_block, non_pq_block_threads) = record_offloads(verify_block(&non_pq, NU8)).await;
+    non_pq_block.expect("valid V7 PQ-funding transaction with no PQ inputs passes block check");
+    assert!(
+        non_pq_block_threads.is_empty(),
+        "block transactions without PQ inputs must not incur extra Rayon preparation hops"
+    );
+}

@@ -6891,6 +6891,9 @@ tokio::task_local! {
     pub(super) static HALO2_CACHE_VERIFIER: crate::primitives::halo2::CachedVerifierService;
     /// Private Sapling cache for the current transaction-verification test.
     pub(super) static SAPLING_CACHE_VERIFIER: crate::primitives::sapling::VerifierService;
+    /// Records `(ThreadId, rayon::current_thread_index())` for each Rayon job spawned by
+    /// `spawn_fifo_tx` during the current transaction-verification test.
+    pub(super) static PQ_OFFLOAD_THREADS: Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, Option<usize>)>>>;
 }
 
 /// Returns a block request that mines `tx` at `height`.
