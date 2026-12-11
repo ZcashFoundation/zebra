@@ -2753,12 +2753,9 @@ fn address_book_rpc(
     }
 }
 
-/// `getnodeaddresses` handles `count` and `network` as bitcoind does, in both modes, and
-/// converts monotonic times to wall clock times.
-#[tokio::test(flavor = "multi_thread")]
-async fn rpc_getnodeaddresses() {
-    let _init_guard = zebra_test::init();
-
+/// Returns the address book of the `getnodeaddresses` tests and the current time: two IPv6 and
+/// two IPv4 gossiped addresses, one of them dialled 10 seconds ago.
+fn node_addresses_book() -> (Vec<MetaAddr>, DateTime32) {
     let now = chrono::Utc::now();
     let now32 = DateTime32::try_from(now).expect("the current time fits in 32 bits until 2106");
     let attempted_at = Instant::now()
@@ -2776,47 +2773,55 @@ async fn rpc_getnodeaddresses() {
             .expect("an attempt applies to a gossiped address"),
         gossiped("203.0.113.1:8233"),
     ];
-    let rpc = address_book_rpc(book, true).with_verbose_node_addresses(true);
-    let call = |count: Option<u32>, network: Option<&str>, verbose: Option<bool>| {
-        rpc.get_node_addresses(count, network.map(str::to_string), verbose)
-    };
+    (book, now32)
+}
 
-    // Returns the socket addresses of an answer. The default answer is shuffled, so it is sorted.
-    let addrs = |response: GetNodeAddressesResponse| -> Vec<String> {
-        let socket_addr = |address: &str, port| {
-            SocketAddr::new(address.parse().expect("answers hold IP addresses"), port)
-        };
-        let mut addrs: Vec<SocketAddr> = match &response {
-            GetNodeAddressesResponse::Default(addresses) => addresses
-                .iter()
-                .map(|address| socket_addr(&address.address, address.port))
-                .collect(),
-            GetNodeAddressesResponse::Verbose(entries) => entries
-                .iter()
-                .map(|entry| socket_addr(&entry.address, entry.port))
-                .collect(),
-        };
-        if matches!(response, GetNodeAddressesResponse::Default(_)) {
-            addrs.sort();
-        }
-        addrs.iter().map(ToString::to_string).collect()
-    };
+/// The default answer to `getnodeaddresses 0` over `node_addresses_book`, sorted: the book and
+/// the local listener. The verbose answer is the same without the listener, sorted by address.
+const NODE_ADDRESSES_ALL: [&str; 5] = [
+    "192.0.2.1:8233",
+    "203.0.113.1:8233",
+    "203.0.113.2:8233",
+    "[2001:db8::1]:8233",
+    "[2001:db8::2]:8233",
+];
 
-    // The default answer adds the local listener, and the verbose answer is sorted by address.
-    let default_all = [
-        "192.0.2.1:8233",
-        "203.0.113.1:8233",
-        "203.0.113.2:8233",
-        "[2001:db8::1]:8233",
-        "[2001:db8::2]:8233",
-    ];
-    let verbose_all = &default_all[1..];
+/// Returns the socket addresses of a `getnodeaddresses` answer. The default answer is shuffled,
+/// so it is sorted.
+fn answer_addresses(response: GetNodeAddressesResponse) -> Vec<String> {
+    let socket_addr = |address: &str, port| {
+        SocketAddr::new(address.parse().expect("answers hold IP addresses"), port)
+    };
+    let mut addrs: Vec<SocketAddr> = match &response {
+        GetNodeAddressesResponse::Default(addresses) => addresses
+            .iter()
+            .map(|address| socket_addr(&address.address, address.port))
+            .collect(),
+        GetNodeAddressesResponse::Verbose(entries) => entries
+            .iter()
+            .map(|entry| socket_addr(&entry.address, entry.port))
+            .collect(),
+    };
+    if matches!(response, GetNodeAddressesResponse::Default(_)) {
+        addrs.sort();
+    }
+    addrs.iter().map(ToString::to_string).collect()
+}
+
+/// `getnodeaddresses` handles `count` and `network` as bitcoind does, in both modes.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getnodeaddresses() {
+    let _init_guard = zebra_test::init();
+
+    let rpc = address_book_rpc(node_addresses_book().0, true).with_verbose_node_addresses(true);
+    let all = NODE_ADDRESSES_ALL.as_slice();
+    let verbose_all = &all[1..];
     for (count, network, verbose, expected) in [
-        (Some(0), None, None, default_all.as_slice()),
-        (Some(0), None, Some(false), &default_all),
-        (Some(100), None, None, &default_all),
-        (Some(0), Some("ipv4"), None, &default_all[..3]),
-        (Some(0), Some("IPv6"), None, &default_all[3..]),
+        (Some(0), None, None, all),
+        (Some(0), None, Some(false), all),
+        (Some(100), None, None, all),
+        (Some(0), Some("ipv4"), None, &all[..3]),
+        (Some(0), Some("IPv6"), None, &all[3..]),
         // `count` is 1 by default, and 0 means all.
         (Some(0), None, Some(true), verbose_all),
         (None, None, Some(true), &verbose_all[..1]),
@@ -2825,46 +2830,90 @@ async fn rpc_getnodeaddresses() {
         (Some(1), Some("IPV6"), Some(true), &verbose_all[2..3]),
         (Some(0), Some("ipv4"), Some(true), &verbose_all[..2]),
     ] {
-        let response = call(count, network, verbose)
+        let response = rpc
+            .get_node_addresses(count, network.map(str::to_string), verbose)
             .await
             .expect("the reader answers, and the network is known");
         let is_verbose = matches!(response, GetNodeAddressesResponse::Verbose(_));
-        assert_eq!(is_verbose, verbose == Some(true));
         assert_eq!(
-            addrs(response),
-            expected,
+            (is_verbose, answer_addresses(response)),
+            (
+                verbose == Some(true),
+                expected.iter().map(ToString::to_string).collect()
+            ),
             "{count:?} {network:?} {verbose:?}"
         );
     }
+}
 
-    // `count` picks entries from the shuffled default answer.
+/// `count` picks entries from the shuffled default `getnodeaddresses` answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getnodeaddresses_default_count() {
+    let _init_guard = zebra_test::init();
+
+    let rpc = address_book_rpc(node_addresses_book().0, true);
     for (count, len) in [(None, 1), (Some(3), 3)] {
-        let addresses = addrs(call(count, None, None).await.expect("the reader answers"));
+        let addresses = answer_addresses(
+            rpc.get_node_addresses(count, None, None)
+                .await
+                .expect("the reader answers"),
+        );
         assert_eq!(addresses.len(), len);
         assert!(addresses
             .iter()
-            .all(|address| default_all.contains(&address.as_str())));
+            .all(|address| NODE_ADDRESSES_ALL.contains(&address.as_str())));
     }
+}
 
-    // Zebra has no addresses on the other bitcoind networks, and unknown networks are refused.
+/// Zebra has no addresses on bitcoind's other networks, and `getnodeaddresses` refuses unknown
+/// networks with -8, in both modes.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getnodeaddresses_other_networks() {
+    let _init_guard = zebra_test::init();
+
+    let rpc = address_book_rpc(node_addresses_book().0, true).with_verbose_node_addresses(true);
     for name in ["onion", "TOR", "i2p", "CJDNS"] {
-        let response = call(Some(0), Some(name), None).await;
-        assert_eq!(response, Ok(GetNodeAddressesResponse::Default(Vec::new())));
-        let response = call(Some(0), Some(name), Some(true)).await;
-        assert_eq!(response, Ok(GetNodeAddressesResponse::Verbose(Vec::new())));
+        let default = rpc.get_node_addresses(Some(0), Some(name.to_string()), None);
+        let verbose = rpc.get_node_addresses(Some(0), Some(name.to_string()), Some(true));
+        assert_eq!(
+            (default.await, verbose.await),
+            (
+                Ok(GetNodeAddressesResponse::Default(Vec::new())),
+                Ok(GetNodeAddressesResponse::Verbose(Vec::new())),
+            ),
+            "{name}"
+        );
     }
-    for name in ["IPv5", ""] {
-        for verbose in [None, Some(true)] {
-            let error = call(Some(0), Some(name), verbose)
-                .await
-                .expect_err("unknown networks are refused");
-            assert_eq!(error.code(), ErrorCode::ServerError(-8).code());
-            assert_eq!(error.message(), format!("Network not recognized: {name}"));
-        }
+    for (name, verbose) in [
+        ("IPv5", None),
+        ("", None),
+        ("IPv5", Some(true)),
+        ("", Some(true)),
+    ] {
+        let error = rpc
+            .get_node_addresses(Some(0), Some(name.to_string()), verbose)
+            .await
+            .expect_err("unknown networks are refused");
+        assert_eq!(
+            (error.code(), error.message()),
+            (
+                ErrorCode::ServerError(-8).code(),
+                format!("Network not recognized: {name}").as_str(),
+            ),
+            "{verbose:?}"
+        );
     }
+}
 
-    // `last_attempt` is a monotonic time, converted to a wall clock time.
-    let GetNodeAddressesResponse::Verbose(entries) = call(Some(0), None, Some(true))
+/// `getnodeaddresses` converts the monotonic `last_attempt` to a wall clock time.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getnodeaddresses_last_attempt() {
+    let _init_guard = zebra_test::init();
+
+    let (book, now32) = node_addresses_book();
+    let rpc = address_book_rpc(book, true).with_verbose_node_addresses(true);
+    let GetNodeAddressesResponse::Verbose(entries) = rpc
+        .get_node_addresses(Some(0), None, Some(true))
         .await
         .expect("the reader answers")
     else {
@@ -3005,21 +3054,31 @@ async fn rpc_getnodeaddresses_verbose_size() {
         panic!("a verbose call gets the verbose answer");
     };
 
-    assert_eq!(
-        entries.len(),
-        zebra_network::constants::MAX_ADDRS_IN_ADDRESS_BOOK
-    );
+    // The entries are alike: the first has the longest state and source, every time and a full
+    // user agent.
     let widest = &entries[0];
-    assert_eq!(widest.connection_state, "never_connected");
-    assert_eq!(widest.source, "gossiped");
-    assert!(
-        widest.last_response.is_some()
-            && widest.untrusted_last_seen.is_some()
-            && widest.last_attempt.is_some()
-            && widest.last_failure.is_some(),
-        "every time is set: {widest:?}",
+    assert_eq!(
+        (
+            entries.len(),
+            widest.connection_state.as_str(),
+            widest.source.as_str(),
+            [
+                widest.last_response.is_some(),
+                widest.untrusted_last_seen.is_some(),
+                widest.last_attempt.is_some(),
+                widest.last_failure.is_some(),
+            ],
+            widest.subver.as_ref().map(String::len),
+        ),
+        (
+            zebra_network::constants::MAX_ADDRS_IN_ADDRESS_BOOK,
+            "never_connected",
+            "gossiped",
+            [true; 4],
+            Some(256),
+        ),
+        "{widest:?}"
     );
-    assert_eq!(widest.subver.as_ref().map(String::len), Some(256));
 
     // Each of these entries takes 608 bytes, about 3.04 MB in all.
     assert!(json.len() <= 3_050_000, "{} bytes", json.len());
