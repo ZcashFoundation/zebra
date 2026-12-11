@@ -1,6 +1,9 @@
 //! Configuration for semantic verification which is run in parallel.
 
 use serde::{Deserialize, Serialize};
+use zebra_chain::parameters::{
+    Network, ShieldedPoolFreezeError, ShieldedPoolFreezeHeights, ShieldedPoolFreezes,
+};
 
 /// Configuration for parallel semantic verification:
 /// <https://zebra.zfnd.org/dev/rfcs/0002-parallel-verification.html#definitions>
@@ -35,22 +38,67 @@ pub struct Config {
     /// For security reasons, this option might be deprecated or ignored in a future Zebra
     /// release.
     pub checkpoint_sync: bool,
+
+    /// The heights from which shielded pools are frozen, under the draft ZIP "Emergency Freeze
+    /// of Shielded Pools" (<https://github.com/zcash/zips/pull/1540>).
+    ///
+    /// From a pool's freeze height, Zebra rejects every transaction with a component in the pool,
+    /// including coinbase transactions. Set a height only when a freeze announcement asks you to.
+    /// A later Zebra release builds the height in.
+    ///
+    /// Zebra refuses to start if a height differs from the one built into this release, was
+    /// replaced by a later announcement, or, when the pool has no built-in height, is at or below
+    /// the last checkpoint of this release. It also refuses to start if a stored block at or above
+    /// a freeze height has a component in the frozen pool.
+    pub shielded_pool_freeze_heights: ShieldedPoolFreezeHeights,
+}
+
+impl Config {
+    /// Returns the effective shielded pool freeze heights on `network`, from the heights built
+    /// into this release and the configured heights.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a configured height is one that a node must refuse to start with.
+    pub fn shielded_pool_freezes(
+        &self,
+        network: &Network,
+    ) -> Result<ShieldedPoolFreezes, ShieldedPoolFreezeError> {
+        // Zebra checks the stored blocks up to the last checkpoint against the checkpoint list
+        // whether or not it syncs with checkpoints, so this is the whole list's last checkpoint.
+        ShieldedPoolFreezes::new(
+            network,
+            &self.shielded_pool_freeze_heights,
+            network.checkpoint_list().max_height(),
+        )
+    }
 }
 
 impl From<InnerConfig> for Config {
     fn from(
         InnerConfig {
-            checkpoint_sync, ..
+            checkpoint_sync,
+            shielded_pool_freeze_heights,
+            ..
         }: InnerConfig,
     ) -> Self {
-        Self { checkpoint_sync }
+        Self {
+            checkpoint_sync,
+            shielded_pool_freeze_heights,
+        }
     }
 }
 
 impl From<Config> for InnerConfig {
-    fn from(Config { checkpoint_sync }: Config) -> Self {
+    fn from(
+        Config {
+            checkpoint_sync,
+            shielded_pool_freeze_heights,
+        }: Config,
+    ) -> Self {
         Self {
             checkpoint_sync,
+            shielded_pool_freeze_heights,
             _debug_skip_parameter_preload: false,
         }
     }
@@ -66,6 +114,12 @@ pub struct InnerConfig {
     /// See [`Config`] for more details.
     pub checkpoint_sync: bool,
 
+    /// See [`Config`] for more details.
+    ///
+    /// Left out of generated configs while no height is set.
+    #[serde(skip_serializing_if = "ShieldedPoolFreezeHeights::is_empty")]
+    pub shielded_pool_freeze_heights: ShieldedPoolFreezeHeights,
+
     #[serde(skip_serializing, rename = "debug_skip_parameter_preload")]
     /// Unused config field for backwards compatibility.
     pub _debug_skip_parameter_preload: bool,
@@ -78,6 +132,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             checkpoint_sync: true,
+            shielded_pool_freeze_heights: ShieldedPoolFreezeHeights::default(),
         }
     }
 }
@@ -86,6 +141,7 @@ impl Default for InnerConfig {
     fn default() -> Self {
         Self {
             checkpoint_sync: Config::default().checkpoint_sync,
+            shielded_pool_freeze_heights: Config::default().shielded_pool_freeze_heights,
             _debug_skip_parameter_preload: false,
         }
     }

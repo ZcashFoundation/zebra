@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: Added the `consensus.shielded_pool_freeze_heights` config, which adopts a shielded pool freeze from a freeze announcement under the draft ZIP "Emergency Freeze of Shielded Pools". Zebra checks its stored blocks against the freeze heights at startup, and `getblockchaininfo` reports them. See the [Shielded Pool Freezes](https://zebra.zfnd.org/user/shielded-pool-freeze.html) page.
+time: 2026-12-10T23:07:00.751359592Z

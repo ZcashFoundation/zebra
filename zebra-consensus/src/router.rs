@@ -33,7 +33,7 @@ use tracing::{instrument, Instrument, Span};
 use zebra_chain::{
     block::{self, Height},
     diagnostic::task::WaitForPanics,
-    parameters::{checkpoint::list::CheckpointList, Network, ShieldedPoolFreezes},
+    parameters::{checkpoint::list::CheckpointList, Network},
 };
 
 use zebra_node_services::mempool;
@@ -284,6 +284,11 @@ where
 /// so that out-of-order and invalid requests do not hang indefinitely.
 /// See the [`router`](`crate::router`) module documentation for details.
 ///
+/// # Panics
+///
+/// If [`Config::shielded_pool_freezes`] rejects the configured shielded pool freeze heights.
+/// Callers should check them before calling this function, as `zebrad start` does.
+///
 /// # Security
 ///
 /// The block verifier trusts the `mempool` service's responses to
@@ -442,7 +447,10 @@ where
     );
 
     // The block and transaction verifiers must apply the same shielded pool freeze heights.
-    let shielded_pool_freezes = ShieldedPoolFreezes::builtin(network);
+    let shielded_pool_freezes = config.shielded_pool_freezes(network).expect(
+        "zebrad refuses to start with configured shielded pool freeze heights that this release \
+         rejects, before it initializes the verifiers",
+    );
 
     // transaction verification
 

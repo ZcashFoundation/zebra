@@ -788,6 +788,116 @@ fn coinbase_skips_receivers_in_rejected_pools() {
     }
 }
 
+/// The coinbase skips each miner address receiver in a pool that is frozen at its height, like a
+/// receiver in a rejected pool. It fails when no receiver is left, naming the frozen pools when
+/// they are the reason, and the startup warning names the lowest height where that happens.
+#[test]
+fn coinbase_skips_receivers_in_frozen_pools() {
+    use zebra_chain::parameters::ShieldedPoolFreezes;
+
+    use super::ShieldedPool;
+
+    // Unified addresses with only an Orchard receiver, and with an Orchard and a Sapling one.
+    const ORCHARD: &str = "u1hmfjpqdxaec3mvqypl7fkqcy53u438csydljpuepsfs7jx6sjwyznuzlna8qsslj3tg6sn9ua4q653280aqv4m2fjd4csptwxq3fjpwy";
+    const SHIELDED: &str = "u1447hfyu2pd04u5tpxzwt383pnvlvkscun86qjaduvpnk34w2j83usfuyd68s5l7h03x6q5hl0dncgl0js73h5wcw8phcurtp6mue5kegek20me0cql39xh666gn0pp2qv8lcdvvgsqwy5ameux6usxuq88ds0wht0kzu75275cg56cw2";
+
+    let _init_guard = zebra_test::init();
+    let net = Network::Mainnet;
+    let nu6_3 = NetworkUpgrade::Nu6_3.activation_height(&net).unwrap();
+    let before = nu6_3.previous().unwrap();
+    let unified = default_miner_address(net.kind(), &MinerAddressType::Unified);
+
+    // Each pool is frozen from NU6.3, and the Sapling pool is also frozen before it.
+    let freezes = |pools: &[ShieldedPool]| {
+        pools
+            .iter()
+            .fold(ShieldedPoolFreezes::default(), |freezes, pool| {
+                let height = if *pool == Sapling { before } else { nu6_3 };
+                freezes.with_configured_height(*pool, height)
+            })
+    };
+
+    for (address, frozen, rejected, height, paid) in [
+        (unified, vec![Ironwood], vec![], nu6_3, "sapling"),
+        (
+            unified,
+            vec![Ironwood, Sapling],
+            vec![],
+            nu6_3,
+            "transparent",
+        ),
+        (unified, vec![Sapling], vec![], before, "orchard"),
+        (ORCHARD, vec![Ironwood], vec![], before, "orchard"),
+        (ORCHARD, vec![Ironwood], vec![], nu6_3, "frozen"),
+        // The frozen pool leaves the Orchard receiver, so the rejected pool is the reason.
+        (SHIELDED, vec![Sapling], vec![Orchard], before, "rejected"),
+        (
+            SHIELDED,
+            vec![Sapling, Ironwood],
+            vec![Orchard],
+            nu6_3,
+            "frozen",
+        ),
+        (SHIELDED, vec![Ironwood], vec![], nu6_3, "sapling"),
+        (SHIELDED, vec![Ironwood], vec![Sapling], nu6_3, "rejected"),
+        (SHIELDED, vec![Ironwood, Sapling], vec![], nu6_3, "frozen"),
+    ] {
+        let mut params = MinerParams::from(Address::decode(&net, address).unwrap());
+        params.rejected_pools = rejected.clone();
+        params.shielded_pool_freezes = freezes(&frozen);
+        let coinbase = TransactionTemplate::new_coinbase(&net, height, &params, Amount::zero());
+
+        let tx: Result<Transaction, _> =
+            coinbase.map(|tx| tx.data.as_ref().zcash_deserialize_into().unwrap());
+        let paid_pool = match &tx {
+            Err(error) if error.to_string().contains("frozen shielded pools") => "frozen",
+            Err(error) if error.to_string().contains("rejected shielded pools") => "rejected",
+            Err(error) => panic!("unexpected error: {error}"),
+            Ok(tx) if tx.has_sapling_shielded_data() => "sapling",
+            Ok(tx) if tx.has_orchard_shielded_data() => "orchard",
+            Ok(tx) if tx.has_ironwood_shielded_data() => "ironwood",
+            Ok(_) => "transparent",
+        };
+        assert_eq!(
+            paid_pool, paid,
+            "{address}, {frozen:?}, {rejected:?}, {height:?}"
+        );
+        if let Ok(tx) = &tx {
+            assert_eq!(
+                params.shielded_pool_freezes.frozen_pool_used_by(tx, height),
+                None
+            );
+        }
+    }
+
+    // The startup warning names the lowest height where the frozen pools leave the address
+    // without a receiver.
+    for (address, frozen, warning) in [
+        (unified, vec![Sapling, Ironwood], None),
+        (ORCHARD, vec![Sapling], None),
+        (ORCHARD, vec![Ironwood], Some((nu6_3, vec![Ironwood]))),
+        (ORCHARD, vec![Orchard], Some((before, vec![Orchard]))),
+        (SHIELDED, vec![Ironwood], None),
+        (
+            SHIELDED,
+            vec![Sapling, Ironwood],
+            Some((nu6_3, vec![Sapling, Ironwood])),
+        ),
+    ] {
+        let params = MinerParams::from(Address::decode(&net, address).unwrap());
+        let frozen = match frozen.as_slice() {
+            // The Orchard pool is frozen before NU6.3, from the Sapling freeze height.
+            [Orchard] => ShieldedPoolFreezes::default().with_configured_height(Orchard, before),
+            pools => freezes(pools),
+        };
+        assert_eq!(
+            params.first_height_frozen_pools_leave_without_receiver(&net, &frozen),
+            warning,
+            "{address}"
+        );
+    }
+}
+
 /// From NU8, ZIP 219 forbids Sapling outputs in coinbase transactions. The coinbase skips a Sapling
 /// receiver from NU8, and fails with an error that names ZIP 219 when the miner address has no
 /// other receiver. Startup refuses such an address on a network that schedules NU8.

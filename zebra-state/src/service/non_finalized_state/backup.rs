@@ -11,6 +11,7 @@ use hex::ToHex;
 use zebra_chain::{
     amount::Amount,
     block::{self, Block, Height},
+    parameters::ShieldedPoolFreezes,
     serialization::{ZcashDeserializeInto, ZcashSerialize},
 };
 
@@ -30,11 +31,16 @@ pub(crate) const MIN_DURATION_BETWEEN_BACKUP_UPDATES: Duration = Duration::from_
 /// Looks for blocks above the finalized tip height in the backup directory (if a path was provided) and
 /// attempts to commit them to the non-finalized state.
 ///
+/// Doesn't restore a block with a component in a pool that `shielded_pool_freezes` freezes at its
+/// height, or the blocks after it in its chain. Restoring doesn't verify transactions, and the
+/// block write task can finalize the restored blocks before Zebra checks its stored chain.
+///
 /// Returns the resulting non-finalized state.
 pub(super) fn restore_backup(
     mut non_finalized_state: NonFinalizedState,
     backup_dir_path: &Path,
     finalized_state: &ZebraDb,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
 ) -> NonFinalizedState {
     let started = Instant::now();
     let mut restored_blocks: usize = 0;
@@ -56,6 +62,21 @@ pub(super) fn restore_backup(
                      not restoring its remaining blocks"
                 );
                 break 'restore;
+            }
+
+            // The blocks after this block in its chain fail to commit without it.
+            if let Some((pool, freeze)) = block.block.transactions.iter().find_map(|transaction| {
+                shielded_pool_freezes.frozen_pool_used_by(transaction, height)
+            }) {
+                tracing::warn!(
+                    ?height,
+                    hash = ?block.hash,
+                    %pool,
+                    freeze_height = ?freeze.height,
+                    "not restoring a non-finalized block from the backup directory: it has a \
+                     component in a frozen shielded pool"
+                );
+                continue;
             }
 
             #[cfg(test)]

@@ -241,7 +241,14 @@ impl TransactionTemplate<NegativeOrZero> {
         };
 
         use super::get_block_template::ShieldedPool::{self, Sapling};
-        let rejected = |pool| miner_params.rejected_pools.contains(&pool);
+        // A coinbase transaction pays into neither the frozen pools nor the rejected pools.
+        let frozen_pools = miner_params.shielded_pool_freezes.frozen_pools(height);
+        let excluded_pools: Vec<ShieldedPool> = frozen_pools
+            .iter()
+            .chain(&miner_params.rejected_pools)
+            .copied()
+            .collect();
+        let rejected = |pool| excluded_pools.contains(&pool);
         let orchard_pool = super::get_block_template::orchard_receiver_pool(net, height);
         // From NU8, ZIP 219 forbids Sapling outputs in coinbase transactions.
         let sapling_pool = super::get_block_template::sapling_receiver_pool(net, height);
@@ -261,8 +268,20 @@ impl TransactionTemplate<NegativeOrZero> {
             )))?;
         }
 
+        // Name the frozen pools when they are what leaves the miner address without a receiver.
+        if is_payable(&[]) && !is_payable(&frozen_pools) {
+            let pools = frozen_pools.iter().map(ToString::to_string);
+            Err(TransactionError::CoinbaseConstruction(format!(
+                "the miner address has no receiver outside the frozen shielded pools ({}) at \
+                 height {}. Use a unified address with a transparent receiver, or a receiver in \
+                 a pool that isn't frozen",
+                pools.collect::<Vec<_>>().join(", "),
+                height.0,
+            )))?;
+        }
+
         // Name the rejected pools when they are what leaves the miner address without a receiver.
-        if is_payable(&[]) && !is_payable(&miner_params.rejected_pools) {
+        if is_payable(&frozen_pools) && !is_payable(&excluded_pools) {
             let pools = miner_params.rejected_pools.iter().map(ToString::to_string);
             Err(TransactionError::CoinbaseConstruction(format!(
                 "the miner address has no receiver outside the rejected shielded pools ({}) at \

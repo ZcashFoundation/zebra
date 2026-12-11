@@ -1964,6 +1964,7 @@ fn fork_limit_keeps_live_sibling_after_backup_restore() -> Result<()> {
         NonFinalizedState::new(&network),
         backup_dir.path(),
         &finalized_state.db,
+        &Default::default(),
     );
     assert_eq!(
         crate::constants::MAX_NON_FINALIZED_CHAIN_FORKS,
@@ -2094,8 +2095,12 @@ fn backup_restore_stops_at_the_index_entry_limit() -> Result<()> {
 
     let mut limited = NonFinalizedState::new(&network);
     limited.max_index_entries = Some(1);
-    let restored =
-        super::super::backup::restore_backup(limited, backup_dir.path(), &finalized_state.db);
+    let restored = super::super::backup::restore_backup(
+        limited,
+        backup_dir.path(),
+        &finalized_state.db,
+        &Default::default(),
+    );
     assert_eq!(Some(min_blocks + 1), restored.best_chain_len());
     assert!(restored.should_finalize_root());
 
@@ -2104,6 +2109,7 @@ fn backup_restore_stops_at_the_index_entry_limit() -> Result<()> {
         NonFinalizedState::new(&network),
         backup_dir.path(),
         &finalized_state.db,
+        &Default::default(),
     );
     assert_eq!(Some(min_blocks + 20), restored.best_chain_len());
 
@@ -3583,6 +3589,106 @@ fn transparent_address_queries_are_limited_to_max_entries() -> Result<()> {
                 );
             }
         }
+    }
+
+    Ok(())
+}
+
+/// Restoring the non-finalized backup doesn't restore a block with a component in a frozen
+/// shielded pool, in the best chain or in a side chain, or the blocks after it in its chain, and
+/// restores the blocks below the freeze height.
+#[test]
+fn backup_restore_drops_blocks_in_frozen_shielded_pools() -> Result<()> {
+    use zebra_chain::{
+        parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool,
+        transaction::arbitrary::v5_transactions,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let block1: Arc<Block> = Arc::new(network.test_block(653599, 583999).unwrap());
+    let height1 = block1
+        .coinbase_height()
+        .expect("the test block has a height");
+
+    // A Sapling bundle with one output from a Mainnet transaction. A Sapling output needs no
+    // anchor, so the state accepts it in a coinbase transaction, which doesn't verify its proof.
+    let fixture = v5_transactions(network.block_iter())
+        .find(|tx| tx.sapling_outputs().next().is_some())
+        .expect("the Mainnet test vectors have a V5 Sapling output");
+    let fixture_bundle = fixture
+        .sapling_bundle()
+        .expect("the fixture has a Sapling bundle");
+    let sapling_bundle = sapling_crypto::Bundle::from_parts(
+        Vec::new(),
+        fixture_bundle.shielded_outputs()[..1].to_vec(),
+        zebra_chain::amount::Amount::<zebra_chain::amount::NegativeAllowed>::zero()
+            .try_into()
+            .expect("zero is a valid balance"),
+        *fixture_bundle.authorization(),
+    );
+
+    // Returns a fake child of `parent` with `work`, whose coinbase transaction has a Sapling
+    // output if `sapling` is true. A fake child copies its parent's coinbase transaction.
+    let child = |parent: &Arc<Block>, work, sapling| {
+        let mut child = Block::clone(&parent.make_fake_child().set_work(work));
+        if sapling {
+            let coinbase = zebra_chain::transaction::Transaction::clone(&child.transactions[0])
+                .with_sapling_bundle(sapling_bundle.clone());
+            child.transactions[0] = Arc::new(coinbase);
+        }
+        Arc::new(child)
+    };
+
+    // Each chain gets a Sapling output in its second block.
+    let best1 = child(&block1, 10, false);
+    let best2 = child(&best1, 10, true);
+    let best3 = child(&best2, 10, false);
+    let side1 = child(&block1, 5, false);
+    let side2 = child(&side1, 5, true);
+    assert!(!best1.transactions[0].uses_shielded_pool(ShieldedPool::Sapling));
+    assert!(best3.transactions[0].uses_shielded_pool(ShieldedPool::Sapling));
+
+    let (mut state, finalized_state) = new_invalidate_test_state(&network);
+    state.commit_new_chain(block1.clone().prepare(), &finalized_state)?;
+    for block in [&best1, &best2, &best3, &side1, &side2] {
+        state.commit_block(block.clone().prepare(), &finalized_state)?;
+    }
+    let backup_dir = tempfile::tempdir()?;
+    state.write_to_backup(backup_dir.path());
+
+    let restore = |freezes: &ShieldedPoolFreezes| {
+        super::super::backup::restore_backup(
+            NonFinalizedState::new(&network),
+            backup_dir.path(),
+            &finalized_state.db,
+            freezes,
+        )
+    };
+
+    // Without a freeze, every block is restored.
+    let restored = restore(&ShieldedPoolFreezes::default());
+    assert_eq!(restored.chain_count(), 2);
+    assert_eq!(
+        restored.best_tip().map(|(_, hash)| hash),
+        Some(best3.hash())
+    );
+
+    // With the Sapling pool frozen from the height of the second blocks, the blocks from that
+    // height aren't restored.
+    let freeze_height = (height1 + 2).expect("the height is valid");
+    let frozen =
+        ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Sapling, freeze_height);
+    let restored = restore(&frozen);
+    assert_eq!(restored.chain_count(), 2);
+    assert_eq!(
+        restored.best_tip().map(|(_, hash)| hash),
+        Some(best1.hash())
+    );
+    assert!(restored.any_chain_contains(&side1.hash()));
+    for dropped in [&best2, &best3, &side2] {
+        assert!(!restored.any_chain_contains(&dropped.hash()));
     }
 
     Ok(())

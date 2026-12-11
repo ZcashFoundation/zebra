@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Added
+body: Added the `shieldedPoolFreezes` field to the `getblockchaininfo` response, omitted when no shielded pool has a freeze height. Block templates leave out transactions in frozen pools, and their coinbase transaction skips miner address receivers in frozen pools. Added `RpcImpl::with_shielded_pool_freezes`, `GetBlockTemplateHandler::with_shielded_pool_freezes`, `GetBlockchainInfoResponse::with_shielded_pool_freezes`, and `MinerParams::first_height_frozen_pools_leave_without_receiver`.
+time: 2026-12-10T23:07:00.747438809Z

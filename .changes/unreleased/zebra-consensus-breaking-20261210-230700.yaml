@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: breaking
+body: Added the `shielded_pool_freeze_heights` field to `Config`, which is not `#[non_exhaustive]`, so struct literals of it need the field or `..Default::default()`. It sets the heights from which the `sapling`, `orchard` and `ironwood` pools are frozen, under the draft ZIP "Emergency Freeze of Shielded Pools". Added `Config::shielded_pool_freezes`, which checks them against the heights built into the release, and `router::init` applies them.
+time: 2026-12-10T23:07:00.73498521Z

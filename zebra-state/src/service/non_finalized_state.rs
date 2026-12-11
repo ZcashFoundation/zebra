@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use tokio::sync::watch;
 use zebra_chain::{
     block::{self, Block, Hash, Height},
-    parameters::Network,
+    parameters::{Network, ShieldedPoolFreezes},
     sprout::{self},
     transparent,
 };
@@ -192,12 +192,41 @@ impl NonFinalizedState {
     ///   backup cache with the latest non-finalized state sent to the returned watch channel.
     ///
     /// Returns the non-finalized state with a watch channel sender and receiver.
+    ///
+    /// Doesn't restore a block with a component in a pool that the shielded pool freeze heights
+    /// built into this release freeze at its height.
     pub async fn with_backup(
         self,
         backup_dir_path: Option<PathBuf>,
         finalized_state: &ZebraDb,
         should_restore_backup: bool,
         skip_backup_task: bool,
+    ) -> (
+        Self,
+        watch::Sender<NonFinalizedState>,
+        WatchReceiver<NonFinalizedState>,
+    ) {
+        let shielded_pool_freezes = ShieldedPoolFreezes::builtin(&self.network);
+
+        self.with_backup_and_shielded_pool_freezes(
+            backup_dir_path,
+            finalized_state,
+            should_restore_backup,
+            skip_backup_task,
+            shielded_pool_freezes,
+        )
+        .await
+    }
+
+    /// Does what [`Self::with_backup`] does, but doesn't restore a block with a component in a
+    /// pool that `shielded_pool_freezes` freezes at its height.
+    pub(crate) async fn with_backup_and_shielded_pool_freezes(
+        self,
+        backup_dir_path: Option<PathBuf>,
+        finalized_state: &ZebraDb,
+        should_restore_backup: bool,
+        skip_backup_task: bool,
+        shielded_pool_freezes: ShieldedPoolFreezes,
     ) -> (
         Self,
         watch::Sender<NonFinalizedState>,
@@ -240,8 +269,12 @@ impl NonFinalizedState {
                     .expect("failed to create non-finalized state backup directory");
 
                 if should_restore_backup {
-                    let mut restored =
-                        backup::restore_backup(self, &backup_dir_path, &finalized_state);
+                    let mut restored = backup::restore_backup(
+                        self,
+                        &backup_dir_path,
+                        &finalized_state,
+                        &shielded_pool_freezes,
+                    );
                     // The state service's sent hashes are built from the restored chains, so
                     // blocks evicted while restoring were never sent. A notice for one of them
                     // would remove a later re-delivery of that block from the sent hashes.

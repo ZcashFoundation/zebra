@@ -31,6 +31,25 @@ const TESTNET_BUILTIN_FREEZE_HEIGHTS: [(ShieldedPool, Option<Height>); 3] = [
     (ShieldedPool::Ironwood, None),
 ];
 
+/// The Mainnet freeze heights of each pool that a later freeze announcement replaced.
+///
+/// A node refuses to start with one of these heights configured.
+const MAINNET_SUPERSEDED_FREEZE_HEIGHTS: [(ShieldedPool, &[Height]); 3] = [
+    (ShieldedPool::Sapling, &[]),
+    (ShieldedPool::Orchard, &[]),
+    (ShieldedPool::Ironwood, &[]),
+];
+
+/// The freeze heights of each pool on the default public Testnet that a later freeze announcement
+/// replaced.
+///
+/// A node refuses to start with one of these heights configured.
+const TESTNET_SUPERSEDED_FREEZE_HEIGHTS: [(ShieldedPool, &[Height]); 3] = [
+    (ShieldedPool::Sapling, &[]),
+    (ShieldedPool::Orchard, &[]),
+    (ShieldedPool::Ironwood, &[]),
+];
+
 /// Returns the freeze height of `pool` that this release has built in for `network`.
 ///
 /// Only Mainnet and the default public Testnet have built-in freeze heights.
@@ -47,6 +66,115 @@ fn builtin_freeze_height(network: &Network, pool: ShieldedPool) -> Option<Height
         .and_then(|(_, height)| *height)
 }
 
+/// Returns the freeze heights of `pool` on `network` that a later freeze announcement replaced.
+pub(crate) fn superseded_freeze_heights(
+    network: &Network,
+    pool: ShieldedPool,
+) -> &'static [Height] {
+    let heights = match network {
+        Network::Mainnet => &MAINNET_SUPERSEDED_FREEZE_HEIGHTS,
+        Network::Testnet(_) if network.is_default_testnet() => &TESTNET_SUPERSEDED_FREEZE_HEIGHTS,
+        Network::Testnet(_) => return &[],
+    };
+
+    heights
+        .iter()
+        .find(|(superseded_pool, _)| *superseded_pool == pool)
+        .map_or(&[], |(_, heights)| heights)
+}
+
+/// The freeze height of each shielded pool that the operator configured, from the config
+/// table `consensus.shielded_pool_freeze_heights`.
+///
+/// Operators set a height only when a freeze announcement asks them to, until a release builds it
+/// in.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ShieldedPoolFreezeHeights {
+    /// The height from which the Sapling pool is frozen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sapling: Option<Height>,
+
+    /// The height from which the Orchard pool is frozen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchard: Option<Height>,
+
+    /// The height from which the Ironwood pool is frozen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ironwood: Option<Height>,
+}
+
+impl ShieldedPoolFreezeHeights {
+    /// Returns the configured freeze height of `pool`.
+    pub fn get(&self, pool: ShieldedPool) -> Option<Height> {
+        match pool {
+            ShieldedPool::Sapling => self.sapling,
+            ShieldedPool::Orchard => self.orchard,
+            ShieldedPool::Ironwood => self.ironwood,
+        }
+    }
+
+    /// Returns `true` if no pool has a configured freeze height.
+    pub fn is_empty(&self) -> bool {
+        ShieldedPool::ALL
+            .into_iter()
+            .all(|pool| self.get(pool).is_none())
+    }
+}
+
+/// A configured freeze height that a node refuses to start with.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ShieldedPoolFreezeError {
+    /// The configured height differs from the height built into this release.
+    #[error(
+        "consensus.shielded_pool_freeze_heights.{pool} is {}, but this release freezes the {pool} \
+         pool from height {}. Remove the configured height",
+        configured.0,
+        builtin.0
+    )]
+    ConflictsWithBuiltin {
+        /// The pool.
+        pool: ShieldedPool,
+        /// The configured height.
+        configured: Height,
+        /// The height built into this release.
+        builtin: Height,
+    },
+
+    /// A later freeze announcement replaced the configured height.
+    #[error(
+        "consensus.shielded_pool_freeze_heights.{pool} is {}, a freeze height that a later \
+         freeze announcement replaced. Configure the height from the latest announcement",
+        configured.0
+    )]
+    Superseded {
+        /// The pool.
+        pool: ShieldedPool,
+        /// The configured height.
+        configured: Height,
+    },
+
+    /// The configured height is at or below the last checkpoint of this release, and this
+    /// release doesn't build it in.
+    #[error(
+        "consensus.shielded_pool_freeze_heights.{pool} is {}, which is at or below the last \
+         checkpoint of this release, at height {}. Zebra doesn't check a freeze in checkpointed \
+         blocks, so it can only apply this height if it is built in. Upgrade to a release that \
+         has it built in",
+        configured.0,
+        max_checkpoint_height.0
+    )]
+    AtOrBelowCheckpoint {
+        /// The pool.
+        pool: ShieldedPool,
+        /// The configured height.
+        configured: Height,
+        /// The height of the last checkpoint of this release.
+        max_checkpoint_height: Height,
+    },
+}
+
 /// Where an effective freeze height comes from.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,8 +185,17 @@ pub enum FreezeHeightSource {
     Configured,
 }
 
+impl std::fmt::Display for FreezeHeightSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Builtin => "built-in",
+            Self::Configured => "configured",
+        })
+    }
+}
+
 /// The effective freeze height of a shielded pool, and where it comes from.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShieldedPoolFreeze {
     /// The first height at which the pool is frozen.
     pub height: Height,
@@ -80,17 +217,113 @@ pub struct ShieldedPoolFreezes {
 impl ShieldedPoolFreezes {
     /// Returns the freeze heights that this release has built in for `network`.
     pub fn builtin(network: &Network) -> Self {
+        Self::builtin_from(|pool| builtin_freeze_height(network, pool))
+    }
+
+    /// Returns the effective freeze heights on `network`, with the `configured` heights.
+    ///
+    /// A pool's built-in height takes precedence over its configured height.
+    /// `max_checkpoint_height` is the height of the last checkpoint in this release's checkpoint
+    /// list, whether or not the node syncs with checkpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for the first pool whose configured height differs from its built-in
+    /// height, or, if it has no built-in height, was replaced by a later freeze announcement or
+    /// is at or below `max_checkpoint_height`.
+    pub fn new(
+        network: &Network,
+        configured: &ShieldedPoolFreezeHeights,
+        max_checkpoint_height: Height,
+    ) -> Result<Self, ShieldedPoolFreezeError> {
+        Self::with_tables(
+            |pool| builtin_freeze_height(network, pool),
+            |pool| superseded_freeze_heights(network, pool),
+            configured,
+            max_checkpoint_height,
+        )
+    }
+
+    /// Returns the effective freeze heights from the `builtin` and `superseded` heights of each
+    /// pool, like [`Self::new`] does from this release's tables.
+    pub(crate) fn with_tables<'a>(
+        builtin: impl Fn(ShieldedPool) -> Option<Height>,
+        superseded: impl Fn(ShieldedPool) -> &'a [Height],
+        configured: &ShieldedPoolFreezeHeights,
+        max_checkpoint_height: Height,
+    ) -> Result<Self, ShieldedPoolFreezeError> {
+        let mut freezes = Self::builtin_from(&builtin);
+
+        for pool in ShieldedPool::ALL {
+            let Some(configured) = configured.get(pool) else {
+                continue;
+            };
+
+            if let Some(builtin) = builtin(pool) {
+                if configured != builtin {
+                    return Err(ShieldedPoolFreezeError::ConflictsWithBuiltin {
+                        pool,
+                        configured,
+                        builtin,
+                    });
+                }
+                continue;
+            }
+
+            if superseded(pool).contains(&configured) {
+                return Err(ShieldedPoolFreezeError::Superseded { pool, configured });
+            }
+            if configured <= max_checkpoint_height {
+                return Err(ShieldedPoolFreezeError::AtOrBelowCheckpoint {
+                    pool,
+                    configured,
+                    max_checkpoint_height,
+                });
+            }
+
+            *freezes.freeze_mut(pool) = Some(ShieldedPoolFreeze {
+                height: configured,
+                source: FreezeHeightSource::Configured,
+            });
+        }
+
+        Ok(freezes)
+    }
+
+    /// Returns the freezes with the `builtin` height of each pool.
+    fn builtin_from(builtin: impl Fn(ShieldedPool) -> Option<Height>) -> Self {
         let mut freezes = Self::default();
 
         for pool in ShieldedPool::ALL {
-            *freezes.freeze_mut(pool) =
-                builtin_freeze_height(network, pool).map(|height| ShieldedPoolFreeze {
-                    height,
-                    source: FreezeHeightSource::Builtin,
-                });
+            *freezes.freeze_mut(pool) = builtin(pool).map(|height| ShieldedPoolFreeze {
+                height,
+                source: FreezeHeightSource::Builtin,
+            });
         }
 
         freezes
+    }
+
+    /// Returns `true` if no pool has a freeze height.
+    pub fn is_empty(&self) -> bool {
+        self.heights().next().is_none()
+    }
+
+    /// Returns each pool that has a freeze height, with its freeze.
+    pub fn iter(&self) -> impl Iterator<Item = (ShieldedPool, ShieldedPoolFreeze)> {
+        let freezes = *self;
+
+        ShieldedPool::ALL
+            .into_iter()
+            .filter_map(move |pool| freezes.get(pool).map(|freeze| (pool, freeze)))
+    }
+
+    /// Returns the pools that are frozen at `height`.
+    pub fn frozen_pools(&self, height: Height) -> Vec<ShieldedPool> {
+        self.iter()
+            .filter(|(_, freeze)| height >= freeze.height)
+            .map(|(pool, _)| pool)
+            .collect()
     }
 
     /// Returns these freezes with `pool` frozen from `height`, as if the operator configured it.
@@ -149,11 +382,6 @@ impl ShieldedPoolFreezes {
 
     /// Returns the freeze height of each pool that has one. Pools can share a height.
     pub fn heights(&self) -> impl Iterator<Item = Height> {
-        let freezes = *self;
-
-        ShieldedPool::ALL
-            .into_iter()
-            .filter_map(move |pool| freezes.get(pool))
-            .map(|freeze| freeze.height)
+        self.iter().map(|(_, freeze)| freeze.height)
     }
 }

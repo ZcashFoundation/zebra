@@ -33,7 +33,7 @@ use zebra_chain::{
     },
     chain_sync_status::ChainSyncStatus,
     chain_tip::ChainTip,
-    parameters::{subsidy::subsidy_is_valid, Network, NetworkUpgrade},
+    parameters::{subsidy::subsidy_is_valid, Network, NetworkUpgrade, ShieldedPoolFreezes},
     serialization::DateTime32,
     transaction::VerifiedUnminedTx,
     work::difficulty::{CompactDifficulty, ExpandedDifficulty},
@@ -496,6 +496,9 @@ pub struct MinerParams {
 
     /// The shielded pools that the coinbase transaction must not pay into.
     pub(crate) rejected_pools: Vec<ShieldedPool>,
+
+    /// The shielded pool freezes. No block template has a component in a frozen pool.
+    pub(crate) shielded_pool_freezes: ShieldedPoolFreezes,
 }
 
 pub use zebra_chain::shielded_pool::ShieldedPool;
@@ -560,6 +563,7 @@ impl MinerParams {
             data,
             memo,
             rejected_pools: Vec::new(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(net),
         })
     }
 
@@ -598,6 +602,41 @@ impl MinerParams {
         let sapling_pool = (!is_scheduled(NetworkUpgrade::Nu8)).then_some(ShieldedPool::Sapling);
 
         self.can_be_paid_outside(pools, orchard_pool, sapling_pool)
+    }
+
+    /// Returns the lowest height from which `freezes` leave a coinbase transaction on `net` without
+    /// a receiver of the miner address to pay, with the pools frozen there, or `None` if they never
+    /// do.
+    ///
+    /// This only counts heights where the address has a receiver that a coinbase transaction could
+    /// pay without the freezes, like the `getblocktemplate` error for frozen pools.
+    pub fn first_height_frozen_pools_leave_without_receiver(
+        &self,
+        net: &Network,
+        freezes: &ShieldedPoolFreezes,
+    ) -> Option<(block::Height, Vec<ShieldedPool>)> {
+        let first_freeze_height = freezes.heights().min()?;
+
+        // The receivers that a coinbase transaction can pay change only at freeze heights and at
+        // network upgrade activations.
+        let activations = net
+            .full_activation_list()
+            .into_iter()
+            .map(|(height, _)| height)
+            .filter(|height| *height > first_freeze_height);
+        let mut heights: Vec<block::Height> = freezes.heights().chain(activations).collect();
+        heights.sort();
+
+        heights.into_iter().find_map(|height| {
+            let frozen_pools = freezes.frozen_pools(height);
+            let orchard_pool = orchard_receiver_pool(net, height);
+            let sapling_pool = sapling_receiver_pool(net, height);
+            let is_payable = |pools: &[ShieldedPool]| {
+                self.can_be_paid_outside(pools, orchard_pool, sapling_pool)
+            };
+
+            (is_payable(&[]) && !is_payable(&frozen_pools)).then_some((height, frozen_pools))
+        })
     }
 
     /// Returns `true` if the miner address has a Sapling receiver, and a coinbase transaction on
@@ -690,6 +729,7 @@ impl From<Address> for MinerParams {
             data: None,
             memo: None,
             rejected_pools: Vec::new(),
+            shielded_pool_freezes: ShieldedPoolFreezes::default(),
         }
     }
 }
@@ -816,6 +856,10 @@ where
     /// from the miner parameters, which can be missing and can be replaced.
     rejected_pools: Vec<ShieldedPool>,
 
+    /// The shielded pool freezes, kept apart from the miner parameters like
+    /// [`Self::rejected_pools`].
+    shielded_pool_freezes: ShieldedPoolFreezes,
+
     /// The chain verifier, used for submitting blocks.
     block_verifier_router: BlockVerifierRouter,
 
@@ -863,6 +907,7 @@ where
                 miner_params
             }),
             rejected_pools,
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(net),
             block_verifier_router,
             sync_status,
             mined_block_sender: mined_block_sender
@@ -871,6 +916,22 @@ where
             template_cache: Some(precompute::TemplateCache::default()),
             proposal_transactions: proposal::ProposalTransactions::default(),
         }
+    }
+
+    /// Sets the shielded pool freezes, which default to the built-in freeze heights of the
+    /// network.
+    ///
+    /// Call this before the handler builds a template: it doesn't clear the coinbase transaction
+    /// or template caches.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        if let Some(miner_params) = &mut self.miner_params {
+            miner_params.shielded_pool_freezes = shielded_pool_freezes;
+        }
+        self
     }
 
     /// Returns the miner parameters, including the address, data, and memo.
@@ -884,6 +945,7 @@ where
     /// address on a cloned handler, without changing the configured default.
     pub fn set_miner_params(&mut self, mut miner_params: MinerParams) {
         miner_params.rejected_pools = self.rejected_pools.clone();
+        miner_params.shielded_pool_freezes = self.shielded_pool_freezes;
         self.miner_params = Some(miner_params);
         // Cached coinbases pay the previous miner address, and this handler shares
         // its cache with the handler it was cloned from. Detach to a fresh cache so

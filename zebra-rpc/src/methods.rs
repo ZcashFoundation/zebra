@@ -69,7 +69,8 @@ use zebra_chain::{
             block_subsidy, founders_reward, funding_stream_address, funding_stream_values,
             lockbox_id, miner_subsidy, nsm_value_balance_before,
         },
-        ConsensusBranchId, Network, NetworkKind, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
+        ConsensusBranchId, Network, NetworkKind, NetworkUpgrade, ShieldedPoolFreeze,
+        ShieldedPoolFreezes, GENESIS_PREVIOUS_BLOCK_HASH,
     },
     serialization::{
         BytesInDisplayOrder, DateTime32, Duration32, SerializationError, ZcashDeserialize,
@@ -963,6 +964,9 @@ where
     /// if end of support is enforced on `network`. Reported by the `getdeprecationinfo` RPC.
     end_of_support_height: Option<Height>,
 
+    /// The shielded pool freezes, reported by the `getblockchaininfo` RPC.
+    shielded_pool_freezes: ShieldedPoolFreezes,
+
     /// The maximum number of results the address RPCs return before rejecting the query.
     max_address_query_results: usize,
 
@@ -1162,6 +1166,7 @@ where
             network: network.clone(),
             debug_force_finished_sync,
             end_of_support_height: None,
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(&network),
             max_address_query_results: MAX_ADDRESS_QUERY_RESULTS,
             mempool: mempool.clone(),
             state: state.clone(),
@@ -1399,6 +1404,20 @@ where
     /// When unset, or set to `None`, `getdeprecationinfo` omits the `end_of_service` object.
     pub fn with_end_of_support_height(mut self, end_of_support_height: Option<Height>) -> Self {
         self.end_of_support_height = end_of_support_height;
+        self
+    }
+
+    /// Sets the shielded pool freezes, which default to the built-in freeze heights of the
+    /// network.
+    ///
+    /// `getblockchaininfo` reports them, and block templates have no component in a frozen pool.
+    /// Call this before spawning the block template updater.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self.gbt = self.gbt.with_shielded_pool_freezes(shielded_pool_freezes);
         self
     }
 
@@ -1732,6 +1751,7 @@ where
             size_on_disk,
             // TODO: Investigate whether this needs to be implemented (it's sprout-only in zcashd)
             commitments: 0,
+            shielded_pool_freezes: self.shielded_pool_freezes.iter().collect(),
         };
 
         Ok(response)
@@ -4462,6 +4482,15 @@ pub struct GetBlockchainInfoResponse {
     /// Branch IDs of the current and upcoming consensus rules
     #[getter(copy)]
     consensus: TipConsensusBranch,
+
+    /// The height that each frozen shielded pool is frozen from, and whether the height is built
+    /// into this release or configured. Omitted when no pool has a freeze height.
+    #[serde(
+        rename = "shieldedPoolFreezes",
+        skip_serializing_if = "BTreeMap::is_empty",
+        default
+    )]
+    shielded_pool_freezes: BTreeMap<ShieldedPool, ShieldedPoolFreeze>,
 }
 
 impl Default for GetBlockchainInfoResponse {
@@ -4491,6 +4520,7 @@ impl Default for GetBlockchainInfoResponse {
             pruned: false,
             size_on_disk: 0,
             commitments: 0,
+            shielded_pool_freezes: BTreeMap::new(),
         }
     }
 }
@@ -4535,7 +4565,17 @@ impl GetBlockchainInfoResponse {
             pruned,
             size_on_disk,
             commitments,
+            shielded_pool_freezes: BTreeMap::new(),
         }
+    }
+
+    /// Sets the shielded pool freezes in the response.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: BTreeMap<ShieldedPool, ShieldedPoolFreeze>,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 }
 

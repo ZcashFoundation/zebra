@@ -1,0 +1,143 @@
+---
+source: zebra-rpc/src/methods/tests/snapshot.rs
+expression: info
+---
+{
+  "bestblockhash": "00074c46a4aa8172df8ae2ad1848a2e084e1b6989b7d9e6132adc938bf835b36",
+  "blocks": 10,
+  "chain": "main",
+  "chainSupply": {
+    "chainValue": 0.034375,
+    "chainValueZat": 3437500,
+    "monitored": true
+  },
+  "chainwork": 0,
+  "commitments": 0,
+  "consensus": {
+    "chaintip": "00000000",
+    "nextblock": "00000000"
+  },
+  "difficulty": 1.0,
+  "estimatedheight": "[Height]",
+  "headers": 10,
+  "nsmValueBalance": {
+    "chainValue": 0.0,
+    "chainValueZat": 0,
+    "id": "nsm",
+    "monitored": false
+  },
+  "pruned": false,
+  "shieldedPoolFreezes": {
+    "ironwood": {
+      "height": 3600000,
+      "source": "configured"
+    },
+    "sapling": {
+      "height": 3500000,
+      "source": "configured"
+    }
+  },
+  "size_on_disk": 0,
+  "upgrades": {
+    "2bb40e60": {
+      "activationheight": 653600,
+      "name": "Blossom",
+      "status": "pending"
+    },
+    "37a5165b": {
+      "activationheight": 3428143,
+      "name": "NU6.3",
+      "status": "pending"
+    },
+    "4dec4df0": {
+      "activationheight": 3146400,
+      "name": "NU6.1",
+      "status": "pending"
+    },
+    "5437f330": {
+      "activationheight": 3364600,
+      "name": "NU6.2",
+      "status": "pending"
+    },
+    "5ba81b19": {
+      "activationheight": 347500,
+      "name": "Overwinter",
+      "status": "pending"
+    },
+    "76b809bb": {
+      "activationheight": 419200,
+      "name": "Sapling",
+      "status": "pending"
+    },
+    "77190ad9": {
+      "activationheight": 3543405,
+      "name": "NU7",
+      "status": "pending"
+    },
+    "c2d6d0b4": {
+      "activationheight": 1687104,
+      "name": "NU5",
+      "status": "pending"
+    },
+    "c8e71055": {
+      "activationheight": 2726400,
+      "name": "NU6",
+      "status": "pending"
+    },
+    "e9ff75a6": {
+      "activationheight": 1046400,
+      "name": "Canopy",
+      "status": "pending"
+    },
+    "f5b9230b": {
+      "activationheight": 903000,
+      "name": "Heartwood",
+      "status": "pending"
+    }
+  },
+  "valuePools": [
+    {
+      "chainValue": 0.034375,
+      "chainValueZat": 3437500,
+      "id": "transparent",
+      "monitored": true
+    },
+    {
+      "chainValue": 0.0,
+      "chainValueZat": 0,
+      "id": "sprout",
+      "monitored": false
+    },
+    {
+      "chainValue": 0.0,
+      "chainValueZat": 0,
+      "id": "sapling",
+      "monitored": false
+    },
+    {
+      "chainValue": 0.0,
+      "chainValueZat": 0,
+      "id": "orchard",
+      "monitored": false
+    },
+    {
+      "chainValue": 0.0,
+      "chainValueZat": 0,
+      "id": "lockbox",
+      "monitored": false
+    },
+    {
+      "chainValue": 0.0,
+      "chainValueZat": 0,
+      "id": "ironwood",
+      "monitored": false
+    },
+    {
+      "chainValue": 0.0,
+      "chainValueZat": 0,
+      "id": "fdldf",
+      "monitored": false
+    }
+  ],
+  "verificationprogress": "[f64]"
+}
