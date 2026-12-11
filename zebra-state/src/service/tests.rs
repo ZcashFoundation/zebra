@@ -1670,3 +1670,117 @@ async fn queued_identical_replacement_keeps_earliest_receipt_time() {
         );
     }
 }
+
+/// `ReadRequest::AddressBalance` must re-sample the service's published best chain on each
+/// attempt, so a stale fork is replaced by the chain published during the retry.
+#[test]
+fn address_balance_uses_the_chain_published_during_retry() {
+    use std::{
+        collections::HashSet,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use zebra_chain::parameters::{Network::Mainnet, NetworkKind};
+
+    use crate::{
+        service::{
+            finalized_state::FinalizedState, non_finalized_state::NonFinalizedState,
+            watch_receiver::WatchReceiver,
+        },
+        tests::setup::new_state_with_mainnet_genesis,
+        ReadResponse, ReadStateService,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    fn mainnet_block(height: u32) -> Arc<Block> {
+        zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS[&height]
+            .zcash_deserialize_into()
+            .expect("mainnet test vector block should deserialize")
+    }
+
+    // A copy of `block` with a different hash and coinbase output address.
+    fn make_rival_block(
+        block: &Block,
+        rival_address: transparent::Address,
+        previous_block_hash: Option<block::Hash>,
+    ) -> Arc<Block> {
+        let mut rival = block.clone();
+        let header = Arc::make_mut(&mut rival.header);
+        header.nonce.0[0] ^= 0xff;
+        if let Some(prev_hash) = previous_block_hash {
+            header.previous_block_hash = prev_hash;
+        }
+
+        let coinbase = Arc::make_mut(&mut rival.transactions[0]);
+        let mut outputs = coinbase.outputs().to_vec();
+        outputs[1].lock_script = rival_address.script();
+        coinbase.set_outputs(outputs);
+
+        Arc::new(rival)
+    }
+
+    let commit_finalized = |state: &mut FinalizedState, block: Arc<Block>| {
+        state
+            .commit_finalized_direct(CheckpointVerifiedBlock::from(block).into(), None, "test")
+            .expect("finalized commit should succeed");
+    };
+
+    let (mut finalized_state, mut stale_non_finalized, _genesis) = new_state_with_mainnet_genesis();
+    for height in 1..=5 {
+        commit_finalized(&mut finalized_state, mainnet_block(height));
+    }
+
+    // The published chain starts as a fork that the finalized state then abandons.
+    let block_6 = mainnet_block(6);
+    let block_7 = mainnet_block(7);
+    stale_non_finalized
+        .commit_new_chain(block_6.clone().prepare(), &finalized_state.db)
+        .expect("block 6 commit should succeed");
+    stale_non_finalized
+        .commit_block(block_7.clone().prepare(), &finalized_state.db)
+        .expect("block 7 commit should succeed");
+
+    let rival_addr = transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [9; 20]);
+    let rival_6 = make_rival_block(&block_6, rival_addr, None);
+    let rival_6_hash = rival_6.hash();
+    let rival_6_value = u64::from(rival_6.transactions[0].outputs()[1].value);
+    commit_finalized(&mut finalized_state, rival_6);
+
+    // The replacement chain extends the finalized rival block.
+    let rival_7 = make_rival_block(&block_7, rival_addr, Some(rival_6_hash));
+    let rival_7_hash = rival_7.hash();
+    let rival_7_value = u64::from(rival_7.transactions[0].outputs()[1].value);
+    let mut replacement_non_finalized = NonFinalizedState::new(&Mainnet);
+    replacement_non_finalized
+        .commit_new_chain(rival_7.prepare(), &finalized_state.db)
+        .expect("rival block 7 commit should succeed");
+
+    let (sender, receiver) = tokio::sync::watch::channel(stale_non_finalized);
+    let service = ReadStateService::new(&finalized_state, None, WatchReceiver::new(receiver));
+
+    let attempts = AtomicUsize::new(0);
+    let response = service
+        .address_balance_with(HashSet::from([rival_addr]), |service| {
+            // Sample the published chain, then publish the replacement for the next attempt.
+            let chain = service.latest_best_chain();
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                sender.send_replace(replacement_non_finalized.clone());
+            }
+            chain
+        })
+        .expect("the retry should sample the replacement chain");
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let ReadResponse::AddressBalance {
+        balance,
+        received,
+        tip,
+    } = response
+    else {
+        panic!("unexpected response: {response:?}");
+    };
+    assert_eq!(u64::from(balance), rival_6_value + rival_7_value);
+    assert_eq!(received, rival_6_value + rival_7_value);
+    assert_eq!(tip, Some((Height(7), rival_7_hash)));
+}
