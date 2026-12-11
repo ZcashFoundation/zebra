@@ -25,7 +25,7 @@ use tracing::Instrument;
 
 use zebra_chain::{
     block,
-    parameters::{subsidy::SubsidyError, Network},
+    parameters::{subsidy::SubsidyError, Network, ShieldedPoolFreezes},
     transparent,
     work::equihash,
 };
@@ -49,6 +49,8 @@ mod tests;
 pub struct SemanticBlockVerifier<S, V> {
     /// The network to be verified.
     network: Network,
+    /// The shielded pool freeze heights that blocks are verified with.
+    shielded_pool_freezes: ShieldedPoolFreezes,
     state_service: S,
     transaction_verifier: V,
     mempool: Option<BoxCloneService<mempool::Request, mempool::Response, BoxError>>,
@@ -443,16 +445,31 @@ where
         + 'static,
     V::Future: Send + 'static,
 {
-    /// Creates a new SemanticBlockVerifier
+    /// Creates a new SemanticBlockVerifier, which applies the shielded pool freeze heights built
+    /// into this release for `network`.
     pub fn new(network: &Network, state_service: S, transaction_verifier: V) -> Self {
         Self {
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
             state_service,
             transaction_verifier,
             mempool: None,
             mempool_setup_rx: None,
             validated_proposals: Arc::new(watch::Sender::new(VecDeque::new())),
         }
+    }
+
+    /// Returns this verifier, applying `shielded_pool_freezes` instead of the built-in freeze
+    /// heights to the transactions it takes from the mempool.
+    ///
+    /// The transaction verifier applies its own freeze heights to the other transactions, so
+    /// callers must give it the same ones.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 
     /// Enables optional reuse once the mempool service finishes starting.
@@ -512,6 +529,7 @@ where
         let mut state_service = self.state_service.clone();
         let transaction_verifier = self.transaction_verifier.clone();
         let network = self.network.clone();
+        let shielded_pool_freezes = self.shielded_pool_freezes;
 
         let block = request.block();
 
@@ -691,7 +709,12 @@ where
 
             let mut candidates =
                 mempool_reuse::lookup(mempool, &block, &transaction_hashes, hash).await;
-            let rules = mempool_reuse::ReuseRules::new(&network, height, block.header.time);
+            let rules = mempool_reuse::ReuseRules::new(
+                &network,
+                shielded_pool_freezes,
+                height,
+                block.header.time,
+            );
 
             let known_utxos = Arc::new(transparent::new_ordered_outputs(
                 &block,

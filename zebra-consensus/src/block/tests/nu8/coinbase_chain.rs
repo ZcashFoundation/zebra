@@ -249,7 +249,14 @@ impl Node {
             .build()
             .unwrap();
         let (state, read) = runtime.block_on(async {
-            let (state, read, _, _) = zs::init(config, network, Height(0), 0).await;
+            let (state, read, _, _) = zs::init(
+                config,
+                network,
+                Height(0),
+                zebra_chain::parameters::ShieldedPoolFreezes::builtin(network),
+                0,
+            )
+            .await;
             (tower::buffer::Buffer::new(state, 10), read)
         });
 

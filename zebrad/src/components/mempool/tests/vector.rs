@@ -17,7 +17,7 @@ use zebra_chain::{
     fmt::humantime_seconds,
     parameters::{
         testnet::{ConfiguredActivationHeights, ParametersBuilder},
-        Network, NetworkUpgrade,
+        Network, NetworkUpgrade, ShieldedPoolFreezes,
     },
     serialization::{TrustedPreallocate, ZcashDeserializeInto},
     transaction::{Transaction, VerifiedUnminedTx},
@@ -1246,8 +1246,14 @@ async fn the_mempool_clears_when_the_next_block_activates_nu8() -> Result<(), Re
     // retries of the cleared transactions.
     let (mut tips, latest_chain_tip, chain_tip_change) =
         zebra_state::ChainTipSender::new(None, &network);
-    let (state, _, _, _) =
-        zebra_state::init(StateConfig::ephemeral(), &network, Height::MAX, 0).await;
+    let (state, _, _, _) = zebra_state::init(
+        StateConfig::ephemeral(),
+        &network,
+        Height::MAX,
+        ShieldedPoolFreezes::builtin(&network),
+        0,
+    )
+    .await;
     let peer_set: MockPeerSet = MockService::build().for_unit_tests();
     let tx_verifier: MockTxVerifier = MockService::build().for_unit_tests();
     let (sync_status, mut recent_syncs) = SyncStatus::new();
@@ -1464,6 +1470,107 @@ async fn mempool_cancel_downloads_after_network_upgrade() -> Result<(), Report> 
         .await
         .expect("unexpected missing mempool retry");
 
+    assert_eq!(
+        request.request(),
+        &zebra_network::Request::TransactionsById(iter::once(txid).collect()),
+    );
+    assert_eq!(mempool.tx_downloads().in_flight(), 1);
+
+    Ok(())
+}
+
+/// The mempool resets, and cancels its pending downloads, when the chain tip reaches the block
+/// before a shielded pool freeze height, like it does before a network upgrade activation. The
+/// state applies the freeze heights that `zebra_state::init` gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempool_cancel_downloads_before_a_shielded_pool_freeze_height() -> Result<(), Report> {
+    use zebra_chain::shielded_pool::ShieldedPool;
+
+    // No network upgrade activates at Mainnet height 2, so only the freeze resets the mempool when
+    // block 1 is committed.
+    let network = Network::Mainnet;
+    let freezes =
+        ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Sapling, Height(2));
+
+    let block1: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let block2: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_2_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+
+    let (
+        mut mempool,
+        mut peer_set,
+        mut state_service,
+        mut chain_tip_change,
+        _tx_verifier,
+        mut recent_syncs,
+        _mempool_transaction_receiver,
+    ) = setup_with_shielded_pool_freezes(
+        &network,
+        mempool::Config {
+            tx_cost_limit: u64::MAX,
+            ..Default::default()
+        },
+        true,
+        true,
+        freezes,
+    )
+    .await;
+
+    mempool.enable(&mut recent_syncs).await;
+    assert!(mempool.is_enabled());
+
+    // Queue a transaction from block 2 for download. Block 2 is never committed, so the
+    // transaction is never mined and the download can be retried after the reset.
+    let txid = block2.transactions[0].unmined_id();
+    let response = mempool
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::Queue(vec![txid.into()]))
+        .await
+        .unwrap();
+    let Response::Queued(queued_responses) = response else {
+        unreachable!("the mempool responds to a queue request with queue responses")
+    };
+    assert_eq!(queued_responses.len(), 1);
+    assert!(queued_responses[0].is_ok());
+    assert_eq!(mempool.tx_downloads().in_flight(), 1);
+
+    // Query the mempool to make it poll chain_tip_change
+    mempool.dummy_call().await;
+
+    // Push block 1 to the state. Its next height (2) is the freeze height.
+    state_service
+        .ready()
+        .await
+        .unwrap()
+        .call(zebra_state::Request::CommitCheckpointVerifiedBlock(
+            block1.clone().into(),
+        ))
+        .await
+        .unwrap();
+    timeout(
+        CHAIN_TIP_UPDATE_WAIT_LIMIT,
+        chain_tip_change.wait_for_tip_change(),
+    )
+    .await
+    .expect("the chain tip changes after a block is committed")
+    .expect("unexpected chain tip update failure");
+
+    // Ignore all the previous network requests.
+    while let Some(_request) = peer_set.try_next_request().await {}
+
+    // Query the mempool to make it poll chain_tip_change
+    mempool.dummy_call().await;
+
+    // The reset cancelled the download, and the mempool retries it.
+    let request = peer_set
+        .try_next_request()
+        .await
+        .expect("unexpected missing mempool retry");
     assert_eq!(
         request.request(),
         &zebra_network::Request::TransactionsById(iter::once(txid).collect()),
@@ -2967,12 +3074,39 @@ async fn setup_with_mempool_config(
     RecentSyncLengths,
     tokio::sync::broadcast::Receiver<MempoolChange>,
 ) {
+    setup_with_shielded_pool_freezes(
+        network,
+        mempool_config,
+        should_commit_genesis_block,
+        spawn_change_drain,
+        ShieldedPoolFreezes::builtin(network),
+    )
+    .await
+}
+
+/// Sets up the mempool like [`setup_with_mempool_config`], with a state that applies
+/// `shielded_pool_freezes`.
+async fn setup_with_shielded_pool_freezes(
+    network: &Network,
+    mempool_config: mempool::Config,
+    should_commit_genesis_block: bool,
+    spawn_change_drain: bool,
+    shielded_pool_freezes: ShieldedPoolFreezes,
+) -> (
+    Mempool,
+    MockPeerSet,
+    StateService,
+    ChainTipChange,
+    MockTxVerifier,
+    RecentSyncLengths,
+    tokio::sync::broadcast::Receiver<MempoolChange>,
+) {
     let peer_set = MockService::build().for_unit_tests();
 
     // UTXO verification doesn't matter here.
     let state_config = StateConfig::ephemeral();
     let (state, _read_only_state_service, latest_chain_tip, mut chain_tip_change) =
-        zebra_state::init(state_config, network, Height::MAX, 0).await;
+        zebra_state::init(state_config, network, Height::MAX, shielded_pool_freezes, 0).await;
     let mut state_service = ServiceBuilder::new().buffer(10).service(state);
 
     let tx_verifier = MockService::build().for_unit_tests();
@@ -3274,8 +3408,14 @@ async fn enabled_mempool_with_mock_verifier(
     tokio::sync::mpsc::Receiver<zn::MisbehaviorReport>,
 ) {
     let peer_set: MockPeerSet = MockService::build().for_unit_tests();
-    let (state, _read_only_state, latest_chain_tip, mut chain_tip_change) =
-        zebra_state::init(StateConfig::ephemeral(), network, Height::MAX, 0).await;
+    let (state, _read_only_state, latest_chain_tip, mut chain_tip_change) = zebra_state::init(
+        StateConfig::ephemeral(),
+        network,
+        Height::MAX,
+        ShieldedPoolFreezes::builtin(network),
+        0,
+    )
+    .await;
     let mut state_service = ServiceBuilder::new().buffer(10).service(state);
     let tx_verifier: MockTxVerifier = MockService::build().for_unit_tests();
     let (sync_status, mut recent_syncs) = SyncStatus::new();

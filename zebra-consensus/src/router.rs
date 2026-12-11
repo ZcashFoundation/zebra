@@ -33,7 +33,7 @@ use tracing::{instrument, Instrument, Span};
 use zebra_chain::{
     block::{self, Height},
     diagnostic::task::WaitForPanics,
-    parameters::{checkpoint::list::CheckpointList, Network},
+    parameters::{checkpoint::list::CheckpointList, Network, ShieldedPoolFreezes},
 };
 
 use zebra_node_services::mempool;
@@ -441,13 +441,18 @@ where
         .instrument(Span::current()),
     );
 
+    // The block and transaction verifiers must apply the same shielded pool freeze heights.
+    let shielded_pool_freezes = ShieldedPoolFreezes::builtin(network);
+
     // transaction verification
 
-    let block_transaction = transaction::BlockTxVerifier::new(network, state_service.clone());
+    let block_transaction = transaction::BlockTxVerifier::new(network, state_service.clone())
+        .with_shielded_pool_freezes(shielded_pool_freezes);
     let block_transaction = Buffer::new(BoxService::new(block_transaction), VERIFIER_BUFFER_BOUND);
 
     let mempool_transaction =
-        transaction::MempoolTxVerifier::new(network, state_service.clone(), transaction_mempool);
+        transaction::MempoolTxVerifier::new(network, state_service.clone(), transaction_mempool)
+            .with_shielded_pool_freezes(shielded_pool_freezes);
     let mempool_transaction =
         Buffer::new(BoxService::new(mempool_transaction), VERIFIER_BUFFER_BOUND);
 
@@ -473,6 +478,7 @@ where
 
     let block =
         SemanticBlockVerifier::new(network, state_service.clone(), block_transaction.clone())
+            .with_shielded_pool_freezes(shielded_pool_freezes)
             .with_mempool(block_mempool);
     let checkpoint = CheckpointVerifier::from_checkpoint_list(list, network, tip, state_service);
     let router = BlockVerifierRouter {

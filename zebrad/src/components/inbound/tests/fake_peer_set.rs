@@ -13,7 +13,10 @@ use zebra_chain::{
     amount::Amount,
     block::{Block, Height},
     fmt::humantime_seconds,
-    parameters::Network::{self, *},
+    parameters::{
+        Network::{self, *},
+        ShieldedPoolFreezes,
+    },
     serialization::{DateTime32, ZcashDeserializeInto},
     transaction::{Hash as TxHash, UnminedTx, UnminedTxId, VerifiedUnminedTx},
 };
@@ -411,8 +414,14 @@ async fn push_transaction_routing_enforces_per_peer_source() -> Result<(), crate
 
     // The push path only touches the mempool; the state and block verifier are
     // wired up because `Inbound` requires them, but are never driven here.
-    let (state, _read_only_state_service, latest_chain_tip, _chain_tip_change) =
-        zebra_state::init(state_config, &network, Height::MAX, 0).await;
+    let (state, _read_only_state_service, latest_chain_tip, _chain_tip_change) = zebra_state::init(
+        state_config,
+        &network,
+        Height::MAX,
+        ShieldedPoolFreezes::builtin(&network),
+        0,
+    )
+    .await;
     let state_service = ServiceBuilder::new().buffer(1).service(state);
 
     let (block_verifier, _transaction_verifier, _groth16_download_handle, _max_checkpoint_height) =
@@ -1014,7 +1023,14 @@ async fn caches_getaddr_response() {
 
         // UTXO verification doesn't matter for these tests.
         let (state, _read_only_state_service, latest_chain_tip, _chain_tip_change) =
-            zebra_state::init(state_config.clone(), &network, Height::MAX, 0).await;
+            zebra_state::init(
+                state_config.clone(),
+                &network,
+                Height::MAX,
+                ShieldedPoolFreezes::builtin(&network),
+                0,
+            )
+            .await;
 
         let state_service = ServiceBuilder::new().buffer(1).service(state);
 
@@ -1154,7 +1170,14 @@ async fn setup(
 
     // UTXO verification doesn't matter for these tests.
     let (state, _read_only_state_service, latest_chain_tip, mut chain_tip_change) =
-        zebra_state::init(state_config.clone(), &network, Height::MAX, 0).await;
+        zebra_state::init(
+            state_config.clone(),
+            &network,
+            Height::MAX,
+            ShieldedPoolFreezes::builtin(&network),
+            0,
+        )
+        .await;
 
     let mut state_service = ServiceBuilder::new().buffer(1).service(state);
 
@@ -1374,8 +1397,14 @@ async fn setup_gossiped_block_misbehavior(
 
     // An empty state, so gossiped blocks are always unknown, and the lookahead limit is
     // measured from the genesis height.
-    let (state, _read_only_state_service, latest_chain_tip, _chain_tip_change) =
-        zebra_state::init(state_config, &network, Height::MAX, 0).await;
+    let (state, _read_only_state_service, latest_chain_tip, _chain_tip_change) = zebra_state::init(
+        state_config,
+        &network,
+        Height::MAX,
+        ShieldedPoolFreezes::builtin(&network),
+        0,
+    )
+    .await;
     let state_service = ServiceBuilder::new().buffer(1).service(state);
 
     setup_gossiped_block_misbehavior_with_state(block_verifier, state_service, latest_chain_tip)
@@ -2031,8 +2060,14 @@ async fn compact_reconstruction_screening_and_authentication() -> Result<(), Box
         }
         .into(),
     );
-    let (state, read, latest_chain_tip, _tip_changes) =
-        zebra_state::init(StateConfig::ephemeral(), &network, Height(0), 0).await;
+    let (state, read, latest_chain_tip, _tip_changes) = zebra_state::init(
+        StateConfig::ephemeral(),
+        &network,
+        Height(0),
+        ShieldedPoolFreezes::builtin(&network),
+        0,
+    )
+    .await;
     let state = Buffer::new(state, 10);
     let genesis = block::genesis::regtest_genesis_block();
     state
@@ -2436,8 +2471,14 @@ fn regtest_with_nu5() -> Network {
 async fn state_with_regtest_genesis(
     network: &Network,
 ) -> Result<(StateService, zebra_state::ReadStateService, LatestChainTip), BoxError> {
-    let (state, read, latest_chain_tip, _tip_changes) =
-        zebra_state::init(StateConfig::ephemeral(), network, Height(0), 0).await;
+    let (state, read, latest_chain_tip, _tip_changes) = zebra_state::init(
+        StateConfig::ephemeral(),
+        network,
+        Height(0),
+        ShieldedPoolFreezes::builtin(network),
+        0,
+    )
+    .await;
     let state = Buffer::new(state, 10);
     state
         .clone()

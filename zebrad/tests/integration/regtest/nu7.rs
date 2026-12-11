@@ -514,8 +514,14 @@ async fn nu7_nsm_mining_reorg_and_restart() -> Result<()> {
                 .enable_all()
                 .build()?;
             runtime.block_on(async move {
-                let (state, read_state, _, _) =
-                    zebra_state::init(state_config, &inspection_network, Height(0), 1).await;
+                let (state, read_state, _, _) = zebra_state::init(
+                    state_config,
+                    &inspection_network,
+                    Height(0),
+                    zebra_chain::parameters::ShieldedPoolFreezes::builtin(&inspection_network),
+                    1,
+                )
+                .await;
                 let zebra_state::ReadResponse::TipPoolValues {
                     tip_height,
                     tip_hash,

@@ -498,43 +498,24 @@ pub struct MinerParams {
     pub(crate) rejected_pools: Vec<ShieldedPool>,
 }
 
-/// A shielded pool that a node can refuse transactions and coinbase outputs in.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ShieldedPool {
-    /// The Sapling pool.
-    Sapling,
-    /// The Orchard pool, which an Orchard receiver is paid into before NU6.3.
-    Orchard,
-    /// The Ironwood pool, which an Orchard receiver is paid into from NU6.3.
-    Ironwood,
-}
+pub use zebra_chain::shielded_pool::ShieldedPool;
 
-/// Prints the name that the config and the command line use for the pool.
-impl fmt::Display for ShieldedPool {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        serde::Serialize::serialize(self, f)
+/// Returns the pool that a coinbase transaction at `height` pays an Orchard receiver into, or
+/// `None` before NU5, when it can't pay one.
+pub(crate) fn orchard_receiver_pool(net: &Network, height: block::Height) -> Option<ShieldedPool> {
+    match NetworkUpgrade::current(net, height) {
+        upgrade if upgrade >= NetworkUpgrade::Nu6_3 => Some(ShieldedPool::Ironwood),
+        upgrade if upgrade >= NetworkUpgrade::Nu5 => Some(ShieldedPool::Orchard),
+        _ => None,
     }
 }
 
-impl ShieldedPool {
-    /// Returns the pool that a coinbase transaction at `height` pays an Orchard receiver into, or
-    /// `None` before NU5, when it can't pay one.
-    pub(crate) fn of_orchard_receiver(net: &Network, height: block::Height) -> Option<Self> {
-        match NetworkUpgrade::current(net, height) {
-            upgrade if upgrade >= NetworkUpgrade::Nu6_3 => Some(Self::Ironwood),
-            upgrade if upgrade >= NetworkUpgrade::Nu5 => Some(Self::Orchard),
-            _ => None,
-        }
-    }
-
-    /// Returns the pool that a coinbase transaction at `height` pays a Sapling receiver into, or
-    /// `None` from NU8, when it can't pay one.
-    ///
-    /// ZIP 219 forbids Sapling outputs in coinbase transactions from NU8.
-    pub(crate) fn of_sapling_receiver(net: &Network, height: block::Height) -> Option<Self> {
-        (NetworkUpgrade::current(net, height) < NetworkUpgrade::Nu8).then_some(Self::Sapling)
-    }
+/// Returns the pool that a coinbase transaction at `height` pays a Sapling receiver into, or
+/// `None` from NU8, when it can't pay one.
+///
+/// ZIP 219 forbids Sapling outputs in coinbase transactions from NU8.
+pub(crate) fn sapling_receiver_pool(net: &Network, height: block::Height) -> Option<ShieldedPool> {
+    (NetworkUpgrade::current(net, height) < NetworkUpgrade::Nu8).then_some(ShieldedPool::Sapling)
 }
 
 /// Builds the coinbase data for a block Zebra constructs: the [`ZEBRA_COINBASE_MARKER`],

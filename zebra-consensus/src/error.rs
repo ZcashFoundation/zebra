@@ -14,7 +14,9 @@ use zcash_protocol::value::BalanceError;
 use zebra_chain::{
     amount, block, ironwood, orchard,
     parameters::subsidy::SubsidyError,
-    sapling, sprout,
+    sapling,
+    shielded_pool::ShieldedPool,
+    sprout,
     transparent::{self, MIN_TRANSPARENT_COINBASE_MATURITY},
 };
 use zebra_state::ValidateContextError;
@@ -373,6 +375,18 @@ pub enum TransactionError {
     #[error("V7 transaction's ZIP 233 NSM value pool delta MUST NOT add value")]
     V7NsmAddsValue,
 
+    /// A transaction has a component in a shielded pool that is frozen at its height.
+    ///
+    /// Nodes that haven't adopted the freeze still relay such transactions and blocks, so this
+    /// error doesn't make a peer misbehave.
+    #[error("transaction has {pool} components, but the {pool} pool is frozen from height {}", freeze_height.0)]
+    FrozenShieldedPool {
+        /// The frozen pool that the transaction has a component in.
+        pool: ShieldedPool,
+        /// The first height at which the pool is frozen.
+        freeze_height: block::Height,
+    },
+
     #[error("unexpected error")]
     Other(String),
 }
@@ -527,6 +541,10 @@ impl TransactionError {
             // Whether the coin is in the best chain depends on the tip, so a peer whose tip
             // is ahead can honestly relay the transaction.
             PqInputNotInBestChain { .. } => 0,
+
+            // Nodes that haven't adopted a shielded pool freeze relay transactions and blocks
+            // that break it honestly, so a peer that sends one isn't misbehaving.
+            FrozenShieldedPool { .. } => 0,
 
             // Standardness (policy) rejections must not be punished: non-standard
             // transactions are consensus-valid, and zcashd relays a reject message

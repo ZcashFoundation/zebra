@@ -868,6 +868,54 @@ impl Transaction {
         self.has_shielded_inputs() || self.has_shielded_outputs()
     }
 
+    /// Returns `true` if this transaction has a component in `pool`, which a frozen pool forbids.
+    ///
+    /// # Consensus
+    ///
+    /// This is the rule of the draft ZIP "Emergency Freeze of Shielded Pools"
+    /// (<https://github.com/zcash/zips/pull/1540>), for a pool that is frozen:
+    ///
+    /// > * If P is the Sapling pool: nSpendsSapling MUST be 0 and nOutputsSapling MUST be 0.
+    /// > * If P is the Orchard pool: nActionsOrchard MUST be 0.
+    /// > * If P is the Ironwood pool: nActionsIronwood MUST be 0.
+    /// > * If ZIP 248 is deployed: in a version 7 transaction, `mValuePoolDeltas`,
+    /// >   `mEffectBundles` and `mAuthBundles` MUST NOT contain an entry whose `bundleType` is that
+    /// >   of P (`SaplingBundleId`, `OrchardBundleId` or `IronwoodBundleId` respectively), for any
+    /// >   `bundleVariant`.
+    ///
+    /// The counts apply to every transaction version, and are zero when the bundle is absent.
+    ///
+    /// In a version 7 transaction, a bundle of variant 0 is the pool's bundle here, and parsing
+    /// rejects any other variant, so an entry in `mEffectBundles` is a present bundle. An entry in
+    /// `mAuthBundles` needs an entry in `mEffectBundles`. Parsing also rejects a zero value pool
+    /// delta, so every entry of `mValuePoolDeltas` is in [`Self::value_pool_deltas`]. Earlier
+    /// versions don't encode value pool deltas, so they aren't checked for them.
+    pub fn uses_shielded_pool(&self, pool: crate::shielded_pool::ShieldedPool) -> bool {
+        use crate::shielded_pool::ShieldedPool::*;
+
+        let has_components = match pool {
+            Sapling => self.sapling_spends_count() > 0 || self.sapling_outputs().next().is_some(),
+            Orchard => self.orchard_actions().next().is_some(),
+            Ironwood => self.ironwood_actions().next().is_some(),
+        };
+
+        let has_v7_entry = || {
+            let has_bundle = match pool {
+                Sapling => self.has_sapling_shielded_data(),
+                Orchard => self.has_orchard_shielded_data(),
+                Ironwood => self.has_ironwood_shielded_data(),
+            };
+
+            has_bundle
+                || self
+                    .value_pool_deltas()
+                    .iter()
+                    .any(|(bundle_type, _)| *bundle_type == pool.bundle_type())
+        };
+
+        has_components || (self.tx_version() == TxVersion::V7 && has_v7_entry())
+    }
+
     /// Returns `true` if this transaction has transparent or shielded inputs.
     pub fn has_transparent_or_shielded_inputs(&self) -> bool {
         self.has_transparent_inputs() || self.has_shielded_inputs()

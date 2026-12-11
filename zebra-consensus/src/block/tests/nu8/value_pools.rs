@@ -433,7 +433,14 @@ fn nu8_state_value_pools_follow_v7_transactions() {
         .build()
         .unwrap();
     let (state, read) = state_runtime.block_on(async {
-        let (state, read, _, _) = zs::init(zs::Config::ephemeral(), &network, Height(0), 0).await;
+        let (state, read, _, _) = zs::init(
+            zs::Config::ephemeral(),
+            &network,
+            Height(0),
+            zebra_chain::parameters::ShieldedPoolFreezes::builtin(&network),
+            0,
+        )
+        .await;
         (tower::buffer::Buffer::new(state, 10), read)
     });
 

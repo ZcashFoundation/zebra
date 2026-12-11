@@ -241,9 +241,9 @@ impl TransactionTemplate<NegativeOrZero> {
 
         use super::get_block_template::ShieldedPool::{self, Sapling};
         let rejected = |pool| miner_params.rejected_pools.contains(&pool);
-        let orchard_pool = ShieldedPool::of_orchard_receiver(net, height);
+        let orchard_pool = super::get_block_template::orchard_receiver_pool(net, height);
         // From NU8, ZIP 219 forbids Sapling outputs in coinbase transactions.
-        let sapling_pool = ShieldedPool::of_sapling_receiver(net, height);
+        let sapling_pool = super::get_block_template::sapling_receiver_pool(net, height);
 
         let is_payable = |pools: &[ShieldedPool]| {
             miner_params.can_be_paid_outside(pools, orchard_pool, sapling_pool)
