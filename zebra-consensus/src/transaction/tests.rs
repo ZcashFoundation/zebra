@@ -422,6 +422,120 @@ fn coinbase_orchard_component_empty_at_nu6_3() {
     .is_ok());
 }
 
+/// The NU6.3 Orchard pool-closure rules run after the consensus branch ID check, so an Orchard
+/// deposit or coinbase signed for NU6.2 by a peer that has not reached NU6.3 yet fails with
+/// `WrongConsensusBranchId`, which the mempool exempts during the activation grace period.
+#[tokio::test]
+async fn orchard_nu6_3_rules_apply_after_consensus_branch_id() {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            canopy: Some(1),
+            nu5: Some(2),
+            nu6: Some(3),
+            nu6_1: Some(4),
+            nu6_2: Some(5),
+            nu6_3: Some(10),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let nu6_3_height = NetworkUpgrade::Nu6_3
+        .activation_height(&network)
+        .expect("NU6.3 activation height is configured");
+    let pre_nu6_3_height = nu6_3_height
+        .previous()
+        .expect("NU6.3 activates above genesis");
+
+    let mut v5_deposit = v5_transactions(Network::Mainnet.block_iter())
+        .find(|tx| !tx.is_coinbase() && tx.has_orchard_shielded_data())
+        .expect("a V5 non-coinbase transaction with an Orchard bundle");
+    v5_deposit = with_orchard_value_balance(v5_deposit, -1);
+
+    // Signed for NU6.2: rejected at NU6.3 with `WrongConsensusBranchId` before the Orchard balance check.
+    v5_deposit.set_network_upgrade(NetworkUpgrade::Nu6_2);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &v5_deposit,
+            nu6_3_height,
+            NetworkUpgrade::Nu6_3,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Err(TransactionError::WrongConsensusBranchId),
+    );
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &v5_deposit,
+            pre_nu6_3_height,
+            NetworkUpgrade::Nu6_2,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Ok(()),
+    );
+
+    let mut state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
+    let mempool_result = timeout(
+        test_timeout(),
+        MempoolTxVerifier::new_for_tests(&network, state.clone()).oneshot(MempoolRequest {
+            transaction: Arc::new(v5_deposit.clone()).into(),
+            height: nu6_3_height,
+        }),
+    )
+    .await
+    .expect("the verifier rejects the transaction without waiting");
+    assert_eq!(
+        mempool_result,
+        Err(TransactionError::WrongConsensusBranchId)
+    );
+    state.expect_no_requests().await;
+
+    // Signed for NU6.3: passes the branch ID check and fails the NU6.3 Orchard balance rule.
+    v5_deposit.set_network_upgrade(NetworkUpgrade::Nu6_3);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &v5_deposit,
+            nu6_3_height,
+            NetworkUpgrade::Nu6_3,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Err(TransactionError::NegativeOrchardValueBalance),
+    );
+
+    // Likewise for a V5 coinbase carrying Orchard actions at NU6.3.
+    let v5_coinbase = v5_transactions(Network::Mainnet.block_iter())
+        .find(|tx| tx.is_coinbase())
+        .expect("a V5 coinbase transaction");
+    let mut orchard_coinbase = insert_fake_orchard_shielded_data(v5_coinbase);
+
+    orchard_coinbase.set_network_upgrade(NetworkUpgrade::Nu6_2);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &orchard_coinbase,
+            nu6_3_height,
+            NetworkUpgrade::Nu6_3,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Err(TransactionError::WrongConsensusBranchId),
+    );
+
+    orchard_coinbase.set_network_upgrade(NetworkUpgrade::Nu6_3);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &orchard_coinbase,
+            nu6_3_height,
+            NetworkUpgrade::Nu6_3,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Err(TransactionError::CoinbaseHasOrchardActions),
+    );
+}
+
 /// Returns a Regtest network that activates NU7 at height 5 and NU8 at height 10, and NU8's
 /// activation height.
 fn nu8_test_network() -> (Network, Height) {
@@ -907,7 +1021,12 @@ async fn mempool_request_with_missing_input_is_rejected() {
         let verifier = MempoolTxVerifier::new_for_tests(&net, state.clone());
 
         let (height, tx) = transactions_from_blocks(net.block_iter())
-            .find(|(_, tx)| !(tx.is_coinbase() || tx.inputs().is_empty()))
+            .find(|(height, tx)| {
+                let nu = NetworkUpgrade::current(&net, *height);
+                super::verify_transaction_network_upgrade(tx, nu).is_ok()
+                    && !tx.lock_time_is_time()
+                    && !(tx.is_coinbase() || tx.inputs().is_empty())
+            })
             .expect(
                 "At least one non-coinbase transaction with transparent inputs in test vectors",
             );
@@ -4871,40 +4990,116 @@ async fn v4_transaction_is_rejected_at_nu7_activation() {
         );
     }
 
-    // Mempool admission also rejects V4 when the next block height reaches NU7.
-    let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+    // Mempool admission also rejects V4 when the next block height reaches NU7, without loading
+    // spent UTXOs from state.
+    let mut state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
     let mempool_verifier = MempoolTxVerifier::new_for_tests(&network, state.clone());
-    let input_outpoint = match tx.inputs()[0] {
-        transparent::Input::PrevOut { outpoint, .. } => outpoint,
-        transparent::Input::Coinbase { .. } => panic!("requires a non-coinbase transaction"),
-    };
-
-    // The verifier loads the spent UTXO before dispatching on the transaction version.
-    tokio::spawn(async move {
-        state
-            .expect_request(zebra_state::Request::UnspentBestChainUtxo(input_outpoint))
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zebra_state::Response::UnspentBestChainUtxo(
-                known_utxos
-                    .get(&input_outpoint)
-                    .map(|utxo| utxo.utxo.clone()),
-            ));
-    });
 
     assert_eq!(
-        mempool_verifier
-            .oneshot(MempoolRequest {
+        timeout(
+            test_timeout(),
+            mempool_verifier.oneshot(MempoolRequest {
                 transaction: tx.into(),
                 height: nu7_height,
-            })
-            .await
-            .map(|_| ()),
+            }),
+        )
+        .await
+        .expect("the verifier rejects V4 without waiting on state")
+        .map(|_| ()),
         Err(TransactionError::UnsupportedByNetworkUpgrade(
             4,
             NetworkUpgrade::Nu7
         ))
     );
+    state.expect_no_requests().await;
+}
+
+/// The mempool rejects unsupported V4 transactions at NU7 and NU8 during the shared quick checks,
+/// before querying best-chain UTXOs, waiting up to 60 seconds in `AwaitOutput`, or precomputing
+/// script sighashes.
+#[tokio::test(start_paused = true)]
+async fn mempool_rejects_unsupported_v4_before_utxo_lookup_and_await_output() {
+    use crate::BoxError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::util::BoxService;
+
+    let _init_guard = zebra_test::init();
+
+    let (network, nu8_height) = nu8_test_network();
+    let nu7_height = NetworkUpgrade::Nu7
+        .activation_height(&network)
+        .expect("NU7 activation height is configured");
+
+    for (height, expected_nu) in [
+        (nu7_height, NetworkUpgrade::Nu7),
+        (nu8_height, NetworkUpgrade::Nu8),
+    ] {
+        let (input, output, _) = mock_transparent_transfer(
+            Height(1),
+            true,
+            0,
+            Amount::try_from(10_001).expect("valid amount"),
+        );
+        let tx = Arc::new(Transaction::test_v4(
+            vec![input],
+            vec![output],
+            LockTime::unlocked(),
+            (height + 10).expect("valid expiry height"),
+        ));
+
+        let state_queries = Arc::new(AtomicUsize::new(0));
+        let state_queries_cl = state_queries.clone();
+        let state = service_fn(move |_request: zebra_state::Request| {
+            state_queries_cl.fetch_add(1, Ordering::SeqCst);
+            async { Ok::<_, BoxError>(zebra_state::Response::UnspentBestChainUtxo(None)) }
+        });
+
+        let await_output_queries = Arc::new(AtomicUsize::new(0));
+        let await_output_queries_cl = await_output_queries.clone();
+        let mempool_svc = Buffer::new(
+            BoxService::new(service_fn(move |request: mempool::Request| {
+                if matches!(request, mempool::Request::AwaitOutput(_)) {
+                    await_output_queries_cl.fetch_add(1, Ordering::SeqCst);
+                }
+                std::future::pending::<Result<mempool::Response, BoxError>>()
+            })),
+            1,
+        );
+        let (mempool_tx, mempool_rx) = tokio::sync::oneshot::channel();
+        mempool_tx
+            .send(mempool_svc)
+            .ok()
+            .expect("mempool receiver is open");
+
+        let start = tokio::time::Instant::now();
+        let result = MempoolTxVerifier::new(&network, state, mempool_rx)
+            .oneshot(MempoolRequest {
+                transaction: tx.into(),
+                height,
+            })
+            .await
+            .map(|_| ());
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            (
+                result,
+                state_queries.load(Ordering::SeqCst),
+                await_output_queries.load(Ordering::SeqCst),
+                elapsed >= super::MEMPOOL_OUTPUT_LOOKUP_TIMEOUT,
+            ),
+            (
+                Err(TransactionError::UnsupportedByNetworkUpgrade(
+                    4,
+                    expected_nu
+                )),
+                0,
+                0,
+                false,
+            ),
+            "{expected_nu:?}",
+        );
+    }
 }
 
 /// Create a mock transparent transfer to be included in a transaction.
@@ -7093,9 +7288,10 @@ async fn tx_with_pre_activation_branch_id_is_rejected() {
 async fn null_prevout_hash_with_other_index_is_not_coinbase() {
     let network = Network::Mainnet;
 
-    // A raw V1 transaction with one input: null prevout hash, index 5.
+    // A raw V4 transaction with one input: null prevout hash, index 5.
     let mut raw_tx = Vec::new();
-    raw_tx.extend_from_slice(&1_u32.to_le_bytes()); // version
+    raw_tx.extend_from_slice(&0x8000_0004_u32.to_le_bytes()); // overwintered V4 header
+    raw_tx.extend_from_slice(&0x892F_2085_u32.to_le_bytes()); // Sapling version group ID
     raw_tx.push(1); // input count
     raw_tx.extend_from_slice(&[0; 32]); // null prevout hash
     raw_tx.extend_from_slice(&5_u32.to_le_bytes()); // prevout index != 0xFFFFFFFF
@@ -7105,6 +7301,11 @@ async fn null_prevout_hash_with_other_index_is_not_coinbase() {
     raw_tx.extend_from_slice(&1_u64.to_le_bytes()); // value
     raw_tx.push(0); // empty lock script
     raw_tx.extend_from_slice(&0_u32.to_le_bytes()); // lock time
+    raw_tx.extend_from_slice(&0_u32.to_le_bytes()); // expiry height
+    raw_tx.extend_from_slice(&0_i64.to_le_bytes()); // valueBalanceSapling
+    raw_tx.push(0); // nSpendsSapling
+    raw_tx.push(0); // nOutputsSapling
+    raw_tx.push(0); // nJoinSplit
 
     let tx: Transaction = raw_tx
         .zcash_deserialize_into()

@@ -278,6 +278,10 @@ impl VerifyBlockError {
         match self {
             Block { source } => source.misbehavior_score(),
             Equihash { .. } | Subsidy(_) => 100,
+            // An unsupported transaction version in a mined block is unconditionally invalid for
+            // the block's committed height, even though `mempool_misbehavior_score()` leaves it at
+            // 0 for lagging peers relaying unmined transactions.
+            Transaction(TransactionError::UnsupportedByNetworkUpgrade(..)) => 100,
             Transaction(err) => err.mempool_misbehavior_score(),
             Commit(err) => err.misbehavior_score(),
             _other => 0,
