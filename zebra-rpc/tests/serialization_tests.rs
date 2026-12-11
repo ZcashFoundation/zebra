@@ -147,6 +147,8 @@ fn test_get_blockchain_info() -> Result<(), Box<dyn std::error::Error>> {
     let commitments = obj.commitments();
     let best_block_hash = obj.best_block_hash();
     let estimated_height = obj.estimated_height();
+    // Zebra reports the tip height as `estimatedheight` once initial block download completes.
+    assert_eq!(estimated_height, blocks);
     let chain_supply = obj.chain_supply();
     let value_pools = obj.value_pools();
     let nsm_value_balance = obj.nsm_value_balance();
