@@ -1,0 +1,24 @@
+name: 'Install lightwalletd'
+description: 'Install the lightwalletd release that the Docker test image uses, and add it to PATH'
+runs:
+  using: 'composite'
+  steps:
+    # The cache keeps CI off Docker Hub's anonymous pull limit. Its key is the image
+    # digest, so updating the image below installs the new release.
+    - name: Restore lightwalletd
+      id: cache
+      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae #v5.0.5
+      with:
+        path: ${{ runner.temp }}/lightwalletd
+        key: lightwalletd-v0.5.3-123a165ae7f2707231b909c4e24f3173a9516eb0c9906f9517cddb4bf4e73fb1
+    - name: Copy lightwalletd from its Docker image
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        container=$(docker create electriccoinco/lightwalletd:v0.5.3@sha256:123a165ae7f2707231b909c4e24f3173a9516eb0c9906f9517cddb4bf4e73fb1)
+        mkdir -p "$RUNNER_TEMP/lightwalletd"
+        docker cp "$container:/usr/local/bin/lightwalletd" "$RUNNER_TEMP/lightwalletd/lightwalletd"
+        docker rm "$container"
+    - name: Add lightwalletd to PATH
+      shell: bash
+      run: echo "$RUNNER_TEMP/lightwalletd" >> "$GITHUB_PATH" # zizmor: ignore[github-env] -- a runner temp path, not input

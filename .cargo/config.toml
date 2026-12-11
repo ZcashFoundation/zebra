@@ -20,3 +20,24 @@ incompatible-rust-versions = "fallback"
 [profile.profiling]
 inherits = "release"
 debug = true
+
+# One command per test tier, which CI and forks run. Every tier builds with the
+# features of `test-tier`, so one build serves all tiers, and a tier differs only
+# in its profile and its ignored-test selection. See
+# `docs/decisions/testing/0005-test-architecture-refactor.md`.
+[alias]
+test-tier = [
+    "nextest", "run", "--locked",
+    "--features", "default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload",
+]
+# Unit and integration tests: everything that needs no outside network.
+test-integration = ["test-tier"]
+# Tests that need public Zcash peers.
+test-live = ["test-tier", "--profile", "live", "--run-ignored", "only", "-p", "zebrad", "--test", "zebrad-tests"]
+# Tests that need a chain disk. Narrow them to one disk module with `-E`.
+# Selecting the `zebra-utils` test builds the `zebra-checkpoints` binary that
+# the checkpoint tests run.
+test-e2e = [
+    "test-tier", "--profile", "e2e", "--run-ignored", "only",
+    "-p", "zebrad", "-p", "zebra-utils", "--test", "zebrad-tests", "--test", "build_utils_for_zebrad_tests",
+]

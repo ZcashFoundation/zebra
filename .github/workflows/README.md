@@ -44,6 +44,7 @@ graph TB
   %% CI workflows
   subgraph CI
     Unit[tests-unit.yml]
+    Live[tests-live.yml]
     Lint[lint.yml]
     Coverage[coverage.yml]
     DockerCfg[test-docker.yml]
@@ -64,12 +65,12 @@ graph TB
   end
 
   %% Trigger wiring
-  PR --> Unit & Lint & DockerCfg & CrateBuild & PRGate & IT & Security
+  PR --> Unit & Lint & DockerCfg & CrateBuild & PRGate & IT & Security & Live
   Push --> Unit & Lint & Coverage & PRGate & Docs & Security & ReleaseWorkflow
   ReleaseWorkflow --> ReleaseEvent
   ReleaseEvent --> ReleaseBinaries & DeployNodes
-  Schedule --> IT
-  Manual --> IT & DeployNodes & Cleanup
+  Schedule --> IT & Live
+  Manual --> IT & Live & DeployNodes & Cleanup
 
   %% Build dependency
   ReleaseBinaries --> BuildDocker & PrepareBinaries
@@ -85,7 +86,7 @@ graph TB
   classDef trigger fill:#95a5a6,stroke:#95a5a6,color:white
   class BuildDocker,PrepareBinaries,AttachBinaries primary
   class ReleaseWorkflow,ReleaseBinaries primary
-  class Unit,Lint,Coverage,DockerCfg,CrateBuild,PRGate,Docs,Security secondary
+  class Unit,Lint,Coverage,DockerCfg,CrateBuild,PRGate,Docs,Security,Live secondary
   class IT,FindDisks,Deploy,DeployNodes,DeployPrebuilt,Cleanup secondary
   class PR,Push,ReleaseEvent,Schedule,Manual trigger
 ```
@@ -132,7 +133,7 @@ _The diagram above illustrates the parallel execution patterns in our CI/CD syst
 
 #### GitHub-hosted Runners
 
-- All Unit Tests jobs
+- All Tests and Live Network Tests jobs
 - Standard CI/CD operations
 - Limited to 6-hour runtime
 
@@ -224,13 +225,16 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 
 ### Main Workflows
 
-- **Unit Tests** (`tests-unit.yml`): Linux unit tests via nextest
+- **Tests** (`tests-unit.yml`): the unit and integration test tiers, via `cargo test-integration`
   Pull requests, merge queue runs, and pushes to `main` all use Cargo's `ci-test` profile.
   It builds workspace crates at optimisation level 1 and dependencies at level 3, with
   cross-crate LTO disabled and build scripts and proc-macros kept at optimisation level 0.
   Nextest runs at most two of the grouped proof-heavy tests at a time. The `zebrad` build
   script tracks Git HEAD for version diagnostics, so a new revision can rebuild `zebrad` while
   reusing dependency artifacts.
+- **Live Network Tests** (`tests-live.yml`): the `live` test tier, via `cargo test-live`. Runs weekly,
+  on request, and on PRs that change `zebrad/tests/live/`. It never blocks a merge, because the result
+  depends on public peers. A scheduled failure opens a `ci-fail/live` issue.
 - **Lint** (`lint.yml`): Clippy, fmt, deny, features, docs build checks
 - **Coverage** (`coverage.yml`): llvm-cov with nextest, uploads to Codecov
 - **Test Docker Config** (`test-docker.yml`): Validates zebrad configs against built test image

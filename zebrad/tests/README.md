@@ -30,8 +30,8 @@ zebrad/tests/
 | Profile | Scope | Used by |
 | --------- | ------- | --------- |
 | `default` | unit + integration | Local dev |
-| `ci` | unit + integration | PR CI (tests-unit.yml) |
-| `live` | `live::` | Weekly advisory CI |
+| `ci` | unit + integration | Tests (`tests-unit.yml`), on every PR |
+| `live` | `live::` | Live Network Tests (`tests-live.yml`), weekly |
 | `e2e` | `e2e::`, narrowed by `--filter-expr` | GCP CI |
 
 ## Keeping the gate bounded
