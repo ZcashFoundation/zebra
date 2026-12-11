@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Stopped advertising and serving next-upgrade and higher-version mempool transactions to pre-upgrade peers one block before a network upgrade activates, avoiding peer disconnects at activation boundaries.
+time: 2026-12-11T01:52:00.000000000Z

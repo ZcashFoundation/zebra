@@ -2295,3 +2295,266 @@ async fn connection_yields_during_no_reply_message_flood_awaiting_response() {
 
     connection_join_handle.abort();
 }
+
+/// At `activation_height - 1`, the mempool resets for the upcoming network upgrade while
+/// pre-upgrade peers remain connected. Connections to peers below the next block's minimum
+/// protocol version (or below the transaction format's minimum version) must not receive
+/// next-upgrade transaction advertisements or raw V7 transactions.
+#[tokio::test(start_paused = true)]
+async fn connection_skips_next_upgrade_transactions_for_obsolete_peer() {
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+    use chrono::Utc;
+    use zebra_chain::{
+        chain_tip::mock::MockChainTipSender,
+        parameters::{Network, NetworkUpgrade},
+    };
+
+    use crate::{
+        constants::CURRENT_NETWORK_PROTOCOL_VERSION,
+        peer::{ConnectedAddr, ConnectionInfo, MinimumPeerVersion},
+        peer_set::ActiveConnectionCounter,
+        protocol::{
+            external::{types::Version, AddrInVersion},
+            types::PeerServices,
+        },
+        VersionMessage,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let testnet = Network::new_default_testnet();
+    let nu8_activation = NetworkUpgrade::Nu8
+        .activation_height(&testnet)
+        .expect("public Testnet schedules NU8");
+    let before_nu8 = nu8_activation
+        .previous()
+        .expect("NU8 activation is above genesis");
+    let two_before_nu8 = before_nu8
+        .previous()
+        .expect("NU8 activation is at least two blocks above genesis");
+
+    let pre_nu8_version = Version(170_180);
+    let nu8_version = Version(170_200);
+
+    let v7_tx = UnminedTx::from(Arc::new(
+        transaction::Transaction::smallest_v7_coinbase(&testnet, nu8_activation)
+            .expect("smallest V7 coinbase is valid"),
+    ));
+    assert!(matches!(v7_tx.id, transaction::UnminedTxId::Witnessed(_)));
+
+    let legacy_block: Block = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .expect("block vector is valid");
+    let pre_nu8_tx = UnminedTx::from(&legacy_block.transactions[0]);
+
+    let spawn_connection = |remote_version: Version, initial_tip: block::Height| {
+        let (peer_inbound_tx, peer_inbound_rx) = mpsc::channel(4);
+        let (peer_outbound_tx, peer_outbound_rx) = mpsc::channel(4);
+        let error_converter: fn(mpsc::SendError) -> SerializationError = |_| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "peer outbound message stream was closed",
+            )
+            .into()
+        };
+        let peer_sink = peer_outbound_tx.sink_map_err(error_converter);
+
+        let inbound_service: MockService<Request, Response, PanicAssertion> =
+            MockService::build().finish();
+        let (client_tx, client_rx) = mpsc::channel(1);
+        let (_block_advert_tx, block_advert_rx) = tokio::sync::mpsc::channel(4);
+        let error_slot = ErrorSlot::default();
+        let (minimum_version, best_tip): (_, MockChainTipSender) =
+            MinimumPeerVersion::with_mock_chain_tip(&testnet);
+        best_tip.send_best_tip_height(Some(initial_tip));
+
+        let addr: SocketAddr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8233).into();
+        let services = PeerServices::NODE_NETWORK;
+        let remote = VersionMessage {
+            version: remote_version,
+            services,
+            timestamp: Utc::now(),
+            address_recv: AddrInVersion::new(addr, services),
+            address_from: AddrInVersion::new(addr, services),
+            nonce: Nonce::default(),
+            user_agent: "upgrade boundary test".to_string(),
+            start_height: initial_tip,
+            relay: true,
+        };
+        let connection_info = ConnectionInfo {
+            connected_addr: ConnectedAddr::Isolated,
+            remote,
+            negotiated_version: std::cmp::min(remote_version, CURRENT_NETWORK_PROTOCOL_VERSION),
+            early_block_relay: false,
+        };
+
+        let connection = Connection::new(
+            inbound_service.clone(),
+            (
+                client_rx,
+                block_advert_rx,
+                minimum_version,
+                tokio::sync::watch::channel(crate::BanList::default()).1,
+            ),
+            error_slot.clone(),
+            peer_sink,
+            ActiveConnectionCounter::new_counter().track_connection(),
+            Arc::new(connection_info),
+            Vec::new(),
+        );
+        let task = tokio::spawn(connection.run(peer_inbound_rx));
+
+        (
+            task,
+            client_tx,
+            peer_inbound_tx,
+            peer_outbound_rx,
+            inbound_service,
+            error_slot,
+            best_tip,
+        )
+    };
+
+    // 1. Pre-NU8 peer (170180) at tip = NU8 - 1 must stay connected, receive no unsolicited V7
+    //    `inv` or `tx`, receive an empty `inv` on `mempool`, and receive `notfound` on `getdata`.
+    let (
+        old_task,
+        mut old_client_tx,
+        mut old_peer_in,
+        mut old_outbound,
+        mut old_inbound_svc,
+        old_errors,
+        old_tip,
+    ) = spawn_connection(pre_nu8_version, before_nu8);
+
+    for request in [
+        Request::AdvertiseTransactionIds(HashSet::from([v7_tx.id]), None),
+        Request::PushTransaction(v7_tx.clone(), None),
+    ] {
+        let (tx, rx) = oneshot::channel();
+        old_client_tx
+            .send(ClientRequest {
+                request,
+                tx,
+                span: Span::none(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(rx.await.unwrap().unwrap(), Response::Nil);
+        assert_eq!(old_outbound.next().now_or_never(), None);
+        assert!(old_errors.try_get_error().is_none());
+    }
+
+    old_peer_in.send(Ok(Message::Mempool)).await.unwrap();
+    old_inbound_svc
+        .expect_request(Request::MempoolTransactionIds)
+        .await
+        .respond(Response::TransactionIds(vec![v7_tx.id]));
+    assert_eq!(old_outbound.next().await, Some(Message::Inv(Vec::new())));
+
+    old_peer_in
+        .send(Ok(Message::GetData(vec![v7_tx.id.into()])))
+        .await
+        .unwrap();
+    old_inbound_svc
+        .expect_request(Request::TransactionsById(HashSet::from([v7_tx.id])))
+        .await
+        .respond(Response::Transactions(vec![InventoryResponse::Available(
+            (v7_tx.clone(), None),
+        )]));
+    assert_eq!(
+        old_outbound.next().await,
+        Some(Message::NotFound(vec![v7_tx.id.into()])),
+    );
+    assert!(old_errors.try_get_error().is_none());
+
+    // Even two blocks before NU8 (when next_block() still allows 170180), a pre-NU8 peer can still
+    // receive pre-NU8 transactions while V7 transactions remain withheld as `notfound`.
+    old_tip.send_best_tip_height(Some(two_before_nu8));
+    old_peer_in
+        .send(Ok(Message::GetData(vec![
+            pre_nu8_tx.id.into(),
+            v7_tx.id.into(),
+        ])))
+        .await
+        .unwrap();
+    old_inbound_svc
+        .expect_request(Request::TransactionsById(HashSet::from([
+            pre_nu8_tx.id,
+            v7_tx.id,
+        ])))
+        .await
+        .respond(Response::Transactions(vec![
+            InventoryResponse::Available((pre_nu8_tx.clone(), None)),
+            InventoryResponse::Available((v7_tx.clone(), None)),
+        ]));
+    assert_eq!(old_outbound.next().await, Some(Message::Tx(pre_nu8_tx)),);
+    assert_eq!(
+        old_outbound.next().await,
+        Some(Message::NotFound(vec![v7_tx.id.into()])),
+    );
+    old_task.abort();
+
+    // 2. NU8 peer (170200) at tip = NU8 - 1 still receives V7 `inv` and `tx` messages normally.
+    let (
+        new_task,
+        mut new_client_tx,
+        mut new_peer_in,
+        mut new_outbound,
+        mut new_inbound_svc,
+        new_errors,
+        _new_tip,
+    ) = spawn_connection(nu8_version, before_nu8);
+
+    let (tx, rx) = oneshot::channel();
+    new_client_tx
+        .send(ClientRequest {
+            request: Request::AdvertiseTransactionIds(HashSet::from([v7_tx.id]), None),
+            tx,
+            span: Span::none(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        new_outbound.next().await,
+        Some(Message::Inv(vec![v7_tx.id.into()])),
+    );
+    assert_eq!(rx.await.unwrap().unwrap(), Response::Nil);
+
+    let (tx, rx) = oneshot::channel();
+    new_client_tx
+        .send(ClientRequest {
+            request: Request::PushTransaction(v7_tx.clone(), None),
+            tx,
+            span: Span::none(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(new_outbound.next().await, Some(Message::Tx(v7_tx.clone())),);
+    assert_eq!(rx.await.unwrap().unwrap(), Response::Nil);
+
+    new_peer_in.send(Ok(Message::Mempool)).await.unwrap();
+    new_inbound_svc
+        .expect_request(Request::MempoolTransactionIds)
+        .await
+        .respond(Response::TransactionIds(vec![v7_tx.id]));
+    assert_eq!(
+        new_outbound.next().await,
+        Some(Message::Inv(vec![v7_tx.id.into()])),
+    );
+
+    new_peer_in
+        .send(Ok(Message::GetData(vec![v7_tx.id.into()])))
+        .await
+        .unwrap();
+    new_inbound_svc
+        .expect_request(Request::TransactionsById(HashSet::from([v7_tx.id])))
+        .await
+        .respond(Response::Transactions(vec![InventoryResponse::Available(
+            (v7_tx.clone(), None),
+        )]));
+    assert_eq!(new_outbound.next().await, Some(Message::Tx(v7_tx)));
+    assert!(new_errors.try_get_error().is_none());
+    new_task.abort();
+}
