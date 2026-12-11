@@ -56,7 +56,7 @@ graph TB
 
   %% Integration tests on GCP
   subgraph GCP Integration
-    IT[zfnd-ci-integration-tests-gcp.yml]
+    IT[tests-e2e.yml]
     FindDisks[zfnd-find-cached-disks.yml]
     Deploy[zfnd-deploy-integration-tests-gcp.yml]
     DeployNodes[zfnd-deploy-nodes-gcp.yml]
@@ -247,7 +247,7 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Security Analysis** (`zizmor.yml`): GitHub Actions security lint (SARIF)
 - **Release** (`release.yml`): Creates or updates Release PRs with release-plz, then uses `ZcashFoundation/cargo-release` and native Cargo to reconcile crates, tags, and one `zebrad` GitHub Release. See the [release process](../../book/src/dev/release-process.md#release-candidate--release-process) for operational instructions.
 - **Release Binaries** (`release-binaries.yml`): Orchestrates release images, prepares and attaches downloadable binaries, and supports manual preparation validation without release attachment
-- **Integration Tests on GCP** (`zfnd-ci-integration-tests-gcp.yml`): E2E tests, cached chain disks, and lightwalletd flows
+- **End-to-End Tests** (`tests-e2e.yml`): the `e2e` tier, with one job for each test that builds or reads a chain disk. The `E2E_BACKEND` variable chooses where the jobs run.
 - **Sync main to next** (`sync-next.yml`): Keeps the `sync/main-to-next` branch at `main` and opens its pull request into the [`next` branch](../../book/src/dev/next-branch.md)
 
 ### Supporting/Reusable Workflows
@@ -324,7 +324,7 @@ selecting the tests for one chain disk.
 Weekly runs include:
 
 - Full Mainnet synchronization
-- Go lightwalletd cached-state tests (`lwd-sync-update`, `lwd-rpc-send-tx`, `lwd-grpc-wallet`), which also run in manual runs and on PRs labeled `run-stateful-tests`, but not on `main` pushes
+- Go lightwalletd cached-state tests (the `e2e::mainnet::tip_lwd` module), which also run in manual runs and on PRs labeled `run-stateful-tests`, but not on `main` pushes
 - Extended integration suites
 - Resource cleanup
 

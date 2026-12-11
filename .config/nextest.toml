@@ -108,7 +108,8 @@ filter = '''
 test-group = 'heavy-proving'
 
 # --- E2E Profile ---
-# CI runs one disk module per job, such as -E 'test(/^e2e::mainnet::tip::/)'.
+# CI runs one test per job, each on its own copy of its disk, such as
+# -E 'test(=e2e::mainnet::tip::sync_update)'.
 
 [profile.e2e]
 fail-fast = false
