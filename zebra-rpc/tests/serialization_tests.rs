@@ -240,6 +240,12 @@ fn test_get_address_balance() -> Result<(), Box<dyn std::error::Error>> {
         Some(zebra_chain::block::Height(123))
     );
 
+    // Chain info is all or nothing: a response with only one of `hash` and `height` is invalid.
+    let hash_only = format!(r#"{{"balance":1,"received":2,"hash":"{wire_hash}"}}"#);
+    assert!(serde_json::from_str::<GetAddressBalanceResponse>(&hash_only).is_err());
+    let height_only = r#"{"balance":1,"received":2,"height":123}"#;
+    assert!(serde_json::from_str::<GetAddressBalanceResponse>(height_only).is_err());
+
     // The tip getters must not shadow `std::hash::Hash::hash` in method-call syntax.
     {
         use std::hash::Hash;

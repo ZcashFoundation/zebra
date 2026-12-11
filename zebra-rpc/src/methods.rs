@@ -4875,6 +4875,7 @@ impl GetAddressBalanceRequest {
     Getters,
     new,
 )]
+#[serde(try_from = "DGetAddressBalanceResponse")]
 pub struct GetAddressBalanceResponse {
     /// The total transparent balance.
     balance: u64,
@@ -4910,6 +4911,37 @@ impl GetAddressBalanceResponse {
         self.hash = Some(hash);
         self.height = Some(height);
         self
+    }
+}
+
+/// An intermediate type used to deserialize [`GetAddressBalanceResponse`].
+#[derive(serde::Deserialize)]
+struct DGetAddressBalanceResponse {
+    balance: u64,
+    received: u64,
+    #[serde(default, with = "opthex")]
+    hash: Option<block::Hash>,
+    #[serde(default)]
+    height: Option<block::Height>,
+}
+
+impl TryFrom<DGetAddressBalanceResponse> for GetAddressBalanceResponse {
+    type Error = &'static str;
+
+    fn try_from(response: DGetAddressBalanceResponse) -> std::result::Result<Self, Self::Error> {
+        let DGetAddressBalanceResponse {
+            balance,
+            received,
+            hash,
+            height,
+        } = response;
+
+        let response = Self::new(balance, received);
+        match (hash, height) {
+            (None, None) => Ok(response),
+            (Some(hash), Some(height)) => Ok(response.with_chain_info(hash, height)),
+            _ => Err("chain info must include both `hash` and `height`"),
+        }
     }
 }
 
