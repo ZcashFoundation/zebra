@@ -500,3 +500,122 @@ async fn start_server_and_get_client() -> Result<(
         mempool_change_sender,
     ))
 }
+
+/// Permanently rejected ~1.8 MB V7 PQ transactions submitted through lightwalletd
+/// `SendTransaction` must not be kept in the background RPC retry queue across blocks.
+#[tokio::test(start_paused = true)]
+async fn send_transaction_does_not_retry_permanent_v7_pq_rejection() {
+    use tokio::sync::oneshot;
+    use zebra_chain::{
+        block::Height,
+        serialization::ZcashSerialize,
+        transaction::{self, LockTime, Transaction, UnminedTx},
+        transparent::{
+            self, OutPoint, PqFormat, PqInput, PqLock, PqOutput, PqScheme, PQ_COMMITMENT_LEN,
+        },
+    };
+    use zebra_consensus::error::TransactionError;
+
+    use crate::lightwalletd::{
+        compact_tx_streamer_server::CompactTxStreamer, server::LightwalletdRPC, RawTransaction,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let mut mempool: MockMempool = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut read_state: MockReadState = MockService::build().for_unit_tests();
+
+    let (chain_tip, chain_tip_sender) = MockChainTip::new();
+    chain_tip_sender.send_best_tip_height(Height(1));
+    let (mempool_change_sender, _) = broadcast::channel(1);
+    let (_misbehavior_tx, misbehavior_rx) = tokio::sync::watch::channel(None);
+
+    let (rpc, _rpc_tx_queue) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "lightwalletd test",
+        Buffer::new(mempool.clone(), 5),
+        Buffer::new(state, 1),
+        Buffer::new(read_state.clone(), 5),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        chain_tip.clone(),
+        MockAddressBookPeers::default(),
+        misbehavior_rx,
+        None,
+    );
+
+    let service = LightwalletdRPC {
+        rpc: rpc.clone(),
+        read_state: Buffer::new(read_state.clone(), 5),
+        mempool: Buffer::new(mempool.clone(), 5),
+        latest_chain_tip: chain_tip,
+        mempool_change: MempoolTxSubscriber::new(mempool_change_sender),
+        network: Mainnet,
+    };
+
+    let pq_tx = Arc::new(Transaction::test_v7(
+        vec![],
+        vec![],
+        vec![PqInput {
+            outpoint: OutPoint {
+                hash: transaction::Hash([0x44; 32]),
+                index: 0,
+            },
+            sequence: u32::MAX,
+            unlock_script: transparent::Script::new(&vec![0x51; 1_800_000]),
+        }],
+        vec![PqOutput {
+            value: 50_000.try_into().expect("valid amount"),
+            lock: PqLock {
+                format: PqFormat::ZERO,
+                scheme: PqScheme::BONSAI,
+                commitment: [0xbb; PQ_COMMITMENT_LEN],
+            },
+        }],
+        LockTime::unlocked(),
+        Height(1_000),
+    ));
+    let raw_bytes = pq_tx
+        .zcash_serialize_to_vec()
+        .expect("v7 transaction serializes");
+    assert!(raw_bytes.len() > 1_800_000);
+
+    let send_task = tokio::spawn(async move {
+        service
+            .send_transaction(tonic::Request::new(RawTransaction {
+                data: raw_bytes,
+                height: 0,
+            }))
+            .await
+    });
+
+    let (rsp_tx, rsp_rx) = oneshot::channel();
+    let _ = rsp_tx.send(Err(
+        Box::new(TransactionError::NonStandardInputs) as BoxError
+    ));
+    mempool
+        .expect_request(mempool::Request::Queue(vec![UnminedTx::from(pq_tx).into()]))
+        .await
+        .respond(mempool::Response::Queued(vec![Ok(rsp_rx)]));
+
+    let response = send_task
+        .await
+        .expect("task completes")
+        .expect("gRPC returns SendResponse")
+        .into_inner();
+    assert_eq!(response.error_code, -25);
+
+    for height in 2..=6 {
+        chain_tip_sender.send_best_tip_height(Height(height));
+        tokio::time::advance(Duration::from_secs(160)).await;
+        tokio::task::yield_now().await;
+    }
+
+    mempool.expect_no_requests().await;
+    read_state.expect_no_requests().await;
+    drop(rpc);
+}

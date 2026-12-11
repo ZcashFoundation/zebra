@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Stopped keeping accepted or permanently rejected transactions from `sendrawtransaction` and `lightwalletd` `SendTransaction` in the background retry queue across upcoming blocks, avoiding retaining up to ~40 MB of rejected V7 post-quantum transactions and re-verifying them for five blocks.
+time: 2026-12-11T03:26:00.000000002Z

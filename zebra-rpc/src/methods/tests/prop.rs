@@ -790,10 +790,10 @@ proptest! {
             let spacing = chrono::Duration::seconds(150);
             tokio::time::advance(spacing.to_std().unwrap()).await;
 
-            // the runner will made a new call to TransactionsById
+            // the runner will make a new call to TransactionsByMinedId
             let mut transactions_hash_set = HashSet::new();
-            transactions_hash_set.insert(tx_unmined.id);
-            let expected_request = mempool::Request::TransactionsById(transactions_hash_set);
+            transactions_hash_set.insert(transaction_hash);
+            let expected_request = mempool::Request::TransactionsByMinedId(transactions_hash_set);
             let response = mempool::Response::Transactions(vec![]);
 
             mempool
@@ -858,7 +858,7 @@ proptest! {
                 let expected_request = mempool::Request::Queue(vec![tx_unmined.clone().into()]);
 
                 // insert to hs we will use later
-                transactions_hash_set.insert(tx_unmined.id);
+                transactions_hash_set.insert(tx_unmined.id.mined_id());
 
                 // fail the mempool insertion
                 mempool
@@ -875,8 +875,8 @@ proptest! {
             let spacing = chrono::Duration::seconds(150);
             tokio::time::advance(spacing.to_std().unwrap()).await;
 
-            // the runner will made a new call to TransactionsById querying with both transactions
-            let expected_request = mempool::Request::TransactionsById(transactions_hash_set);
+            // the runner will make a new call to TransactionsByMinedId querying with both transactions
+            let expected_request = mempool::Request::TransactionsByMinedId(transactions_hash_set);
             let response = mempool::Response::Transactions(vec![]);
 
             mempool

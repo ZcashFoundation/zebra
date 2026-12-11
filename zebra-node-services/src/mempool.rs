@@ -260,3 +260,17 @@ pub enum CreatedOrSpent {
     /// Indicates that an output was spent by a mempool transaction.
     Spent,
 }
+
+/// Marker error in an [`Error::source`](std::error::Error::source) chain indicating that a
+/// mempool rejection will not succeed on subsequent block retries (for example, permanent
+/// consensus invalidity, standardness policy rejection, or a transaction already in state/mempool).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct NonRetryableError;
+
+impl std::fmt::Display for NonRetryableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("mempool rejection is not retryable")
+    }
+}
+
+impl std::error::Error for NonRetryableError {}
