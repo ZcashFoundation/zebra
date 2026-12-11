@@ -40,7 +40,8 @@ zebrad/tests/
 - `default` and `ci` retain the unit/integration scope and use a conservative
   twenty-minute outer backstop, above the in-test deadlines and cleanup allowance.
   Use the `live` and `e2e` profiles for tests that need public peers or a chain
-  disk. The CI command runs no ignored tests, so `#[ignore]` keeps a test out of PR CI.
+  disk. PR CI runs no ignored tests except `integration::lightwalletd::`, which it runs
+  after installing lightwalletd, so `#[ignore]` keeps other tests out of PR CI.
 - Local startup, configuration, conflict, and RPC checks disable public seeders
   and peer-cache loading. Wait for the resource or response being tested, not a
   fixed startup sleep. Only tests that actually contact public peers belong in

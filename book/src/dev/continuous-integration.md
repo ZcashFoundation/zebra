@@ -16,9 +16,12 @@ On PRs labeled `run-stateful-tests` and on `main` pushes, Zebra runs [these end-
 - Zebra update syncs from a cached state Google Cloud tip image
 - lightwalletd full syncs from a cached state Google Cloud tip image
 - lightwalletd update syncs from a cached state Google Cloud tip image
-- lightwalletd integration with Zebra JSON-RPC and Light Wallet gRPC calls
+- lightwalletd sends transactions through Zebra JSON-RPC
 
 When a PR is merged to the `main` branch, we also run a Zebra full sync test from genesis.
+
+Every PR also runs the lightwalletd Light Wallet gRPC test on a generated Regtest state, in the Tests workflow.
+
 Some of our builds and tests are repeated on the `main` branch, due to:
 
 - GitHub's cache sharing rules,

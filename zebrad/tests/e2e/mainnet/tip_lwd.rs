@@ -21,12 +21,3 @@ fn lwd_sync_update() -> Result<()> {
 async fn lwd_rpc_send_tx() -> Result<()> {
     crate::common::lightwalletd::send_transaction_test::run().await
 }
-
-/// Test all the rpc methods a wallet connected to lightwalletd can call.
-///
-/// See [`crate::common::lightwalletd::wallet_grpc_test`] for more information.
-#[tokio::test]
-#[ignore = "needs a chain disk and lightwalletd"]
-async fn lwd_grpc_wallet() -> Result<()> {
-    crate::common::lightwalletd::wallet_grpc_test::run().await
-}

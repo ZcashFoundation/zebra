@@ -8,6 +8,8 @@
 //! - **`integration::`** runs several Zebra components together on one machine, in process or
 //!   as child processes, with no outside network. The `integration::zcashd_compat` tests also need
 //!   `zcashd`, so they are ignored by default and run under the `zcashd-compat-*` profiles.
+//!   The `integration::lightwalletd` tests need `lightwalletd` on PATH, so they are ignored by
+//!   default. PR CI installs it and runs them.
 //! - **`live::`** needs public Zcash peers. Each test must finish within 10 minutes.
 //! - **`e2e::`** needs a real chain on disk. `e2e::<network>::build::<disk>` tests save a
 //!   chain disk, and `e2e::<network>::<disk>` tests start from one.
