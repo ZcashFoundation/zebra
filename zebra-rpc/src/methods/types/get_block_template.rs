@@ -335,10 +335,8 @@ impl BlockTemplateResponse {
             template.depends = tx
                 .transaction
                 .transaction
-                .transparent_bundle()
-                .into_iter()
-                .flat_map(|bundle| bundle.vin())
-                .filter_map(|input| transaction_indices.get(input.prevout().hash()).copied())
+                .spent_outpoints()
+                .filter_map(|outpoint| transaction_indices.get(&outpoint.hash.0).copied())
                 .collect();
             template.depends.sort_unstable();
             template.depends.dedup();

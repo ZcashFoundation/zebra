@@ -257,3 +257,74 @@ fn get_transparent_output_address_with_blocks_for_network(network: Network) {
     // Make sure we didn't accidentally skip all vectors
     assert!(valid_addresses > 0);
 }
+
+#[test]
+fn created_outputs_index_legacy_then_pq() {
+    use crate::{
+        amount::Amount,
+        transaction::{LockTime, Transaction},
+        transparent::{
+            created_output, created_outputs, CreatedOutput, OutPoint, Output, PqFormat, PqLock,
+            PqOutput, PqScheme, Script, Utxo,
+        },
+    };
+
+    let legacy0 = Output::new(Amount::try_from(1_000).unwrap(), Script::new(&[0x51]));
+    let legacy1 = Output::new(Amount::try_from(2_000).unwrap(), Script::new(&[0x52]));
+    let pq0 = PqOutput::new(
+        Amount::try_from(3_000).unwrap(),
+        PqLock {
+            format: PqFormat::ZERO,
+            scheme: PqScheme::BONSAI,
+            commitment: [0x11; 32],
+        },
+    );
+    let pq1 = PqOutput::new(
+        Amount::try_from(4_000).unwrap(),
+        PqLock {
+            format: PqFormat::ZERO,
+            scheme: PqScheme::BONSAI,
+            commitment: [0x22; 32],
+        },
+    );
+
+    let tx = Transaction::test_v7(
+        vec![Input::PrevOut {
+            outpoint: OutPoint {
+                hash: transaction::Hash([7; 32]),
+                index: 0,
+            },
+            unlock_script: Script::new(&[]),
+            sequence: u32::MAX,
+        }],
+        vec![legacy0.clone(), legacy1.clone()],
+        Vec::new(),
+        vec![pq0, pq1],
+        LockTime::unlocked(),
+        Height(200),
+    );
+
+    let expected = vec![
+        (0, CreatedOutput::Legacy(legacy0.clone())),
+        (1, CreatedOutput::Legacy(legacy1)),
+        (2, CreatedOutput::Pq(pq0)),
+        (3, CreatedOutput::Pq(pq1)),
+    ];
+    assert_eq!(created_outputs(&tx).collect::<Vec<_>>(), expected);
+    for (index, output) in &expected {
+        assert_eq!(
+            created_output(&tx, u32::try_from(*index).unwrap()),
+            Some(output.clone())
+        );
+    }
+    assert_eq!(created_output(&tx, 4), None);
+
+    assert_eq!(
+        CreatedOutput::Legacy(legacy0.clone()).into_utxo(Height(10), false),
+        Utxo::new(legacy0, Height(10), false),
+    );
+    assert_eq!(
+        CreatedOutput::Pq(pq0).into_utxo(Height(10), false),
+        Utxo::new_pq(pq0, Height(10), false),
+    );
+}

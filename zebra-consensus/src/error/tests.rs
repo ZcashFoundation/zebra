@@ -83,8 +83,7 @@ fn v7_errors_have_their_misbehavior_scores() {
 }
 
 /// A transaction that breaks a rule for post-quantum (PQ) spends that holds on every chain earns a
-/// ban-worthy mempool misbehaviour score. Whether the coin of a PQ input is in the best chain
-/// depends on the tip, so a peer can relay that transaction honestly.
+/// ban-worthy mempool misbehaviour score.
 #[test]
 fn pq_spend_errors_have_their_misbehavior_scores() {
     for error in [
@@ -93,11 +92,6 @@ fn pq_spend_errors_have_their_misbehavior_scores() {
     ] {
         assert_eq!(error.mempool_misbehavior_score(), 100, "{error:?}");
     }
-
-    assert_eq!(
-        TransactionError::PqInputNotInBestChain { pq_input_index: 0 }.mempool_misbehavior_score(),
-        0
-    );
 }
 
 /// Internal double-spends (duplicate transparent outpoints or shielded nullifiers within a single
