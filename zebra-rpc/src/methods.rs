@@ -257,20 +257,19 @@ pub trait Rpc {
     /// The addresses can include post-quantum (PQ) lookup strings. A lookup string is a ZIP 316
     /// Revision 2 `tu` Unified Address whose only receiver is one PQ receiver. The balance and
     /// the received total then include the PQ coins locked to the key that the string names. A
-    /// key whose scheme consensus rules do not define holds no coins, so it adds zero. The node
-    /// reads both kinds at one best chain tip. At most 10,000 addresses of both kinds are
-    /// accepted.
+    /// key whose scheme consensus rules do not define holds no coins, so it adds zero. At most
+    /// 10,000 addresses of both kinds are accepted.
     ///
     /// Like zcashd, Zebra accepts either an object with an `addresses` array or a single
     /// transparent address string, and returns both `balance` and `received` as integer Zatoshis.
     ///
     /// `chainInfo` is a Zebra extension that zcashd doesn't document. It defaults to `false`, so
     /// zcashd-style requests keep their response shape. When it is `true`, Zebra also includes the
-    /// chain tip `hash` and `height` from the same state snapshot as the balance. With PQ lookup
-    /// strings, the tip comes from the transparent index snapshot. The PQ balance is read
-    /// separately, and Zebra checks that the best chain tip is the same before and after the
-    /// reads. If the state has no blocks yet, the request
-    /// fails with a `No blocks in state` error instead of returning a balance without chain info.
+    /// chain tip `hash` and `height` from the same state snapshot as the transparent balance.
+    /// The PQ balance is read separately, and Zebra checks that the best chain tip is the same
+    /// before and after the reads, so the PQ part is not guaranteed to match the returned tip.
+    /// If the state has no blocks yet, the request fails with a `No blocks in state` error
+    /// instead of returning a balance without chain info.
     ///
     /// The RPC documentation says that the returned object has a string `balance` field, but
     /// zcashd actually [returns an
