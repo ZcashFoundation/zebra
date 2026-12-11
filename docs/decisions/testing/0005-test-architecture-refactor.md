@@ -1,154 +1,140 @@
 ---
 status: accepted
-date: 2026-04-08
+date: 2026-12-06
 story: Refactor test architecture for scalability, discoverability, and simplified CI configuration. https://github.com/ZcashFoundation/zebra/issues/10136
 ---
 
-# Module-Based Test Architecture with Structural Categorization
+# Test Tiers Named After What a Test Needs to Run
 
 ## Context & Problem Statement
 
-Zebra's integration tests lived in a single 4,440-line file (`zebrad/tests/acceptance.rs`) containing 68 test functions that spanned CLI smoke tests, RPC endpoint tests, full chain sync tests, lightwalletd gRPC tests, regtest mode tests, checkpoint generation, and database migration tests. This monolith was supported by a nextest configuration with 23 profiles — almost all targeting a single test function by exact name — plus a manually maintained exclusion denylist of 14 test names in the `all-tests` profile.
+Zebra's `zebrad` tests build into one test binary, `zebrad-tests`. Its top-level modules sort the tests into tiers. Until this revision, the tiers were `unit::`, `integration::`, `stateful::`, and `e2e::`.
 
-Test gating was fragmented across three overlapping mechanisms:
+Those tier names did not tell you where a test can run:
 
-1. `#[ignore]` attributes on stateful/slow test functions
-2. Feature flags (`lightwalletd-grpc-tests`, `zebra-checkpoints`, `indexer`)
-3. Environment variable early-returns (`TEST_LARGE_CHECKPOINTS`, `TEST_SYNC_TO_CHECKPOINT`, `TEST_SYNC_PAST_CHECKPOINT`, `TEST_LIGHTWALLETD`)
+- Most `unit::` tests start a `zebrad` process.
+- Some `stateful::` tests start from an empty state, such as `sync_to_mandatory_checkpoint_*` and `lwd_integration`.
+- Some `e2e::` tests need a synced chain on disk, such as `generate_checkpoints_*` and `lwd_sync_full`.
 
-Adding a new stateful test required changes in four places: the test function, the nextest exclusion denylist, a new nextest profile, and the CI workflow. This made the test system fragile and resistant to contribution.
+Because the tier did not say what a test needs, each CI workflow listed its tests by name. Nothing checked those lists. Seven tests ran in no workflow, and two of them broke without anyone noticing. Other tests ran but never reached an assertion, such as memory measurements that return early when an environment variable is missing.
 
 ## Priorities & Constraints
 
-- **Zero-config test addition**: Adding a new test should require placing a function in the right module file — no config changes.
-- **Structural discoverability**: Test categories should be visible in the directory structure, not encoded in config files.
-- **CI simplification**: Reduce the nextest profile count and eliminate the manual exclusion denylist.
-- **Compilation efficiency**: Minimize link-time overhead from multiple test binaries.
-- **Stable contracts**: Use module paths as the durable scheduling contract. Function names may stay stable when still accurate, but CI filters must target exact module paths rather than relying on global test-name uniqueness.
-- **Feature-gate preservation**: Keep `#[cfg(feature = "...")]` gates for tests that pull in optional compile-time dependencies (tonic/protobuf for lightwalletd, zebra-checkpoints binary).
+- **New tests need no CI edits.** Putting a test in the right module must be enough to run it.
+- **One rule decides everything.** The same property decides a test's module, its nextest profile, and its CI job.
+- **Any runner works.** Tests that need a synced chain run on GCP virtual machines today, and are moving to Kubernetes Jobs. A fork must be able to run every test that needs no synced chain without cloud credentials.
+- **PRs stay fast.** PR CI must not depend on public peers or on a synced chain.
+- **Real-network tests stay real.** Regtest cannot replace tests whose subject is the real Zcash network: checkpoint sync, sync past the mandatory checkpoint, full sync, checkpoint generation, and the live peer handshake.
+- **Go lightwalletd stays supported.** Its tests keep running.
 
 ## Considered Options
 
-1. **Status quo with incremental cleanup**: Keep `acceptance.rs`, add comments, improve the nextest denylist.
-2. **Multiple top-level test binaries**: Split into `unit.rs`, `integration.rs`, `stateful.rs` — each compiles as its own binary.
-3. **Single binary with module-path categorization**: Use `autotests = false` with one `[[test]]` entry. Organize tests into `unit/`, `integration/`, `stateful/`, and `e2e/` module directories. Use nextest regex filters on module paths.
-4. **Two binaries (fast + stateful)**: Separate binary for stateful tests with a `required-features` gate to avoid compiling them on PR runners.
+1. **Keep the old tiers, and check the workflow lists.** PR #12751 did this with a 251-line script that reads workflow files.
+2. **New tiers, plus a table of what each test needs.** Runners read a data file to build their jobs.
+3. **New tiers, and each CI job runs a whole module.** The module path says what a test needs.
+4. **Option 3, with a second test binary** for tests that need outside resources, instead of `#[ignore]`.
 
 ### Pros and Cons of the Options
 
-#### Option 1: Status quo
+#### Option 1: Old tiers and a list check
 
-- Bad: Every new test requires 4-place coordination. The 14-entry denylist keeps growing.
+- Good: Smallest change.
+- Bad: Every new test still needs a workflow edit.
+- Bad: The script must understand workflow expressions. It accepted a misspelled Testnet test name whenever the Mainnet name was correct.
 
-#### Option 2: Multiple top-level binaries
+#### Option 2: Table of test needs
 
-- Good: Clear separation. Each binary can have different compile features.
-- Bad: Each `.rs` file in `tests/` re-links the entire `zebrad` crate. Three binaries = three link operations. Nextest filtering works on binary name, not module path — less granular.
+- Good: Records each test's needs in one public file.
+- Bad: The table is a second list that can drift from the code. The module path can carry the same information.
 
-#### Option 3: Single binary with modules
+#### Option 3: Each job runs a whole module
 
-- Good: One link operation. Module paths give nextest fine-grained filtering (`test(/^unit::/)`). Adding tests requires zero config changes. Directory structure is self-documenting.
-- Bad: All tests always compile (including stateful test code on PR runners). Any change to any module recompiles the binary.
+- Good: A new test runs because of where you put it.
+- Good: Uses nextest features directly: profiles, default filters, and module filters.
+- Bad: Moves many tests and renames the profiles that CI and documentation use.
 
-#### Option 4: Two binaries (fast + stateful)
+#### Option 4: Two test binaries
 
-- Good: Stateful tests can be feature-gated to avoid compiling on PR runners. Fast binary stays lean.
-- Bad: Two link operations. Shared helpers need to be in a common crate or duplicated. More complex Cargo.toml.
+- Good: PR runners would not compile tests they never run.
+- Bad: Links `zebrad` twice. The April 2026 version of this ADR chose one binary to avoid that, and no measurement shows the single binary is too slow.
 
 ## Decision Outcome
 
-Chosen option: [Option 3: Single binary with module-path categorization]
+Chosen option: [Option 3: Each job runs a whole module]
 
-At Zebra's current scale (~75 integration tests, ~4,400 lines of test code), the compilation overhead of always including stateful and E2E test code is negligible compared to the architectural clarity gained. The single-binary approach eliminates link-time duplication and makes the module hierarchy the single source of truth for test categorization.
+### Tiers
 
-The module structure maps directly to four tiers:
+Each tier needs one thing more than the tier above it. Put a test in the first tier where it can pass.
 
-```
-zebrad/tests/
-  main.rs                 # mod common; mod unit; mod integration; mod stateful; mod e2e;
-  unit/                   # Fast: CLI, config, end-of-support (<1 min)
-  integration/            # Zebrad process, regtest, and bounded sync behavior; no cached state
-    sync.rs, rpc.rs, database.rs, regtest.rs, network.rs, trusted_chain.rs
-  stateful/               # Requires cached blockchain state or runtime lightwalletd (30 min - days)
-    sync.rs, rpc.rs, lightwalletd.rs, indexer.rs
-  e2e/                    # Full-system public-network flows (hours - days)
-    sync.rs, network.rs, trusted_chain.rs, checkpoints.rs, lightwalletd.rs
-  common/                 # Shared test helpers (not test functions)
-```
+| Tier | What the test needs | Where it lives | When it runs | Workflow |
+|---|---|---|---|---|
+| `unit` | Only its own crate | `src/**/tests` in each crate | Every PR | Tests |
+| `integration` | Several Zebra components together, on one machine, with no outside network | `zebrad/tests/integration/` | Every PR | Tests |
+| `live` | Public Zcash peers | `zebrad/tests/live/` | Weekly | Live Network Tests |
+| `e2e` | A real chain on disk, which the test reads or builds | `zebrad/tests/e2e/` | Weekly, or on demand | End-to-End Tests |
 
-`stateful::` and `e2e::` are intentionally separate. `stateful::` means the test
-requires pre-existing Zebra or lightwalletd state, or a runtime lightwalletd
-dependency, usually on a persistent GCP disk. `e2e::` means the test validates a
-whole-system public-network flow such as peer RPC discovery, trusted-chain
-syncer checks, full sync, large checkpoint sync, checkpoint generation, or
-lightwalletd full sync. Some E2E tests also use cached state, but their
-scheduling risk is the end-to-end flow, so they live under `e2e::`.
+Inside a tier, modules name the subject, such as `network`, `rpc`, `sync`, or `database`.
 
-Short public-network sync smoke tests can remain under `integration::` when
-they do not need cached state and stay within the PR-CI budget. They are not
-`stateful::` because they do not need persistent disks, and they are not `e2e::`
-unless their scheduling risk comes from a long whole-system flow.
+Property, vector, and snapshot tests are testing techniques, not tiers. They stay as file names such as `prop.rs` and `vectors.rs`.
 
-### Nextest configuration
+Some `integration` tests need another program: zcashd or Go lightwalletd. These tests live in `integration::zcashd_compat` and `integration::lightwalletd`. Each of these modules gets its own CI job, because the job must install the program. The jobs run weekly, and on PRs that change those tests.
 
-The 23 per-test profiles were replaced with 5 semantic profiles:
+A `live` test must finish within 10 minutes. A `live` test failure never blocks a merge, because the result depends on peers that Zebra does not control. When a local setup can check the same behavior, move the test to `integration`.
 
-| Profile | Purpose | Filter |
-|---------|---------|--------|
-| `default` | Local dev | `not test(/^stateful::/) and not test(/^e2e::/)` |
-| `ci` | PR CI | `not test(/^stateful::/) and not test(/^e2e::/)` |
-| `ci-stateful` | GCP VMs | `test(/^stateful::/)`; CI also passes exact `--filter-expr` |
-| `ci-e2e` | GCP VMs | `test(/^e2e::/)`; CI also passes exact `--filter-expr` |
-| `check-no-git-dependencies` | Release check | `test(=unit::end_of_support::check_no_git_dependencies)` |
+### End-to-end tests
 
-Per-test timeout overrides in `ci-stateful` and `ci-e2e` handle the varying
-runtime requirements (30 min to 20 days) without one profile per test.
+An `e2e` test either builds a chain disk or reads one:
 
-### Env var gate elimination
+- A **builder** saves a new chain disk. Most builders start from an empty disk, and `lwd_cache` starts from the `tip` disk. Builders run for hours or days. Each builder module holds one test.
+- A **reader** starts from a chain that a builder saved.
 
-The scheduling-gate env vars (`TEST_LARGE_CHECKPOINTS`, `TEST_SYNC_TO_CHECKPOINT`, `TEST_SYNC_PAST_CHECKPOINT`) were removed. Tests are now selected structurally: stateful tests live in `stateful::` modules, E2E tests live in `e2e::` modules, and both are excluded by the nextest `default-filter`. The `#[ignore]` attribute remains as a safety net for `cargo test` (without nextest).
+Modules are grouped by network, then named after the chain disk. Builders live in `e2e::<network>::build::<disk>`, such as `e2e::mainnet::build::tip`, and readers in `e2e::<network>::<disk>`, such as `e2e::mainnet::tip`. The `lwd_cache` builder starts from the `tip` disk with an empty lightwalletd cache.
 
-Nextest profiles select the lightwalletd and zcashd-compat tests. Selected tests
-report a failure when required binaries, cached state, or external RPC
-configuration are missing.
+Each `e2e` test runs on its own copy of its starting disk. Separate copies let a runner run the tests in parallel. They also stop one test from seeing another test's changes. Several readers change their disk: for example, `sync_past_mandatory_checkpoint` adds 33,457 blocks, so a second test on the same disk would start from the wrong height.
 
-### Feature flags
+### How CI selects tests
 
-Feature flags were preserved for tests that add compile-time dependencies:
+- **One test binary**, as in the April 2026 decision.
+- **`#[ignore]` with a reason** marks every `live` and `e2e` test, and every test that needs zcashd or Go lightwalletd. The reason names what the test needs, such as `"needs public peers"`. Plain `cargo test` skips these tests and prints the reason.
+- **One nextest profile per tier.** Each profile sets its own default filter. Without one, nextest 0.9.140 uses the `default` profile's filter even when the profile sets `inherits`, while 0.9.152 uses the parent's filter. CI and the Docker image install different nextest versions, so only an explicit filter behaves the same everywhere.
+- **Workflows select by module, never by a hard-coded test name.** For example, a job may add `-E 'test(/^e2e::mainnet::tip::/)'`. nextest runs only the tests that match both this filter and the profile's default filter.
+- **One command per tier.** CI and forks run the same command. It sets the profile, the Cargo features, and which ignored tests to run.
+- **The End-to-End Tests workflow builds its job list** from a listing of the `e2e` tier, and fails when an `e2e` module has no job.
 
-- `#[cfg(feature = "lightwalletd-grpc-tests")]` — pulls in tonic/protobuf
-- `#[cfg(feature = "zebra-checkpoints")]` — requires the zebra-checkpoints binary
-- `#[cfg(feature = "indexer")]` — requires indexer columns
+### Runners
 
-These gates are applied at the narrowest useful scope: whole modules when every
-test in the module needs the feature, and individual test functions when a
-module mixes runtime-only checks with feature-dependent gRPC or binary checks.
+A runner gets the test image, a nextest profile, a module filter, a network, and, for `e2e`, a disk. `docker/entrypoint.sh` already accepts the profile and the filter.
 
-### CI workflow changes
+The End-to-End Tests workflow lists the tests in a module with `cargo nextest list`, and starts one job per listed test, each with a new disk copy. Each job selects its test by the name the listing returned, so a new test in the module gets its own job without a workflow edit. A repository variable chooses where the jobs run: GCP virtual machines today, and Kubernetes Jobs once validated. A fork can point the variable at its own cluster, or leave it unset to skip `e2e`.
 
-- `tests-unit.yml`: Changed `--profile all-tests` to `--profile ci`
-- `zfnd-ci-integration-tests-gcp.yml`: Changed per-test `NEXTEST_PROFILE` values to `ci-stateful` or `ci-e2e` with exact module-path `NEXTEST_FILTER` values such as `test(=stateful::sync::sync_update_mainnet)` or `test(=e2e::sync::sync_full_mainnet)`.
-- `docker/entrypoint.sh`: Added `NEXTEST_FILTER` env var support alongside existing `NEXTEST_PROFILE`; `ci-stateful` and `ci-e2e` fail fast if the filter is missing.
+### Required checks
+
+The required status checks keep their names: `lint`, `pr-gate-result`, `merge-policy`, `test-crates`, and `unit-tests`. To rename `unit-tests` to `tests` later, follow this order. Otherwise every open PR waits for a check that never reports.
+
+1. Make the workflow report both names.
+2. Switch all three branch rulesets to `tests`.
+3. Remove the old name.
 
 ### Expected Consequences
 
-- Adding a new test requires placing a function in the right module — no nextest or CI config changes.
-- The manual exclusion denylist in nextest is eliminated. New stateful and E2E tests are automatically excluded from PR CI by their module path.
-- Test discoverability improves: `cargo nextest list -E 'test(/^stateful::/)'` shows all stateful tests, and `cargo nextest list -E 'test(/^e2e::/)'` shows all E2E tests.
-- The single binary compiles ~4,400 lines of test code regardless of which tests will run. This is acceptable at current scale but should be revisited if the test suite grows 5-10x.
-- `cargo test -p zebrad` (without nextest) will attempt to run non-ignored tests from all categories. The `#[ignore]` attributes on stateful and E2E tests prevent accidental long-running test execution.
+- A new test runs because of its module path. No workflow edit is needed.
+- The module path tells you what a test needs, and whether a fork can run it.
+- The `stateful` tier and the `ci-stateful` profile are removed.
+- Each `e2e` test pays for one disk copy. Today's GCP jobs already create one disk per test.
+- PR runners still compile every tier. Revisit Option 4 if a measurement shows the build time matters.
 
 ### Helpers stay in `zebrad/tests/common/`
 
-The shared test helpers (`failure_messages.rs`, `cached_state.rs`, `test_type.rs`, `launch.rs`, etc.) remain in `zebrad/tests/common/` rather than moving to the `zebra-test` crate. `failure_messages.rs` imports `zebrad::components::sync::end_of_support::EOS_PANIC_MESSAGE_HEADER`, so moving it to `zebra-test` would create a circular dependency. `cached_state.rs` imports from `crate::common::{launch, sync, test_type}`, making it zebrad-specific integration test infrastructure. The `TestType` enum encodes infrastructure requirements (needs cached state, launches lightwalletd, needs RPC server), not scheduling concerns; the scheduling gates removed in this refactor were in the test functions themselves, not in `TestType`.
+The shared test helpers stay in `zebrad/tests/common/` instead of the `zebra-test` crate. `failure_messages.rs` imports `zebrad::components::sync::end_of_support::EOS_PANIC_MESSAGE_HEADER`, so moving it to `zebra-test` would create a circular dependency. `TestType` describes what a test needs, such as cached state or a lightwalletd process. It does not decide when a test runs.
 
 ## Revision History
 
-- 2026-12-02. Removed the lightwalletd and zcashd-compat suite enable flags and
-  moved the live Mainnet handshake to scheduled advisory CI.
+- 2026-12-06. Replaced the `stateful::` and `e2e::` tiers with tiers named after what a test needs: `unit`, `integration`, `live`, and `e2e`. Split `e2e` into builders and readers, with one disk copy per test. CI jobs now select whole modules, never single tests.
+- 2026-12-02. Removed the lightwalletd and zcashd-compat suite enable flags, and moved the live Mainnet handshake to scheduled advisory CI.
+- 2026-04-08. Replaced `acceptance.rs` and 23 single-test nextest profiles with one test binary and the `unit::`, `integration::`, `stateful::`, and `e2e::` modules.
 
 ## More Information
 
-- [Delete Cargo Integration Tests — matklad](https://matklad.github.io/2021/02/27/delete-cargo-integration-tests.html) — the analysis of why single-binary integration tests compile faster
-- [Nextest Per-Test Overrides](https://nexte.st/docs/configuration/per-test-overrides/) — how timeout overrides replace per-test profiles
-- [Nextest Filterset Reference](https://nexte.st/docs/filtersets/reference/) — the `test(/regex/)` syntax used for module-path filtering
+- [Delete Cargo Integration Tests (matklad)](https://matklad.github.io/2021/02/27/delete-cargo-integration-tests.html): why one integration test binary compiles faster
+- [Nextest filterset reference](https://nexte.st/docs/filtersets/reference/): module filters, and how `-E` combines with a profile's default filter
+- [Nextest per-test overrides](https://nexte.st/docs/configuration/per-test-overrides/): timeouts and retries without single-test profiles
