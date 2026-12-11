@@ -28,8 +28,9 @@ use zcash_protocol::{
 use zcash_transparent::bundle::{Bundle, TxOut};
 use zcash_transparent::{
     address::TransparentAddress,
-    builder::{TransparentBuilder, TransparentSigningSet},
+    builder::{NoPqKeys, TransparentBuilder, TransparentSigningSet},
     bundle::OutPoint,
+    sighash::SignableTransparentInput,
 };
 
 use crate::{
@@ -335,6 +336,7 @@ impl Transaction {
         let build_result = builder
             .build(
                 &TransparentSigningSet::new(),
+                &NoPqKeys,
                 &[],
                 &[],
                 UnwrapErr(SysRng),
@@ -619,8 +621,15 @@ impl Transaction {
                 .clone()
                 .apply_signatures(
                     |input| {
-                        let context = V7SignatureContext::Transparent {
-                            index: *input.index(),
+                        let context = match input {
+                            SignableTransparentInput::Legacy(input) => {
+                                V7SignatureContext::Transparent {
+                                    index: *input.index(),
+                                }
+                            }
+                            SignableTransparentInput::Pq(input) => V7SignatureContext::Pq {
+                                index: *input.index(),
+                            },
                         };
                         *sighash_data
                             .signature_hash(&context)
@@ -628,6 +637,7 @@ impl Transaction {
                             .as_ref()
                     },
                     &signing_set,
+                    &NoPqKeys,
                 )?
         } else {
             let sighash_data = PrecomputedSighashData::new(unauthed_tx, &())?;
@@ -637,13 +647,17 @@ impl Transaction {
                 .expect("bundle was just added")
                 .clone()
                 .apply_signatures(
-                    |input| {
-                        *sighash_data
+                    |input| match input {
+                        SignableTransparentInput::Legacy(input) => *sighash_data
                             .signature_hash(&SignableInput::Transparent(input))
                             .expect("the input is from this transaction")
-                            .as_ref()
+                            .as_ref(),
+                        SignableTransparentInput::Pq(_) => {
+                            unreachable!("only a V7 transaction has PQ inputs")
+                        }
                     },
                     &signing_set,
+                    &NoPqKeys,
                 )?
         };
 

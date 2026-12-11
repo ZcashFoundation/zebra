@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'Changed the authorizing data digest of V7 transactions with transparent or post-quantum inputs, following the updated [ZIP 248](https://zips.z.cash/zip-0248). Their `authdigest` changes in `getrawtransaction`, `getblock` and `getblocktemplate`, and so do the block commitments of the NU8 blocks that contain them, which Zebra 8.0.0-rc.0 rejects. Upgrade before NU8 activates on Testnet at block 4,726,000.'
+time: 2026-12-11T06:55:04.000000000Z

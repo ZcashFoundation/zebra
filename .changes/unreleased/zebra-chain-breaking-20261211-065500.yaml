@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: 'Updated `zcash_primitives` to 0.32.0-pre.1, `zcash_transparent` to 0.13.0-pre.1, `zcash_protocol` to 0.12.0-pre.1 and `zcash_address` to 0.15.0-pre.1, whose types appear in the public API. `Transaction::auth_digest` returns a different digest for a V7 transaction with transparent or post-quantum inputs, so its `WtxId` and the authorizing data root of its block change too: [ZIP 248](https://zips.z.cash/zip-0248) now hashes the transparent authorizing data of V7 transactions under the `ZTxAuthTransH_v7` personalization.'
+time: 2026-12-11T06:55:00.000000000Z

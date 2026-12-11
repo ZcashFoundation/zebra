@@ -460,7 +460,7 @@ fn pq_mixed_matches_the_independent_digests() {
     );
     assert_eq!(
         hex::encode(tx.auth_digest().expect("v7 has one").0),
-        "5626ef992f44cfeeae353f0af2031bd467404ef4a68ad2c068405aa5980660ff"
+        "e7f53fdc2b41a2b106738969a901746c30cdceabe8e3183e75bc55dd676aad40"
     );
     assert_eq!(tx.check_v7_consensus_rules(), Ok(()));
     assert!(tx.has_pq_transparent_data());

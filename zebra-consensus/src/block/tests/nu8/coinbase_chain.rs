@@ -11,7 +11,9 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
 use zcash_transparent::{
-    address::TransparentAddress, builder::TransparentSigningSet, bundle::OutPoint,
+    address::TransparentAddress,
+    builder::{NoPqKeys, TransparentSigningSet},
+    bundle::OutPoint,
 };
 
 use zebra_chain::{
@@ -199,6 +201,7 @@ fn spend(
     let result = builder
         .build(
             &keys,
+            &NoPqKeys,
             &[],
             &[],
             StdRng::seed_from_u64(height.into()),
