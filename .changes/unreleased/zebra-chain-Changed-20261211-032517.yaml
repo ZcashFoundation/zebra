@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: 'Updated `transaction::zip317::conventional_actions` (and the `conventional_fee` and `unpaid_actions` values derived from it) for [ZIP 317](https://zips.z.cash/zip-0317) Revision 3 ([zcash/zips#1553](https://github.com/zcash/zips/pull/1553)): from NU8 activation, the standard P2PKH input size rises from 150 to 160 bytes for transactions of every version, and each legacy transparent input of a V7 transaction ([ZIP 248](https://zips.z.cash/zip-0248)) counts its 2-byte `TransparentSighashInfo`. A single-key Bonsai spend ([ZIP 273](https://zips.z.cash/zip-0273)) now counts 50 logical actions instead of 53.'
+time: 2026-12-11T03:25:17.000000000Z
