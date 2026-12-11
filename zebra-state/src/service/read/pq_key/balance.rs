@@ -27,5 +27,5 @@ pub fn pq_key_balance(
     db: &ZebraDb,
     keys: HashSet<transparent::PqLock>,
 ) -> Result<(Amount<NonNegative>, u64), BoxError> {
-    best_chain_balance(latest_chain, db, &keys)
+    best_chain_balance(latest_chain, db, &keys).map(|(balance, _tip)| balance)
 }

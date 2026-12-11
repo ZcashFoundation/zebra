@@ -97,6 +97,7 @@ fn balance(zatoshis: u64) -> ReadResponse {
     ReadResponse::AddressBalance {
         balance: Amount::try_from(zatoshis).unwrap(),
         received: zatoshis,
+        tip: tip(),
     }
 }
 
@@ -504,6 +505,44 @@ async fn getaddresstxids_chain_info_with_both_kinds_returns_the_tip_of_the_used_
     read_state.expect_no_requests().await;
 }
 
+/// A `chainInfo` balance request with only lookup strings also reads the transparent index, for
+/// the snapshot tip, and keeps the PQ read at that tip.
+#[tokio::test(flavor = "multi_thread")]
+async fn getaddressbalance_chain_info_with_only_pq_keys_reads_the_transparent_tip() {
+    let _init_guard = zebra_test::init();
+
+    let mut read_state: MockReadState = MockService::build().for_unit_tests();
+    let rpc = rpc(&read_state, NoChainTip);
+    let key_a = lock([0xa; 32]);
+
+    let request = GetAddressBalanceRequest::new_with_chain_info(vec![lookup_string(&key_a)], true);
+    let response = tokio::spawn(async move { rpc.get_address_balance(request).await });
+    answer(&mut read_state, ReadRequest::Tip, ReadResponse::Tip(tip())).await;
+    answer(
+        &mut read_state,
+        ReadRequest::AddressBalance(HashSet::new()),
+        ReadResponse::AddressBalance {
+            balance: Amount::zero(),
+            received: 0,
+            tip: tip(),
+        },
+    )
+    .await;
+    answer(
+        &mut read_state,
+        ReadRequest::PqKeyBalance(HashSet::from([key_a])),
+        pq_balance(2_000),
+    )
+    .await;
+    answer(&mut read_state, ReadRequest::Tip, ReadResponse::Tip(tip())).await;
+
+    let (height, hash) = tip().unwrap();
+    assert_eq!(
+        response.await.unwrap().expect("the lookup string is valid"),
+        GetAddressBalanceResponse::new(2_000, 2_000).with_chain_info(hash, height),
+    );
+}
+
 /// A mixed request sums the balances and the received totals of both kinds.
 #[tokio::test(flavor = "multi_thread")]
 async fn getaddressbalance_sums_transparent_and_pq_balances() {
@@ -523,6 +562,7 @@ async fn getaddressbalance_sums_transparent_and_pq_balances() {
         ReadResponse::AddressBalance {
             balance: Amount::try_from(1_000).unwrap(),
             received: 5_000,
+            tip: tip(),
         },
     )
     .await;
