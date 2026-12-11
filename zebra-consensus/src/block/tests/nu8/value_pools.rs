@@ -21,7 +21,7 @@ use zcash_primitives::transaction::{
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
 use zcash_transparent::{
     address::TransparentAddress,
-    builder::TransparentSigningSet,
+    builder::{NoPqKeys, TransparentSigningSet},
     bundle::{OutPoint, TxOut},
 };
 
@@ -306,6 +306,7 @@ fn build(
     let result = builder
         .build(
             transparent_keys,
+            &NoPqKeys,
             sapling_keys,
             orchard_keys,
             StdRng::seed_from_u64(height.0.into()),

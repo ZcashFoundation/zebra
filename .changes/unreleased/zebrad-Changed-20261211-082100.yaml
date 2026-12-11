@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'Accepted the all-uppercase form of the Bech32 and Bech32m Sapling, TEX and Unified Address strings that `validateaddress`, `z_validateaddress` and the `mining.miner_address` setting already accept. Mixed-case strings are still rejected. These also now parse a Revision 0 Unified Address that holds a post-quantum P2SH receiver beside an Orchard receiver.'
+time: 2026-12-11T08:21:00.000000000Z

@@ -14,7 +14,7 @@ use tower::buffer::Buffer;
 use zcash_address::{ToAddress, ZcashAddress};
 use zcash_keys::address::Address;
 use zcash_protocol::consensus::NetworkType;
-use zcash_transparent::address::TransparentAddress;
+use zcash_transparent::{address::TransparentAddress, builder::NoPqKeys};
 
 use zebra_chain::{
     amount::{Amount, NonNegative},
@@ -7328,6 +7328,7 @@ async fn regtest_v7_transaction_is_refused_before_nu8_and_mined_from_nu8() {
     let built = builder
         .build(
             &Default::default(),
+            &NoPqKeys,
             &[key],
             Default::default(),
             UnwrapErr(SysRng),

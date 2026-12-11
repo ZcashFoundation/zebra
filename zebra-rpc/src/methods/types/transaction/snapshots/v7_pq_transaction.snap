@@ -3,7 +3,7 @@ source: zebra-rpc/src/methods/types/transaction/v7_tests.rs
 expression: json
 ---
 {
-  "authdigest": "320d462e85567dd4df7239a3ed23d4826b9f52d98ec142a40c093a7be7f9848b",
+  "authdigest": "42e9f0d5b0aef89ceb4cb880b8ca004c96a3e4a1f4a15270587af0ea9fa29c3f",
   "confirmations": 1,
   "expiryheight": 1000,
   "height": 1000,

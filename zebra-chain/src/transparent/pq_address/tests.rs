@@ -489,11 +489,12 @@ fn parse_refuses_another_networks_string() {
 fn parse_refuses_a_revision_0_address() {
     let _init_guard = zebra_test::init();
 
-    // `zcash_address` refuses this address too: a PQ P2SH receiver needs Revision 2.
+    // `zcash_address` decodes this address: ZIP 273 only forbids producing a Revision 0
+    // address with a PQ P2SH receiver. This lookup still needs Revision 2.
     let mut raw = item(0x03, &[3; 43]);
     raw.extend(pq_item(BONSAI, &[7; 32]));
     let revision_0 = encode_raw("u", &raw);
-    assert!(unified::Address::decode(&revision_0).is_err());
+    assert!(unified::Address::decode(&revision_0).is_ok());
     assert_eq!(
         parse(&revision_0, NetworkKind::Mainnet),
         Err(PqLookupError::NotRevision2)

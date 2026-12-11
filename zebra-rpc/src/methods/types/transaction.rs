@@ -17,6 +17,7 @@ use zcash_primitives::transaction::{
     zip248::{CoinbaseBundle, LockboxId},
 };
 use zcash_protocol::{consensus::BlockHeight, memo::MemoBytes, value::ZatBalance, value::Zatoshis};
+use zcash_transparent::builder::NoPqKeys;
 use zebra_chain::{
     amount::{self, Amount, NegativeAllowed, NegativeOrZero, NonNegative},
     block::{self, merkle::AUTH_DIGEST_PLACEHOLDER, Height},
@@ -321,6 +322,7 @@ impl TransactionTemplate<NegativeOrZero> {
         let sapling_prover = zebra_consensus::sapling_prover();
         let build_result = builder.build(
             &Default::default(),
+            &NoPqKeys,
             Default::default(),
             Default::default(),
             UnwrapErr(SysRng),

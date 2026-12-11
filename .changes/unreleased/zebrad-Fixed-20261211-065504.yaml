@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: 'Fixed the authorizing data commitment of V7 transactions that spend transparent or post-quantum inputs, which [ZIP 248](https://zips.z.cash/zip-0248) now hashes under the `ZTxAuthTransH_v7` personalization. Their `authdigest` changes in `getrawtransaction`, `getblock` and `getblocktemplate`, and so do the block commitments of the NU8 blocks that contain them. NU8 is already active on Testnet, and Zebra 8.0.0-rc.0 stops following Testnet at the first NU8 block that holds such a transaction, so upgrade from 8.0.0-rc.0. This release still stops running on Mainnet after block 3,680,355, about 15 December.'
+time: 2026-12-11T06:55:04.000000000Z
