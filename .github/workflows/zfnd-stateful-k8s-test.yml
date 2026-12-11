@@ -15,15 +15,14 @@ on:
         description: "Nextest profile in the Zebra tests image"
         required: true
         type: choice
-        default: ci-stateful
+        default: e2e
         options:
-          - ci-stateful
-          - ci-e2e
+          - e2e
       nextest_filter:
-        description: "Exact single-test nextest filter expression"
-        required: true
+        description: "Optional exact single-test nextest filter (leave empty for the target default)"
+        required: false
         type: string
-        default: "test(=stateful::rpc::rpc_get_block_from_cached_state)"
+        default: ""
       zebra_image:
         description: "Optional pinned Zebra tests image digest (leave empty to use the target workflow default)"
         required: false
@@ -45,9 +44,11 @@ jobs:
     permissions: {}
     steps:
       - name: Validate configuration and inputs
+        id: validate
         env:
           TARGET_REPO: ${{ vars.K8S_STATE_TEST_REPO }}
           TARGET_WORKFLOW: ${{ vars.K8S_STATE_TEST_WORKFLOW }}
+          TARGET: ${{ inputs.target }}
           NEXTEST_FILTER: ${{ inputs.nextest_filter }}
           ZEBRA_IMAGE: ${{ inputs.zebra_image }}
         run: |
@@ -64,14 +65,22 @@ jobs:
             echo "::error::K8S_STATE_TEST_WORKFLOW must be a workflow filename (for example, test.yml)."
             exit 1
           fi
-          if ! [[ "${NEXTEST_FILTER}" =~ ^test\(=[A-Za-z0-9_]+(::[A-Za-z0-9_]+)*\)$ ]]; then
-            echo "::error::nextest_filter must be an exact single-test expression of the form test(=module::test_name)."
+          if [[ -z "${NEXTEST_FILTER}" ]]; then
+            if [[ "${TARGET}" == "mainnet" ]]; then
+              NEXTEST_FILTER="test(=e2e::mainnet::tip::rpc_get_block_from_cached_state)"
+            else
+              NEXTEST_FILTER="test(=e2e::testnet::tip::generate_checkpoints)"
+            fi
+          fi
+          if ! [[ "${NEXTEST_FILTER}" =~ ^test\(=e2e::${TARGET}::[A-Za-z0-9_]+(::[A-Za-z0-9_]+)*\)$ ]]; then
+            echo "::error::nextest_filter must be an exact single-test expression matching target '${TARGET}': test(=e2e::${TARGET}::...)."
             exit 1
           fi
           if [[ -n "${ZEBRA_IMAGE}" ]] && ! [[ "${ZEBRA_IMAGE}" =~ ^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$ ]]; then
             echo "::error::zebra_image must be an immutable digest reference (<image>@sha256:<64-hex>)."
             exit 1
           fi
+          printf 'nextest_filter=%s\n' "${NEXTEST_FILTER}" >> "${GITHUB_OUTPUT}"
 
       - name: Generate app token
         id: app-token
@@ -91,7 +100,7 @@ jobs:
           TARGET_WORKFLOW: ${{ vars.K8S_STATE_TEST_WORKFLOW }}
           TARGET: ${{ inputs.target }}
           NEXTEST_PROFILE: ${{ inputs.nextest_profile }}
-          NEXTEST_FILTER: ${{ inputs.nextest_filter }}
+          NEXTEST_FILTER: ${{ steps.validate.outputs.nextest_filter }}
           ZEBRA_IMAGE: ${{ inputs.zebra_image }}
         run: |
           set -euo pipefail
