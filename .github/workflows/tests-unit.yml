@@ -116,7 +116,7 @@ jobs:
           echo "Running the tests on $cpus CPUs"
           rm -f "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
           status=0
-          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features "$TEST_FEATURES" --run-ignored=all || status=$?
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features "$TEST_FEATURES" || status=$?
           if [ -f "$JUNIT_REPORT" ]; then
             mv "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
           fi

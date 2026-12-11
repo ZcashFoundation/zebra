@@ -212,9 +212,9 @@ fn template_reports_selected_transaction_dependencies() {
 
 /// Tests that coinbase transactions can be generated.
 ///
-/// The shielded outputs need proofs, so this test needs to be run with the `--release` flag.
+/// The shielded outputs need proofs. The workspace `dev` profile optimizes the proving crates, so
+/// this test runs without `--release`.
 #[test]
-#[ignore]
 fn coinbase() -> anyhow::Result<()> {
     let regtest = testnet::Parameters::build()
         .with_slow_start_interval(Height::MIN)

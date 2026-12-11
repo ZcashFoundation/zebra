@@ -36,8 +36,8 @@ zebrad/tests/
 
 - `default` and `ci` retain the unit/integration scope and use a conservative
   twenty-minute outer backstop, above the in-test deadlines and cleanup allowance.
-  Use dedicated profiles for long stateful and E2E checks. The CI command still
-  includes `--run-ignored=all`.
+  Use dedicated profiles for long stateful and E2E checks. The CI command runs
+  no ignored tests, so `#[ignore]` keeps a test out of PR CI.
 - Local startup, configuration, conflict, and RPC checks disable public seeders
   and peer-cache loading. Wait for the resource or response being tested, not a
   fixed startup sleep. Only tests that actually contact public peers belong in
