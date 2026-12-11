@@ -31,9 +31,9 @@ use zebra_test::mock_service::{MockService, PanicAssertion};
 use crate::{
     methods::{
         GetAddressBalanceRequest, GetAddressBalanceResponse, GetAddressTxIdsRequest,
-        GetAddressUtxosRequest, GetAddressUtxosResponse, GetAddressUtxosResponseObject, RpcImpl,
-        RpcServer, Utxo, UtxoAddress, ValidateAddresses, ZListUnifiedReceiversResponse,
-        MAX_ADDRESS_QUERY_RESULTS, MAX_REQUEST_ADDRESSES,
+        GetAddressTxIdsResponse, GetAddressUtxosRequest, GetAddressUtxosResponse,
+        GetAddressUtxosResponseObject, RpcImpl, RpcServer, Utxo, UtxoAddress, ValidateAddresses,
+        ZListUnifiedReceiversResponse, MAX_ADDRESS_QUERY_RESULTS, MAX_REQUEST_ADDRESSES,
     },
     server::error::LegacyCode,
 };
@@ -303,10 +303,13 @@ async fn getaddresstxids_merges_and_deduplicates_pq_transactions() {
             height_range: Height(2)..=Height(4),
             max_entries: one_over_the_cap(),
         },
-        ReadResponse::AddressesTransactionIds(BTreeMap::from([
-            (TransactionLocation::from_usize(Height(2), 1), txid(1)),
-            (TransactionLocation::from_usize(Height(3), 1), txid(2)),
-        ])),
+        ReadResponse::AddressesTransactionIds {
+            tx_ids: BTreeMap::from([
+                (TransactionLocation::from_usize(Height(2), 1), txid(1)),
+                (TransactionLocation::from_usize(Height(3), 1), txid(2)),
+            ]),
+            tip: tip(),
+        },
     )
     .await;
     answer(
@@ -328,7 +331,11 @@ async fn getaddresstxids_merges_and_deduplicates_pq_transactions() {
     let response = response.await.unwrap().expect("the addresses are valid");
     assert_eq!(
         response,
-        [txid(0), txid(1), txid(2), txid(3)].map(|txid| txid.to_string()),
+        GetAddressTxIdsResponse::TxIds(
+            [txid(0), txid(1), txid(2), txid(3)]
+                .map(|txid| txid.to_string())
+                .to_vec()
+        ),
     );
 }
 
@@ -396,7 +403,7 @@ async fn getaddressbalance_accepts_an_unknown_pq_scheme() {
         ))
         .await
         .expect("an unknown scheme is a valid lookup string");
-    assert!(response.is_empty());
+    assert_eq!(response, GetAddressTxIdsResponse::TxIds(Vec::new()));
 
     let response = rpc
         .get_address_utxos(GetAddressUtxosRequest::new(vec![unknown.clone()], false))
@@ -603,7 +610,7 @@ async fn address_methods_fail_closed_for_pq_addresses() {
     read_state
         .expect_request(ReadRequest::TransactionIdsByPqKeys {
             keys: keys.clone(),
-            height_range: Height(0)..=Height(10),
+            height_range: Height(0)..=Height::MAX,
             max_entries: one_over_the_cap(),
         })
         .await
@@ -789,13 +796,16 @@ async fn result_limits_count_both_kinds() {
             &mut read_state,
             ReadRequest::TransactionIdsByAddresses {
                 addresses: HashSet::from([t_address()]),
-                height_range: Height(0)..=Height(10),
+                height_range: Height(0)..=Height::MAX,
                 max_entries: Some(cap + 1),
             },
-            ReadResponse::AddressesTransactionIds(BTreeMap::from([
-                (TransactionLocation::from_usize(Height(2), 1), txid(1)),
-                (shared_location, txid(2)),
-            ])),
+            ReadResponse::AddressesTransactionIds {
+                tx_ids: BTreeMap::from([
+                    (TransactionLocation::from_usize(Height(2), 1), txid(1)),
+                    (shared_location, txid(2)),
+                ]),
+                tip: tip(),
+            },
         )
         .await;
         let pq_location = if shared == txid(2) {
@@ -807,7 +817,7 @@ async fn result_limits_count_both_kinds() {
             &mut read_state,
             ReadRequest::TransactionIdsByPqKeys {
                 keys: HashSet::from([key_a]),
-                height_range: Height(0)..=Height(10),
+                height_range: Height(0)..=Height::MAX,
                 max_entries: Some(cap + 1),
             },
             ReadResponse::PqKeysTransactionIds(BTreeMap::from([
@@ -821,7 +831,12 @@ async fn result_limits_count_both_kinds() {
         let response = response.await.unwrap();
         assert_eq!(
             response
-                .map(|tx_ids| tx_ids.len())
+                .map(|response| match response {
+                    GetAddressTxIdsResponse::TxIds(tx_ids) => tx_ids.len(),
+                    GetAddressTxIdsResponse::TxIdsAndChainInfo(_) => {
+                        unreachable!("the request doesn't ask for chain info")
+                    }
+                })
                 .map_err(|error| error.code()),
             expected
         );
