@@ -468,7 +468,8 @@ impl Chain {
         let block_height = self.height_by_hash(block_hash)?;
         let mut new_chain = self.fork(block_hash)?;
         new_chain.pop_tip();
-        new_chain.last_fork_height = self.last_fork_height.min(Some(block_height));
+        // The new chain ends at the invalidated block's parent, so it can't have forked above it.
+        new_chain.last_fork_height = self.last_fork_height.min(block_height.previous().ok());
         Some((new_chain, self.child_blocks(&block_height)))
     }
 

@@ -496,6 +496,55 @@ fn invalidating_same_height_fork_tips_is_idempotent() {
     assert!(!best_chain.contains_block_hash(block2b.hash()));
 }
 
+/// Regression test: invalidating a block at or below the height where its chain last forked must
+/// keep `last_fork_height` at or below the shortened chain's tip instead of leaving it one block
+/// above the tip and panicking during progress-bar updates.
+#[test]
+fn invalidating_block_at_fork_height_keeps_fork_height_in_chain() {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let block1: Arc<Block> = Arc::new(network.test_block(653599, 583999).unwrap());
+    let block2 = block1.make_fake_child().set_work(10);
+    let block3a = block2.make_fake_child().set_work(10);
+    // The fork has more work, so it is the best chain, which `invalidate_block` shortens.
+    let block3b = block2.make_fake_child().set_work(11);
+
+    let (mut state, finalized_state) = new_invalidate_test_state(&network);
+    for block in [&block1, &block2, &block3a, &block3b] {
+        if state.chain_count() == 0 {
+            state
+                .commit_new_chain(block.clone().prepare(), &finalized_state)
+                .expect("fake root block should commit");
+        } else {
+            state
+                .commit_block(block.clone().prepare(), &finalized_state)
+                .expect("fake block should extend or fork the chain");
+        }
+    }
+
+    let best_chain = state.best_chain().expect("two chains were committed");
+    assert_eq!(best_chain.non_finalized_tip_hash(), block3b.hash());
+    assert_eq!(
+        best_chain.recent_fork_height(),
+        block2.coinbase_height(),
+        "the best chain forked from the first chain at block2"
+    );
+
+    state
+        .invalidate_block(block2.hash())
+        .expect("block2 is in a non-finalized chain and is not its root");
+
+    let best_chain = state.best_chain().expect("block1 remains");
+    assert_eq!(best_chain.non_finalized_tip_hash(), block1.hash());
+    assert_eq!(
+        best_chain.recent_fork_height(),
+        block1.coinbase_height(),
+        "the shortened chain's fork height should be its new tip, not the removed block"
+    );
+    assert_eq!(best_chain.recent_fork_length(), Some(0));
+}
+
 /// Regression test for https://github.com/ZcashFoundation/zebra/issues/10586.
 ///
 /// `reconsider_block` previously removed the invalidation record from a clone
