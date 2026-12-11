@@ -7707,7 +7707,7 @@ dependencies = [
 
 [[package]]
 name = "zebrad"
-version = "8.0.0"
+version = "8.0.0-rc.1"
 dependencies = [
  "abscissa_core",
  "bytes",
