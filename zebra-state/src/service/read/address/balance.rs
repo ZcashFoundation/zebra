@@ -222,7 +222,7 @@ where
     };
 
     let chain = chain.as_ref();
-    let required_chain_root = (finalized_tip.0 + 1).expect("finalized tip height is below MAX");
+    let required_chain_root = finalized_tip.0.next()?;
 
     assert!(
         chain.non_finalized_root_height() <= required_chain_root,
