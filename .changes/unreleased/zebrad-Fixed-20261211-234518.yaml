@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Removed disconnected and post-upgrade obsolete peers from `getpeerinfo`, `getnetworkinfo`, and readiness peer counts immediately instead of retaining them for up to 119 seconds after disconnection, and avoided redialing known-obsolete peers ahead of eligible or untried candidates.
+time: 2026-12-11T23:45:18.000000000Z

@@ -348,3 +348,137 @@ async fn verify_fanned_out_requests(
 
     peer_service.expect_no_requests().await;
 }
+
+/// Candidate selection with `min_version` (such as Mainnet NU8 `170_210`) must drain ready
+/// `priority_addrs` first — eligible or untried priority seeds ahead of priority seeds that
+/// previously recorded `< min_version` before upgrading in place — so general `Failed`
+/// unversioned gossiped peers cannot starve initial/seed recovery peers, and within general
+/// `AddressBook` candidates must keep obsolete-version peers last behind untried and unversioned
+/// failed peers.
+#[tokio::test]
+async fn next_reconnect_peer_with_min_version_prioritizes_initial_peers_and_deprioritizes_obsolete_gossip(
+) {
+    use std::sync::Arc;
+
+    use crate::{
+        constants::MIN_PEER_RECONNECTION_DELAY,
+        peer_set::candidate_set::next_reconnect_peer_with_priority, PeerSocketAddr, Version,
+    };
+
+    let _init_guard = zebra_test::init();
+    time::pause();
+
+    let nu8_min = Version(170_210);
+    let pre_nu8 = Version(170_190);
+    let untried_seed: PeerSocketAddr = "198.51.100.10:8233".parse().unwrap();
+    let upgraded_in_place_seed: PeerSocketAddr = "198.51.100.11:8233".parse().unwrap();
+    let untried_gossiped: PeerSocketAddr = "198.51.100.12:8233".parse().unwrap();
+    let failed_unversioned_gossiped: PeerSocketAddr = "198.51.100.13:8233".parse().unwrap();
+    let failed_obsolete_gossiped: PeerSocketAddr = "198.51.100.14:8233".parse().unwrap();
+
+    let stale_instant = std::time::Instant::now() - MIN_PEER_RECONNECTION_DELAY * 2;
+    let stale_chrono = chrono::Utc::now()
+        - chrono::Duration::from_std(MIN_PEER_RECONNECTION_DELAY * 2)
+            .expect("constant fits in chrono::Duration");
+    let stale_time = DateTime32::now()
+        .checked_sub(zebra_chain::serialization::Duration32::from_seconds(300))
+        .expect("timestamp is after epoch");
+
+    let untried_seed_entry =
+        MetaAddr::new_initial_peer(untried_seed).into_new_meta_addr(stale_instant, stale_time);
+
+    let mut upgraded_in_place_seed_entry = MetaAddr::new_connected(
+        upgraded_in_place_seed,
+        &PeerServices::NODE_NETWORK,
+        false,
+        "/pre-nu8-seed/".to_string(),
+        pre_nu8,
+    )
+    .into_new_meta_addr(stale_instant, stale_time);
+    upgraded_in_place_seed_entry.set_last_response(stale_time);
+
+    let untried_gossiped_entry =
+        MetaAddr::new_gossiped_meta_addr(untried_gossiped, PeerServices::NODE_NETWORK, stale_time);
+
+    let failed_unversioned_entry = MetaAddr::new_errored(failed_unversioned_gossiped, None)
+        .apply_to_meta_addr(
+            MetaAddr::new_gossiped_meta_addr(
+                failed_unversioned_gossiped,
+                PeerServices::NODE_NETWORK,
+                stale_time,
+            ),
+            stale_instant,
+            stale_chrono,
+        )
+        .expect("transport failure applies to gossiped peer");
+    assert_eq!(failed_unversioned_entry.negotiated_version(), None);
+
+    let mut failed_obsolete_entry = MetaAddr::new_errored(failed_obsolete_gossiped, None)
+        .apply_to_meta_addr(
+            MetaAddr::new_gossiped_meta_addr(
+                failed_obsolete_gossiped,
+                PeerServices::NODE_NETWORK,
+                stale_time,
+            ),
+            stale_instant,
+            stale_chrono,
+        )
+        .expect("obsolete-version failure applies to gossiped peer");
+    failed_obsolete_entry.set_negotiated_version(pre_nu8);
+
+    let address_book = AddressBook::new_with_addrs(
+        SocketAddr::from_str("0.0.0.0:0").unwrap(),
+        &Mainnet,
+        DEFAULT_MAX_CONNS_PER_IP,
+        10,
+        Span::none(),
+        [
+            untried_seed_entry,
+            upgraded_in_place_seed_entry,
+            untried_gossiped_entry,
+            failed_unversioned_entry,
+            failed_obsolete_entry,
+        ],
+    );
+
+    let peer_service = MockService::build().for_unit_tests();
+    let (
+        _address_book,
+        _bans_receiver,
+        _change_sender,
+        address_book_service,
+        _address_metrics,
+        _updater_guard,
+    ) = AddressBookUpdater::spawn_with_address_book(address_book, MIN_CHANNEL_SIZE);
+    let (mut next_peer_service, _crawl_service) =
+        crawler_services(address_book_service, peer_service);
+
+    let priority_addrs: Arc<std::collections::HashSet<PeerSocketAddr>> =
+        Arc::new([untried_seed, upgraded_in_place_seed].into_iter().collect());
+
+    let mut selected = Vec::new();
+    for step in 0..5 {
+        if step > 0 {
+            time::advance(crate::constants::MIN_OUTBOUND_PEER_CONNECTION_INTERVAL).await;
+        }
+        let next = next_reconnect_peer_with_priority(
+            &mut next_peer_service,
+            priority_addrs.clone(),
+            Some(nu8_min),
+        )
+        .await
+        .expect("expected a ready candidate at each step");
+        selected.push(next.addr());
+    }
+
+    assert_eq!(
+        selected,
+        vec![
+            untried_seed,
+            upgraded_in_place_seed,
+            untried_gossiped,
+            failed_unversioned_gossiped,
+            failed_obsolete_gossiped,
+        ],
+    );
+}

@@ -1259,6 +1259,7 @@ where
             let client = Client {
                 connection_info,
                 shutdown_tx: Some(shutdown_tx),
+                address_book_updater: Some(address_book_updater),
                 server_tx,
                 block_advert_tx,
                 error_slot,

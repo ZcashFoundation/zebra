@@ -342,3 +342,144 @@ async fn rejected_non_serving_peer_is_not_recorded_with_services() {
         "unexpected address book update from a rejected handshake for {book_addr}",
     );
 }
+
+/// Dropping an established [`Client`] (for example when `disconnect_from_ineligible_peers`
+/// drops pre-upgrade peers at Mainnet NU8 `170_210` activation) must immediately transition
+/// the peer out of `PeerAddrState::Responded` in the [`AddressBook`], rather than aborting
+/// the heartbeat task before `MetaAddr::new_shutdown` is sent and leaving the peer in
+/// `recently_live_peers` for `MIN_PEER_RECONNECTION_DELAY` (119s).
+#[tokio::test]
+async fn dropping_client_immediately_marks_peer_shut_down_in_address_book() {
+    use crate::{
+        address_book::AddressBook,
+        address_book_peers::AddressBookPeers,
+        address_book_updater::{
+            AddressBookRequest, AddressBookResponse, AddressBookUpdater, MIN_CHANNEL_SIZE,
+        },
+        PeerAddrState,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let config = Config {
+        network: network.clone(),
+        ..Config::default()
+    };
+
+    let address_book = AddressBook::new(
+        "0.0.0.0:0".parse().unwrap(),
+        &network,
+        constants::DEFAULT_MAX_CONNS_PER_IP,
+        Span::none(),
+    );
+    let (
+        shared_address_book,
+        _bans_receiver,
+        address_book_tx,
+        address_book_service,
+        _address_metrics,
+        _updater_guard,
+    ) = AddressBookUpdater::spawn_with_address_book(address_book, MIN_CHANNEL_SIZE);
+
+    let handshake = Handshake::builder()
+        .with_config(config)
+        .with_inbound_service(service_fn(|_req| async move {
+            Ok::<Response, BoxError>(Response::Nil)
+        }))
+        .with_user_agent("/test-local/".to_string())
+        .with_latest_chain_tip(NoChainTip)
+        .with_address_book_updater(address_book_tx)
+        .finish()
+        .expect("provided mandatory builder parameters");
+
+    for connected_addr in [
+        ConnectedAddr::new_outbound_direct("198.51.100.10:8233".parse().unwrap()),
+        ConnectedAddr::new_inbound_direct("198.51.100.11:45000".parse().unwrap()),
+        ConnectedAddr::new_isolated(),
+    ] {
+        let (local_stream, remote_stream) = tokio::io::duplex(65536);
+        let remote_peer = spawn_remote_peer(remote_stream, &network, PeerServices::NODE_NETWORK);
+        let connection_tracker = ActiveConnectionCounter::new_counter().track_connection();
+
+        let client = timeout(
+            TEST_TIMEOUT,
+            handshake.clone().oneshot(HandshakeRequest {
+                data_stream: local_stream,
+                connected_addr,
+                connection_tracker,
+            }),
+        )
+        .await
+        .expect("handshake must not time out")
+        .expect("handshake with a serving peer succeeds");
+
+        // Flush the updater queue so the `UpdateConnected` event has been applied.
+        let _ = address_book_service
+            .clone()
+            .oneshot(AddressBookRequest::ReadyPeerCount)
+            .await
+            .expect("address book updater is running");
+        tokio::task::yield_now().await;
+
+        if let Some(book_addr) = connected_addr.get_address_book_addr() {
+            assert_eq!(
+                shared_address_book
+                    .lock()
+                    .unwrap()
+                    .get(book_addr)
+                    .map(|entry| entry.last_connection_state()),
+                Some(PeerAddrState::Responded),
+                "connected peer {book_addr} must enter Responded state",
+            );
+            assert!(
+                shared_address_book
+                    .recently_live_peers(Utc::now())
+                    .iter()
+                    .any(|entry| entry.addr() == book_addr),
+                "connected peer {book_addr} must appear in recently_live_peers",
+            );
+        }
+
+        std::mem::drop(client);
+        remote_peer.abort();
+
+        // Let the address book updater task drain the queued shutdown change.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        let response = address_book_service
+            .clone()
+            .oneshot(AddressBookRequest::ReadyPeerCount)
+            .await
+            .expect("address book updater is running");
+        assert!(matches!(response, AddressBookResponse::ReadyPeerCount(_)));
+
+        if let Some(book_addr) = connected_addr.get_address_book_addr() {
+            let entry = shared_address_book
+                .lock()
+                .unwrap()
+                .get(book_addr)
+                .expect("shut-down peer remains in the address book");
+            assert_eq!(
+                entry.last_connection_state(),
+                PeerAddrState::Failed,
+                "shutting down Client for {book_addr} must immediately leave Responded",
+            );
+            assert!(
+                !shared_address_book
+                    .recently_live_peers(Utc::now())
+                    .iter()
+                    .any(|entry| entry.addr() == book_addr),
+                "shut-down peer {book_addr} must not stay in recently_live_peers for 119s",
+            );
+        } else {
+            assert!(
+                shared_address_book
+                    .recently_live_peers(Utc::now())
+                    .is_empty(),
+                "isolated connections must not record entries in the address book",
+            );
+        }
+    }
+}

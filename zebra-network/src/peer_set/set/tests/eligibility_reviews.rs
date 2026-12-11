@@ -490,3 +490,121 @@ fn queued_find_priority_survives_second_readiness_pass() {
         drop((pending, ordinary));
     });
 }
+
+/// When a network upgrade raises `MinimumPeerVersion` (as at NU8 activation), `PeerSet` dropping
+/// outdated `Client`s must immediately transition those peers out of `PeerAddrState::Responded`
+/// in `AddressBook` so `recently_live_peers` only reports still-eligible peers.
+#[test]
+fn upgrade_cutover_immediately_removes_disconnected_peers_from_recently_live_peers() {
+    use chrono::Utc;
+
+    use crate::{
+        address_book::AddressBook,
+        address_book_peers::AddressBookPeers,
+        address_book_updater::{AddressBookRequest, AddressBookUpdater, MIN_CHANNEL_SIZE},
+        peer::ConnectedAddr,
+        types::MetaAddr,
+        PeerAddrState,
+    };
+
+    let (runtime, _init_guard) = zebra_test::init_async();
+    let _guard = runtime.enter();
+
+    let network = Network::new_default_testnet();
+    let nu8_activation = NetworkUpgrade::Nu8
+        .activation_height(&network)
+        .expect("public Testnet schedules NU8");
+    let pre_nu8_version =
+        Version::min_remote_for_height(&network, nu8_activation.previous().unwrap());
+    let nu8_version = Version::min_remote_for_height(&network, nu8_activation);
+    assert!(pre_nu8_version < nu8_version);
+
+    let obsolete_addr: PeerSocketAddr = "198.51.100.20:18233".parse().unwrap();
+    let eligible_addr: PeerSocketAddr = "198.51.100.21:18233".parse().unwrap();
+
+    let mut book = AddressBook::new(
+        "0.0.0.0:0".parse().unwrap(),
+        &network,
+        DEFAULT_MAX_CONNS_PER_IP,
+        tracing::Span::none(),
+    );
+    book.update(MetaAddr::new_connected(
+        obsolete_addr,
+        &PeerServices::NODE_NETWORK,
+        false,
+        "/pre-nu8/".to_string(),
+        pre_nu8_version,
+    ));
+    book.update(MetaAddr::new_connected(
+        eligible_addr,
+        &PeerServices::NODE_NETWORK,
+        false,
+        "/nu8/".to_string(),
+        nu8_version,
+    ));
+
+    let (shared_book, _bans_rx, updater_tx, address_book_service, _metrics_rx, _updater_guard) =
+        AddressBookUpdater::spawn_with_address_book(book, MIN_CHANNEL_SIZE);
+
+    let (obsolete_client, mut obsolete_handle) = ClientTestHarness::build()
+        .with_version(pre_nu8_version)
+        .with_connected_addr(ConnectedAddr::new_outbound_direct(obsolete_addr))
+        .with_address_book_updater(updater_tx.clone())
+        .finish();
+    let (eligible_client, mut eligible_handle) = ClientTestHarness::build()
+        .with_version(nu8_version)
+        .with_connected_addr(ConnectedAddr::new_outbound_direct(eligible_addr))
+        .with_address_book_updater(updater_tx)
+        .finish();
+
+    let discovery = stream::iter([
+        Ok::<_, BoxError>(Change::Insert(obsolete_addr, obsolete_client.into())),
+        Ok(Change::Insert(eligible_addr, eligible_client.into())),
+    ])
+    .chain(stream::pending());
+
+    let (minimum, best_tip) = MinimumPeerVersion::with_mock_chain_tip(&network);
+    best_tip.send_best_tip_height(nu8_activation.previous().unwrap());
+    let (mut peers, _peer_guard) = PeerSetBuilder::new()
+        .with_discover(discovery)
+        .with_minimum_peer_version(minimum)
+        .build();
+
+    runtime.block_on(async {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(matches!(peers.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        assert!(obsolete_handle.wants_connection_heartbeats());
+        assert!(eligible_handle.wants_connection_heartbeats());
+        assert_eq!(shared_book.recently_live_peers(Utc::now()).len(), 2);
+
+        // Activate NU8: `PeerSet::poll_ready` drops `obsolete_client`, whose `Client::shutdown`
+        // enqueues `MetaAddr::new_shutdown(obsolete_addr)` before aborting its heartbeat task.
+        best_tip.send_best_tip_height(nu8_activation);
+        assert!(matches!(peers.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        assert!(!obsolete_handle.wants_connection_heartbeats());
+        assert!(eligible_handle.wants_connection_heartbeats());
+
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        let _ = address_book_service
+            .oneshot(AddressBookRequest::ReadyPeerCount)
+            .await
+            .expect("updater is running");
+
+        assert_eq!(
+            shared_book
+                .lock()
+                .unwrap()
+                .get(obsolete_addr)
+                .map(|entry| entry.last_connection_state()),
+            Some(PeerAddrState::Failed),
+        );
+        let live: Vec<_> = shared_book
+            .recently_live_peers(Utc::now())
+            .into_iter()
+            .map(|entry| entry.addr())
+            .collect();
+        assert_eq!(live, vec![eligible_addr]);
+    });
+}

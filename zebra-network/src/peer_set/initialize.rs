@@ -257,7 +257,7 @@ where
         inv_receiver,
         bans_receiver.clone(),
         address_metrics,
-        MinimumPeerVersion::new(latest_chain_tip, &config.network),
+        MinimumPeerVersion::new(latest_chain_tip.clone(), &config.network),
         None,
     );
     // Also route queued peer set requests as soon as a peer that might serve them is ready.
@@ -327,7 +327,7 @@ where
     }
 
     // Start the peer crawler
-    let crawl_fut = crawl_and_dial(
+    let crawl_fut = crawl_and_dial_with_min_version(
         config.clone(),
         demand_tx,
         demand_rx,
@@ -338,6 +338,7 @@ where
         peerset_tx,
         active_outbound_connections,
         address_book_updater,
+        MinimumPeerVersion::new(latest_chain_tip, &config.network),
     );
     let crawl_guard = tokio::spawn(crawl_fut.in_current_span());
     peer_set.extend_tasks([crawl_guard.abort_handle()]);
@@ -465,19 +466,32 @@ where
             Err((addr, ref e)) => {
                 handshake_error_total += 1;
 
-                if matches!(
-                    e.downcast_ref::<peer::HandshakeError>(),
-                    Some(peer::HandshakeError::RemoteNonceReuse)
-                ) {
-                    // Apply suppression before startup finishes, so the crawler cannot
-                    // retry this initial target before its failure has been processed.
-                    address_book_service
-                        .clone()
-                        .oneshot(AddressBookRequest::Change(MetaAddr::new_self_connection(
-                            addr,
-                        )))
-                        .boxed()
-                        .await?;
+                match e.downcast_ref::<peer::HandshakeError>() {
+                    Some(peer::HandshakeError::RemoteNonceReuse) => {
+                        // Apply suppression before startup finishes, so the crawler cannot
+                        // retry this initial target before its failure has been processed.
+                        address_book_service
+                            .clone()
+                            .oneshot(AddressBookRequest::Change(MetaAddr::new_self_connection(
+                                addr,
+                            )))
+                            .boxed()
+                            .await?;
+                    }
+                    Some(peer::HandshakeError::ObsoleteVersion(version)) => {
+                        // Record the rejected protocol version before startup finishes, so the
+                        // crawler does not immediately redial a known-obsolete initial or cached
+                        // peer ahead of untried candidates.
+                        address_book_service
+                            .clone()
+                            .oneshot(AddressBookRequest::UpdateFailedWithVersion {
+                                addr,
+                                version: *version,
+                            })
+                            .boxed()
+                            .await?;
+                    }
+                    _ => {}
                 }
 
                 // this is verbose, but it's better than just hanging with no output when there are errors
@@ -1075,6 +1089,50 @@ enum CrawlerAction {
     },
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn crawl_and_dial<C, S>(
+    config: Config,
+    demand_tx: futures::channel::mpsc::Sender<MorePeers>,
+    demand_rx: futures::channel::mpsc::Receiver<MorePeers>,
+    next_peer_service: NextPeerService,
+    crawl_service: CrawlService<S>,
+    address_book_service: AddressBookService,
+    outbound_connector: C,
+    peerset_tx: futures::channel::mpsc::Sender<DiscoveredPeer>,
+    active_outbound_connections: ActiveConnectionCounter,
+    address_book_updater: AddressBookChangeSender,
+) -> Result<(), BoxError>
+where
+    C: Service<
+            OutboundConnectorRequest,
+            Response = (PeerSocketAddr, peer::Client),
+            Error = BoxError,
+        > + Clone
+        + Send
+        + 'static,
+    C::Future: Send + 'static,
+    S: Service<Request, Response = Response, Error = BoxError> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    let minimum_peer_version =
+        MinimumPeerVersion::new(zebra_chain::chain_tip::NoChainTip, &config.network);
+    crawl_and_dial_with_min_version(
+        config,
+        demand_tx,
+        demand_rx,
+        next_peer_service,
+        crawl_service,
+        address_book_service,
+        outbound_connector,
+        peerset_tx,
+        active_outbound_connections,
+        address_book_updater,
+        minimum_peer_version,
+    )
+    .await
+}
+
 /// Given a channel `demand_rx` that signals a need for new peers, try to find
 /// and connect to new peers, and send the resulting `peer::Client`s through the
 /// `peerset_tx` channel.
@@ -1117,12 +1175,13 @@ enum CrawlerAction {
         peerset_tx,
         active_outbound_connections,
         address_book_updater,
+        minimum_peer_version,
     ),
     fields(
         new_peer_interval = ?config.crawl_new_peer_interval,
     )
 )]
-async fn crawl_and_dial<C, S>(
+async fn crawl_and_dial_with_min_version<C, S, T>(
     config: Config,
     mut demand_tx: futures::channel::mpsc::Sender<MorePeers>,
     mut demand_rx: futures::channel::mpsc::Receiver<MorePeers>,
@@ -1133,6 +1192,7 @@ async fn crawl_and_dial<C, S>(
     peerset_tx: futures::channel::mpsc::Sender<DiscoveredPeer>,
     mut active_outbound_connections: ActiveConnectionCounter,
     address_book_updater: AddressBookChangeSender,
+    mut minimum_peer_version: MinimumPeerVersion<T>,
 ) -> Result<(), BoxError>
 where
     C: Service<
@@ -1145,6 +1205,7 @@ where
     C::Future: Send + 'static,
     S: Service<Request, Response = Response, Error = BoxError> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
+    T: ChainTip,
 {
     use CrawlerAction::*;
 
@@ -1240,6 +1301,7 @@ where
                 let demand_tx = demand_tx.clone();
                 let network = config.network.clone();
                 let priority_addrs = recovered_initial_peers.clone();
+                let min_version = minimum_peer_version.current();
 
                 // Increment the connection count before we spawn the connection.
                 let outbound_connection_tracker = active_outbound_connections.track_connection();
@@ -1261,6 +1323,7 @@ where
                         let candidate = next_reconnect_peer_with_priority(
                             &mut next_peer_service,
                             priority_addrs,
+                            Some(min_version),
                         )
                         .await;
 
@@ -1623,16 +1686,23 @@ async fn report_failed(
     addr: MetaAddr,
     error: &BoxError,
 ) {
-    let addr = if matches!(
-        error.downcast_ref::<peer::HandshakeError>(),
-        Some(peer::HandshakeError::RemoteNonceReuse)
-    ) {
-        MetaAddr::new_self_connection(addr.addr)
-    } else {
-        // Preserve ordinary retry behavior for other connection failures.
-        MetaAddr::new_errored(addr.addr, None)
-    };
-
     // Ignore send errors on Zebra shutdown.
-    let _ = address_book_updater.send(addr).await;
+    match error.downcast_ref::<peer::HandshakeError>() {
+        Some(peer::HandshakeError::RemoteNonceReuse) => {
+            let _ = address_book_updater
+                .send(MetaAddr::new_self_connection(addr.addr))
+                .await;
+        }
+        Some(peer::HandshakeError::ObsoleteVersion(version)) => {
+            let _ = address_book_updater
+                .send_failed_with_version(addr.addr, *version)
+                .await;
+        }
+        _ => {
+            // Preserve ordinary retry behavior for other connection failures.
+            let _ = address_book_updater
+                .send(MetaAddr::new_errored(addr.addr, None))
+                .await;
+        }
+    }
 }
