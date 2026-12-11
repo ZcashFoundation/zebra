@@ -916,6 +916,12 @@ fn only_scored_failures_after_the_early_relay_checks_are_later_validation_failur
         source: BlockError::Transaction(TransactionError::Subsidy(error)),
     };
 
+    let fee_overflow =
+        (zebra_chain::amount::Amount::<zebra_chain::amount::NonNegative>::new(
+            zebra_chain::amount::MAX_MONEY,
+        ) + zebra_chain::amount::Amount::<zebra_chain::amount::NonNegative>::new(1))
+        .expect_err("MAX_MONEY + 1 overflows");
+
     let later_failures = [
         VerifyBlockError::Transaction(TransactionError::BadBalance),
         VerifyBlockError::Block {
@@ -923,6 +929,13 @@ fn only_scored_failures_after_the_early_relay_checks_are_later_validation_failur
                 height,
                 hash,
                 sigops: MAX_BLOCK_SIGOPS + 1,
+            },
+        },
+        VerifyBlockError::Block {
+            source: BlockError::SummingMinerFees {
+                height,
+                hash,
+                source: fee_overflow,
             },
         },
         subsidy(SubsidyError::InvalidMinerFees),

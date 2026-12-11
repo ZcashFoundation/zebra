@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Fixed
+body: 'Checked transaction version support and consensus branch IDs before state lookups and NU6.3 Orchard pool-closure rules in `MempoolTxVerifier`, and returned a misbehaviour score of 100 for internal double-spends, `MaximumExpiryHeight`, `BlockError::SummingMinerFees`, and unsupported transaction versions in blocks.'
+time: 2026-12-11T01:55:00.000000000Z

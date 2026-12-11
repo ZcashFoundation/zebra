@@ -61,6 +61,60 @@ fn stale_branch_id_at_nu6_3_has_no_mempool_score() {
     );
 }
 
+/// An NU6.2 V5 Orchard deposit relayed at NU6.3 activation is rejected by the mempool verifier
+/// with `WrongConsensusBranchId` rather than `NegativeOrchardValueBalance`, so a lagging pre-NU6.3
+/// peer gets a zero mempool misbehaviour score during the activation grace period.
+#[tokio::test]
+async fn nu6_2_orchard_deposit_at_nu6_3_has_no_mempool_score() {
+    use zebra_chain::transaction::arbitrary::with_orchard_value_balance;
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let nu6_3_height = NetworkUpgrade::Nu6_3
+        .activation_height(&network)
+        .expect("NU6.3 has a mainnet activation height");
+
+    let v5_orchard = Network::Mainnet
+        .block_iter()
+        .filter_map(|(_, bytes)| bytes.zcash_deserialize_into::<Block>().ok())
+        .flat_map(|block| block.transactions)
+        .find(|tx| !tx.is_coinbase() && tx.version() == 5 && tx.has_orchard_shielded_data())
+        .expect("mainnet test vectors contain a V5 Orchard transaction");
+    let mut deposit_tx = with_orchard_value_balance((*v5_orchard).clone(), -1);
+    deposit_tx.set_network_upgrade(NetworkUpgrade::Nu6_2);
+
+    let mut state: MockService<zs::Request, zs::Response, PanicAssertion> =
+        MockService::build().for_unit_tests();
+    let (_, mempool_rx) = tokio::sync::oneshot::channel::<
+        MockService<
+            zebra_node_services::mempool::Request,
+            zebra_node_services::mempool::Response,
+            PanicAssertion,
+        >,
+    >();
+    let verifier = tx::MempoolTxVerifier::new(&network, state.clone(), mempool_rx);
+    let error = verifier
+        .oneshot(tx::MempoolRequest {
+            transaction: Arc::new(deposit_tx.clone()).into(),
+            height: nu6_3_height,
+        })
+        .await
+        .expect_err("NU6.2 Orchard deposit must be rejected at NU6.3");
+    state.expect_no_requests().await;
+
+    assert_eq!(
+        adjusted_mempool_misbehavior_score(
+            &error,
+            deposit_tx.network_upgrade(),
+            nu6_3_height,
+            &network,
+        ),
+        0,
+    );
+    assert_eq!(error, TransactionError::WrongConsensusBranchId);
+}
+
 /// An early NU6.3 branch ID has no peer score just before NU6.3 activation.
 #[test]
 fn early_branch_id_before_nu6_3_has_no_mempool_score() {

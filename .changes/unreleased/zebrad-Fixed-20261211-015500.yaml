@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: 'Rejected unsupported transaction versions in the mempool before UTXO lookups or output waits, avoided penalizing lagging pre-NU6.3 peers during the activation grace window, and scored peer misbehaviour for internal double-spends, oversized expiry heights, miner fee overflows, and unsupported transaction versions in blocks while keeping early-relayed compact blocks exempt on miner fee overflow.'
+time: 2026-12-11T01:55:01.000000000Z

@@ -998,15 +998,19 @@ pub(crate) fn check_block_context_rules(
     )?;
     // Block transactions are checked against the block's own time directly.
     check::lock_time_has_passed(tx, block.height, block.time)?;
-    // `dispatch_version_verification()` repeats this check for the transactions it verifies,
-    // because the mempool transaction verifier, which doesn't call this function, relies on it.
-    // The block verifier needs the check here too, for the transactions it takes from the mempool
-    // without verifying them. Both checks use the network upgrade that the caller already has.
+    Ok(())
+}
+
+/// Checks that `network_upgrade` supports `tx`'s version.
+fn verify_transaction_network_upgrade(
+    tx: &Transaction,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
     match tx.tx_version() {
-        TxVersion::V4 => verify_v4_transaction_network_upgrade(tx, block.network_upgrade),
-        TxVersion::V5 => verify_v5_transaction_network_upgrade(tx, block.network_upgrade),
-        TxVersion::V6 => verify_v6_transaction_network_upgrade(tx, block.network_upgrade),
-        TxVersion::V7 => verify_v7_transaction_network_upgrade(tx, block.network_upgrade),
+        TxVersion::V4 => verify_v4_transaction_network_upgrade(tx, network_upgrade),
+        TxVersion::V5 => verify_v5_transaction_network_upgrade(tx, network_upgrade),
+        TxVersion::V6 => verify_v6_transaction_network_upgrade(tx, network_upgrade),
+        TxVersion::V7 => verify_v7_transaction_network_upgrade(tx, network_upgrade),
         _ => Err(TransactionError::WrongVersion),
     }
 }
@@ -1058,6 +1062,11 @@ fn check_common_consensus_rules(
     // These are pure consensus rules over the transaction structure and must always hold.
     check_transaction_invariants(tx, height, network)?;
 
+    // Reject unsupported transaction versions before the mempool queries state UTXOs, waits on
+    // `AwaitOutput`, or precomputes sighashes, and when the block verifier reuses a mempool
+    // verification.
+    verify_transaction_network_upgrade(tx, network_upgrade)?;
+
     // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
     //
     // The freeze persists across network upgrades, and applies to coinbase transactions too.
@@ -1094,13 +1103,15 @@ fn check_structure_and_network_rules(
     // NU6.3 / Ironwood flag rules (no-ops for pre-v6 transactions).
     check::has_enough_ironwood_flags(tx)?;
     check::orchard_cross_address_disabled(tx)?;
-    // [NU6.3 onward] valueBalanceOrchard must be non-negative (Orchard pool frozen against new
-    // inflows; see `orchard_value_balance_non_negative`).
-    check::orchard_value_balance_non_negative(tx, network_upgrade)?;
-    // [NU6.3 onward] Coinbase transactions must have an empty Orchard component (new shielded
-    // coinbase value is routed to the Ironwood pool instead).
-    check::coinbase_orchard_component_empty(tx, network_upgrade)?;
     check::consensus_branch_id(tx, height, network)?;
+    // [NU6.3 onward] valueBalanceOrchard must be non-negative (Orchard pool frozen against new
+    // inflows; see `orchard_value_balance_non_negative`), and coinbase transactions must have an
+    // empty Orchard component (new shielded coinbase value is routed to the Ironwood pool instead).
+    // Like the NU8 Sapling rules below, these run after the branch ID check so the mempool rejects
+    // an NU6.2 transaction from a lagging peer with `WrongConsensusBranchId`, which is exempt from
+    // misbehaviour scoring during the activation grace period.
+    check::orchard_value_balance_non_negative(tx, network_upgrade)?;
+    check::coinbase_orchard_component_empty(tx, network_upgrade)?;
     // [NU8 onward] The Sapling pool is closed to new value, and coinbase transactions can't create
     // Sapling notes (ZIP 219). These rules run after the branch ID check, so the mempool rejects a
     // transaction signed for NU7 by a peer that hasn't reached NU8 yet as `WrongConsensusBranchId`,
@@ -1232,9 +1243,8 @@ fn check_maturity_height(
 /// `nu` is the network upgrade active at the transaction's verification height,
 /// pre-computed by the caller using [`NetworkUpgrade::current`].
 ///
-/// The version-specific functions check that `nu` supports the transaction's version. Block
-/// transactions have already passed the same check in `check_block_context_rules`, but mempool
-/// transactions haven't, so the check stays here for every caller.
+/// The version-specific functions also check that `nu` supports the transaction's version as
+/// defense in depth after `check_common_consensus_rules`.
 ///
 /// `tx_id` must be the unmined ID of `tx`: the shielded verifiers key their caches on it, so an
 /// ID that does not identify `tx` would let one transaction's bundle be answered from another's
