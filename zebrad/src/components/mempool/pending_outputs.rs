@@ -5,7 +5,8 @@ use std::{collections::HashMap, future::Future};
 use tokio::sync::broadcast;
 
 use tower::BoxError;
-use zebra_chain::transparent;
+use zebra_chain::{transaction, transparent};
+use zebra_consensus::error::TransactionError;
 
 use zebra_node_services::mempool::Response;
 
@@ -37,7 +38,19 @@ impl PendingOutputs {
                 .recv()
                 .await
                 .map(Response::UnspentOutput)
-                .map_err(BoxError::from)
+                .map_err(|_| BoxError::from(TransactionError::TransparentInputNotFound))
+        }
+    }
+
+    /// Returns `true` if there are no queued output requests.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Fail all pending output requests waiting on outputs of `tx_id`.
+    pub fn cancel(&mut self, tx_id: &transaction::Hash) {
+        if !self.0.is_empty() {
+            self.0.retain(|outpoint, _| &outpoint.hash != tx_id);
         }
     }
 

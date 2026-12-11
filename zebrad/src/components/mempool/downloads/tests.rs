@@ -38,6 +38,9 @@ fn download_verify_error_metric_labels_ignore_details() {
             advertiser_addr: None,
             transaction_upgrade: None,
             verification_height: Height(0),
+            expected_tip: None,
+            enqueued_tip_hash: None,
+            spent_outpoints: Vec::new(),
         };
         assert_eq!(error.metric_label(), "invalid");
     }
