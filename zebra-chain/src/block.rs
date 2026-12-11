@@ -327,14 +327,15 @@ impl Block {
             |(pool_sum, fees), tx| {
                 let value_balance = tx.value_balance(utxos)?;
 
-                // The coinbase transaction consumes the fees rather than paying them, so it is
-                // excluded from the total, exactly as in the block verifier's miner fee sum.
-                let fees = if needs_fees && !tx.is_coinbase() {
-                    let fee = value_balance
-                        .remaining_transaction_value()
-                        .map_err(ValueBalanceError::Total)?;
-
-                    (fees + fee).map_err(ValueBalanceError::Total)?
+                // The coinbase transaction consumes the fees rather than paying them, so
+                // `miner_fee_with_value_balance` returns `None` for it, exactly as in the block
+                // verifier's miner fee sum.
+                let fees = if needs_fees {
+                    if let Some(fee) = tx.miner_fee_with_value_balance(&value_balance)? {
+                        (fees + fee).map_err(ValueBalanceError::Total)?
+                    } else {
+                        fees
+                    }
                 } else {
                     fees
                 };
@@ -386,21 +387,17 @@ impl Block {
     ///
     /// [nu7]: https://github.com/zcash/zips/pull/1363
     ///
-    /// `utxos` has the same requirements as in [`Block::chain_value_pool_change`].
+    /// For pre-V7 non-coinbase transactions, `utxos` has the same requirements as in
+    /// [`Block::chain_value_pool_change`]; V7 transactions read their explicit fee entry directly.
     pub fn transaction_fees<U: AsRef<transparent::Utxo>>(
         &self,
         utxos: &HashMap<transparent::OutPoint, U>,
     ) -> Result<Amount<NonNegative>, ValueBalanceError> {
         self.transactions
             .iter()
-            .filter(|tx| !tx.is_coinbase())
-            .try_fold(Amount::zero(), |fees, tx| {
-                let fee = tx
-                    .value_balance(utxos)?
-                    .remaining_transaction_value()
-                    .map_err(ValueBalanceError::Total)?;
-
-                (fees + fee).map_err(ValueBalanceError::Total)
+            .try_fold(Amount::zero(), |fees, tx| match tx.miner_fee(utxos)? {
+                Some(fee) => (fees + fee).map_err(ValueBalanceError::Total),
+                None => Ok(fees),
             })
     }
 

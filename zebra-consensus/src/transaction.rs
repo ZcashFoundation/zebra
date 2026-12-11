@@ -1983,17 +1983,16 @@ fn queue_orchard_bundle(
     async_checks
 }
 
-/// Calculates the miner fee from the transaction's value balance.
+/// Calculates the miner fee of a non-coinbase transaction, using its explicit fee entry for V7
+/// or its value balance for earlier transaction versions.
 fn miner_fee(
     tx: &Transaction,
     spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
 ) -> Result<Amount<NonNegative>, TransactionError> {
-    match tx.value_balance(spent_utxos) {
-        Ok(value_balance) => value_balance
-            .remaining_transaction_value()
-            .map_err(|_| TransactionError::IncorrectFee),
-        Err(_) => Err(TransactionError::IncorrectFee),
-    }
+    tx.miner_fee(spent_utxos)
+        .ok()
+        .flatten()
+        .ok_or(TransactionError::IncorrectFee)
 }
 
 /// A set of unordered asynchronous checks that should succeed.

@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: "Added `Transaction::miner_fee` to read the explicit `FEE` value pool delta of V7 transactions directly without recomputing bundle balances or looking up UTXOs, while deriving pre-V7 fees from `Transaction::value_balance`."
+time: 2026-12-11T23:56:00.000000000Z
