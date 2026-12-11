@@ -452,7 +452,7 @@ impl StartCmd {
                     ),
             );
 
-        let (peer_set, address_book, misbehavior_sender, block_advertiser) =
+        let (peer_set, address_book, misbehavior_sender, block_advertiser, _address_book_reader) =
             zebra_network::init_with_block_gossip_peer_ips(
                 config.network.clone(),
                 inbound,

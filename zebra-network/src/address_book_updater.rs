@@ -77,6 +77,10 @@ pub enum AddressBookRequest {
     /// Return the peers that should be written to the peer cache on disk.
     CacheablePeers,
 
+    /// Return every address book entry, unsanitized and in reconnection order,
+    /// for [`AddressBookReader`](crate::AddressBookReader).
+    FullBook,
+
     /// Return the number of candidate peers that are currently ready for a
     /// connection attempt.
     ///
@@ -109,8 +113,9 @@ pub enum AddressBookResponse {
     NextReconnectPeer(Option<MetaAddr>),
 
     /// A list of peers, in response to
-    /// [`RecentlyLivePeers`](AddressBookRequest::RecentlyLivePeers) or
-    /// [`CacheablePeers`](AddressBookRequest::CacheablePeers).
+    /// [`RecentlyLivePeers`](AddressBookRequest::RecentlyLivePeers),
+    /// [`CacheablePeers`](AddressBookRequest::CacheablePeers) or
+    /// [`FullBook`](AddressBookRequest::FullBook).
     Peers(Vec<MetaAddr>),
 
     /// The number of candidate peers that are currently ready for a
@@ -249,6 +254,10 @@ impl AddressBookHandler {
 
             AddressBookRequest::CacheablePeers => {
                 AddressBookResponse::Peers(address_book.cacheable(Utc::now()))
+            }
+
+            AddressBookRequest::FullBook => {
+                AddressBookResponse::Peers(address_book.peers().collect())
             }
 
             AddressBookRequest::ReadyPeerCount => {
