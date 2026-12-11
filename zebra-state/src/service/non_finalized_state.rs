@@ -1399,11 +1399,9 @@ impl NonFinalizedState {
                 // For now, we don't show any work here, see the deleted code in PR #7087.
                 let mut desc = String::new();
 
-                if let Some(recent_fork_height) = chain.recent_fork_height() {
-                    let recent_fork_length = chain
-                        .recent_fork_length()
-                        .expect("just checked recent fork height");
-
+                if let Some((recent_fork_height, recent_fork_length)) =
+                    chain.recent_fork_height().zip(chain.recent_fork_length())
+                {
                     let mut plural = "s";
                     if recent_fork_length == 1 {
                         plural = "";
