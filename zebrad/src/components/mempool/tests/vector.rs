@@ -2429,7 +2429,7 @@ async fn mempool_responds_to_await_output() -> Result<(), Report> {
 
     assert_eq!(
         mempool.storage().created_output(&outpoint),
-        Some(expected_output.clone()),
+        Some(transparent::CreatedOutput::Legacy(expected_output.clone())),
         "created output should match expected output"
     );
 
@@ -2446,7 +2446,8 @@ async fn mempool_responds_to_await_output() -> Result<(), Report> {
     };
 
     assert_eq!(
-        response, expected_output,
+        response,
+        transparent::CreatedOutput::Legacy(expected_output.clone()),
         "AwaitOutput response should match expected output"
     );
 
@@ -2465,7 +2466,8 @@ async fn mempool_responds_to_await_output() -> Result<(), Report> {
     };
 
     assert_eq!(
-        response, expected_output,
+        response,
+        transparent::CreatedOutput::Legacy(expected_output),
         "AwaitOutput response should match expected output"
     );
 
@@ -3818,7 +3820,10 @@ async fn stalled_tip_queue_check_prunes_abandoned_output_waiters() {
         );
     }
 
-    let expected = transparent::Output::new(Amount::zero(), transparent::Script::new(&[]));
+    let expected = transparent::CreatedOutput::Legacy(transparent::Output::new(
+        Amount::zero(),
+        transparent::Script::new(&[]),
+    ));
     mempool
         .storage()
         .pending_outputs
@@ -3831,6 +3836,55 @@ async fn stalled_tip_queue_check_prunes_abandoned_output_waiters() {
     assert_eq!(mempool.storage().pending_outputs.len(), 0);
 }
 
+/// Builds a V7 transaction paying `fee` zatoshis from its transparent value pool.
+fn balanced_v7_tx(
+    inputs: Vec<transparent::Input>,
+    outputs: Vec<transparent::Output>,
+    pq_inputs: Vec<transparent::PqInput>,
+    pq_outputs: Vec<transparent::PqOutput>,
+    fee: u64,
+) -> Transaction {
+    use zcash_primitives::transaction::{
+        zip248::{BundleId, BundleType, BundleVariant, ValuePoolDeltas},
+        Authorized, TransactionData, TxVersion,
+    };
+    use zcash_protocol::value::ZatBalance;
+
+    let unbalanced = Transaction::test_v7(
+        inputs,
+        outputs,
+        pq_inputs,
+        pq_outputs,
+        zebra_chain::transaction::LockTime::unlocked(),
+        Height(1_000),
+    );
+    let unbalanced: &TransactionData<Authorized> = &unbalanced;
+    let fee = ZatBalance::from_u64(fee).unwrap();
+    let deltas = ValuePoolDeltas::from_entries(
+        [(BundleType::TRANSPARENT, fee), (BundleType::FEE, -fee)]
+            .map(|(kind, value)| (BundleId::new(kind, BundleVariant::DEFAULT), value)),
+    )
+    .unwrap();
+    let data = TransactionData::from_parts_with_value_pool_deltas(
+        TxVersion::V7,
+        unbalanced.consensus_branch_id(),
+        unbalanced.lock_time(),
+        unbalanced.expiry_height(),
+        deltas,
+        unbalanced.transparent_bundle().cloned(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    data.freeze().unwrap().write(&mut bytes).unwrap();
+    bytes.zcash_deserialize_into().unwrap()
+}
+
 /// Builds a signed, consensus-valid V7 PQ transaction whose serialized size is `target_size` bytes
 /// (around 320,000 bytes), spending two PQ coins whose individual input scripts stay below the
 /// 166,912-byte per-input standardness limit.
@@ -3841,15 +3895,10 @@ fn signed_v7_pq_tx_of_size(
     zebra_chain::transaction::UnminedTx,
     HashMap<OutPoint, transparent::Utxo>,
 ) {
-    use zcash_primitives::transaction::{
-        zip248::{BundleId, BundleType, BundleVariant, ValuePoolDeltas},
-        Authorized, TransactionData, TxVersion,
-    };
-    use zcash_protocol::value::ZatBalance;
     use zcash_script::pq;
     use zebra_chain::{
         serialization::ZcashSerialize as _,
-        transaction::{test_signing_pq::pq_unlock_script, LockTime, PqSigningKey, SigHasher},
+        transaction::{test_signing_pq::pq_unlock_script, PqSigningKey, SigHasher},
     };
 
     const OP_2DROP: u8 = 0x6d;
@@ -3894,39 +3943,13 @@ fn signed_v7_pq_tx_of_size(
                 unlock_script,
             })
             .collect();
-        let unbalanced = Transaction::test_v7(
+        balanced_v7_tx(
             Vec::new(),
             vec![payment.clone()],
             pq_inputs,
             Vec::new(),
-            LockTime::unlocked(),
-            Height(1_000),
-        );
-        let unbalanced: &TransactionData<Authorized> = &unbalanced;
-        let fee = ZatBalance::from_u64(FEE).unwrap();
-        let deltas = ValuePoolDeltas::from_entries(
-            [(BundleType::TRANSPARENT, fee), (BundleType::FEE, -fee)]
-                .map(|(kind, value)| (BundleId::new(kind, BundleVariant::DEFAULT), value)),
+            FEE,
         )
-        .unwrap();
-        let data = TransactionData::from_parts_with_value_pool_deltas(
-            TxVersion::V7,
-            unbalanced.consensus_branch_id(),
-            unbalanced.lock_time(),
-            unbalanced.expiry_height(),
-            deltas,
-            unbalanced.transparent_bundle().cloned(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Default::default(),
-        )
-        .unwrap();
-        let mut bytes = Vec::new();
-        data.freeze().unwrap().write(&mut bytes).unwrap();
-        bytes.zcash_deserialize_into().unwrap()
     };
 
     let unsigned = build_v7([transparent::Script::new(&[]), transparent::Script::new(&[])]);
@@ -4172,5 +4195,328 @@ async fn mempool_enforces_standard_transaction_size_limit() -> Result<(), Report
         "consensus-invalid >320,000-byte transactions must still penalize the peer"
     );
 
+    Ok(())
+}
+
+/// The mempool admits a PQ child spending an unmined mempool PQ output (tracking and removing
+/// dependencies with its parent), and immediately rejects cross-kind spends of unmined mempool
+/// outputs with score 100 instead of stalling until the output-lookup timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempool_chains_unmined_pq_spends_and_rejects_cross_kind_unmined_spends(
+) -> Result<(), Report> {
+    use zebra_chain::transaction::{test_signing_pq::pq_unlock_script, PqSigningKey, SigHasher};
+
+    let _init_guard = zebra_test::init();
+
+    let nu8 = 10;
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu8: Some(nu8),
+            ..Default::default()
+        });
+
+    let key = PqSigningKey::from_seed(&[0x55; PqSigningKey::SEED_BYTES]);
+    let lock = key.lock();
+
+    // Mined PQ coin funding the parent transaction.
+    let chain_outpoint = OutPoint {
+        hash: zebra_chain::transaction::Hash([0x77; 32]),
+        index: 0,
+    };
+    let chain_pq_coin = transparent::PqOutput::new(Amount::try_from(100_000_000)?, lock);
+    let chain_utxo = transparent::Utxo::new_pq(chain_pq_coin, Height(1), false);
+
+    // Parent creates one standard P2PKH legacy output (index 0) and one PQ output (index 1).
+    let parent_legacy_out =
+        transparent::Output::new(Amount::try_from(30_000_000)?, p2pkh_script([0x11; 20]));
+    let parent_pq_out = transparent::PqOutput::new(Amount::try_from(60_000_000)?, lock);
+    let parent_fee = 10_000_000;
+    let sign_single_pq = |spent_outpoint: OutPoint,
+                          spent_coin: transparent::PqOutput,
+                          outputs: Vec<transparent::Output>,
+                          pq_outputs: Vec<transparent::PqOutput>,
+                          fee: u64|
+     -> zebra_chain::transaction::UnminedTx {
+        let unsigned = balanced_v7_tx(
+            Vec::new(),
+            outputs.clone(),
+            vec![transparent::PqInput {
+                outpoint: spent_outpoint,
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[]),
+            }],
+            pq_outputs.clone(),
+            fee,
+        );
+        let sighasher = SigHasher::new(
+            &unsigned,
+            NetworkUpgrade::Nu8,
+            Arc::new(Vec::new()),
+            Arc::new(vec![(spent_outpoint, spent_coin)]),
+        )
+        .unwrap();
+        let sig = key.sign_pq_input(&sighasher, 0);
+        let signed = balanced_v7_tx(
+            Vec::new(),
+            outputs,
+            vec![transparent::PqInput {
+                outpoint: spent_outpoint,
+                sequence: u32::MAX,
+                unlock_script: pq_unlock_script(&[&sig], &key.body()),
+            }],
+            pq_outputs,
+            fee,
+        );
+        Arc::new(signed).into()
+    };
+
+    let parent = sign_single_pq(
+        chain_outpoint,
+        chain_pq_coin,
+        vec![parent_legacy_out],
+        vec![parent_pq_out],
+        parent_fee,
+    );
+    let parent_hash = parent.id.mined_id();
+    let unmined_legacy_outpoint = OutPoint {
+        hash: parent_hash,
+        index: 0,
+    };
+    let unmined_pq_outpoint = OutPoint {
+        hash: parent_hash,
+        index: 1,
+    };
+
+    // Valid PQ child spending the unmined PQ output at index 1, creating 1 legacy + 1 PQ output.
+    let child_fee = 10_000_000;
+    let child_pq_out = transparent::PqOutput::new(Amount::try_from(25_000_000)?, key.lock());
+    let pq_child = sign_single_pq(
+        unmined_pq_outpoint,
+        parent_pq_out,
+        vec![transparent::Output::new(
+            Amount::try_from(25_000_000)?,
+            p2pkh_script([0x22; 20]),
+        )],
+        vec![child_pq_out],
+        child_fee,
+    );
+    let child_hash = pq_child.id.mined_id();
+    let child_pq_outpoint = OutPoint {
+        hash: child_hash,
+        index: 1,
+    };
+
+    // Out-of-order PQ grandchild spending `pq_child`'s unmined PQ output before `pq_child` arrives.
+    let pq_grandchild = sign_single_pq(
+        child_pq_outpoint,
+        child_pq_out,
+        vec![transparent::Output::new(
+            Amount::try_from(15_000_000)?,
+            p2pkh_script([0x25; 20]),
+        )],
+        Vec::new(),
+        10_000_000,
+    );
+
+    // Cross-kind invalid transaction 1: legacy input spending the unmined PQ output at index 1.
+    let legacy_spends_unmined_pq: zebra_chain::transaction::UnminedTx = Arc::new(balanced_v7_tx(
+        vec![transparent::Input::PrevOut {
+            outpoint: unmined_pq_outpoint,
+            unlock_script: transparent::Script::new(&[0x01, 0x51]),
+            sequence: u32::MAX,
+        }],
+        vec![transparent::Output::new(
+            Amount::try_from(50_000_000)?,
+            p2pkh_script([0x33; 20]),
+        )],
+        Vec::new(),
+        Vec::new(),
+        10_000_000,
+    ))
+    .into();
+
+    // Cross-kind invalid transaction 2: PQ input spending the unmined legacy output at index 0.
+    let pq_spends_unmined_legacy: zebra_chain::transaction::UnminedTx = Arc::new(balanced_v7_tx(
+        Vec::new(),
+        vec![transparent::Output::new(
+            Amount::try_from(20_000_000)?,
+            p2pkh_script([0x44; 20]),
+        )],
+        vec![transparent::PqInput {
+            outpoint: unmined_legacy_outpoint,
+            sequence: u32::MAX,
+            unlock_script: transparent::Script::new(&[0x51]),
+        }],
+        Vec::new(),
+        10_000_000,
+    ))
+    .into();
+
+    let state_fn = tower::service_fn(move |req: zs::Request| {
+        let chain_utxo = chain_utxo.clone();
+        async move {
+            let rsp = match req {
+                zs::Request::Transaction(_) => zs::Response::Transaction(None),
+                zs::Request::Tip => {
+                    zs::Response::Tip(Some((Height(nu8 - 1), block::Hash([9; 32]))))
+                }
+                zs::Request::UnspentBestChainUtxo(outpoint) => zs::Response::UnspentBestChainUtxo(
+                    (outpoint == chain_outpoint).then_some(chain_utxo),
+                ),
+                zs::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                    zs::Response::ValidBestChainTipNullifiersAndAnchors
+                }
+                other => unreachable!("unexpected state request: {other:?}"),
+            };
+            Ok::<_, zs::BoxError>(rsp)
+        }
+    });
+
+    let (mut tips, latest_chain_tip, chain_tip_change) =
+        zebra_state::ChainTipSender::new(None, &network);
+    let peer_set: MockPeerSet = MockService::build().for_unit_tests();
+    let (mempool_setup_tx, mempool_setup_rx) =
+        tokio::sync::oneshot::channel::<Buffer<BoxService<Request, Response, BoxError>, Request>>();
+    let real_verifier = tx::MempoolTxVerifier::new(&network, state_fn.clone(), mempool_setup_rx);
+    let (sync_status, mut recent_syncs) = SyncStatus::new();
+    let (misbehavior_tx, mut misbehavior_rx) = tokio::sync::mpsc::channel(10);
+    let (mut mempool, mempool_changes, transaction_verified) = Mempool::new(
+        &network,
+        &mempool::Config::default(),
+        Buffer::new(BoxService::new(peer_set), 1),
+        Buffer::new(BoxService::new(state_fn), 10),
+        Buffer::new(BoxService::new(real_verifier), 10),
+        sync_status,
+        latest_chain_tip,
+        chain_tip_change,
+        misbehavior_tx,
+    );
+    let mut changes = mempool_changes.subscribe();
+    tokio::spawn(async move { while changes.recv().await.is_ok() {} });
+
+    tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+        hash: block::Hash([9; 32]),
+        height: Height(nu8 - 1),
+        time: chrono::Utc::now(),
+        transactions: Vec::new(),
+        transaction_hashes: Arc::from([]),
+        previous_block_hash: block::Hash([8; 32]),
+    });
+    mempool.enable(&mut recent_syncs).await;
+
+    let mempool_service = Buffer::new(BoxService::new(mempool), 10);
+    let _ = mempool_setup_tx.send(mempool_service.clone());
+
+    // Background queue checker task so AwaitOutput and verified downloads make progress promptly.
+    let mut checker_mempool = mempool_service.clone();
+    let checker_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = transaction_verified.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            let Ok(svc) = checker_mempool.ready().await else {
+                break;
+            };
+            let _ = svc.call(Request::CheckForVerifiedTransactions).await;
+        }
+    });
+
+    // Submit parent and valid PQ child via Queue and await both verification receivers.
+    let queue_one = |mut svc: Buffer<BoxService<Request, Response, BoxError>, Request>,
+                     unmined: zebra_chain::transaction::UnminedTx| async move {
+        let Response::Queued(mut results) = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::Queue(vec![Gossip::Tx(unmined)]))
+            .await
+            .unwrap()
+        else {
+            unreachable!("Queue responds with Queued");
+        };
+        results.pop().unwrap().unwrap().await.unwrap()
+    };
+
+    timeout(
+        Duration::from_secs(10),
+        queue_one(mempool_service.clone(), parent.clone()),
+    )
+    .await
+    .expect("parent verification finishes")
+    .expect("parent PQ transaction is admitted to the mempool");
+
+    // Queue `pq_grandchild` BEFORE `pq_child` so its AwaitOutput parks in PendingOutputs until
+    // `pq_child` is verified and inserted.
+    let grandchild_task = tokio::spawn(queue_one(mempool_service.clone(), pq_grandchild.clone()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    timeout(
+        Duration::from_secs(10),
+        queue_one(mempool_service.clone(), pq_child.clone()),
+    )
+    .await
+    .expect("child verification finishes")
+    .expect("PQ child spending unmined mempool PQ output must be admitted to the mempool");
+
+    timeout(Duration::from_secs(10), grandchild_task)
+        .await
+        .expect("grandchild verification finishes after child arrives")
+        .expect("grandchild task succeeds")
+        .expect("out-of-order PQ grandchild spending unmined PQ output must be admitted");
+
+    // Verify dependencies are tracked in FullTransactions.
+    let mut query_svc = mempool_service.clone();
+    let Response::FullTransactions {
+        transactions,
+        transaction_dependencies,
+        ..
+    } = query_svc
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::FullTransactions)
+        .await
+        .unwrap()
+    else {
+        unreachable!("FullTransactions responds with FullTransactions");
+    };
+    assert_eq!(transactions.len(), 3);
+    assert_eq!(
+        transaction_dependencies.direct_dependencies(&child_hash),
+        std::collections::HashSet::from([parent_hash]),
+    );
+    assert_eq!(
+        transaction_dependencies.direct_dependencies(&pq_grandchild.id.mined_id()),
+        std::collections::HashSet::from([child_hash]),
+    );
+
+    // Cross-kind spends of unmined outputs must fail immediately (< 5s, far below the 60s
+    // AwaitOutput timeout) and penalize the sending peer with score 100.
+    let source: std::net::SocketAddr = "203.0.113.9:8233".parse().unwrap();
+    for bad_tx in [legacy_spends_unmined_pq, pq_spends_unmined_legacy] {
+        let bad_id = bad_tx.id;
+        let mut peer_svc = mempool_service.clone();
+        peer_svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::QueueFromPeer {
+                candidates: vec![Gossip::Tx(bad_tx)],
+                source,
+            })
+            .await
+            .unwrap();
+        let report = timeout(Duration::from_secs(5), misbehavior_rx.recv())
+            .await
+            .expect("cross-kind spend of unmined output must reject immediately without stalling")
+            .expect("misbehavior channel open");
+        assert_eq!(
+            report.score, 100,
+            "cross-kind spend {bad_id:?} must score 100"
+        );
+    }
+
+    checker_handle.abort();
     Ok(())
 }

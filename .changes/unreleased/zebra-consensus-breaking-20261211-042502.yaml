@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: breaking
+body: "Removed TransactionError::PqInputNotInBestChain now that MempoolTxVerifier resolves unmined post-quantum outputs from the mempool."
+time: 2026-12-11T04:25:02.000000000Z

@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Added
+body: "Allowed MempoolTxVerifier post-quantum transparent inputs to spend unmined post-quantum outputs via mempool::Request::AwaitOutput while rejecting cross-kind unmined spends."
+time: 2026-12-11T04:25:03.000000000Z

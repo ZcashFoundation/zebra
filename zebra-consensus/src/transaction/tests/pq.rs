@@ -1308,21 +1308,26 @@ fn a_coinbase_transaction_has_no_pq_inputs() {
     assert_eq!(cached.is_valid_pq(0), Err(zebra_script::Error::TxCoinbase));
 }
 
-/// The mempool takes the coin of a PQ input only from the best chain, never from the mempool. A
-/// legacy input whose coin isn't in the best chain still spends a mempool output.
+/// The mempool looks up missing legacy and PQ coins via `AwaitOutput`, preserves PQ input order
+/// across mixed mempool and best-chain coins, and enforces spend-kind isolation on unmined coins.
 #[tokio::test]
-async fn a_mempool_pq_input_spends_only_a_best_chain_coin() {
+async fn mempool_inputs_resolve_unmined_coins_and_enforce_kind_isolation() {
     let _init_guard = zebra_test::init();
 
-    // The mempool sends each outpoint it is asked for.
-    let (asked, asked_outpoints) = std::sync::mpsc::channel();
-    let verify = |spend: Spend| {
-        let asked = asked.clone();
+    let run = |spend: Spend,
+               best_chain: HashMap<OutPoint, Utxo>,
+               unmined: HashMap<OutPoint, transparent::CreatedOutput>| {
+        let (asked, asked_outpoints) = std::sync::mpsc::channel();
         let mempool = service_fn(move |request: mempool::Request| {
             let response = match request {
                 mempool::Request::AwaitOutput(outpoint) => {
                     asked.send(outpoint).expect("the test holds the receiver");
-                    mempool::Response::UnspentOutput(output(100_000, &[OP_TRUE]))
+                    mempool::Response::UnspentOutput(
+                        unmined
+                            .get(&outpoint)
+                            .cloned()
+                            .expect("the test populates every expected unmined outpoint"),
+                    )
                 }
                 _ => mempool::Response::CheckedForVerifiedTransactions,
             };
@@ -1331,32 +1336,103 @@ async fn a_mempool_pq_input_spends_only_a_best_chain_coin() {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         assert!(sender.send(mempool).is_ok());
 
-        // The state holds no coins.
-        MempoolTxVerifier::new(&network(), state(HashMap::new()), receiver).oneshot(
+        let fut = MempoolTxVerifier::new(&network(), state(best_chain), receiver).oneshot(
             MempoolRequest {
                 transaction: Arc::new(spend.transaction()).into(),
                 height: NU8,
             },
-        )
+        );
+        (fut, asked_outpoints)
     };
 
-    let error = verify(standard_pq_spend())
-        .await
-        .expect_err("the PQ coin isn't in the best chain");
-    assert_eq!(
-        error,
-        TransactionError::PqInputNotInBestChain { pq_input_index: 0 }
+    // 1. A PQ input missing from the best chain resolves from the mempool and verifies.
+    let spend = standard_pq_spend();
+    let (fut, asked_outpoints) = run(
+        spend.clone(),
+        HashMap::new(),
+        HashMap::from([(
+            PQ_OUTPOINT,
+            transparent::CreatedOutput::Pq(spend.pq_coins[0]),
+        )]),
     );
-    assert_eq!(error.mempool_misbehavior_score(), 0);
-    assert_eq!(asked_outpoints.try_iter().collect::<Vec<_>>(), Vec::new());
-
-    // The same check of the legacy input asks the mempool for its coin.
-    let legacy_only = without_pq_entries(&Spend::signed());
-    let _ = verify(legacy_only).await;
+    let response = fut.await.expect("unmined PQ spend verifies");
     assert_eq!(
         asked_outpoints.try_iter().collect::<Vec<_>>(),
-        vec![LEGACY_OUTPOINT]
+        vec![PQ_OUTPOINT],
     );
+    assert_eq!(response.spent_mempool_outpoints, vec![PQ_OUTPOINT]);
+
+    // 2. Two PQ inputs where input 0 is unmined and input 1 is in the best chain preserve input
+    //    order when paired with their coins for signature hashing.
+    let chain_pq_outpoint = OutPoint {
+        hash: Hash([0x18; 32]),
+        index: 1,
+    };
+    let mut mixed_pq = standard_pq_spend();
+    let unmined_coin = pq_coin(600_000);
+    let mut chain_coin = pq_coin(400_000);
+    chain_coin.lock = lock_to(&body_with_checks(2));
+    mixed_pq.pq_coins = vec![unmined_coin, chain_coin];
+    mixed_pq.parts.pq_inputs = vec![pq_input(PQ_OUTPOINT), pq_input(chain_pq_outpoint)];
+    let sighasher = mixed_pq.sighasher();
+    let sig0 = KEY.sign_pq_input(&sighasher, 0);
+    let sig1 = KEY.sign_pq_input(&sighasher, 1);
+    mixed_pq.parts.pq_inputs[0].unlock_script = pq_unlock_script(&[&sig0], &KEY.body());
+    mixed_pq.parts.pq_inputs[1].unlock_script =
+        pq_unlock_script(&[&sig1, &sig1], &body_with_checks(2));
+
+    let (fut, asked_outpoints) = run(
+        mixed_pq,
+        HashMap::from([(
+            chain_pq_outpoint,
+            Utxo::new_pq(chain_coin, Height(1), false),
+        )]),
+        HashMap::from([(PQ_OUTPOINT, transparent::CreatedOutput::Pq(unmined_coin))]),
+    );
+    let response = fut
+        .await
+        .expect("mixed unmined + best-chain PQ inputs preserve input order and verify");
+    assert_eq!(
+        asked_outpoints.try_iter().collect::<Vec<_>>(),
+        vec![PQ_OUTPOINT]
+    );
+    assert_eq!(response.spent_mempool_outpoints, vec![PQ_OUTPOINT]);
+
+    // 3. Cross-kind unmined spends fail immediately with misbehavior score 100.
+    let (fut, _asked) = run(
+        spend,
+        HashMap::new(),
+        HashMap::from([(
+            PQ_OUTPOINT,
+            transparent::CreatedOutput::Legacy(output(1_000_000, &[OP_TRUE])),
+        )]),
+    );
+    let error = fut
+        .await
+        .expect_err("PQ input spending an unmined legacy output must be rejected");
+    assert_eq!(
+        error,
+        TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 }
+    );
+    assert_eq!(error.mempool_misbehavior_score(), 100);
+
+    let with_legacy = Spend::signed();
+    let (fut, _asked) = run(
+        with_legacy.clone(),
+        HashMap::from([(PQ_OUTPOINT, with_legacy.coins()[&PQ_OUTPOINT].clone())]),
+        HashMap::from([(
+            LEGACY_OUTPOINT,
+            transparent::CreatedOutput::Pq(pq_coin(100_000)),
+        )]),
+    );
+    let error = fut
+        .await
+        .expect_err("legacy input spending an unmined PQ output must be rejected");
+    assert_eq!(
+        error,
+        TransactionError::LegacyInputSpendsPqCoin { input_index: 0 }
+    );
+    assert_eq!(error.mempool_misbehavior_score(), 100);
 }
 
 /// Returns a spend whose PQ coin commits to `body`, and whose PQ input pushes `signatures` copies

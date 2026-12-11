@@ -1624,12 +1624,14 @@ async fn mempool_request_with_unmined_output_spends_is_accepted() {
             .await
             .expect("verifier should call mock state service with correct request")
             .respond(mempool::Response::UnspentOutput(
-                known_utxos
-                    .get(&input_outpoint)
-                    .expect("input outpoint should exist in known_utxos")
-                    .utxo
-                    .output
-                    .clone(),
+                zebra_chain::transparent::CreatedOutput::Legacy(
+                    known_utxos
+                        .get(&input_outpoint)
+                        .expect("input outpoint should exist in known_utxos")
+                        .utxo
+                        .output
+                        .clone(),
+                ),
             ));
     });
 
@@ -1759,7 +1761,9 @@ async fn block_tx_verifier_does_not_use_mempool_verified_state() {
             .expect_request(mempool::Request::AwaitOutput(input_outpoint))
             .await
             .expect("verifier should call mock state service with correct request")
-            .respond(mempool::Response::UnspentOutput(output));
+            .respond(mempool::Response::UnspentOutput(
+                zebra_chain::transparent::CreatedOutput::Legacy(output),
+            ));
     });
 
     let verifier_response = mempool_verifier

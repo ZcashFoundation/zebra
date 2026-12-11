@@ -87,8 +87,8 @@ pub enum Request {
         parent_hash: block::Hash,
     },
 
-    /// Request a [`transparent::Output`] identified by the given [`OutPoint`](transparent::OutPoint),
-    /// waiting until it becomes available if it is unknown.
+    /// Request a [`transparent::CreatedOutput`] identified by the given
+    /// [`OutPoint`](transparent::OutPoint), waiting until it becomes available if it is unknown.
     ///
     /// This request is purely informational, and there are no guarantees about
     /// whether the UTXO remains unspent or is on the best chain, or any chain.
@@ -191,8 +191,8 @@ pub enum Response {
     /// correctness rules.
     VerifiedTransactionsForBlock(HashMap<transaction::Hash, VerifiedUnminedTx>),
 
-    /// Response to [`Request::AwaitOutput`] with the transparent output
-    UnspentOutput(transparent::Output),
+    /// Response to [`Request::AwaitOutput`] with the transparent output (legacy or post-quantum).
+    UnspentOutput(transparent::CreatedOutput),
 
     /// Response to [`Request::TransactionWithDepsByMinedId`].
     TransactionWithDeps {

@@ -1,0 +1,4 @@
+project: zebra-node-services
+kind: breaking
+body: "Changed mempool::Response::UnspentOutput to carry transparent::CreatedOutput instead of transparent::Output."
+time: 2026-12-11T04:25:01.000000000Z
