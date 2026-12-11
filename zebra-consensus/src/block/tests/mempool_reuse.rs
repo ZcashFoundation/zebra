@@ -1920,7 +1920,9 @@ async fn verify_mixed_in_mempool(
     let mempool: Mempool = BoxCloneService::new(service_fn(move |request| {
         ready(Ok(match request {
             mempool::Request::AwaitOutput(outpoint) if outpoint == mempool_outpoint => {
-                mempool::Response::UnspentOutput(mempool_output.clone())
+                mempool::Response::UnspentOutput(zebra_chain::transparent::CreatedOutput::Legacy(
+                    mempool_output.clone(),
+                ))
             }
             // The verifier polls the mempool after it accepts a transaction.
             mempool::Request::CheckForVerifiedTransactions => {

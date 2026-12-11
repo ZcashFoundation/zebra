@@ -210,6 +210,139 @@ fn template_reports_selected_transaction_dependencies() {
     );
 }
 
+#[test]
+fn template_reports_selected_pq_transaction_dependencies() {
+    use zebra_chain::{
+        block,
+        serialization::DateTime32,
+        transaction::{self, LockTime, VerifiedUnminedTx},
+        transparent::{self, OutPoint, PqInput, PqLock, PqOutput, Script},
+        work::difficulty::{CompactDifficulty, ExpandedDifficulty, U256},
+    };
+    use zebra_node_services::mempool::TransactionDependencies;
+    use zebra_state::GetBlockTemplateChainInfo;
+
+    use super::{zip317::select_mempool_transactions, BlockTemplateResponse, CoinbaseCache};
+    use crate::methods::types::long_poll::LongPollInput;
+
+    let net = Network::new_regtest(testnet::RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu8: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut lookup_key = [0x11; transparent::PQ_LOOKUP_KEY_BYTES];
+    lookup_key[..2].copy_from_slice(&[0, 1]);
+    let lock = PqLock::from_lookup_key(&lookup_key).expect("format 0 and Bonsai are defined");
+
+    let pq_transaction = |outpoints: Vec<OutPoint>, output_value: u64| {
+        let tx = Transaction::test_v7(
+            Vec::new(),
+            Vec::new(),
+            outpoints
+                .into_iter()
+                .map(|outpoint| PqInput {
+                    outpoint,
+                    sequence: u32::MAX,
+                    unlock_script: Script::new(&[]),
+                })
+                .collect(),
+            vec![PqOutput::new(output_value.try_into().unwrap(), lock); 2],
+            LockTime::unlocked(),
+            Height(100),
+        );
+        let unmined: transaction::UnminedTx = std::sync::Arc::new(tx).into();
+        let fee = unmined.conventional_fee;
+        VerifiedUnminedTx::new(unmined, fee, 0, 1, Default::default()).unwrap()
+    };
+
+    let parent = pq_transaction(
+        vec![OutPoint::from_usize(transaction::Hash([1; 32]), 0)],
+        50_000,
+    );
+    let unrelated = pq_transaction(
+        vec![OutPoint::from_usize(transaction::Hash([2; 32]), 0)],
+        50_000,
+    );
+    let parent_hash = parent.transaction.id.mined_id();
+    let parent_outputs = vec![
+        OutPoint::from_usize(parent_hash, 0),
+        OutPoint::from_usize(parent_hash, 1),
+    ];
+    let child = pq_transaction(parent_outputs.clone(), 45_000);
+    let child_hash = child.transaction.id.mined_id();
+
+    let mut dependencies = TransactionDependencies::default();
+    dependencies.add(child_hash, parent_outputs);
+
+    let height = Height(11);
+    let miner_params = MinerParams::from(
+        Address::decode(
+            &net,
+            default_miner_address(net.kind(), &MinerAddressType::Transparent),
+        )
+        .unwrap(),
+    );
+    let selected = select_mempool_transactions(
+        &net,
+        height,
+        &miner_params,
+        vec![child, unrelated, parent],
+        dependencies,
+        None,
+        Some(Amount::zero()),
+    )
+    .unwrap();
+    let chain_info = GetBlockTemplateChainInfo {
+        expected_difficulty: CompactDifficulty::from(ExpandedDifficulty::from(U256::one())),
+        chain_value_pools: Default::default(),
+        tip_height: Height(10),
+        tip_hash: block::Hash([3; 32]),
+        cur_time: DateTime32::from(1_700_000_000),
+        min_time: DateTime32::from(1_699_999_999),
+        max_time: DateTime32::from(1_700_000_001),
+        chain_history_root: Some([4; 32].into()),
+    };
+    let long_poll_id = LongPollInput::new(
+        chain_info.tip_height,
+        chain_info.tip_hash,
+        chain_info.max_time,
+        iter::empty(),
+    )
+    .generate_id();
+    let template = BlockTemplateResponse::new_internal(
+        &net,
+        &CoinbaseCache::default(),
+        &miner_params,
+        &chain_info,
+        long_poll_id,
+        selected,
+        None,
+    )
+    .unwrap();
+    let [parent_index, child_index] = [parent_hash, child_hash].map(|hash| {
+        template
+            .transactions
+            .iter()
+            .position(|tx| tx.hash == hash)
+            .unwrap()
+    });
+    let json = serde_json::to_value(&template).unwrap();
+    assert!(
+        parent_index < child_index,
+        "parent PQ transaction must appear before its dependent PQ child in block templates"
+    );
+    assert_eq!(
+        json["transactions"][parent_index]["depends"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        json["transactions"][child_index]["depends"],
+        serde_json::json!([parent_index + 1])
+    );
+}
+
 /// Tests that coinbase transactions can be generated.
 ///
 /// The shielded outputs need proofs. The workspace `dev` profile optimizes the proving crates, so

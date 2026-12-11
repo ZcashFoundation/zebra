@@ -815,3 +815,93 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
         Some(SameEffectsChainRejectionError::DuplicateSpend.into()),
     );
 }
+
+/// Mempool storage indexes PQ outputs after legacy outputs in `created_outputs`, allows a child
+/// transaction to depend on an unmined PQ output, and transitively removes the child and its
+/// created outputs when the parent is removed.
+#[test]
+fn mempool_tracks_created_pq_outputs_and_transitive_removal() {
+    let _init_guard = zebra_test::init();
+
+    let legacy_out = transparent::Output::new(
+        Amount::try_from(10_000).expect("a valid amount"),
+        p2pkh_lock_script(&[0x31; 20]),
+    );
+    let pq_out = transparent::PqOutput::new(
+        Amount::try_from(10_000).expect("a valid amount"),
+        bonsai_lock(1),
+    );
+    let parent = VerifiedUnminedTx::new(
+        Arc::new(Transaction::test_v7(
+            Vec::new(),
+            vec![legacy_out.clone()],
+            vec![transparent::PqInput {
+                outpoint: PQ_OUTPOINT,
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&vec![0; 1_000]),
+            }],
+            vec![pq_out],
+            LockTime::unlocked(),
+            Height(100),
+        ))
+        .into(),
+        Amount::try_from(1_000_000).expect("a valid amount"),
+        0,
+        1,
+        Arc::new(Vec::new()),
+    )
+    .expect("the transaction pays its ZIP 317 fee");
+    let parent_hash = parent.transaction.id.mined_id();
+    // `parent` creates 1 legacy output (index 0) and 1 PQ output (index 1).
+    let parent_legacy_outpoint = OutPoint::from_usize(parent_hash, 0);
+    let parent_pq_outpoint = OutPoint::from_usize(parent_hash, 1);
+
+    // `verified_pq_spend` has 0 legacy outputs, so its PQ output is index 0.
+    let child = verified_pq_spend(parent_pq_outpoint, 1_000, 9_000, 100);
+    let child_hash = child.transaction.id.mined_id();
+    let child_pq_outpoint = OutPoint::from_usize(child_hash, 0);
+
+    // Inserting the child before the parent is in storage fails with MissingOutput.
+    assert_eq!(
+        Storage::new(&config::Config::default()).insert(
+            child.clone(),
+            vec![parent_pq_outpoint],
+            None
+        ),
+        Err(SameEffectsTipRejectionError::MissingOutput.into()),
+    );
+
+    let mut storage = Storage::new(&config::Config::default());
+    assert_eq!(
+        storage.insert(parent.clone(), Vec::new(), None),
+        Ok(parent.transaction.id),
+    );
+    assert_eq!(
+        storage.created_output(&parent_legacy_outpoint),
+        Some(transparent::CreatedOutput::Legacy(legacy_out)),
+    );
+    assert_eq!(
+        storage.created_output(&parent_pq_outpoint),
+        Some(transparent::CreatedOutput::Pq(pq_out)),
+    );
+
+    assert_eq!(
+        storage.insert(child.clone(), vec![parent_pq_outpoint], None),
+        Ok(child.transaction.id),
+    );
+    assert_eq!(storage.transaction_count(), 2);
+    assert_eq!(
+        storage
+            .transaction_dependencies()
+            .direct_dependencies(&child_hash),
+        HashSet::from([parent_hash]),
+    );
+    assert!(storage.created_output(&child_pq_outpoint).is_some());
+
+    // Removing the parent transitively removes the child and cleans up both transactions' outputs.
+    storage.remove_exact(&HashSet::from([parent.transaction.id]));
+    assert_eq!(storage.transaction_count(), 0);
+    assert_eq!(storage.created_output(&parent_legacy_outpoint), None);
+    assert_eq!(storage.created_output(&parent_pq_outpoint), None);
+    assert_eq!(storage.created_output(&child_pq_outpoint), None);
+}

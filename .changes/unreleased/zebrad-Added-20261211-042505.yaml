@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: "Allowed post-quantum transparent inputs in the mempool to spend unmined post-quantum outputs per ZIP 273."
+time: 2026-12-11T04:25:05.000000000Z

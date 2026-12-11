@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: "Added transparent::CreatedOutput, transparent::created_output, and transparent::created_outputs for indexing legacy and post-quantum transaction outputs."
+time: 2026-12-11T04:25:00.000000000Z
