@@ -1348,6 +1348,39 @@ impl ReadStateService {
         })
     }
 
+    /// Answers a [`ReadRequest::PqKeyBalance`] for `keys` from the latest best chain.
+    fn pq_key_balance(
+        &self,
+        keys: std::collections::HashSet<zebra_chain::transparent::PqLock>,
+    ) -> Result<ReadResponse, BoxError> {
+        let ((balance, received), tip) =
+            read::pq_key_balance(|| self.latest_best_chain(), &self.db, keys)?;
+
+        Ok(ReadResponse::PqKeyBalance {
+            balance,
+            received,
+            tip,
+        })
+    }
+
+    /// Answers a [`ReadRequest::TransactionIdsByPqKeys`] from the latest best chain.
+    fn pq_keys_transaction_ids(
+        &self,
+        keys: std::collections::HashSet<zebra_chain::transparent::PqLock>,
+        height_range: std::ops::RangeInclusive<block::Height>,
+        max_entries: Option<usize>,
+    ) -> Result<ReadResponse, BoxError> {
+        let (tx_ids, tip) = read::pq_key_tx_ids(
+            || self.latest_best_chain(),
+            &self.db,
+            keys,
+            height_range,
+            max_entries,
+        )?;
+
+        Ok(ReadResponse::PqKeysTransactionIds { tx_ids, tip })
+    }
+
     /// Test-only access to the inner database.
     /// Can be used to modify the database without doing any consensus checks.
     #[cfg(any(test, feature = "proptest-impl"))]
@@ -2143,28 +2176,13 @@ impl Service<ReadRequest> for ReadStateService {
             )
             .map(ReadResponse::AddressUtxos),
 
-            ReadRequest::PqKeyBalance(keys) => {
-                let ((balance, received), tip) =
-                    read::pq_key_balance(|| state.latest_best_chain(), &state.db, keys)?;
-                Ok(ReadResponse::PqKeyBalance {
-                    balance,
-                    received,
-                    tip,
-                })
-            }
+            ReadRequest::PqKeyBalance(keys) => state.pq_key_balance(keys),
 
             ReadRequest::TransactionIdsByPqKeys {
                 keys,
                 height_range,
                 max_entries,
-            } => read::pq_key_tx_ids(
-                || state.latest_best_chain(),
-                &state.db,
-                keys,
-                height_range,
-                max_entries,
-            )
-            .map(|(tx_ids, tip)| ReadResponse::PqKeysTransactionIds { tx_ids, tip }),
+            } => state.pq_keys_transaction_ids(keys, height_range, max_entries),
 
             ReadRequest::UtxosByPqKeys {
                 keys,
