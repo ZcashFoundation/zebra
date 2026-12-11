@@ -7463,3 +7463,101 @@ fn default_chain_info_reports_zero_pools() {
         assert_eq!(pool["monitored"], false);
     }
 }
+
+#[tokio::test]
+async fn send_raw_transaction_rejects_trailing_bytes() {
+    let _init_guard = zebra_test::init();
+
+    let mut mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, rpc_tx_queue) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state, 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let v5_block: Block = zebra_test::vectors::BLOCK_MAINNET_1687106_BYTES
+        .zcash_deserialize_into()
+        .expect("NU5 block vector should deserialize");
+    let v5_tx = v5_block
+        .transactions
+        .iter()
+        .find(|tx| tx.version() == 5)
+        .expect("NU5 block vector should contain a V5 transaction")
+        .clone();
+    let v5_bytes = v5_tx
+        .zcash_serialize_to_vec()
+        .expect("V5 transaction should serialize");
+
+    // ZIP 248 `transparent_1in_1out` test vector.
+    let v7_bytes: &[u8] = &[
+        0x07, 0x00, 0x00, 0x80, 0x20, 0xa3, 0x87, 0x87, 0x92, 0x30, 0xe1, 0x42, 0x8d, 0x61, 0x99,
+        0x05, 0x02, 0x00, 0x00, 0x10, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0xf0,
+        0xd8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x40, 0x01, 0x5b, 0x0c, 0xe1,
+        0x52, 0xa8, 0x04, 0x9e, 0x29, 0x4c, 0x4d, 0x6e, 0x66, 0xb1, 0x64, 0x93, 0x9d, 0xaf, 0xfa,
+        0x2e, 0xf6, 0xee, 0x69, 0x21, 0x48, 0x1c, 0xdd, 0x86, 0xb3, 0xcc, 0x43, 0x18, 0xd9, 0x61,
+        0x4f, 0xc8, 0x20, 0x90, 0x5d, 0x04, 0x2b, 0x01, 0x5d, 0x1a, 0x24, 0x18, 0x51, 0x58, 0x00,
+        0x00, 0x07, 0x52, 0x51, 0x00, 0x6a, 0x53, 0x53, 0x52, 0x00, 0x00, 0x01, 0xcf, 0xb1, 0xcd,
+        0x01, 0x00, 0x00, 0x04, 0x01, 0x00, 0x01, 0x6a,
+    ];
+    let v7_tx: Arc<Transaction> = v7_bytes
+        .zcash_deserialize_into()
+        .expect("V7 transaction vector should deserialize");
+    assert_eq!(v7_tx.version(), 7);
+
+    for (tx, tx_bytes) in [(v5_tx, v5_bytes.as_slice()), (v7_tx, v7_bytes)] {
+        let with_trailing = format!("{}00", hex::encode(tx_bytes));
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            rpc.send_raw_transaction(with_trailing, None),
+        )
+        .await
+        .expect("trailing-byte rejection must not stall waiting on the mempool")
+        .expect_err("trailing bytes after transaction must be rejected");
+
+        assert_eq!(error.code(), ErrorCode::ServerError(-22).code());
+        assert_eq!(
+            error.message(),
+            "parse error: trailing bytes after transaction"
+        );
+
+        mempool.expect_no_requests().await;
+        state.expect_no_requests().await;
+
+        let rpc_clone = rpc.clone();
+        let exact_hex = hex::encode(tx_bytes);
+        let send_task =
+            tokio::spawn(async move { rpc_clone.send_raw_transaction(exact_hex, None).await });
+
+        let expected_request = mempool::Request::Queue(vec![UnminedTx::from(tx.clone()).into()]);
+        let (rsp_tx, rsp_rx) = tokio::sync::oneshot::channel();
+        let _ = rsp_tx.send(Ok(()));
+        mempool
+            .expect_request(expected_request)
+            .await
+            .respond(mempool::Response::Queued(vec![Ok(rsp_rx)]));
+
+        state.expect_no_requests().await;
+
+        let result = send_task
+            .await
+            .expect("send_raw_transaction task should not panic");
+        assert_eq!(result, Ok(SendRawTransactionResponse(tx.hash())));
+    }
+
+    assert!(rpc_tx_queue.now_or_never().is_none());
+}

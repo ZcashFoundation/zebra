@@ -72,7 +72,8 @@ use zebra_chain::{
         ConsensusBranchId, Network, NetworkKind, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
     serialization::{
-        BytesInDisplayOrder, DateTime32, Duration32, ZcashDeserialize, ZcashSerialize,
+        BytesInDisplayOrder, DateTime32, Duration32, SerializationError, ZcashDeserialize,
+        ZcashSerialize,
     },
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, SerializedTransaction, Transaction, UnminedTx},
@@ -1782,8 +1783,15 @@ where
         // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/rawtransaction.cpp#L1259-L1260>
         let raw_transaction_bytes = Vec::from_hex(raw_transaction_hex)
             .map_error(server::error::LegacyCode::Deserialization)?;
-        let raw_transaction = Transaction::zcash_deserialize(&*raw_transaction_bytes)
+        let mut undecoded_bytes = raw_transaction_bytes.as_slice();
+        let raw_transaction = Transaction::zcash_deserialize(&mut undecoded_bytes)
             .map_error(server::error::LegacyCode::Deserialization)?;
+        if !undecoded_bytes.is_empty() {
+            return Err(SerializationError::Parse(
+                "trailing bytes after transaction",
+            ))
+            .map_error(server::error::LegacyCode::Deserialization);
+        }
 
         let transaction_hash = raw_transaction.hash();
 

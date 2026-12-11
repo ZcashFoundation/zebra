@@ -14,7 +14,7 @@ use zebra_chain::{
         NoChainTip,
     },
     parameters::Network::Mainnet,
-    serialization::ZcashDeserializeInto,
+    serialization::{ZcashDeserializeInto, ZcashSerialize},
 };
 use zebra_network::address_book_peers::MockAddressBookPeers;
 use zebra_node_services::mempool::{self, MempoolChange, MempoolTxSubscriber};
@@ -323,6 +323,44 @@ async fn send_transaction_rejects_oversized_raw_transactions() -> Result<()> {
         .expect_err("an oversized transaction must be rejected");
 
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_transaction_rejects_trailing_bytes() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let (_server_task, mut client, _read_state, mut mempool, _chain_tip_sender, _mempool_change) =
+        start_server_and_get_client().await?;
+
+    let v5_block: Block = zebra_test::vectors::BLOCK_MAINNET_1687106_BYTES
+        .zcash_deserialize_into()
+        .expect("NU5 block vector should deserialize");
+    let mut data = v5_block
+        .transactions
+        .iter()
+        .find(|tx| tx.version() == 5)
+        .expect("NU5 block vector should contain a V5 transaction")
+        .zcash_serialize_to_vec()
+        .expect("V5 transaction should serialize");
+    data.push(0x00);
+
+    let response = client
+        .send_transaction(tonic::Request::new(lightwalletd::RawTransaction {
+            data,
+            height: 0,
+        }))
+        .await?
+        .into_inner();
+
+    assert_eq!(response.error_code, -22);
+    assert_eq!(
+        response.error_message,
+        "parse error: trailing bytes after transaction"
+    );
+
+    mempool.expect_no_requests().await;
 
     Ok(())
 }

@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Rejected trailing bytes after a transaction in `sendrawtransaction` and lightwalletd `SendTransaction` with deserialization error code `-22` instead of silently dropping them.
+time: 2026-12-10T20:54:15.155281988Z
