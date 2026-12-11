@@ -3531,6 +3531,61 @@ async fn mempool_refuses_listed_shielded_pools() {
     }
 }
 
+/// A transaction queued the way `sendrawtransaction` queues it is refused for its pool, and the
+/// caller gets an error that names the pool and the setting. With every other pool listed it
+/// reaches the verifier.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempool_queue_request_refuses_listed_shielded_pools() {
+    use mempool::config::ShieldedPool::{Ironwood, Orchard, Sapling};
+
+    let _init_guard = zebra_test::init();
+    let sapling_tx = Network::Mainnet
+        .unmined_transactions_in_blocks(1..)
+        .map(|tx| tx.transaction)
+        .find(|tx| {
+            let tx = &tx.transaction;
+            !tx.is_coinbase() && tx.has_sapling_shielded_data() && !tx.has_orchard_shielded_data()
+        })
+        .expect("the Mainnet test blocks have Sapling transactions");
+
+    for (pools, is_refused) in [(vec![Sapling], true), (vec![Orchard, Ironwood], false)] {
+        let config = mempool::Config {
+            reject_shielded_pools: pools.clone(),
+            ..Default::default()
+        };
+        let (mut mempool, mut tx_verifier, _misbehavior_rx) =
+            enabled_mempool_with_mock_verifier(&Network::Mainnet, config).await;
+
+        let request = Request::Queue(vec![Gossip::Tx(sapling_tx.clone())]);
+        let response = (&mut mempool).oneshot(request).await.unwrap();
+        let Response::Queued(mut results) = response else {
+            panic!("wrong response from mempool to Queue request");
+        };
+        let mut result_rx = results.remove(0).expect("the transaction is queued");
+        let result = futures::future::poll_fn(|cx| {
+            let _ = mempool.poll_ready(cx);
+            result_rx.poll_unpin(cx)
+        });
+
+        // The verifier is called first, unless the transaction is refused before it.
+        tokio::select! {
+            request = tx_verifier.expect_request_that(|_| true) => {
+                assert!(!is_refused, "a Sapling transaction is verified with {pools:?} listed");
+                request.respond(Err(TransactionError::NoInputs));
+            }
+            result = result => {
+                assert!(is_refused, "a Sapling transaction is refused with {pools:?} listed");
+                let error = result
+                    .expect("the result channel stays open")
+                    .expect_err("the transaction is refused")
+                    .to_string();
+                let named = "the sapling pool, which mempool.reject_shielded_pools";
+                assert!(error.contains(named), "{error}");
+            }
+        }
+    }
+}
+
 /// Queue checks reap abandoned output channels without waiting for a new block.
 #[tokio::test]
 async fn stalled_tip_queue_check_prunes_abandoned_output_waiters() {

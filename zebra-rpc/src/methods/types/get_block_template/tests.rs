@@ -769,6 +769,22 @@ fn coinbase_skips_receivers_in_rejected_pools() {
             Ok(_) => "transparent",
         };
         assert_eq!(paid_pool, paid, "{address}, {height:?}");
+
+        // A coinbase that pays no shielded pool pays the address's transparent receiver: its
+        // outputs are those of a coinbase for the transparent address alone. The default
+        // transparent address is the transparent receiver of the default unified address.
+        if let (Ok(tx), "transparent") = (&tx, paid) {
+            let transparent = default_miner_address(net.kind(), &MinerAddressType::Transparent);
+            let params = MinerParams::from(Address::decode(&net, transparent).unwrap());
+            let expected: Transaction =
+                TransactionTemplate::new_coinbase(&net, height, &params, Amount::zero())
+                    .unwrap()
+                    .data
+                    .as_ref()
+                    .zcash_deserialize_into()
+                    .unwrap();
+            assert_eq!(tx.outputs(), expected.outputs(), "{address}, {height:?}");
+        }
     }
 }
 
