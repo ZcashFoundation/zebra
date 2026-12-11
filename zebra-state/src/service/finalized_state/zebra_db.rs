@@ -458,6 +458,11 @@ impl ZebraDb {
     pub(in crate::service) fn is_read_only(&self) -> bool {
         self.db.is_read_only()
     }
+
+    /// Returns the latest cached disk space usage estimate in bytes.
+    pub(crate) fn cached_size(&self) -> u64 {
+        self.db.cached_size()
+    }
 }
 
 impl Drop for ZebraDb {
