@@ -203,6 +203,48 @@ fn test_get_address_balance() -> Result<(), Box<dyn std::error::Error>> {
     let new_obj = GetAddressBalanceResponse::new(obj.balance(), obj.received());
 
     assert_eq!(obj, new_obj);
+    assert_eq!(
+        serde_json::to_string(&new_obj)?,
+        r#"{"balance":11290259389,"received":11290259390}"#
+    );
+
+    // Test request and response with `chainInfo: true`
+    let req_with_ci_json =
+        r#"{"addresses":["t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak"],"chainInfo":true}"#;
+    let req_with_ci: GetAddressBalanceRequest = serde_json::from_str(req_with_ci_json)?;
+    assert_eq!(
+        req_with_ci,
+        GetAddressBalanceRequest::new_with_chain_info(
+            vec![String::from("t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak")],
+            true,
+        )
+    );
+    assert_eq!(serde_json::to_string(&req_with_ci)?, req_with_ci_json);
+
+    // The internal bytes are 0x00..=0x1f, so the RPC-order hex on the wire is their reverse.
+    let tip_hash = zebra_chain::block::Hash(std::array::from_fn(|index| index as u8));
+    let wire_hash = "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100";
+    let resp_with_ci_json = format!(
+        r#"{{"balance":11290259389,"received":11290259390,"hash":"{wire_hash}","height":123}}"#
+    );
+    let resp_with_ci: GetAddressBalanceResponse = serde_json::from_str(&resp_with_ci_json)?;
+    assert_eq!(
+        resp_with_ci,
+        GetAddressBalanceResponse::new(11290259389, 11290259390)
+            .with_chain_info(tip_hash, zebra_chain::block::Height(123))
+    );
+    assert_eq!(serde_json::to_string(&resp_with_ci)?, resp_with_ci_json);
+    assert_eq!(resp_with_ci.tip_hash(), Some(tip_hash));
+    assert_eq!(
+        resp_with_ci.tip_height(),
+        Some(zebra_chain::block::Height(123))
+    );
+
+    // The tip getters must not shadow `std::hash::Hash::hash` in method-call syntax.
+    {
+        use std::hash::Hash;
+        resp_with_ci.hash(&mut std::collections::hash_map::DefaultHasher::new());
+    }
 
     Ok(())
 }

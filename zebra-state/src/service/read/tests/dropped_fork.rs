@@ -137,7 +137,8 @@ fn address_reads_retry_a_dropped_fork_with_a_new_snapshot() {
     // Each read returns its result, or its error message, and the number of snapshots it took.
     let balance = |chains: &[Option<Arc<Chain>>]| {
         let calls = Cell::new(0);
-        let balance = read::transparent_balance(snapshots(chains, &calls), db, addresses.clone());
+        let balance = read::transparent_balance(snapshots(chains, &calls), db, addresses.clone())
+            .map(|(balance, _tip)| balance);
         (balance.map_err(|error| error.to_string()), calls.get())
     };
     let utxo_values = |chains: &[Option<Arc<Chain>>]| {

@@ -349,7 +349,9 @@ impl Node {
             panic!("expected the pool values")
         };
         let request = zs::ReadRequest::AddressBalance([miner_address()].into());
-        let zs::ReadResponse::AddressBalance { balance, received } = self.read(request).await
+        let zs::ReadResponse::AddressBalance {
+            balance, received, ..
+        } = self.read(request).await
         else {
             panic!("expected the address balance")
         };
