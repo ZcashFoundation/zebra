@@ -276,6 +276,10 @@ tonic-prost-build = { workspace = true, optional = true }
 
 [dev-dependencies]
 abscissa_core = { workspace = true, features = ["testing"] }
+incrementalmerkletree.workspace = true
+orchard.workspace = true
+secp256k1.workspace = true
+zcash_transparent.workspace = true
 hex-literal = { workspace = true }
 jsonrpsee-types = { workspace = true }
 regex = { workspace = true }
