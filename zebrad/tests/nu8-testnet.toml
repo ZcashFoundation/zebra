@@ -1,0 +1,43 @@
+# Loopback-only fixture. Never use these settings on a shared network.
+[network]
+network = "Testnet"
+listen_addr = "127.0.0.1:0"
+initial_mainnet_peers = []
+initial_testnet_peers = []
+cache_dir = false
+peerset_initial_target_size = 1
+crawl_new_peer_interval = "5s"
+
+[network.testnet_parameters]
+network_name = "LocalNu8"
+network_magic = [78, 85, 56, 33]
+slow_start_interval = 0
+disable_pow = true
+checkpoints = false
+funding_streams = []
+lockbox_disbursements = []
+
+[network.testnet_parameters.activation_heights]
+Canopy = 1
+NU5 = 2
+NU6 = 3
+"NU6.1" = 4
+"NU6.2" = 5
+"NU6.3" = 6
+NU7 = 7
+NU8 = 10
+
+[rpc]
+listen_addr = "127.0.0.1:0"
+enable_cookie_auth = false
+parallel_cpu_threads = 1
+
+[mining]
+miner_address = "tmJymvcUCn1ctbghvTJpXBwHiMEB8P6wxNV"
+
+[mempool]
+debug_enable_at_height = 0
+
+[state]
+ephemeral = false
+debug_skip_non_finalized_state_backup_task = true
