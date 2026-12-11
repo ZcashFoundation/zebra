@@ -945,6 +945,29 @@ fn block_error_misbehavior_scores() {
         100
     );
     assert_eq!(BlockError::DuplicateTransaction.misbehavior_score(), 100);
+
+    let fee_overflow =
+        (zebra_chain::amount::Amount::<zebra_chain::amount::NonNegative>::new(
+            zebra_chain::amount::MAX_MONEY,
+        ) + zebra_chain::amount::Amount::<zebra_chain::amount::NonNegative>::new(1))
+        .expect_err("MAX_MONEY + 1 overflows");
+    assert_eq!(
+        BlockError::SummingMinerFees {
+            height: Height(1),
+            hash: zebra_chain::block::Hash([0; 32]),
+            source: fee_overflow,
+        }
+        .misbehavior_score(),
+        100,
+    );
+    assert_eq!(
+        BlockError::Transaction(TransactionError::UnsupportedByNetworkUpgrade(
+            4,
+            NetworkUpgrade::Nu8,
+        ))
+        .misbehavior_score(),
+        100,
+    );
 }
 
 /// A block with duplicate transaction hashes must score misbehaviour through both
@@ -999,11 +1022,26 @@ fn duplicate_transaction_scores_misbehavior_through_both_verifier_paths() {
 
 #[test]
 fn verify_block_error_misbehavior_scores() {
+    use crate::router::RouterError;
+
     let dup_err = zebra_state::CommitBlockError::Duplicate {
         hash_or_height: None,
         location: zebra_state::KnownBlock::BestChain,
     };
     assert_eq!(VerifyBlockError::Commit(dup_err).misbehavior_score(), 0);
+
+    // An unsupported transaction version in a mined block is unconditionally consensus-invalid for
+    // the block's committed height, even though `mempool_misbehavior_score()` stays 0 for lagging
+    // peers relaying unmined transactions.
+    let unsupported_tx = TransactionError::UnsupportedByNetworkUpgrade(4, NetworkUpgrade::Nu8);
+    assert_eq!(unsupported_tx.mempool_misbehavior_score(), 0);
+
+    let block_unsupported = VerifyBlockError::Transaction(unsupported_tx);
+    assert_eq!(block_unsupported.misbehavior_score(), 100);
+    assert_eq!(
+        RouterError::from(block_unsupported).misbehavior_score(),
+        100
+    );
 }
 
 /// Duplicate block errors must stay classified as duplicate requests after the
