@@ -2461,10 +2461,10 @@ where
             };
         }
 
-        let caller_block_context = if let Some(block_hash) = block_hash {
+        if let Some(block_hash) = block_hash {
             let block_hash = block::Hash::from_hex(block_hash)
                 .map_error(server::error::LegacyCode::InvalidAddressOrKey)?;
-            match self
+            let tx_index = match self
                 .read_state
                 .clone()
                 .oneshot(zebra_state::ReadRequest::AnyChainTransactionIdsForBlock(
@@ -2474,25 +2474,83 @@ where
                 .map_misc_error()?
             {
                 zebra_state::ReadResponse::AnyChainTransactionIdsForBlock(tx_ids) => {
-                    let (ids, in_best_chain) = tx_ids.ok_or_error(
+                    let (ids, _in_best_chain) = tx_ids.ok_or_error(
                         server::error::LegacyCode::InvalidAddressOrKey,
                         "block not found",
                     )?;
 
-                    ids.iter().find(|id| **id == txid).ok_or_error(
+                    ids.iter().position(|id| *id == txid).ok_or_error(
                         server::error::LegacyCode::InvalidAddressOrKey,
                         "txid not found",
-                    )?;
-
-                    Some((block_hash, in_best_chain))
+                    )?
                 }
                 _ => {
                     unreachable!("unmatched response to a `AnyChainTransactionIdsForBlock` request")
                 }
+            };
+
+            let block = match self
+                .read_state
+                .clone()
+                .oneshot(zebra_state::ReadRequest::AnyChainBlock(block_hash.into()))
+                .await
+                .map_misc_error()?
+            {
+                zebra_state::ReadResponse::Block(block) => block.ok_or_error(
+                    server::error::LegacyCode::InvalidAddressOrKey,
+                    "block not found",
+                )?,
+                _ => unreachable!("unmatched response to an `AnyChainBlock` request"),
+            };
+
+            let raw_tx = block
+                .transactions
+                .get(tx_index)
+                .filter(|tx| tx.hash() == txid)
+                .cloned()
+                .ok_or_error(
+                    server::error::LegacyCode::InvalidAddressOrKey,
+                    "txid not found",
+                )?;
+
+            if !verbose {
+                return Ok(GetRawTransactionResponse::Raw(raw_tx.into()));
             }
-        } else {
-            None
-        };
+
+            let depth = match self
+                .read_state
+                .clone()
+                .oneshot(zebra_state::ReadRequest::Depth(block_hash))
+                .await
+                .map_misc_error()?
+            {
+                zebra_state::ReadResponse::Depth(depth) => depth,
+                _ => unreachable!("unmatched response to a `Depth` request"),
+            };
+
+            let in_best_chain = depth.is_some();
+            let (height, confirmations, block_time) = match depth {
+                Some(depth) => (
+                    block.coinbase_height(),
+                    Some(i64::from(depth) + 1),
+                    Some(block.header.time),
+                ),
+                None => (None, None, None),
+            };
+
+            return Ok(GetRawTransactionResponse::Object(Box::new(
+                TransactionObject::from_transaction(
+                    raw_tx,
+                    height,
+                    confirmations,
+                    &self.network,
+                    block_time,
+                    Some(block_hash),
+                    Some(in_best_chain),
+                    txid,
+                ),
+            )));
+        }
 
         // Serve raw transactions from the state's stored bytes, without deserializing them.
         if !verbose {
@@ -2507,83 +2565,49 @@ where
             .await
             .map_misc_error()?
         {
-            zebra_state::ReadResponse::AnyChainTransaction(Some(tx)) => Ok(
-                if let Some((caller_block_hash, in_best_chain)) = caller_block_context {
-                    // Use the caller-provided block context to avoid TOCTOU races
-                    // between the validation query and the transaction fetch.
-                    let (raw_tx, height, confirmations, block_time) = match &tx {
-                        AnyTx::Mined(mined) if in_best_chain => (
-                            mined.tx.clone(),
-                            Some(mined.height),
-                            Some(mined.confirmations.into()),
-                            Some(mined.block_time),
-                        ),
+            zebra_state::ReadResponse::AnyChainTransaction(Some(tx)) => Ok(match tx {
+                AnyTx::Mined(tx) => {
+                    let block_hash = match self
+                        .read_state
+                        .clone()
+                        .oneshot(zebra_state::ReadRequest::BestChainBlockHash(tx.height))
+                        .await
+                        .map_misc_error()?
+                    {
+                        zebra_state::ReadResponse::BlockHash(block_hash) => block_hash,
                         _ => {
-                            let raw_tx: Arc<Transaction> = tx.into();
-                            (raw_tx, None, None, None)
+                            unreachable!("unmatched response to a `BestChainBlockHash` request")
                         }
                     };
 
                     GetRawTransactionResponse::Object(Box::new(
                         TransactionObject::from_transaction(
-                            raw_tx,
-                            height,
-                            confirmations,
+                            tx.tx.clone(),
+                            Some(tx.height),
+                            Some(tx.confirmations.into()),
                             &self.network,
-                            block_time,
-                            Some(caller_block_hash),
-                            Some(in_best_chain),
+                            // TODO: Performance gain:
+                            // https://github.com/ZcashFoundation/zebra/pull/9458#discussion_r2059352752
+                            Some(tx.block_time),
+                            block_hash,
+                            Some(true),
                             txid,
                         ),
                     ))
-                } else {
-                    match tx {
-                        AnyTx::Mined(tx) => {
-                            let block_hash = match self
-                                .read_state
-                                .clone()
-                                .oneshot(zebra_state::ReadRequest::BestChainBlockHash(tx.height))
-                                .await
-                                .map_misc_error()?
-                            {
-                                zebra_state::ReadResponse::BlockHash(block_hash) => block_hash,
-                                _ => {
-                                    unreachable!(
-                                        "unmatched response to a `BestChainBlockHash` request"
-                                    )
-                                }
-                            };
-
-                            GetRawTransactionResponse::Object(Box::new(
-                                TransactionObject::from_transaction(
-                                    tx.tx.clone(),
-                                    Some(tx.height),
-                                    Some(tx.confirmations.into()),
-                                    &self.network,
-                                    // TODO: Performance gain:
-                                    // https://github.com/ZcashFoundation/zebra/pull/9458#discussion_r2059352752
-                                    Some(tx.block_time),
-                                    block_hash,
-                                    Some(true),
-                                    txid,
-                                ),
-                            ))
-                        }
-                        AnyTx::Side((tx, block_hash)) => GetRawTransactionResponse::Object(
-                            Box::new(TransactionObject::from_transaction(
-                                tx.clone(),
-                                None,
-                                None,
-                                &self.network,
-                                None,
-                                Some(block_hash),
-                                Some(false),
-                                txid,
-                            )),
-                        ),
-                    }
-                },
-            ),
+                }
+                AnyTx::Side((tx, block_hash)) => GetRawTransactionResponse::Object(Box::new(
+                    TransactionObject::from_transaction(
+                        tx.clone(),
+                        None,
+                        None,
+                        &self.network,
+                        None,
+                        Some(block_hash),
+                        Some(false),
+                        txid,
+                    ),
+                )),
+            }),
 
             zebra_state::ReadResponse::AnyChainTransaction(None) => {
                 Err("Transaction not found in mempool or best chain")
