@@ -2909,8 +2909,8 @@ async fn rpc_getnodeaddresses_refusals() {
     }
 }
 
-/// `getnodeaddresses` keeps only the ASCII letters, digits and ` .-/:` of a peer's user agent,
-/// as zcashd does for `subver`, so JSON never escapes it.
+/// `getpeerinfo` and `getnodeaddresses` keep only the ASCII letters, digits and ` .-/:` of a
+/// peer's user agent, as zcashd does for `subver`, so JSON never escapes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_cleans_user_agents() {
     let _init_guard = zebra_test::init();
@@ -2932,6 +2932,12 @@ async fn rpc_cleans_user_agents() {
     let rpc = address_book_rpc(vec![peer], true).with_verbose_node_addresses(true);
     let expected = format!("/EvilAgent:1.0x/2J{padding}");
 
+    let peers = rpc
+        .get_peer_info()
+        .await
+        .expect("getpeerinfo reads the mock address book, which has no errors");
+    assert_eq!(peers[0].subver(), &expected);
+
     let response = rpc
         .get_node_addresses(Some(0), None, Some(true))
         .await
@@ -2941,8 +2947,8 @@ async fn rpc_cleans_user_agents() {
     };
     assert_eq!(entries[0].subver.as_ref(), Some(&expected));
 
-    let json =
-        serde_json::to_string(&response).expect("answers hold only strings, numbers and booleans");
+    let json = serde_json::to_string(&(peers, response))
+        .expect("answers hold only strings, numbers and booleans");
     assert!(!json.contains('\\'), "{json}");
 }
 

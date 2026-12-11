@@ -24,7 +24,8 @@ pub struct PeerInfo {
     /// The ban score for misbehavior
     pub(crate) banscore: u32,
 
-    /// The peer's user agent string (e.g. "/Zebra:2.1.0/" or "/MagicBean:5.8.0/")
+    /// The peer's user agent string (e.g. "/Zebra:2.1.0/" or "/MagicBean:5.8.0/"). It keeps only
+    /// the ASCII letters, digits and ` .-/:` of the agent the peer sent, as zcashd's does.
     pub(crate) subver: String,
 
     /// The negotiated protocol version
@@ -72,7 +73,7 @@ impl PeerInfo {
 
         let connection_state = meta_addr.last_connection_state().to_string();
 
-        let subver = meta_addr.user_agent().unwrap_or("").to_string();
+        let subver = clean_subver(meta_addr.user_agent().unwrap_or(""));
 
         let version = meta_addr.negotiated_version().map(|v| v.0).unwrap_or(0);
 

@@ -696,6 +696,9 @@ pub trait Rpc {
 
     /// Returns data about each connected network node.
     ///
+    /// Each `subver` keeps only the ASCII letters, digits and ` .-/:` of the peer's user agent,
+    /// as zcashd's does.
+    ///
     /// zcashd reference: [`getpeerinfo`](https://zcash.github.io/rpc/getpeerinfo.html)
     /// method: post
     /// tags: network
@@ -739,7 +742,7 @@ pub trait Rpc {
     /// With `verbose`, the result is the node's peer history: past inbound peers and the ports
     /// they connected from, the addresses the node dialled with the times of its attempts and
     /// failures, and its peers' user agents and protocol versions. `subver` is text written by
-    /// peers, cleaned as zcashd cleans it. So `verbose` is refused when the RPC server has no
+    /// peers, cleaned as in `getpeerinfo`. So `verbose` is refused when the RPC server has no
     /// authentication. To use it, set `rpc.enable_cookie_auth`, or `rpc.rpc_user` with
     /// `rpc.rpc_password_file`.
     #[method(name = "getnodeaddresses")]

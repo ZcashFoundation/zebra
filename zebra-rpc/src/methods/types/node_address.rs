@@ -113,8 +113,7 @@ pub struct BookEntry {
     /// The time of the last failed attempt or closed connection.
     pub(crate) last_failure: Option<u32>,
 
-    /// The peer's user agent from its last handshake, with only its ASCII letters, digits and
-    /// ` .-/:`, as zcashd prints `subver`.
+    /// The peer's user agent from its last handshake, cleaned as `getpeerinfo`'s `subver` is.
     pub(crate) subver: Option<String>,
 
     /// The protocol version negotiated in the last handshake.
