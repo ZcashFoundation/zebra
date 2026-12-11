@@ -31,9 +31,10 @@ use zebra_test::mock_service::{MockService, PanicAssertion};
 use crate::{
     methods::{
         GetAddressBalanceRequest, GetAddressBalanceResponse, GetAddressTxIdsRequest,
-        GetAddressTxIdsResponse, GetAddressUtxosRequest, GetAddressUtxosResponse,
-        GetAddressUtxosResponseObject, RpcImpl, RpcServer, Utxo, UtxoAddress, ValidateAddresses,
-        ZListUnifiedReceiversResponse, MAX_ADDRESS_QUERY_RESULTS, MAX_REQUEST_ADDRESSES,
+        GetAddressTxIdsResponse, GetAddressTxIdsResponseObject, GetAddressUtxosRequest,
+        GetAddressUtxosResponse, GetAddressUtxosResponseObject, RpcImpl, RpcServer, Utxo,
+        UtxoAddress, ValidateAddresses, ZListUnifiedReceiversResponse, MAX_ADDRESS_QUERY_RESULTS,
+        MAX_REQUEST_ADDRESSES,
     },
     server::error::LegacyCode,
 };
@@ -337,6 +338,170 @@ async fn getaddresstxids_merges_and_deduplicates_pq_transactions() {
                 .to_vec()
         ),
     );
+}
+
+/// A `chainInfo` request with only lookup strings also reads the transparent index, for the
+/// snapshot tip, and keeps the PQ read at that tip.
+#[tokio::test(flavor = "multi_thread")]
+async fn getaddresstxids_chain_info_with_only_pq_keys_reads_the_transparent_tip() {
+    let _init_guard = zebra_test::init();
+
+    let mut read_state: MockReadState = MockService::build().for_unit_tests();
+    let rpc = rpc(&read_state, chain_tip_at_10());
+    let key_a = lock([0xa; 32]);
+
+    let request =
+        GetAddressTxIdsRequest::new(vec![lookup_string(&key_a)], None, None).with_chain_info(true);
+    let response = tokio::spawn(async move { rpc.get_address_tx_ids(request).await });
+    answer(&mut read_state, ReadRequest::Tip, ReadResponse::Tip(tip())).await;
+    answer(
+        &mut read_state,
+        ReadRequest::TransactionIdsByAddresses {
+            addresses: HashSet::new(),
+            height_range: Height(0)..=Height::MAX,
+            max_entries: one_over_the_cap(),
+        },
+        ReadResponse::AddressesTransactionIds {
+            tx_ids: BTreeMap::new(),
+            tip: tip(),
+        },
+    )
+    .await;
+    answer(
+        &mut read_state,
+        ReadRequest::TransactionIdsByPqKeys {
+            keys: HashSet::from([key_a]),
+            height_range: Height(0)..=Height::MAX,
+            max_entries: one_over_the_cap(),
+        },
+        ReadResponse::PqKeysTransactionIds(BTreeMap::from([(
+            TransactionLocation::from_usize(Height(4), 1),
+            txid(4),
+        )])),
+    )
+    .await;
+    answer(&mut read_state, ReadRequest::Tip, ReadResponse::Tip(tip())).await;
+
+    let (height, hash) = tip().unwrap();
+    assert_eq!(
+        response.await.unwrap().expect("the lookup string is valid"),
+        GetAddressTxIdsResponse::TxIdsAndChainInfo(GetAddressTxIdsResponseObject::new(
+            vec![txid(4).to_string()],
+            hash,
+            height,
+        )),
+    );
+}
+
+/// A `chainInfo` request with both kinds returns the merged transaction IDs and the tip of the
+/// transparent snapshot from the attempt that read one chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn getaddresstxids_chain_info_with_both_kinds_returns_the_tip_of_the_used_attempt() {
+    let _init_guard = zebra_test::init();
+
+    let mut read_state: MockReadState = MockService::build().for_unit_tests();
+    let rpc = rpc(&read_state, chain_tip_at_10());
+    let key_a = lock([0xa; 32]);
+    let (height, hash) = (Height(11), block::Hash([0x11; 32]));
+    let next_tip = Some((height, hash));
+    let t_request = ReadRequest::TransactionIdsByAddresses {
+        addresses: HashSet::from([t_address()]),
+        height_range: Height(0)..=Height::MAX,
+        max_entries: one_over_the_cap(),
+    };
+    let pq_request = ReadRequest::TransactionIdsByPqKeys {
+        keys: HashSet::from([key_a]),
+        height_range: Height(0)..=Height::MAX,
+        max_entries: one_over_the_cap(),
+    };
+
+    let request = GetAddressTxIdsRequest::new(
+        vec![t_address().to_string(), lookup_string(&key_a)],
+        None,
+        None,
+    )
+    .with_chain_info(true);
+    let response = tokio::spawn(async move { rpc.get_address_tx_ids(request).await });
+
+    // Block 11 is committed during the first attempt, so its answers are discarded.
+    answer(&mut read_state, ReadRequest::Tip, ReadResponse::Tip(tip())).await;
+    answer(
+        &mut read_state,
+        t_request.clone(),
+        ReadResponse::AddressesTransactionIds {
+            tx_ids: BTreeMap::from([(TransactionLocation::from_usize(Height(3), 1), txid(3))]),
+            tip: tip(),
+        },
+    )
+    .await;
+    answer(
+        &mut read_state,
+        pq_request.clone(),
+        ReadResponse::PqKeysTransactionIds(BTreeMap::from([(
+            TransactionLocation::from_usize(Height(4), 1),
+            txid(4),
+        )])),
+    )
+    .await;
+    answer(
+        &mut read_state,
+        ReadRequest::Tip,
+        ReadResponse::Tip(next_tip),
+    )
+    .await;
+
+    // Block 11 has a transaction that spends the transparent coin into a PQ coin.
+    let shared = (TransactionLocation::from_usize(Height(11), 1), txid(11));
+    answer(
+        &mut read_state,
+        ReadRequest::Tip,
+        ReadResponse::Tip(next_tip),
+    )
+    .await;
+    answer(
+        &mut read_state,
+        t_request,
+        ReadResponse::AddressesTransactionIds {
+            tx_ids: BTreeMap::from([
+                (TransactionLocation::from_usize(Height(3), 1), txid(3)),
+                shared,
+            ]),
+            tip: next_tip,
+        },
+    )
+    .await;
+    answer(
+        &mut read_state,
+        pq_request,
+        ReadResponse::PqKeysTransactionIds(BTreeMap::from([
+            (TransactionLocation::from_usize(Height(4), 1), txid(4)),
+            shared,
+        ])),
+    )
+    .await;
+    answer(
+        &mut read_state,
+        ReadRequest::Tip,
+        ReadResponse::Tip(next_tip),
+    )
+    .await;
+
+    assert_eq!(
+        response
+            .await
+            .unwrap()
+            .expect("the second attempt reads one chain"),
+        GetAddressTxIdsResponse::TxIdsAndChainInfo(GetAddressTxIdsResponseObject::new(
+            vec![
+                txid(3).to_string(),
+                txid(4).to_string(),
+                txid(11).to_string()
+            ],
+            hash,
+            height,
+        )),
+    );
+    read_state.expect_no_requests().await;
 }
 
 /// A mixed request sums the balances and the received totals of both kinds.

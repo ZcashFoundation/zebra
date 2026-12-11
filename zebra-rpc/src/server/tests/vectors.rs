@@ -13,7 +13,7 @@ use zebra_chain::{
 };
 use zebra_network::address_book_peers::MockAddressBookPeers;
 use zebra_node_services::BoxError;
-use zebra_test::mock_service::MockService;
+use zebra_test::mock_service::{MockService, PanicAssertion};
 
 use super::super::*;
 
@@ -436,5 +436,185 @@ async fn rpc_server_http_compatibility_end_to_end() {
     read_state.expect_no_requests().await;
     block_verifier_router.expect_no_requests().await;
 
+    rpc.abort();
+}
+
+/// The bound of every wait on a mocked state request, so a missing request fails the test.
+const MOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The transparent address queried by the address RPC tests.
+const ADDRESS_TEST_ADDR: &str = "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd";
+
+/// A mocked read state service.
+type MockReadState =
+    MockService<zebra_state::ReadRequest, zebra_state::ReadResponse, PanicAssertion, BoxError>;
+
+/// Starts a real RPC server backed by a mocked read state and a mocked chain tip at
+/// `tip_height`, and returns its address, the read state mock, and the server handle.
+async fn start_address_rpc_server(
+    tip_height: zebra_chain::block::Height,
+) -> (
+    std::net::SocketAddr,
+    MockReadState,
+    tokio::task::JoinHandle<Result<(), BoxError>>,
+) {
+    // `RpcServer::start` doesn't return its bound address, so reserve a free port first.
+    let listen_addr = std::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("a free local port should exist");
+    let conf = Config {
+        listen_addr: Some(listen_addr),
+        indexer_listen_addr: None,
+        lightwalletd_listen_addr: None,
+        parallel_cpu_threads: 0,
+        debug_force_finished_sync: false,
+        cookie_dir: Default::default(),
+        enable_cookie_auth: false,
+        max_response_body_size: Config::default().max_response_body_size,
+        ..Default::default()
+    };
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockReadState = MockService::build().for_unit_tests();
+    let block_verifier_router: MockService<_, _, _, BoxError> =
+        MockService::build().for_unit_tests();
+
+    let (chain_tip, chain_tip_sender) = zebra_chain::chain_tip::mock::MockChainTip::new();
+    chain_tip_sender.send_best_tip_height(tip_height);
+
+    let (_tx, rx) = watch::channel(None);
+    let (rpc_impl, _) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        false,
+        "RPC test",
+        "RPC test",
+        Buffer::new(mempool, 1),
+        Buffer::new(state, 1),
+        Buffer::new(read_state.clone(), 1),
+        Buffer::new(block_verifier_router, 1),
+        MockSyncStatus::default(),
+        chain_tip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let rpc = RpcServer::start(rpc_impl, conf)
+        .await
+        .expect("RPC server should start");
+
+    (listen_addr, read_state, rpc)
+}
+
+/// Posts a JSON-RPC 2.0 request for `method` with `params`, answers the one read state
+/// request it makes with `response`, and returns the JSON-RPC `result`.
+async fn post_address_rpc(
+    listen_addr: std::net::SocketAddr,
+    read_state: &mut MockReadState,
+    method: &str,
+    params: serde_json::Value,
+    expected_request: impl Fn(&zebra_state::ReadRequest) -> bool,
+    response: zebra_state::ReadResponse,
+) -> serde_json::Value {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+        "id": 1,
+    })
+    .to_string();
+
+    let (post, ()) = tokio::join!(
+        tokio::time::timeout(MOCK_WAIT, post_raw(listen_addr, &body)),
+        async {
+            tokio::time::timeout(MOCK_WAIT, read_state.expect_request_that(expected_request))
+                .await
+                .expect("the RPC should send a read state request")
+                .respond(response);
+        }
+    );
+
+    let (status, body) = post.expect("the RPC server should respond");
+    assert_eq!(status, 200);
+    let mut response = parse_json_body(&body);
+    assert!(
+        response.get("error").is_none(),
+        "unexpected error: {response}"
+    );
+    response["result"].take()
+}
+
+/// Test that `getaddresstxids` routes `chainInfo` through the real JSON-RPC server, and keeps
+/// the legacy array response without it.
+#[tokio::test]
+async fn rpc_server_getaddresstxids_chain_info_end_to_end() {
+    use zebra_chain::{block, transaction};
+    use zebra_state::{ReadRequest, ReadResponse, TransactionLocation};
+
+    let _init_guard = zebra_test::init();
+
+    let tip_height = block::Height(100);
+    let tip_hash = block::Hash([7; 32]);
+    let tx_ids = [transaction::Hash([1; 32]), transaction::Hash([2; 32])];
+    let read_response = || ReadResponse::AddressesTransactionIds {
+        tx_ids: tx_ids
+            .iter()
+            .zip(1u32..)
+            .map(|(tx_id, height)| {
+                (
+                    TransactionLocation::from_usize(block::Height(height), 0),
+                    *tx_id,
+                )
+            })
+            .collect(),
+        tip: Some((tip_height, tip_hash)),
+    };
+    let is_tx_ids_request =
+        |request: &ReadRequest| matches!(request, ReadRequest::TransactionIdsByAddresses { .. });
+    let expected_tx_ids: Vec<String> = tx_ids.iter().map(ToString::to_string).collect();
+
+    let (listen_addr, mut read_state, rpc) = start_address_rpc_server(tip_height).await;
+
+    let with_chain_info = post_address_rpc(
+        listen_addr,
+        &mut read_state,
+        "getaddresstxids",
+        serde_json::json!([{
+            "addresses": [ADDRESS_TEST_ADDR],
+            "start": 1,
+            "end": 100,
+            "chainInfo": true,
+        }]),
+        is_tx_ids_request,
+        read_response(),
+    )
+    .await;
+    assert_eq!(
+        with_chain_info,
+        serde_json::json!({
+            "txids": expected_tx_ids,
+            "hash": tip_hash.to_string(),
+            "height": 100,
+        })
+    );
+
+    let legacy = post_address_rpc(
+        listen_addr,
+        &mut read_state,
+        "getaddresstxids",
+        serde_json::json!([{
+            "addresses": [ADDRESS_TEST_ADDR],
+            "start": 1,
+            "end": 100,
+        }]),
+        is_tx_ids_request,
+        read_response(),
+    )
+    .await;
+    assert_eq!(legacy, serde_json::json!(expected_tx_ids));
+
+    read_state.expect_no_requests().await;
     rpc.abort();
 }
