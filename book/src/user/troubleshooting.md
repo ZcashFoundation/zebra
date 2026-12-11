@@ -21,7 +21,7 @@ There are a few bugs in Zebra that we're still working on fixing:
 ## Network Issues
 
 Zebra's default tests only need localhost networking. Tests that download Zcash
-blocks or connect to public peers are in the `e2e::` tier, which `cargo nextest run`
+blocks or connect to public peers are in the `live::` and `e2e::` tiers, which `cargo nextest run`
 doesn't run by default. If your machine has no IPv6 interfaces, set
 `SKIP_IPV6_TESTS=1` to skip the IPv6 tests.
 

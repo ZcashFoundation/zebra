@@ -55,11 +55,11 @@ The image is a checkout of `main` in `/src`, built with the pinned Rust toolchai
 
 **Tests**
 
-- `cargo nextest run --workspace` runs the unit and integration tiers with the repository's `.config/nextest.toml`, whose default filter excludes the `stateful::` and `e2e::` tiers of `zebrad/tests/main.rs`. Those need a cached chain state or days of syncing.
-- Offline, the tests that dial live Mainnet or Testnet peers fail: `zebrad`'s `integration::sync::*` and `integration::network::*`, and the `zebra-network` tests that contact DNS seeders. Everything in `zebra-chain`, `zebra-script`, `zebra-consensus`, and `zebra-state`, and `zebrad`'s `unit::` tier, passes without a network.
+- `cargo nextest run --workspace` runs the unit and integration tiers with the repository's `.config/nextest.toml`, whose default filter excludes the `live::` and `e2e::` tiers of `zebrad/tests/main.rs`. Those need public peers, a cached chain state, or days of syncing.
+- Offline, the `zebra-network` tests that contact DNS seeders fail. `zebrad`'s `integration::` tests use only localhost, and the scanner image runs the subset below. Everything in `zebra-chain`, `zebra-script`, `zebra-consensus`, and `zebra-state`, and `zebrad`'s `integration::cli`, `integration::config`, and `integration::end_of_support` tests, pass without a network.
 - `SKIP_IPV6_TESTS=1` is set, because the sandbox has no IPv6.
 - Property tests use `proptest`; `PROPTEST_CASES=<n>` changes the case count. Test vectors (real Mainnet and Testnet blocks and transactions) are in `zebra-test/src/vectors/`.
-- Keep `--workspace` when selecting tests and filter by expression (`-E 'package(zebra-chain)'`, `-E 'test(=unit::...)'`). Narrowing with `-p` resolves features differently and triggers a rebuild.
+- Keep `--workspace` when selecting tests and filter by expression (`-E 'package(zebra-chain)'`, `-E 'test(=integration::config::...)'`). Narrowing with `-p` resolves features differently and triggers a rebuild.
 
 **A node to attack**
 

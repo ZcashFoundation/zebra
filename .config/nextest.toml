@@ -1,10 +1,14 @@
 # Nextest configuration for Zebra
 #
+# Each test tier has its own profile, and each profile sets its own default
+# filter. nextest versions differ in which filter an inheriting profile uses,
+# so never rely on `inherits` for a filter.
+#
 # Profiles:
-#   default       Local dev: runs unit + integration (excludes stateful, e2e, zcashd-compat)
-#   ci            CI unit tests: same scope, CI-tuned scheduling and output
-#   ci-stateful   GCP: runs stateful tests selected by --filter-expr
-#   ci-e2e        GCP: runs E2E tests selected by --filter-expr
+#   default   Local dev: unit and integration tests, without zcashd
+#   ci        CI unit and integration tests: same scope, CI-tuned scheduling and output
+#   live      Tests that need public Zcash peers
+#   e2e       Tests that need a chain disk; CI narrows them to one disk module
 
 [profile.default]
 fail-fast = true
@@ -13,7 +17,7 @@ status-level = "pass"
 # sequential phases, and cleanup need time to report failures before termination.
 slow-timeout = { period = "5m", terminate-after = 4 }
 # The zcashd-compat suite needs a zcashd sidecar and runs under its own profiles.
-default-filter = 'not test(/^stateful::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/)'
+default-filter = 'not test(/^live::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/)'
 
 # --- CI Unit Test Profile ---
 
@@ -24,7 +28,7 @@ failure-output = "immediate"
 # time on the 4-CPU runners.
 test-threads = 8
 slow-timeout = { period = "5m", terminate-after = 4 }
-default-filter = 'not test(/^stateful::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/)'
+default-filter = 'not test(/^live::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/)'
 
 # Record retry attempts for the unit test job summary.
 [profile.ci.junit]
@@ -47,17 +51,19 @@ retries = 1
 filter = "test(=peer_set::set::tests::vectors::peer_set_ready_multiple_connections) or test(=peer_set::set::tests::vectors::peer_set_ready_single_connection) or test(=peer_set::set::tests::vectors::peer_set_rejects_connections_past_per_ip_limit) or test(=peer_set::set::tests::vectors::peer_set_route_inv_advertised_registry)"
 retries = 2
 
-# --- CI Stateful Profile (GCP VMs) ---
-# CI selects specific tests via --filter-expr / NEXTEST_FILTER. The scoped
-# default filter prevents accidental whole-workspace runs in manual invocations.
+# --- Live Profile ---
 
-[profile.ci-stateful]
+[profile.live]
 fail-fast = false
 failure-output = "immediate"
-success-output = "immediate"
-default-filter = 'test(/^stateful::/)'
-# Default hard timeout for stateful tests; longer-running tests override it below.
-slow-timeout = { period = "30m", terminate-after = 2 }
+default-filter = 'test(/^live::/)'
+# Live tests must finish within 10 minutes.
+slow-timeout = { period = "5m", terminate-after = 2 }
+
+# Retry the handshake test when no responsive public peer is available.
+[[profile.live.overrides]]
+filter = 'test(/^live::network::/)'
+retries = 2
 
 [test-groups]
 serial-state = { max-threads = 1 }
@@ -76,16 +82,16 @@ retries = 1
 # Force zcashd-compat integration tests serial in every profile, so an explicitly selected
 # parallel run cannot collide on their released RPC/P2P ports.
 [[profile.default.overrides]]
-filter = 'test(~integration::zcashd_compat::)'
+filter = 'test(/^integration::zcashd_compat::/)'
 test-group = 'serial-zcashd-compat'
 
 [[profile.ci.overrides]]
-filter = 'test(~integration::zcashd_compat::)'
+filter = 'test(/^integration::zcashd_compat::/)'
 test-group = 'serial-zcashd-compat'
 
 # Start the slowest tests first, so they overlap the rest of the run instead of extending it.
 [[profile.ci.overrides]]
-filter = 'test(=integration::network::disconnects_from_misbehaving_peers) or test(=integration::network::synced_node_keeps_upstream_peer_connected) or test(=unit::config::persistent_mode_peer_cache) or test(=methods::types::get_block_template::tests::coinbase)'
+filter = 'test(=integration::network::disconnects_from_misbehaving_peers) or test(=integration::network::synced_node_keeps_upstream_peer_connected) or test(=integration::config::persistent_mode_peer_cache) or test(=methods::types::get_block_template::tests::coinbase)'
 priority = 100
 
 # Limit concurrent proving and verifier-key generation while other tests run.
@@ -99,33 +105,10 @@ filter = '''
 '''
 test-group = 'heavy-proving'
 
-# Stateful tests share on-disk state, so run them serially. This override sets
-# only the test-group: adding slow-timeout here would shadow every per-test
-# timeout below, since nextest applies the first matching override per setting.
-[[profile.ci-stateful.overrides]]
-filter = 'test(/^stateful::/)'
-test-group = 'serial-state'
+# --- E2E Profile ---
+# CI runs one disk module per job, such as -E 'test(/^e2e::mainnet::tip::/)'.
 
-[[profile.ci-stateful.overrides]]
-filter = 'test(=stateful::sync::sync_to_mandatory_checkpoint_mainnet) or test(=stateful::sync::sync_to_mandatory_checkpoint_testnet)'
-slow-timeout = { period = "1500m", terminate-after = 1 }
-
-# The tip update tests start from a cached state that is at most a few days
-# behind, so they normally finish in 3-30 minutes, but have been taking a bit
-# longer, so raise the timeout.
-[[profile.ci-stateful.overrides]]
-filter = 'test(=stateful::sync::sync_update_mainnet) or test(=stateful::lightwalletd::lwd_sync_update)'
-slow-timeout = { period = "60m", terminate-after = 2 }
-
-[[profile.ci-stateful.overrides]]
-filter = 'test(=stateful::sync::sync_past_mandatory_checkpoint_mainnet) or test(=stateful::sync::sync_past_mandatory_checkpoint_testnet) or test(=stateful::rpc::rpc_get_block_from_cached_state) or test(=stateful::lightwalletd::lwd_grpc_wallet)'
-slow-timeout = { period = "60m", terminate-after = 2 }
-
-# --- CI E2E Profile (GCP VMs and advisory checks) ---
-# CI selects specific tests via --filter-expr / NEXTEST_FILTER. The scoped
-# default filter prevents accidental whole-workspace runs in manual invocations.
-
-[profile.ci-e2e]
+[profile.e2e]
 fail-fast = false
 failure-output = "immediate"
 success-output = "immediate"
@@ -133,28 +116,24 @@ default-filter = 'test(/^e2e::/)'
 # Default hard timeout for e2e tests; longer-running tests override it below.
 slow-timeout = { period = "60m", terminate-after = 2 }
 
-# E2e tests share on-disk state, so run them serially. This override sets only
-# the test-group: adding slow-timeout here would shadow every per-test timeout
-# below, since nextest applies the first matching override per setting.
-[[profile.ci-e2e.overrides]]
+# Tests on the same disk share on-disk state, so run them serially. This
+# override sets only the test-group: adding slow-timeout here would shadow
+# every per-test timeout below, since nextest applies the first matching
+# override per setting.
+[[profile.e2e.overrides]]
 filter = 'test(/^e2e::/)'
 test-group = 'serial-state'
 
-# Retry the public-peer smoke test when no responsive peer is available.
-[[profile.ci-e2e.overrides]]
-filter = 'test(=e2e::network::live_mainnet_peer_handshake)'
-retries = 2
-
-[[profile.ci-e2e.overrides]]
-filter = 'test(=e2e::sync::sync_full_mainnet) or test(=e2e::lightwalletd::lwd_sync_full)'
+[[profile.e2e.overrides]]
+filter = 'test(/^e2e::mainnet::build::(tip|lwd_cache)::/)'
 slow-timeout = { period = "30000m", terminate-after = 1 }
 
-[[profile.ci-e2e.overrides]]
-filter = 'test(=e2e::sync::sync_full_testnet)'
+[[profile.e2e.overrides]]
+filter = 'test(/^e2e::(mainnet|testnet)::build::checkpoint::/) or test(/^e2e::testnet::build::tip::/)'
 slow-timeout = { period = "1500m", terminate-after = 1 }
 
-[[profile.ci-e2e.overrides]]
-filter = 'test(=e2e::checkpoints::generate_checkpoints_mainnet) or test(=e2e::checkpoints::generate_checkpoints_testnet)'
+[[profile.e2e.overrides]]
+filter = 'test(/^e2e::(mainnet|testnet)::tip::generate_checkpoints$/)'
 slow-timeout = { period = "90m", terminate-after = 1 }
 
 # --- zcashd-compat Profiles ---

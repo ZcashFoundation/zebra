@@ -17,7 +17,7 @@ const LIVE_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Check that `zebrad` resolves the default DNS seeders and completes a handshake with at least
 /// one live Mainnet peer before the startup deadline.
 #[tokio::test]
-#[ignore]
+#[ignore = "needs public peers"]
 async fn live_mainnet_peer_handshake() -> Result<()> {
     let _init_guard = zebra_test::init();
 
