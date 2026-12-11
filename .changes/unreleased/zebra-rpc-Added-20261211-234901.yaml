@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Added
+body: Re-exported `client::BlockchainValuePoolBalances` and added `BlockchainValuePoolBalances::pool`, `GetBlockchainInfoResponse::value_pool`, and `BlockObject::value_pool` to look up `valuePools` entries by ID, preserve unfamiliar pool IDs in wire order, and distinguish an absent pool from a reported zero balance or an omitted delta from a known zero delta.
+time: 2026-12-11T23:49:01.000000000Z

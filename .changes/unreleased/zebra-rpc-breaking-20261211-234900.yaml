@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: breaking
+body: Changed `methods::BlockchainValuePoolBalances` from the `[GetBlockchainInfoBalance; 7]` array alias to a variable-length collection struct so `GetBlockchainInfoResponse` and verbose `BlockObject` decode `valuePools` lists of any length across node versions. Update fixed-size array patterns to slice via `as_slice()` or look up entries by ID with `pool(id)`.
+time: 2026-12-11T23:49:00.000000000Z

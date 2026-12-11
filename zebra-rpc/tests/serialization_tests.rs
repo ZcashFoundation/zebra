@@ -1576,3 +1576,308 @@ fn test_generate() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+#[test]
+fn test_value_pools_across_node_versions() -> Result<(), Box<dyn std::error::Error>> {
+    use zebra_rpc::client::{
+        zebra_chain::amount::{Amount, NegativeAllowed, NonNegative},
+        BlockchainValuePoolBalances,
+    };
+
+    // 1. Decode 7-entry (NU8) and 6-entry (pre-NU8) `getblockchaininfo` fixtures with the same
+    //    client type, and distinguish an absent pool from a reported zero balance.
+    let seven_pool_info_json: serde_json::Value =
+        serde_json::from_str(GET_BLOCKCHAIN_INFO_RESPONSE)?;
+    let seven_pool_info: GetBlockchainInfoResponse =
+        serde_json::from_value(seven_pool_info_json.clone())?;
+    assert_eq!(seven_pool_info.value_pools().len(), 7);
+    let fdldf_zero = seven_pool_info
+        .value_pool("fdldf")
+        .expect("7-pool response reports fdldf with a zero balance");
+    assert_eq!(fdldf_zero.chain_value_zat(), Amount::<NonNegative>::zero());
+    assert!(!fdldf_zero.monitored());
+    assert_eq!(
+        seven_pool_info.value_pools().pool("fdldf"),
+        Some(fdldf_zero)
+    );
+
+    let mut six_pool_info_json = seven_pool_info_json.clone();
+    let removed = six_pool_info_json["valuePools"]
+        .as_array_mut()
+        .expect("valuePools is an array")
+        .pop()
+        .expect("fixture has seven pools");
+    assert_eq!(removed["id"], "fdldf");
+
+    let six_pool_info: GetBlockchainInfoResponse =
+        serde_json::from_value(six_pool_info_json.clone())?;
+    assert_eq!(six_pool_info.value_pools().len(), 6);
+    assert_eq!(
+        six_pool_info.value_pool("fdldf"),
+        None,
+        "absent pool must be distinguishable from a reported zero balance"
+    );
+    assert_eq!(
+        six_pool_info
+            .value_pool("transparent")
+            .map(|p| p.chain_value_zat().zatoshis()),
+        Some(1_301_948_668_634_250)
+    );
+
+    // 2. Append 8th and 9th entries with unfamiliar pool IDs to `getblockchaininfo` (covering both
+    //    inline capacity and heap spillover) and verify round-trip wire order and values.
+    let mut nine_pool_info_json = seven_pool_info_json;
+    {
+        let pools = nine_pool_info_json["valuePools"]
+            .as_array_mut()
+            .expect("valuePools is an array");
+        pools.push(serde_json::json!({
+            "id": "unfamiliar_pool_8",
+            "chainValue": 12.34,
+            "chainValueZat": 1_234_000_000_i64,
+            "monitored": true
+        }));
+    }
+    let eight_pool_info_json = nine_pool_info_json.clone();
+    nine_pool_info_json["valuePools"]
+        .as_array_mut()
+        .expect("valuePools is an array")
+        .push(serde_json::json!({
+            "id": "unfamiliar_pool_9",
+            "chainValue": 0.0,
+            "chainValueZat": 0,
+            "monitored": false
+        }));
+
+    for (expected_len, fixture) in [
+        (6, six_pool_info_json),
+        (8, eight_pool_info_json),
+        (9, nine_pool_info_json),
+    ] {
+        let expected_pools = fixture["valuePools"]
+            .as_array()
+            .expect("valuePools is an array")
+            .clone();
+        let decoded: GetBlockchainInfoResponse = serde_json::from_value(fixture)?;
+        assert_eq!(decoded.value_pools().len(), expected_len);
+
+        let reencoded = serde_json::to_value(&decoded)?;
+        let actual_pools = reencoded["valuePools"]
+            .as_array()
+            .expect("re-encoded valuePools is an array");
+        assert_eq!(actual_pools, &expected_pools);
+
+        if expected_len >= 8 {
+            let eighth = decoded
+                .value_pool("unfamiliar_pool_8")
+                .expect("8th unfamiliar pool preserved");
+            assert_eq!(eighth.chain_value_zat().zatoshis(), 1_234_000_000);
+            assert!(eighth.monitored());
+            assert_eq!(decoded.value_pools()[7].id(), "unfamiliar_pool_8");
+        }
+        if expected_len >= 9 {
+            let ninth = decoded
+                .value_pool("unfamiliar_pool_9")
+                .expect("9th unfamiliar pool preserved past inline capacity");
+            assert_eq!(ninth.chain_value_zat(), Amount::<NonNegative>::zero());
+            assert!(!ninth.monitored());
+            assert_eq!(decoded.value_pools()[8].id(), "unfamiliar_pool_9");
+        }
+    }
+
+    // 3. Decode 6-, 7-, 8-, and 9-entry verbose `getblock` fixtures with the same `GetBlockResponse`
+    //    client type, preserving wire order and unfamiliar pool IDs.
+    let seven_pool_block_json: serde_json::Value = serde_json::from_str(GET_BLOCK_RESPONSE_2)?;
+    let GetBlockResponse::Object(seven_pool_block) =
+        serde_json::from_value(seven_pool_block_json.clone())?
+    else {
+        panic!("verbose getblock decodes to BlockObject");
+    };
+    assert_eq!(
+        seven_pool_block.value_pools().as_ref().map(|p| p.len()),
+        Some(7)
+    );
+
+    let mut six_pool_block_json = seven_pool_block_json.clone();
+    six_pool_block_json["valuePools"]
+        .as_array_mut()
+        .expect("valuePools is an array")
+        .pop()
+        .expect("fixture has seven pools");
+    let GetBlockResponse::Object(six_pool_block) =
+        serde_json::from_value(six_pool_block_json.clone())?
+    else {
+        panic!("6-pool verbose getblock decodes to BlockObject");
+    };
+    assert_eq!(
+        six_pool_block.value_pools().as_ref().map(|p| p.len()),
+        Some(6)
+    );
+    assert_eq!(six_pool_block.value_pool("fdldf"), None);
+    assert!(six_pool_block.value_pools().is_some());
+
+    let mut nine_pool_block_json = seven_pool_block_json.clone();
+    {
+        let pools = nine_pool_block_json["valuePools"]
+            .as_array_mut()
+            .expect("valuePools is an array");
+        pools.push(serde_json::json!({
+            "id": "future_lockbox_8",
+            "monitored": true,
+            "chainValue": 5.0,
+            "chainValueZat": 500_000_000_i64,
+            "valueDelta": -0.25,
+            "valueDeltaZat": -25_000_000_i64
+        }));
+    }
+    let eight_pool_block_json = nine_pool_block_json.clone();
+    nine_pool_block_json["valuePools"]
+        .as_array_mut()
+        .expect("valuePools is an array")
+        .push(serde_json::json!({
+            "id": "future_lockbox_9",
+            "monitored": false,
+            "chainValue": 0.0,
+            "chainValueZat": 0
+        }));
+
+    for (expected_len, fixture) in [
+        (6, six_pool_block_json),
+        (8, eight_pool_block_json),
+        (9, nine_pool_block_json),
+    ] {
+        let expected_pools = fixture["valuePools"]
+            .as_array()
+            .expect("valuePools is an array")
+            .clone();
+        let GetBlockResponse::Object(block) = serde_json::from_value(fixture)? else {
+            panic!("verbose getblock decodes to BlockObject");
+        };
+        let pools: &BlockchainValuePoolBalances =
+            block.value_pools().as_ref().expect("valuePools is present");
+        assert_eq!(pools.len(), expected_len);
+
+        let reencoded = serde_json::to_value(GetBlockResponse::Object(block.clone()))?;
+        let actual_pools = reencoded["valuePools"]
+            .as_array()
+            .expect("re-encoded valuePools is an array");
+        assert_eq!(actual_pools, &expected_pools);
+
+        if expected_len >= 8 {
+            let eighth = block
+                .value_pool("future_lockbox_8")
+                .expect("8th unfamiliar block pool preserved");
+            assert_eq!(eighth.chain_value_zat().zatoshis(), 500_000_000);
+            assert_eq!(
+                eighth.value_delta_zat(),
+                Some(Amount::<NegativeAllowed>::try_from(-25_000_000_i64)?)
+            );
+        }
+        if expected_len >= 9 {
+            let ninth = block
+                .value_pool("future_lockbox_9")
+                .expect("9th unfamiliar block pool preserved");
+            assert_eq!(ninth.chain_value_zat(), Amount::<NonNegative>::zero());
+            assert_eq!(ninth.value_delta_zat(), None);
+            assert_eq!(ninth.value_delta(), None);
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_get_block_omitted_value_pools_and_zero_vs_omitted_deltas(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use zebra_rpc::client::zebra_chain::amount::{Amount, NegativeAllowed};
+
+    // 1. Omitted `valuePools` field on verbose `getblock` decodes to `None` and stays omitted
+    //    when re-serialized.
+    let mut omitted_pools_json: serde_json::Value = serde_json::from_str(GET_BLOCK_RESPONSE_2)?;
+    omitted_pools_json
+        .as_object_mut()
+        .expect("block response is an object")
+        .remove("valuePools")
+        .expect("fixture has valuePools");
+
+    let GetBlockResponse::Object(block_without_pools) = serde_json::from_value(omitted_pools_json)?
+    else {
+        panic!("verbose getblock decodes to BlockObject");
+    };
+    assert_eq!(*block_without_pools.value_pools(), None);
+    assert_eq!(block_without_pools.value_pool("transparent"), None);
+
+    let reencoded_without_pools = serde_json::to_value(&*block_without_pools)?;
+    assert!(
+        reencoded_without_pools.get("valuePools").is_none(),
+        "omitted valuePools must remain omitted on re-encode"
+    );
+
+    // 2. Distinguish a known zero delta (`Some(0)`) from an omitted delta (`None`) and from an
+    //    absent pool (`block.value_pool(id) == None`).
+    let mut mixed_deltas_json: serde_json::Value = serde_json::from_str(GET_BLOCK_RESPONSE_2)?;
+    {
+        let pools = mixed_deltas_json["valuePools"]
+            .as_array_mut()
+            .expect("valuePools is an array");
+        // Keep `sprout` with its known zero delta (`"valueDelta": 0.0, "valueDeltaZat": 0`),
+        // strip `valueDelta` and `valueDeltaZat` from `orchard` to simulate unknown parent deltas,
+        // and drop `fdldf` to simulate an older node that omits the pool.
+        let orchard = pools
+            .iter_mut()
+            .find(|entry| entry["id"] == "orchard")
+            .expect("orchard entry exists")
+            .as_object_mut()
+            .expect("pool entry is an object");
+        orchard.remove("valueDelta");
+        orchard.remove("valueDeltaZat");
+        pools.retain(|entry| entry["id"] != "fdldf");
+    }
+
+    let GetBlockResponse::Object(block_mixed) = serde_json::from_value(mixed_deltas_json)? else {
+        panic!("verbose getblock decodes to BlockObject");
+    };
+    assert!(block_mixed.value_pools().is_some());
+
+    // Known zero delta: pool is present and delta is `Some(0)`.
+    let sprout = block_mixed
+        .value_pool("sprout")
+        .expect("sprout pool is present");
+    assert_eq!(
+        sprout.value_delta_zat(),
+        Some(Amount::<NegativeAllowed>::zero())
+    );
+    assert_eq!(sprout.value_delta().map(f64::from), Some(0.0));
+
+    // Omitted delta: pool is present with its balance, while delta is `None`.
+    let orchard = block_mixed
+        .value_pool("orchard")
+        .expect("orchard pool is present");
+    assert_eq!(orchard.chain_value_zat().zatoshis(), 12_610_176_317_619);
+    assert_eq!(orchard.value_delta_zat(), None);
+    assert_eq!(orchard.value_delta(), None);
+
+    // Absent pool: `valuePools` is present, while `value_pool("fdldf")` is `None`.
+    assert_eq!(block_mixed.value_pool("fdldf"), None);
+
+    // Re-encoding preserves `"valueDeltaZat": 0` on `sprout` and omits delta keys on `orchard`.
+    let reencoded_mixed = serde_json::to_value(&*block_mixed)?;
+    let reencoded_pools = reencoded_mixed["valuePools"]
+        .as_array()
+        .expect("valuePools is an array");
+    let sprout_json = reencoded_pools
+        .iter()
+        .find(|entry| entry["id"] == "sprout")
+        .expect("sprout present");
+    assert_eq!(sprout_json["valueDeltaZat"], 0);
+    assert_eq!(sprout_json["valueDelta"], 0.0);
+
+    let orchard_json = reencoded_pools
+        .iter()
+        .find(|entry| entry["id"] == "orchard")
+        .expect("orchard present");
+    assert!(orchard_json.get("valueDelta").is_none());
+    assert!(orchard_json.get("valueDeltaZat").is_none());
+
+    Ok(())
+}
