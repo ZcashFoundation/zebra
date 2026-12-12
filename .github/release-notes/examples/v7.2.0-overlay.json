@@ -1,0 +1,138 @@
+{
+  "summary": "Zebra 7.2.0 fixes three denial-of-service vulnerabilities, speeds up mining template updates, lowers the mempool minimum fee to 400 zatoshis per action, and adds opt-in compact block relay, structured log formatting, and static RPC authentication.",
+  "crate_links_label": "per-crate `CHANGELOG.md` files",
+  "top_alert": {
+    "kind": "CAUTION",
+    "title": "Upgrade every node promptly: 3 security fixes and a 16-day Mainnet support window.",
+    "bullets": [
+      "**Support window:** Zebra 7.1.0 warns around 3 Dec 2026 and stops around 10 Dec 2026. Zebra 7.2.0 warns at block 3,670,904 (around 13 Dec 2026) and stops at block 3,684,728 (around 17 Dec 2026), the same halt block as 7.0.0.",
+      "**Security fixes:** [GHSA-64rh-c68m-hq57](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-64rh-c68m-hq57) (invalid-proof crash), [GHSA-65g4-c4v4-9rfq](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-65g4-c4v4-9rfq) (`notfound` sync stall), and [GHSA-g9wm-xjq3-x3c2](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9wm-xjq3-x3c2) (block-download stall)."
+    ]
+  },
+  "impact_rows": [
+    {
+      "setup": "7.2.0 beta testers",
+      "replace_and_restart": "no",
+      "summary": "Remove beta-only keys from `zebrad.toml` before starting 7.2.0."
+    },
+    {
+      "setup": "Custom Cargo builds",
+      "replace_and_restart": "no",
+      "summary": "Remove `--features comparison-interpreter` from build commands."
+    },
+    {
+      "setup": "Monitoring and telemetry",
+      "replace_and_restart": "yes_integrations",
+      "summary": "Update `OTEL_TRACES_SAMPLER_ARG` and Prometheus histogram or label queries."
+    },
+    {
+      "setup": "Miners and mining pools",
+      "replace_and_restart": "yes_integrations",
+      "summary": "Handle the new `\"inconclusive\"` response from `submitblock`."
+    },
+    {
+      "setup": "RPC clients",
+      "replace_and_restart": "yes_integrations",
+      "summary": "Allow omitted `valueDelta` and `valueDeltaZat` fields in verbose `getblock`."
+    }
+  ],
+  "release_actions": [
+    {
+      "timing": "before",
+      "title": "7.2.0 beta testers",
+      "text": "Remove beta-only TOML keys before starting 7.2.0 because `zebrad.toml` rejects unknown fields. Beta databases created with pruning or `fast_tree_sync` must resync."
+    }
+  ],
+  "notices": [
+    "**Mempool and mining:** Minimum mempool fee drops to 400 zatoshis per action (800 per transaction; `getstandardfee` stays 1,000). Mainnet mempool gates on a chain tip 125 minutes old or newer. The first template after a peer block is coinbase-only and rebuilds every 1 second instead of 5 seconds.",
+    "**RPC and telemetry:** `getblockchaininfo` and verbose `getblock` add `nsmValueBalance`. Static RPC authentication is available via `rpc.rpc_user`. OpenTelemetry emits per-request traces (with `WARN` and `ERROR` log events attached), and `SENTRY_DSN` exports Prometheus metrics every minute.",
+    "**Installing with `cargo binstall`:** QuickInstall fallbacks are removed on platforms without release archives. Build from source or download verified release archives directly."
+  ],
+  "open_checks": [],
+  "entry_overrides": {
+    "zebrad-breaking-20261118-190346": {
+      "area": "observability",
+      "group": "breaking",
+      "timing": "alongside",
+      "title": "OpenTelemetry sampling",
+      "action": "If you set `OTEL_TRACES_SAMPLER_ARG` as a percentage, switch to a `0.0` to `1.0` ratio with `OTEL_TRACES_SAMPLER` (such as `traceidratio`), or use `ZEBRA_TRACING__OPENTELEMETRY_SAMPLE_PERCENT`."
+    },
+    "zebrad-Changed-20261112-192649": {
+      "area": "observability",
+      "group": "breaking",
+      "timing": "alongside",
+      "title": "Prometheus metrics",
+      "action": "Update `rpc.request.duration_seconds` and `zcash.net.peer.handshake.duration_seconds` queries from `quantile` to `_bucket` histograms, rename `remote_services` to `missing_service`, drop `cache`, and expect `seed=\"custom\"` for non-default peers."
+    },
+    "zebrad-Changed-20261112-214230": {
+      "area": "observability",
+      "group": "breaking",
+      "timing": "alongside",
+      "title": "Prometheus metrics",
+      "action": "Update `rpc.request.duration_seconds` and `zcash.net.peer.handshake.duration_seconds` queries from `quantile` to `_bucket` histograms, rename `remote_services` to `missing_service`, drop `cache`, and expect `seed=\"custom\"` for non-default peers."
+    },
+    "zebrad-Changed-20261118-012702": {
+      "area": "build-packaging",
+      "group": "breaking",
+      "timing": "before",
+      "title": "Custom Cargo builds",
+      "action": "Remove `--features comparison-interpreter` from build commands because Zebra now uses Rust `zcash_script` exclusively."
+    },
+    "zebrad-Changed-20261124-180000": {
+      "area": "mining",
+      "group": "breaking",
+      "timing": "alongside",
+      "title": "Mining pools (`submitblock`)",
+      "action": "Handle `\"inconclusive\"` after 30 seconds because Zebra keeps verifying the block and commits it if valid."
+    },
+    "zebrad-Fixed-20261109-103637": {
+      "area": "rpc-grpc",
+      "timing": "alongside",
+      "title": "RPC clients (`getblock`)",
+      "action": "Allow `valueDelta` and `valueDeltaZat` to be omitted in verbose `getblock` responses when parent balances are unavailable, such as after a reorg."
+    },
+    "zebrad-Changed-20261106-152209": {
+      "area": "mining",
+      "group": "mining",
+      "body": "Reduced `submitblock` latency for large blocks by decoding their transactions in parallel."
+    },
+    "zebrad-Changed-20261012-160002": {
+      "area": "state",
+      "group": "state",
+      "body": "Note commitment trees are updated faster for blocks with many shielded outputs, which speeds up block commits and checkpoint sync. Zebra hashes each block's Orchard and Ironwood tree updates in batches, and prepares the hash tables they use in the background at startup, without delaying the RPC server ([#11846](https://github.com/ZcashFoundation/zebra/pull/11846))."
+    },
+    "zebrad-Changed-20261107-231238": {
+      "omit_from_details": true
+    },
+    "zebrad-Changed-20261108-165526": {
+      "omit_from_details": true
+    },
+    "zebrad-Changed-20261130-194500": {
+      "omit_from_details": true
+    },
+    "zebrad-Changed-20261112-130000": {
+      "area": "state",
+      "group": "state"
+    },
+    "zebrad-Changed-20261023-091847": {
+      "area": "state",
+      "group": "state"
+    },
+    "zebrad-Changed-20261113-004005": {
+      "area": "state",
+      "group": "state"
+    },
+    "zebrad-Changed-20261127-205203": {
+      "area": "state",
+      "group": "state"
+    },
+    "zebrad-Changed-20261127-205204": {
+      "area": "state",
+      "group": "state"
+    },
+    "zebrad-Changed-20261127-205205": {
+      "area": "rpc-grpc",
+      "group": "rpc-grpc"
+    }
+  }
+}
