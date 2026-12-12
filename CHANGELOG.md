@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [Zebra 8.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0) - 2026-12-12
+
+### Changed
+
+- Updated the following local packages: zebra-chain, zebra-consensus, zebra-rpc, zebra-state, zebra-utils
+
 ## [Zebra 8.0.0-rc.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) - 2026-12-11
 
 ### Changed

@@ -1,6 +1,6 @@
 [package]
 name = "zebra-chain"
-version = "20.0.0"
+version = "19.1.0"
 authors.workspace = true
 description = "Core Zcash data structures"
 license.workspace = true
