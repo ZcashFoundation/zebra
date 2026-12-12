@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Fixed
+body: Stopped advertising and serving next-upgrade and higher-version transactions to peers below the required protocol version one block before a network upgrade activates.
+time: 2026-12-11T01:52:00.000000000Z

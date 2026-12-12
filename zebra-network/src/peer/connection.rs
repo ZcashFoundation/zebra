@@ -1212,6 +1212,14 @@ where
 
         let address = self.connection_info.connected_addr.get_transient_addr();
         let version = self.connection_info.remote.version;
+        let required_tx_version = match &request {
+            PushTransaction(transaction, _) => Some(
+                self.minimum_peer_version
+                    .for_transaction(&transaction.transaction),
+            ),
+            AdvertiseTransactionIds(_, _) => Some(self.minimum_peer_version.next_block()),
+            _ => None,
+        };
         let minimum = &mut self.minimum_peer_version;
         let bans = &self.bans_receiver;
         let mut authorized = || {
@@ -1351,6 +1359,11 @@ where
                     )
             }
 
+            (AwaitingRequest, PushTransaction(_, _) | AdvertiseTransactionIds(_, _))
+                if required_tx_version.is_some_and(|min_version| version < min_version) =>
+            {
+                authorized().map(|()| Handler::Finished(Ok(Response::Nil)))
+            }
             (AwaitingRequest, PushTransaction(transaction, _)) => {
                 self
                     .peer_tx
@@ -1774,16 +1787,26 @@ where
             Response::Transactions(transactions) => {
                 // Generate one tx message per transaction,
                 // then a notfound message with all the missing transaction ids.
+                let remote_version = self.connection_info.remote.version;
                 let mut missing_ids = Vec::new();
 
                 for transaction in transactions.into_iter() {
                     match transaction {
-                        Available((transaction, _)) => {
+                        Available((transaction, _))
+                            if remote_version
+                                >= self
+                                    .minimum_peer_version
+                                    .for_transaction(&transaction.transaction) =>
+                        {
                             if let Err(e) = self.peer_tx.send(Message::Tx(transaction)).await {
                                 self.fail_with(e).await;
                                 return;
                             }
                         }
+                        // Withhold next-upgrade and higher-version transactions from peers that
+                        // cannot decode or validate them, reporting `notfound` so their download
+                        // finishes cleanly without a framing error or timeout.
+                        Available((transaction, _)) => missing_ids.push(transaction.id.into()),
                         Missing(id) => missing_ids.push(id.into()),
                     }
                 }
@@ -1837,28 +1860,37 @@ where
                 }
             }
             Response::TransactionIds(hashes) => {
-                let max_tx_inv_in_message: usize = MAX_TX_INV_IN_SENT_MESSAGE
-                    .try_into()
-                    .expect("constant fits in usize");
+                // At `activation_height - 1`, the mempool holds transactions for the upcoming
+                // upgrade. Answer pre-upgrade peers with an empty inventory so their `mempool`
+                // request completes without advertising transactions they cannot decode.
+                let hashes = if self.connection_info.remote.version
+                    < self.minimum_peer_version.next_block()
+                {
+                    Vec::new()
+                } else {
+                    let max_tx_inv_in_message: usize = MAX_TX_INV_IN_SENT_MESSAGE
+                        .try_into()
+                        .expect("constant fits in usize");
 
-                // # Security
-                //
-                // In most cases, we try to split over-sized responses into multiple network-layer
-                // messages. But we are unlikely to reach this limit with the default mempool
-                // config, so a response like this could indicate a network amplification attack.
-                //
-                // If there are thousands of transactions in the mempool, letting peers know the
-                // exact transactions we have isn't that important, so it's ok to drop arbitrary
-                // transaction hashes from our response.
-                if hashes.len() > max_tx_inv_in_message {
-                    debug!(inv_count = ?hashes.len(), ?MAX_TX_INV_IN_SENT_MESSAGE, "unusually large transaction ID response");
-                }
+                    // # Security
+                    //
+                    // In most cases, we try to split over-sized responses into multiple network-layer
+                    // messages. But we are unlikely to reach this limit with the default mempool
+                    // config, so a response like this could indicate a network amplification attack.
+                    //
+                    // If there are thousands of transactions in the mempool, letting peers know the
+                    // exact transactions we have isn't that important, so it's ok to drop arbitrary
+                    // transaction hashes from our response.
+                    if hashes.len() > max_tx_inv_in_message {
+                        debug!(inv_count = ?hashes.len(), ?MAX_TX_INV_IN_SENT_MESSAGE, "unusually large transaction ID response");
+                    }
 
-                let hashes = hashes
-                    .into_iter()
-                    .take(max_tx_inv_in_message)
-                    .map(Into::into)
-                    .collect();
+                    hashes
+                        .into_iter()
+                        .take(max_tx_inv_in_message)
+                        .map(Into::into)
+                        .collect()
+                };
 
                 if let Err(e) = self.peer_tx.send(Message::Inv(hashes)).await {
                     self.fail_with(e).await
