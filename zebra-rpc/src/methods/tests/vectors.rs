@@ -7561,3 +7561,274 @@ async fn send_raw_transaction_rejects_trailing_bytes() {
 
     assert!(rpc_tx_queue.now_or_never().is_none());
 }
+
+/// When `getrawtransaction` is called with an explicit `blockhash`, it must check the block's
+/// indexed transaction ID list before loading the block body, and return the exact V7 transaction
+/// stored in that block even when another fork contains a different witness variant sharing the
+/// same `txid`.
+#[tokio::test]
+async fn rpc_getrawtransaction_fetches_from_requested_blockhash() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zebra_chain::{
+        chain_tip::NoChainTip,
+        transaction::{LockTime, SerializedTransaction},
+        transparent::{OutPoint, PqFormat, PqInput, PqLock, PqOutput, PqScheme, PQ_COMMITMENT_LEN},
+    };
+    use zebra_state::{AnyTx, HashOrHeight, MinedTx};
+
+    let _init_guard = zebra_test::init();
+
+    let make_v7_variant = |unlock_script: &[u8]| {
+        Arc::new(Transaction::test_v7(
+            vec![],
+            vec![],
+            vec![PqInput {
+                outpoint: OutPoint {
+                    hash: transaction::Hash([0x77; 32]),
+                    index: 0,
+                },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(unlock_script),
+            }],
+            vec![PqOutput {
+                value: 50_000.try_into().expect("valid amount"),
+                lock: PqLock {
+                    format: PqFormat::ZERO,
+                    scheme: PqScheme::BONSAI,
+                    commitment: [0xcc; PQ_COMMITMENT_LEN],
+                },
+            }],
+            LockTime::unlocked(),
+            Height(1_000),
+        ))
+    };
+
+    let tx_best = make_v7_variant(&[0x01, 0xaa]);
+    let tx_side = make_v7_variant(&[0x01, 0xbb]);
+    assert_eq!(tx_best.hash(), tx_side.hash(), "txids must match");
+    assert_ne!(
+        tx_best.auth_digest(),
+        tx_side.auth_digest(),
+        "auth digests must differ across witness variants"
+    );
+
+    let base_block: Block = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .expect("mainnet block 1 deserializes");
+
+    let mut best_block = base_block.clone();
+    best_block.transactions.push(tx_best.clone());
+    Arc::make_mut(&mut best_block.header).merkle_root = best_block.transactions.iter().collect();
+    let best_block = Arc::new(best_block);
+    let best_hash = best_block.hash();
+
+    let mut side_block = base_block;
+    side_block.transactions.push(tx_side.clone());
+    Arc::make_mut(&mut side_block.header).nonce = [0x99; 32].into();
+    Arc::make_mut(&mut side_block.header).merkle_root = side_block.transactions.iter().collect();
+    let side_block = Arc::new(side_block);
+    let side_hash = side_block.hash();
+    assert_ne!(best_hash, side_hash);
+
+    let best_block_for_state = best_block.clone();
+    let side_block_for_state = side_block.clone();
+    let tip_hash = block::Hash([0xee; 32]);
+    let any_chain_block_calls = Arc::new(AtomicUsize::new(0));
+    let any_chain_block_calls_for_state = any_chain_block_calls.clone();
+
+    // Mirrors `zebra_state`'s chain-order read semantics (`best_block` at height 1 with tip at
+    // height 2 -> depth 1 / 2 confirmations; `side_block` on a side chain).
+    let read_state = tower::service_fn(move |req: ReadRequest| {
+        let best_block = best_block_for_state.clone();
+        let side_block = side_block_for_state.clone();
+        let any_chain_block_calls = any_chain_block_calls_for_state.clone();
+        async move {
+            let chains = [(best_block.clone(), true), (side_block.clone(), false)];
+            let rsp = match req {
+                ReadRequest::AnyChainBlock(HashOrHeight::Hash(hash)) => {
+                    any_chain_block_calls.fetch_add(1, Ordering::SeqCst);
+                    let found = chains
+                        .into_iter()
+                        .find_map(|(b, _)| (b.hash() == hash).then_some(b));
+                    ReadResponse::Block(found)
+                }
+                ReadRequest::Depth(hash) => {
+                    let depth = (hash == best_block.hash()).then_some(1);
+                    ReadResponse::Depth(depth)
+                }
+                ReadRequest::AnyChainTransactionIdsForBlock(HashOrHeight::Hash(hash)) => {
+                    let found = chains.into_iter().find_map(|(b, in_best)| {
+                        (b.hash() == hash).then(|| {
+                            let ids: Arc<[transaction::Hash]> =
+                                b.transactions.iter().map(|t| t.hash()).collect();
+                            (ids, in_best)
+                        })
+                    });
+                    ReadResponse::AnyChainTransactionIdsForBlock(found)
+                }
+                ReadRequest::AnyChainRawTransaction(hash) => {
+                    let found = chains.into_iter().find_map(|(b, _)| {
+                        b.transactions
+                            .iter()
+                            .find(|t| t.hash() == hash)
+                            .map(|t| SerializedTransaction::from(t.as_ref()))
+                    });
+                    ReadResponse::RawTransaction(found)
+                }
+                ReadRequest::AnyChainTransaction(hash) => {
+                    let found = chains.into_iter().find_map(|(b, in_best)| {
+                        let tx = b.transactions.iter().find(|t| t.hash() == hash)?.clone();
+                        if in_best {
+                            Some(AnyTx::Mined(MinedTx::new(
+                                tx,
+                                b.coinbase_height().expect("block 1 has height"),
+                                2,
+                                b.header.time,
+                                tip_hash,
+                            )))
+                        } else {
+                            Some(AnyTx::Side((tx, b.hash())))
+                        }
+                    });
+                    ReadResponse::AnyChainTransaction(found)
+                }
+                other => panic!("unexpected read_state request: {other:?}"),
+            };
+            Ok::<_, BoxError>(rsp)
+        }
+    });
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, rpc_tx_queue) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state, 1),
+        Buffer::new(read_state, 4),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let txid_hex = tx_side.hash().encode_hex::<String>();
+    let side_hash_hex = side_hash.encode_hex::<String>();
+    let best_hash_hex = best_hash.encode_hex::<String>();
+
+    let tx_side_bytes = tx_side.zcash_serialize_to_vec().expect("serializes");
+    let tx_best_bytes = tx_best.zcash_serialize_to_vec().expect("serializes");
+
+    // 1. Unknown `blockhash` and absent `txid` must fail with `-5` before loading any block body.
+    for verbose in [Some(0), Some(1)] {
+        let missing_block_err = rpc
+            .get_raw_transaction(
+                txid_hex.clone(),
+                verbose,
+                Some(block::Hash([0xff; 32]).encode_hex()),
+            )
+            .await
+            .expect_err("unknown blockhash must fail");
+        assert_eq!(missing_block_err.code(), -5);
+        assert_eq!(missing_block_err.message(), "block not found");
+
+        for block_hash_hex in [&best_hash_hex, &side_hash_hex] {
+            let missing_tx_err = rpc
+                .get_raw_transaction(
+                    transaction::Hash([0xee; 32]).encode_hex(),
+                    verbose,
+                    Some(block_hash_hex.clone()),
+                )
+                .await
+                .expect_err("missing txid in requested block must fail");
+            assert_eq!(missing_tx_err.code(), -5);
+            assert_eq!(missing_tx_err.message(), "txid not found");
+        }
+    }
+    assert_eq!(
+        any_chain_block_calls.load(Ordering::SeqCst),
+        0,
+        "missing blocks and absent txids must be rejected via indexed txid lookup without loading AnyChainBlock"
+    );
+
+    // 2. Side-chain `blockhash` with `verbose = 0` must return `tx_side`'s raw bytes.
+    let raw_side = rpc
+        .get_raw_transaction(txid_hex.clone(), Some(0), Some(side_hash_hex.clone()))
+        .await
+        .expect("side-chain raw tx lookup succeeds");
+    assert_eq!(
+        raw_side,
+        GetRawTransactionResponse::Raw(tx_side_bytes.clone().into()),
+        "verbose=0 with side-chain blockhash must return the side-chain transaction bytes"
+    );
+
+    // 3. Side-chain `blockhash` with `verbose = 1` must return `tx_side`'s witness/authdigest.
+    let verbose_side = serde_json::to_value(
+        rpc.get_raw_transaction(txid_hex.clone(), Some(1), Some(side_hash_hex.clone()))
+            .await
+            .expect("side-chain verbose tx lookup succeeds"),
+    )
+    .expect("response serializes to JSON");
+    assert_eq!(verbose_side["hex"], hex::encode(&tx_side_bytes));
+    assert_eq!(
+        verbose_side["authdigest"],
+        tx_side
+            .auth_digest()
+            .expect("v7 has auth digest")
+            .encode_hex::<String>()
+    );
+    assert_eq!(verbose_side["pqvin"][0]["scriptSig"]["hex"], "01bb");
+    assert_eq!(verbose_side["blockhash"], side_hash_hex);
+    assert_eq!(verbose_side["in_active_chain"], false);
+    assert_eq!(verbose_side["confirmations"], 0);
+    assert_eq!(verbose_side["height"], -1);
+    assert!(verbose_side.get("time").is_none());
+    assert!(verbose_side.get("blocktime").is_none());
+
+    // 4. Active-chain `blockhash` returns `tx_best` with active-chain metadata.
+    let raw_best = rpc
+        .get_raw_transaction(txid_hex.clone(), Some(0), Some(best_hash_hex.clone()))
+        .await
+        .expect("best-chain raw tx lookup succeeds");
+    assert_eq!(
+        raw_best,
+        GetRawTransactionResponse::Raw(tx_best_bytes.clone().into())
+    );
+
+    let verbose_best = serde_json::to_value(
+        rpc.get_raw_transaction(txid_hex, Some(1), Some(best_hash_hex.clone()))
+            .await
+            .expect("best-chain verbose tx lookup succeeds"),
+    )
+    .expect("response serializes to JSON");
+    assert_eq!(verbose_best["hex"], hex::encode(&tx_best_bytes));
+    assert_eq!(
+        verbose_best["authdigest"],
+        tx_best
+            .auth_digest()
+            .expect("v7 has auth digest")
+            .encode_hex::<String>()
+    );
+    assert_eq!(verbose_best["pqvin"][0]["scriptSig"]["hex"], "01aa");
+    assert_eq!(verbose_best["blockhash"], best_hash_hex);
+    assert_eq!(verbose_best["in_active_chain"], true);
+    assert_eq!(verbose_best["confirmations"], 2);
+    assert_eq!(verbose_best["height"], 1);
+    assert_eq!(
+        verbose_best["blocktime"],
+        best_block.header.time.timestamp()
+    );
+    assert_eq!(
+        any_chain_block_calls.load(Ordering::SeqCst),
+        4,
+        "each confirmed blockhash hit loads AnyChainBlock once"
+    );
+
+    rpc_tx_queue.abort();
+}

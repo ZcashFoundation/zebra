@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Fetched `getrawtransaction` results directly from the requested `blockhash` block instead of reading globally from the active chain first, so forks containing different V5+ witness or anchor variants of the same `txid` return the requested block's transaction bytes and `authdigest`.
+time: 2026-12-11T03:55:00.000000001Z
