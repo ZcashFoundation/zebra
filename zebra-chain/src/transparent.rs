@@ -30,8 +30,9 @@ pub use pq::{
 };
 pub use script::Script;
 pub use utxo::{
-    created_utxo, new_ordered_outputs, new_outputs, outputs_from_utxos, utxos_from_ordered_utxos,
-    CoinbaseSpendRestriction, OrderedUtxo, Utxo, PQ_COIN_LEGACY_SCRIPT,
+    created_output, created_outputs, created_utxo, new_ordered_outputs, new_outputs,
+    outputs_from_utxos, utxos_from_ordered_utxos, CoinbaseSpendRestriction, CreatedOutput,
+    OrderedUtxo, Utxo, PQ_COIN_LEGACY_SCRIPT,
 };
 
 #[cfg(any(test, feature = "proptest-impl"))]

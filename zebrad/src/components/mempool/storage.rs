@@ -348,14 +348,10 @@ impl Storage {
     /// standard input script checks, input scriptSig size/push-only checks, standard output script
     /// checks (including OP_RETURN limits), and dust checks.
     ///
-    /// For post-quantum (PQ) inputs and outputs, we implement part of the relay policy of
-    /// [ZIP 273]: the 320,000-byte limit on the size of a whole transaction (for every
-    /// transaction), the PQ input script size limit, PQ checks in the sigops limit, and PQ output
-    /// dust checks. We don't implement:
-    ///
-    /// - spends of PQ outputs of unmined transactions: the transaction verifier rejects a PQ
-    ///   input whose coin is not in the best chain with
-    ///   `TransactionError::PqInputNotInBestChain`.
+    /// For post-quantum (PQ) inputs and outputs, we implement the relay policy of [ZIP 273]:
+    /// the 320,000-byte limit on the size of a whole transaction (for every transaction), the PQ
+    /// input script size limit, PQ checks in the sigops limit, PQ output dust checks, and spends
+    /// of PQ outputs of unmined transactions.
     ///
     /// [ZIP 273]: https://zips.z.cash/zip-0273
     fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
@@ -754,9 +750,12 @@ impl Storage {
         self.verified.transaction_dependencies()
     }
 
-    /// Returns a [`transparent::Output`] created by a mempool transaction for the provided
+    /// Returns a [`transparent::CreatedOutput`] created by a mempool transaction for the provided
     /// [`transparent::OutPoint`] if one exists, or None otherwise.
-    pub fn created_output(&self, outpoint: &transparent::OutPoint) -> Option<transparent::Output> {
+    pub fn created_output(
+        &self,
+        outpoint: &transparent::OutPoint,
+    ) -> Option<transparent::CreatedOutput> {
         self.verified.created_output(outpoint)
     }
 

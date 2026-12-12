@@ -819,26 +819,22 @@ where
     }
 
     /// Looks up UTXOs spent by a mempool `tx`, first querying the best chain state
-    /// and then the mempool for legacy inputs whose outputs are not present in the best chain.
+    /// and then the mempool for legacy and post-quantum (PQ) inputs whose outputs are not present
+    /// in the best chain.
     ///
     /// `height` is the next block height, used to construct `Utxo` values for
     /// outputs sourced from the mempool.
     ///
-    /// Returns an `OutPoint -> Utxo` map of the coins that the legacy and post-quantum (PQ)
+    /// Returns an `OutPoint -> Utxo` map of the coins that the legacy and PQ
     /// inputs spend, a vec of `Output`s in the same order as the matching legacy inputs in `tx`,
-    /// a vec of `PqOutput`s in the same order as the PQ inputs, and a vec of `OutPoint`s that
-    /// were sourced from the mempool rather than the best chain.
+    /// a vec of `(OutPoint, PqOutput)` pairs in the same order as the PQ inputs, and a vec of
+    /// `OutPoint`s that were sourced from the mempool rather than the best chain.
     ///
     /// # Consensus
     ///
     /// A legacy input spends only a legacy coin, and a PQ input spends only a PQ coin, as in
-    /// [`BlockTxVerifier::block_spent_utxos`]. The mempool indexes only the legacy outputs of its
-    /// transactions, so every output it returns is a legacy coin.
-    ///
-    /// # Relay policy
-    ///
-    /// A PQ input spends only an unspent coin in the best chain: this function never asks the
-    /// mempool for the coin of a PQ input.
+    /// [`BlockTxVerifier::block_spent_utxos`]. This isolation holds whether the coin comes from
+    /// the best chain or from an unmined transaction in the mempool.
     async fn mempool_spent_utxos(
         tx: Arc<Transaction>,
         height: block::Height,
@@ -858,13 +854,13 @@ where
         // Pre-allocate with None so we can fill each slot by input index, preserving input order
         // even when chain and mempool UTXOs are fetched in separate passes.
         let mut spent_outputs: Vec<Option<transparent::Output>> = vec![None; inputs.len()];
-        // Stores (input_idx, outpoint) for UTXOs not found in the best chain (fetched from mempool later).
-        let mut spent_mempool_outpoints: Vec<(usize, transparent::OutPoint)> = Vec::new();
+        // Stores (input_idx, outpoint) for legacy UTXOs not found in the best chain.
+        let mut legacy_mempool_outpoints: Vec<(usize, transparent::OutPoint)> = Vec::new();
 
         for (input_idx, input) in inputs.iter().enumerate() {
             if let transparent::Input::PrevOut { outpoint, .. } = input {
                 let Some(utxo) = Self::best_chain_utxo(*outpoint, state.clone()).await? else {
-                    spent_mempool_outpoints.push((input_idx, *outpoint));
+                    legacy_mempool_outpoints.push((input_idx, *outpoint));
                     continue;
                 };
 
@@ -878,36 +874,39 @@ where
             }
         }
 
-        // Pair each PQ coin with the outpoint it was loaded from, so the signature hasher can
-        // refuse a coin loaded for another input.
-        let mut pq_spent_outputs = Vec::new();
-        for (pq_input_index, outpoint) in tx.pq_spent_outpoints().enumerate() {
-            let utxo = Self::best_chain_utxo(outpoint, state.clone())
-                .await?
-                .ok_or(TransactionError::PqInputNotInBestChain { pq_input_index })?;
+        // Pair each PQ coin with the outpoint it was loaded from, in exact PQ input order, so the
+        // signature hasher can refuse a coin loaded for another input.
+        let pq_outpoints: Vec<transparent::OutPoint> = tx.pq_spent_outpoints().collect();
+        let mut pq_spent_outputs: Vec<Option<(transparent::OutPoint, transparent::PqOutput)>> =
+            vec![None; pq_outpoints.len()];
+        let mut pq_mempool_outpoints: Vec<(usize, transparent::OutPoint)> = Vec::new();
+
+        for (pq_input_index, outpoint) in pq_outpoints.into_iter().enumerate() {
+            let Some(utxo) = Self::best_chain_utxo(outpoint, state.clone()).await? else {
+                pq_mempool_outpoints.push((pq_input_index, outpoint));
+                continue;
+            };
+
             let pq_output = utxo
                 .pq_output()
                 .ok_or(TransactionError::PqInputSpendsLegacyCoin { pq_input_index })?;
-            pq_spent_outputs.push((outpoint, pq_output));
+            pq_spent_outputs[pq_input_index] = Some((outpoint, pq_output));
             spent_utxos.insert(outpoint, utxo);
         }
 
         if let Some(mempool) = mempool {
-            for &(input_idx, spent_mempool_outpoint) in &spent_mempool_outpoints {
-                let query = mempool
-                    .clone()
-                    .oneshot(mempool::Request::AwaitOutput(spent_mempool_outpoint));
-
-                let output = match query.await {
-                    Ok(mempool::Response::UnspentOutput(output)) => output,
-                    Ok(_) => unreachable!("UnspentOutput always responds with UnspentOutput"),
-                    Err(err) => {
-                        return match err.downcast::<Elapsed>() {
-                            Ok(_) => Err(TransactionError::TransparentInputNotFound),
-                            Err(err) => Err(err.into()),
-                        };
-                    }
-                };
+            for &(input_idx, spent_mempool_outpoint) in &legacy_mempool_outpoints {
+                let output =
+                    match Self::await_mempool_output(mempool.clone(), spent_mempool_outpoint)
+                        .await?
+                    {
+                        transparent::CreatedOutput::Legacy(output) => output,
+                        transparent::CreatedOutput::Pq(_) => {
+                            return Err(TransactionError::LegacyInputSpendsPqCoin {
+                                input_index: input_idx,
+                            });
+                        }
+                    };
 
                 spent_outputs[input_idx] = Some(output.clone());
                 spent_utxos.insert(
@@ -921,14 +920,37 @@ where
                     transparent::Utxo::new(output, height, false),
                 );
             }
-        } else if !spent_mempool_outpoints.is_empty() {
+
+            for &(pq_input_index, spent_mempool_outpoint) in &pq_mempool_outpoints {
+                let pq_output =
+                    match Self::await_mempool_output(mempool.clone(), spent_mempool_outpoint)
+                        .await?
+                    {
+                        transparent::CreatedOutput::Pq(output) => output,
+                        transparent::CreatedOutput::Legacy(_) => {
+                            return Err(TransactionError::PqInputSpendsLegacyCoin {
+                                pq_input_index,
+                            });
+                        }
+                    };
+
+                pq_spent_outputs[pq_input_index] = Some((spent_mempool_outpoint, pq_output));
+                spent_utxos.insert(
+                    spent_mempool_outpoint,
+                    transparent::Utxo::new_pq(pq_output, height, false),
+                );
+            }
+        } else if !legacy_mempool_outpoints.is_empty() || !pq_mempool_outpoints.is_empty() {
             return Err(TransactionError::TransparentInputNotFound);
         }
 
         // Convert back to return types; slots are in input order.
         let spent_outputs: Vec<transparent::Output> = spent_outputs.into_iter().flatten().collect();
-        let spent_mempool_outpoints: Vec<transparent::OutPoint> = spent_mempool_outpoints
+        let pq_spent_outputs: Vec<(transparent::OutPoint, transparent::PqOutput)> =
+            pq_spent_outputs.into_iter().flatten().collect();
+        let spent_mempool_outpoints: Vec<transparent::OutPoint> = legacy_mempool_outpoints
             .into_iter()
+            .chain(pq_mempool_outpoints)
             .map(|(_, op)| op)
             .collect();
 
@@ -938,6 +960,24 @@ where
             pq_spent_outputs,
             spent_mempool_outpoints,
         ))
+    }
+
+    /// Waits for the mempool to report the output created at `outpoint`.
+    async fn await_mempool_output(
+        mempool: Timeout<Mempool>,
+        outpoint: transparent::OutPoint,
+    ) -> Result<transparent::CreatedOutput, TransactionError> {
+        match mempool
+            .oneshot(mempool::Request::AwaitOutput(outpoint))
+            .await
+        {
+            Ok(mempool::Response::UnspentOutput(output)) => Ok(output),
+            Ok(_) => unreachable!("AwaitOutput always responds with UnspentOutput"),
+            Err(err) => match err.downcast::<Elapsed>() {
+                Ok(_) => Err(TransactionError::TransparentInputNotFound),
+                Err(err) => Err(err.into()),
+            },
+        }
     }
 
     /// Returns the unspent UTXO at `outpoint` in the best chain, or `None` if the best chain

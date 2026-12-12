@@ -332,24 +332,6 @@ pub enum TransactionError {
         pq_input_index: usize,
     },
 
-    /// A post-quantum (PQ) transparent input of a mempool transaction doesn't spend an unspent
-    /// coin in the best chain.
-    ///
-    /// Relay policy: the mempool doesn't let a PQ input spend an unmined coin, so it never looks
-    /// for the coin in the mempool. Blocks have no such rule. This is stricter than the relay
-    /// policy of [ZIP 273], which says nodes SHOULD accept such a spend under the rules for
-    /// unmined legacy spends.
-    ///
-    /// [ZIP 273]: https://zips.z.cash/zip-0273
-    #[error(
-        "post-quantum transparent input {pq_input_index} doesn't spend an unspent coin in the \
-         best chain"
-    )]
-    PqInputNotInBestChain {
-        /// The index of the input among the PQ inputs.
-        pq_input_index: usize,
-    },
-
     #[error("transaction uses an incorrect consensus branch id")]
     WrongConsensusBranchId,
 
@@ -557,10 +539,6 @@ impl TransactionError {
             | SpentValueDeltaMismatch
             | LegacyInputSpendsPqCoin { .. }
             | PqInputSpendsLegacyCoin { .. } => 100,
-
-            // Whether the coin is in the best chain depends on the tip, so a peer whose tip
-            // is ahead can honestly relay the transaction.
-            PqInputNotInBestChain { .. } => 0,
 
             // Nodes that haven't adopted a shielded pool freeze relay transactions and blocks
             // that break it honestly, so a peer that sends one isn't misbehaving.

@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Fixed
+body: "Included post-quantum transparent inputs when computing BIP 22 transaction depends arrays in getblocktemplate."
+time: 2026-12-11T04:25:04.000000000Z
