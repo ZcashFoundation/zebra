@@ -11,7 +11,9 @@ use zebra_chain::{
     amount::{self, NegativeAllowed, NonNegative},
     block,
     history_tree::HistoryTreeError,
-    ironwood, orchard, sapling, sprout, transaction, transparent,
+    ironwood, orchard, sapling,
+    shielded_pool::ShieldedPool,
+    sprout, transaction, transparent,
     value_balance::{ValueBalance, ValueBalanceError},
     work::difficulty::CompactDifficulty,
 };
@@ -625,6 +627,27 @@ pub enum ValidateContextError {
         ancestor_hash: block::Hash,
         source: Box<ValidateContextError>,
     },
+
+    /// The block has a transaction with a component in a shielded pool that is frozen at its
+    /// height.
+    ///
+    /// Nodes that haven't adopted the freeze still relay such blocks, so this error doesn't make
+    /// a peer misbehave.
+    #[error("block has {pool} components, but the {pool} pool is frozen from height {}", freeze_height.0)]
+    #[non_exhaustive]
+    FrozenShieldedPool {
+        pool: ShieldedPool,
+        freeze_height: block::Height,
+    },
+
+    /// The block wasn't committed because an ancestor has a component in a shielded pool that
+    /// is frozen at its height.
+    ///
+    /// Nodes that haven't adopted the freeze still build on that ancestor, so this error
+    /// doesn't make a peer misbehave.
+    #[error("ancestor block {ancestor_hash} has a component in a frozen shielded pool")]
+    #[non_exhaustive]
+    FrozenShieldedPoolAncestor { ancestor_hash: block::Hash },
 }
 
 impl ValidateContextError {

@@ -794,6 +794,20 @@ impl StartCmd {
         let tip_delay_task_handle =
             tokio::spawn(record_tip_block_delay(chain_tip_change.clone()).in_current_span());
 
+        // This task only logs warnings, so Zebra doesn't stop when it exits. Test networks have
+        // long runs of blocks that don't use the shielded pools, so it only runs on Mainnet.
+        let unused_shielded_pools_task_handle = config.network.network.is_mainnet().then(|| {
+            info!("spawning unused shielded pools warning task");
+            tokio::spawn(
+                crate::components::shielded_pool_freeze::warn_about_unused_shielded_pools(
+                    shielded_pool_freezes,
+                    config.network.network.checkpoint_list().max_height(),
+                    chain_tip_change.clone(),
+                )
+                .in_current_span(),
+            )
+        });
+
         // Like the tip block delay task, this task only reports metrics.
         info!("spawning process memory metrics task");
         let process_memory_task_handle =
@@ -1042,6 +1056,9 @@ impl StartCmd {
         block_template_task_handle.abort();
         health_task_handle.abort();
         tip_delay_task_handle.abort();
+        if let Some(unused_shielded_pools_task_handle) = unused_shielded_pools_task_handle {
+            unused_shielded_pools_task_handle.abort();
+        }
         process_memory_task_handle.abort();
         syncer_task_handle.abort();
         block_gossip_task_handle.abort();

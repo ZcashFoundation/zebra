@@ -749,3 +749,105 @@ async fn write_worker_publishes_state_before_invalidate_and_reconsider_reply() {
 
     join_write_worker(sender, worker).await;
 }
+
+/// The block write task fails the commit of a block with a component in a frozen shielded pool,
+/// and of the blocks on top of it, after validating them. It doesn't report them as rejected, so
+/// the state service keeps sending it the blocks on top of them, and it doesn't publish them.
+#[tokio::test]
+async fn write_worker_keeps_blocks_in_a_frozen_pool_out_of_the_published_state() {
+    use zebra_chain::{
+        block::Height, parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool::Sapling,
+    };
+
+    use crate::{tests::setup::with_sapling_coinbase_output, CommitBlockError};
+
+    let _init_guard = zebra_test::init();
+
+    let block = |height: u32| -> Arc<Block> {
+        zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS[&height]
+            .zcash_deserialize_into()
+            .expect("the test vector is a valid block")
+    };
+    let frozen_block = with_sapling_coinbase_output(&block(3));
+
+    let (finalized, mut state, _genesis) = new_state_with_mainnet_genesis();
+    state.set_shielded_pool_freezes(
+        ShieldedPoolFreezes::default().with_configured_height(Sapling, Height(3)),
+    );
+    validate_and_commit_non_finalized(&finalized.db, &mut state, block(1).prepare())
+        .expect("block 1 is valid");
+
+    let (tip_sender, latest, mut change) = ChainTipSender::new(None, &Network::Mainnet);
+    let (state_sender, state_receiver) = watch::channel(state.clone());
+    let (sender, _resets, mut outcomes, worker) =
+        BlockWriteSender::spawn(finalized, state, tip_sender, state_sender, false, None);
+    let tx = sender.non_finalized.as_ref().unwrap();
+
+    // Returns the result of sending `block` to the block write task to be committed.
+    let commit = |block: Arc<Block>| {
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+        tx.send(NonFinalizedWriteMessage::Commit((
+            block.prepare(),
+            rsp_tx,
+            None,
+        )))
+        .expect("the block write task is running");
+
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), rsp_rx)
+                .await
+                .expect("the block write task answers")
+                .expect("the block write task doesn't drop the response")
+                .map_err(|error| match error.inner() {
+                    CommitBlockError::ValidateContextError(error) => error.as_ref().clone(),
+                    error => panic!("unexpected commit error: {error:?}"),
+                })
+        }
+    };
+
+    assert_eq!(commit(block(2)).await, Ok(block(2).hash()));
+    tokio::time::timeout(Duration::from_secs(10), change.wait_for_tip_change())
+        .await
+        .expect("the tip changes after a commit")
+        .expect("the tip sender is in scope");
+    assert_eq!(
+        outcomes.recv().await,
+        Some(NonFinalizedWriteOutcome::Committed(block(2).hash()))
+    );
+
+    assert_eq!(
+        commit(frozen_block).await,
+        Err(ValidateContextError::FrozenShieldedPool {
+            pool: Sapling,
+            freeze_height: Height(3),
+        })
+    );
+    // The block on top of it is validated on it, instead of failing because its parent did.
+    assert_eq!(
+        commit(block(4)).await,
+        Err(ValidateContextError::FrozenShieldedPoolAncestor {
+            ancestor_hash: block(3).hash(),
+        })
+    );
+
+    // A block that is rejected for another reason is reported, and these blocks aren't.
+    assert_eq!(
+        commit(block(7)).await,
+        Err(ValidateContextError::NotReadyToBeCommitted)
+    );
+    assert_eq!(
+        outcomes.recv().await,
+        Some(NonFinalizedWriteOutcome::Rejected(block(7).hash()))
+    );
+    assert!(outcomes.try_recv().is_err());
+
+    // The published state and the chain tip still end at block 2.
+    assert_eq!(latest.best_tip_hash(), Some(block(2).hash()));
+    let published = state_receiver.borrow().clone();
+    assert_eq!(published.best_tip(), Some((Height(2), block(2).hash())));
+    for height in 3..=4 {
+        assert!(published.any_block_by_hash(block(height).hash()).is_none());
+    }
+
+    join_write_worker(sender, worker).await;
+}

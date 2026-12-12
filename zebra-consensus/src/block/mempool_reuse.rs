@@ -99,13 +99,13 @@ pub(super) struct ReuseRules {
     pub(super) block: tx::BlockContext,
     /// The network the block is on.
     pub(super) network: Network,
-    /// The shielded pool freeze heights that the block verifier applies.
-    pub(super) shielded_pool_freezes: ShieldedPoolFreezes,
 }
 
 impl ReuseRules {
-    /// Returns the rules for a block at `height` with the header time `time` on `network`, with
-    /// `shielded_pool_freezes`.
+    /// Returns the rules for a block at `height` with the header time `time` on `network`.
+    ///
+    /// The mempool verifies its transactions again at the `shielded_pool_freezes` heights, so
+    /// they start a verification rules epoch.
     pub(super) fn new(
         network: &Network,
         shielded_pool_freezes: ShieldedPoolFreezes,
@@ -121,7 +121,6 @@ impl ReuseRules {
             },
             epoch,
             network: network.clone(),
-            shielded_pool_freezes,
         }
     }
 }
@@ -217,12 +216,7 @@ pub(super) fn check_candidate(
         return Ok(false);
     }
     // Cached proofs and scripts do not establish expiry or block lock time.
-    tx::check_block_context_rules(
-        transaction,
-        &rules.block,
-        &rules.network,
-        &rules.shielded_pool_freezes,
-    )?;
+    tx::check_block_context_rules(transaction, &rules.block, &rules.network)?;
     Ok(true)
 }
 

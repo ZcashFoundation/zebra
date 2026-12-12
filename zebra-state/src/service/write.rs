@@ -3,6 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use indexmap::IndexMap;
@@ -70,6 +71,58 @@ pub(crate) fn validate_and_commit_non_finalized(
     Ok(())
 }
 
+/// The number of blocks that a chain that a shielded pool freeze rejects is ahead of the best
+/// chain, from which the block write task warns about it.
+const FREEZE_REJECTED_CHAIN_WARNING_LEAD: u32 = 10;
+
+/// The shortest time between two warnings about a chain that a shielded pool freeze rejects.
+const FREEZE_REJECTED_CHAIN_WARNING_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// Logs a warning if the chain with the most work that a shielded pool freeze rejects is at least
+/// [`FREEZE_REJECTED_CHAIN_WARNING_LEAD`] blocks ahead of the best chain, at most once every
+/// [`FREEZE_REJECTED_CHAIN_WARNING_INTERVAL`].
+///
+/// A node whose freeze height is lower than the one that the network enforces, or that enforces
+/// a freeze that the network doesn't, stays behind on its own chain. Nothing else tells its
+/// operator why.
+fn warn_if_freeze_rejected_chain_is_ahead(
+    non_finalized_state: &NonFinalizedState,
+    finalized_state: &ZebraDb,
+    last_warning: &mut Option<Instant>,
+) {
+    let Some(best_tip_height) = non_finalized_state
+        .best_tip()
+        .map(|(height, _hash)| height)
+        .or_else(|| finalized_state.finalized_tip_height())
+    else {
+        return;
+    };
+    let Some((rejected_tip_height, rejected_tip_hash, blocks_ahead)) =
+        non_finalized_state.freeze_rejected_tip(best_tip_height)
+    else {
+        return;
+    };
+
+    if blocks_ahead < FREEZE_REJECTED_CHAIN_WARNING_LEAD
+        || last_warning.is_some_and(|last| last.elapsed() < FREEZE_REJECTED_CHAIN_WARNING_INTERVAL)
+    {
+        return;
+    }
+    *last_warning = Some(Instant::now());
+
+    tracing::warn!(
+        ?best_tip_height,
+        ?rejected_tip_height,
+        ?rejected_tip_hash,
+        blocks_ahead,
+        "other nodes are building on a block that this node rejects because of a shielded pool \
+         freeze, and their chain is at least {blocks_ahead} blocks ahead of this node's best \
+         chain. Their blocks aren't part of this node's chain. If the network didn't enforce the freeze at \
+         this node's freeze height, check the freeze announcement and the \
+         consensus.shielded_pool_freeze_heights config"
+    );
+}
+
 /// Finalizes the best chain's root blocks while [`NonFinalizedState::should_finalize_root`].
 fn finalize_root_blocks(
     finalized_state: &mut FinalizedState,
@@ -114,7 +167,10 @@ fn forget_evicted_blocks(
     non_finalized_rejected_sender: &UnboundedSender<NonFinalizedWriteOutcome>,
 ) -> bool {
     let evicted = non_finalized_state.take_evicted_block_hashes();
-    for &hash in &evicted {
+    // The blocks that were dropped with a chain that a shielded pool freeze rejects aren't in
+    // the state that is published to readers, so they don't count as evicted.
+    let dropped = non_finalized_state.take_dropped_freeze_rejected_hashes();
+    for &hash in evicted.iter().chain(&dropped) {
         // If the receiver was dropped, the state service is shutting down.
         let _ = non_finalized_rejected_sender.send(NonFinalizedWriteOutcome::Rejected(hash));
     }
@@ -479,6 +535,10 @@ impl WriteBlockWorkerTask {
         // The note commitment trees of the latest mining candidate, for its commit to reuse.
         let mut candidate_trees: Option<PrecomputedTrees> = None;
 
+        // When the task last warned that the network is building on a block that a shielded pool
+        // freeze rejects.
+        let mut last_freeze_rejected_chain_warning: Option<Instant> = None;
+
         while let Some(msg) = non_finalized_block_write_receiver.blocking_recv() {
             let (queued_child, rsp_tx, contextual) = match msg {
                 NonFinalizedWriteMessage::Commit(queued_child) => queued_child,
@@ -580,6 +640,22 @@ impl WriteBlockWorkerTask {
             // TODO: fix the test timing bugs that require the result to be sent
             //       after `update_latest_chain_channels()`,
             //       and send the result on rsp_tx here
+
+            // A block that is valid apart from a shielded pool freeze is kept outside the valid
+            // chains, where the blocks on top of it are validated. So its descendants aren't
+            // marked as rejected, and the state service keeps treating it as sent, which lets
+            // it send those blocks and look up the outputs that they spend.
+            if result.is_err() && non_finalized_state.freeze_rejected_contains(child_hash) {
+                forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
+                warn_if_freeze_rejected_chain_is_ahead(
+                    non_finalized_state,
+                    &finalized_state.db,
+                    &mut last_freeze_rejected_chain_warning,
+                );
+
+                let _ = rsp_tx.send(result.map(|()| child_hash).map_err(Into::into));
+                continue;
+            }
 
             if let Err(ref error) = result {
                 // If the block is invalid, mark any descendant blocks as rejected.

@@ -28,7 +28,6 @@ use zebra_chain::{
     block::Height,
     parameters::{
         test_networks, testnet::ConfiguredActivationHeights, Network, NetworkKind, NetworkUpgrade,
-        ShieldedPoolFreezes,
     },
     serialization::{DateTime32, ZcashDeserializeInto, ZcashSerialize},
     transaction::{
@@ -1281,13 +1280,7 @@ fn a_coinbase_transaction_has_no_pq_inputs() {
     assert!(coinbase.is_coinbase());
 
     assert_eq!(
-        check_common_consensus_rules(
-            &coinbase,
-            NU8,
-            NetworkUpgrade::Nu8,
-            &network(),
-            &ShieldedPoolFreezes::builtin(&network())
-        ),
+        check_common_consensus_rules(&coinbase, NU8, NetworkUpgrade::Nu8, &network()),
         Err(TransactionError::V7ConsensusRule(
             // The count covers legacy and PQ inputs.
             V7ConsensusError::CoinbaseTransparentInputs { tx_in_count: 1 }.to_string()

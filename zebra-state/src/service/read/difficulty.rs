@@ -319,6 +319,14 @@ pub(crate) fn mining_candidate_chain_info(
         .ok_or("block has no coinbase height")?;
     let child_height = height.next()?;
 
+    // The state rejects this block when it is committed, so nothing should be mined on it.
+    if non_finalized_state
+        .frozen_pool_used_by(block, height)
+        .is_some()
+    {
+        return Err("block has a component in a frozen shielded pool".into());
+    }
+
     // The value pools after `block` are only known once its transactions are verified.
     if zebra_chain::parameters::subsidy::nsm_reissuance_is_active(child_height, network) {
         return Err("the next block's subsidy depends on unverified chain value pools".into());

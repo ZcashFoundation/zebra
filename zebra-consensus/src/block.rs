@@ -49,7 +49,10 @@ mod tests;
 pub struct SemanticBlockVerifier<S, V> {
     /// The network to be verified.
     network: Network,
-    /// The shielded pool freeze heights that blocks are verified with.
+    /// The shielded pool freeze heights, at which the mempool verifies its transactions again.
+    ///
+    /// The block verifier doesn't check blocks against them: the state does, when it commits a
+    /// block.
     shielded_pool_freezes: ShieldedPoolFreezes,
     state_service: S,
     transaction_verifier: V,
@@ -445,8 +448,8 @@ where
         + 'static,
     V::Future: Send + 'static,
 {
-    /// Creates a new SemanticBlockVerifier, which applies the shielded pool freeze heights built
-    /// into this release for `network`.
+    /// Creates a new SemanticBlockVerifier, which uses the shielded pool freeze heights built
+    /// into this release for `network` to decide which mempool verifications it can reuse.
     pub fn new(network: &Network, state_service: S, transaction_verifier: V) -> Self {
         Self {
             network: network.clone(),
@@ -459,11 +462,10 @@ where
         }
     }
 
-    /// Returns this verifier, applying `shielded_pool_freezes` instead of the built-in freeze
-    /// heights to the transactions it takes from the mempool.
+    /// Returns this verifier, using `shielded_pool_freezes` instead of the built-in freeze
+    /// heights to decide which mempool verifications it can reuse.
     ///
-    /// The transaction verifier applies its own freeze heights to the other transactions, so
-    /// callers must give it the same ones.
+    /// They must be the freeze heights that the mempool transaction verifier applies.
     pub fn with_shielded_pool_freezes(
         mut self,
         shielded_pool_freezes: ShieldedPoolFreezes,

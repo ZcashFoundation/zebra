@@ -13,7 +13,7 @@ use zebra_chain::{
 
 use crate::{
     service::{
-        block_iter::{any_chain_ancestor_iter, Iter},
+        block_iter::{any_chain_ancestor_iter, known_chain_ancestor_iter, Iter},
         check::difficulty::pow_adjustment_block_span,
         finalized_state::ZebraDb,
         non_finalized_state::NonFinalizedState,
@@ -402,11 +402,22 @@ pub(crate) fn initial_contextual_validity(
     non_finalized_state: &NonFinalizedState,
     semantically_verified: &SemanticallyVerifiedBlock,
 ) -> Result<(), ValidateContextError> {
-    let relevant_chain = any_chain_ancestor_iter::<block::Header>(
-        non_finalized_state,
-        finalized_state,
-        semantically_verified.block.header.previous_block_hash,
-    );
+    let parent_hash = semantically_verified.block.header.previous_block_hash;
+
+    // A block on a chain that a shielded pool freeze rejects is validated on that chain, which
+    // isn't one of the chains that the state can be queried for.
+    let relevant_chain = match non_finalized_state.find_freeze_rejected_chain(parent_hash) {
+        Some(rejected_chain) => known_chain_ancestor_iter::<block::Header>(
+            Some(rejected_chain),
+            finalized_state,
+            parent_hash.into(),
+        ),
+        None => any_chain_ancestor_iter::<block::Header>(
+            non_finalized_state,
+            finalized_state,
+            parent_hash,
+        ),
+    };
 
     // Security: check proof of work before any other checks
     check::block_is_valid_for_recent_chain(
