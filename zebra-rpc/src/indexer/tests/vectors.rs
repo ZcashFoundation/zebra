@@ -453,3 +453,97 @@ async fn start_server_and_get_client() -> Result<(
         mempool_transaction_sender,
     ))
 }
+
+/// Waits up to 2 seconds for `condition` to hold.
+async fn wait_for(condition: impl Fn() -> bool) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Tests that a real gRPC client receives every queued `MempoolChange` message, then the
+/// terminal `ABORTED` status, when the server's mempool subscription lags.
+#[tokio::test]
+async fn mempool_change_delivers_queued_messages_before_lag_status_over_grpc() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let (_server_task, mut client, _read_service, _tip_sender, mempool_sender) =
+        start_server_and_get_client().await?;
+    let mut response = client.mempool_change(Empty {}).await?.into_inner();
+    assert!(
+        wait_for(|| mempool_sender.receiver_count() == 1).await,
+        "mempool_change task should subscribe"
+    );
+
+    let queued_hashes: HashSet<Vec<u8>> = (1..=3u8).map(|byte| vec![byte; 32]).collect();
+    let queued_tx_ids = (1..=3u8)
+        .map(|byte| UnminedTxId::Legacy(transaction::Hash::from([byte; 32])))
+        .collect();
+    mempool_sender
+        .send(MempoolChange::added(queued_tx_ids))
+        .expect("mempool_change task should be subscribed");
+    assert!(
+        wait_for(|| mempool_sender.is_empty()).await,
+        "mempool_change task should receive the queued batch"
+    );
+
+    // Overflow the capacity-1 broadcast channel so the task's next receive lags.
+    for byte in [0xfeu8, 0xff] {
+        let tx_ids = [UnminedTxId::Legacy(transaction::Hash::from([byte; 32]))]
+            .into_iter()
+            .collect();
+        mempool_sender
+            .send(MempoolChange::added(tx_ids))
+            .expect("mempool_change task should still be subscribed");
+    }
+
+    let mut received_hashes = HashSet::new();
+    for _ in 0..queued_hashes.len() {
+        let message = tokio::time::timeout(Duration::from_secs(3), response.message())
+            .await
+            .expect("queued message should arrive before the timeout")?
+            .expect("queued message should arrive before the stream ends");
+        received_hashes.insert(message.tx_hash);
+    }
+    assert_eq!(received_hashes, queued_hashes);
+
+    let status = tokio::time::timeout(Duration::from_secs(3), response.message())
+        .await
+        .expect("terminal status should arrive before the timeout")
+        .expect_err("the stream should end with the lag status after the queued messages");
+    assert_eq!(status.code(), tonic::Code::Aborted);
+    assert!(
+        response.message().await?.is_none(),
+        "the stream should end after the terminal status"
+    );
+
+    Ok(())
+}
+
+/// Tests that cancelling a `MempoolChange` call on a real gRPC client stops its server task while
+/// the connection stays open.
+#[tokio::test]
+async fn mempool_change_task_stops_when_grpc_client_cancels() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let (_server_task, mut client, _read_service, _tip_sender, mempool_sender) =
+        start_server_and_get_client().await?;
+    let response = client.mempool_change(Empty {}).await?.into_inner();
+    assert!(
+        wait_for(|| mempool_sender.receiver_count() == 1).await,
+        "mempool_change task should subscribe"
+    );
+
+    drop(response);
+
+    assert!(
+        wait_for(|| mempool_sender.receiver_count() == 0).await,
+        "mempool_change task should stop after the client cancels the call"
+    );
+
+    Ok(())
+}
