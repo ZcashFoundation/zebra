@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Fixed
+body: 'Rejected non-`SIGHASH_ALL` hash types in `Transaction::sighash` for V7 transactions instead of silently returning the `SIGHASH_ALL` digest ([ZIP 248](https://zips.z.cash/zip-0248)).'
+time: 2026-12-11T03:20:30.000000000Z
