@@ -314,15 +314,20 @@ where
         let state = self.state.clone();
 
         let tx = req.transaction.clone();
-        let tx_id = unmined_id(&tx, req.transaction_hash);
+        let transaction_hash = req.transaction_hash;
+        // Defer `unmined_id` onto Rayon when the transaction carries post-quantum inputs, so
+        // hashing up to ~2 MB of PQ unlock scripts for `auth_digest` never blocks `Service::call`
+        // on a Tokio worker thread.
+        let precomputed_tx_id =
+            (!has_pq_inputs(&tx, &[])).then(|| unmined_id(&tx, transaction_hash));
         let height = req.height;
         let time = req.time;
         let known_utxos = req.known_utxos.clone();
         let nu = NetworkUpgrade::current(&network, height);
-        let span = tracing::debug_span!("tx", ?tx_id);
+        let span = tracing::debug_span!("tx", ?transaction_hash);
 
         async move {
-            tracing::trace!(?tx_id, ?req, "got tx verify request");
+            tracing::trace!(?transaction_hash, ?req, "got tx verify request");
 
             // Do quick checks first. The block verifier runs only these checks on a transaction
             // that it takes from the mempool, and skips the rest of this verifier for it, so a
@@ -339,7 +344,7 @@ where
                 &shielded_pool_freezes,
             )?;
 
-            tracing::trace!(?tx_id, "passed quick checks");
+            tracing::trace!(?transaction_hash, "passed quick checks");
 
             // "The consensus rules applied to valueBalance, vShieldedOutput, and bindingSig
             // in non-coinbase transactions MUST also be applied to coinbase transactions."
@@ -358,14 +363,39 @@ where
 
             check::transparent_delta_matches_spent_coins(tx.as_ref(), &spent_utxos)?;
 
-            let cached_ffi_transaction = Arc::new(
-                CachedFfiTransaction::new(
+            // Offload authorizing-data hashing and sighash/context-digest preparation onto Rayon
+            // when the transaction carries post-quantum inputs, so large V7 PQ unlock scripts
+            // never block a Tokio worker thread.
+            let offload_pq = has_pq_inputs(tx.as_ref(), &pq_spent_outputs);
+            let (tx_id, cached_ffi_transaction) = if offload_pq {
+                let tx_for_prep = tx.clone();
+                spawn_fifo_tx(move || {
+                    let tx_id = precomputed_tx_id
+                        .unwrap_or_else(|| unmined_id(&tx_for_prep, transaction_hash));
+                    let version = tx_for_prep.version();
+                    let cached = CachedFfiTransaction::new(
+                        tx_for_prep,
+                        Arc::new(spent_outputs),
+                        Arc::new(pq_spent_outputs),
+                        nu,
+                    )
+                    .map_err(|error| sighasher_error(error, version, nu))?;
+
+                    Ok((tx_id, Arc::new(cached)))
+                })
+                .await?
+            } else {
+                let tx_id = precomputed_tx_id.unwrap_or_else(|| unmined_id(&tx, transaction_hash));
+                let cached = CachedFfiTransaction::new(
                     tx.clone(),
                     Arc::new(spent_outputs),
                     Arc::new(pq_spent_outputs),
-                    nu,)
-                .map_err(|error| sighasher_error(error, tx.version(), nu))?,
-            );
+                    nu,
+                )
+                .map_err(|error| sighasher_error(error, tx.version(), nu))?;
+
+                (tx_id, Arc::new(cached))
+            };
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
@@ -389,26 +419,44 @@ where
             } else {
                 Some(miner_fee(tx.as_ref(), &spent_utxos)?)
             };
-            let sigops = tx.sigops();
+
+            // In block validation, the consensus sigop total must include P2SH
+            // redeem-script sigops, matching zcashd's `ConnectBlock` which sums
+            // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
+            // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
+            // sigops. See
+            // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
+            //
+            // Offload post-quantum script scanning and BLAKE2b commitment hashing for block sigop
+            // accounting onto Rayon when the transaction carries PQ inputs.
+            let sigops = if offload_pq {
+                spawn_fifo_tx(move || {
+                    Ok(tx
+                        .sigops()
+                        .saturating_add(cached_ffi_transaction.p2sh_sigops()))
+                })
+                .await?
+            } else {
+                tx.sigops()
+                    .saturating_add(cached_ffi_transaction.p2sh_sigops())
+            };
 
             Ok(BlockResponse {
                 tx_id,
                 miner_fee,
-                // In block validation, the consensus sigop total must include P2SH
-                // redeem-script sigops, matching zcashd's `ConnectBlock` which sums
-                // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
-                // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
-                // sigops. See
-                // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
-                sigops: sigops.saturating_add(cached_ffi_transaction.p2sh_sigops()),
+                sigops,
             })
         }
-            .inspect(move |result| {
-                // Hide the transaction data to avoid filling the logs
-                tracing::trace!(?tx_id, result = ?result.as_ref().map(|_tx| ()), "got tx verify result");
-            })
-            .instrument(span)
-            .boxed()
+        .inspect(move |result| {
+            // Hide the transaction data to avoid filling the logs
+            tracing::trace!(
+                ?transaction_hash,
+                result = ?result.as_ref().map(|_tx| ()),
+                "got tx verify result"
+            );
+        })
+        .instrument(span)
+        .boxed()
     }
 }
 
@@ -614,45 +662,32 @@ where
             // earlier transactions in the same block to consider.
             check_maturity_height(tx.clone(), height, &network, &spent_utxos)?;
 
-            // Reject non-standard input scripts (oversized or non-push-only
-            // scriptSigs, and high-sigop P2SH redeem scripts) *before*
-            // doing expensive script verification, to avoid DoS attacks on
-            // the script interpreter.
-            check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
-
-            // Reject post-quantum (PQ) input scripts above the standard size limit, and fail
-            // PQ inputs that don't reveal the body of their coin with a script error, also before
-            // verifying any signature.
-            let pq_sigops = check::mempool_standard_pq_inputs(tx.as_ref(), &pq_spent_outputs)?;
-
-            // Reject transactions above the standard sigop limit before script verification
-            // checks every one of their signatures, in the same order as zcashd:
-            // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1901-L1905
-            //
-            // The P2SH count includes the signature checks of PQ inputs, as
-            // `CachedFfiTransaction::p2sh_sigops` does for block verification. Blocks that reuse
-            // this verification count `p2sh_sigops`, so the two counts must agree.
-            let sigops = tx.sigops();
-            let p2sh_sigops =
-                zebra_script::p2sh_sigop_count(tx.as_ref(), &spent_outputs).saturating_add(pq_sigops);
-            let total_sigops = sigops.saturating_add(p2sh_sigops);
-            if total_sigops > check::MAX_STANDARD_TX_SIGOPS {
-                return Err(TransactionError::NonStandardSigops { sigops: total_sigops });
-            }
-
-            // Apply ZIP-317 policy before expensive cryptographic verification.
-            let miner_fee = miner_fee(tx.as_ref(), &spent_utxos)?;
-            let unpaid_actions = transaction::zip317::unpaid_actions(&unmined_tx, miner_fee);
-            transaction::zip317::mempool_checks(unpaid_actions, miner_fee, unmined_tx.size)?;
-
-            let cached_ffi_transaction = Arc::new(
-                CachedFfiTransaction::new(
-                    tx.clone(),
-                    Arc::new(spent_outputs),
-                    Arc::new(pq_spent_outputs),
-                    nu,)
-                .map_err(|error| sighasher_error(error, tx.version(), nu))?,
-            );
+            // Offload post-quantum script scanning, BLAKE2b commitment hashing, sigop counting,
+            // and sighash/context preparation onto Rayon when the transaction carries PQ inputs,
+            // without copying input scripts or spent-output vectors, while keeping non-PQ
+            // transactions inline with zero extra channel hops.
+            let (miner_fee, sigops, p2sh_sigops, cached_ffi_transaction) =
+                if has_pq_inputs(tx.as_ref(), &pq_spent_outputs) {
+                    let unmined_tx_for_prep = unmined_tx.clone();
+                    spawn_fifo_tx(move || {
+                        prepare_mempool_transaction(
+                            &unmined_tx_for_prep,
+                            &spent_utxos,
+                            spent_outputs,
+                            pq_spent_outputs,
+                            nu,
+                        )
+                    })
+                    .await?
+                } else {
+                    prepare_mempool_transaction(
+                        &unmined_tx,
+                        &spent_utxos,
+                        spent_outputs,
+                        pq_spent_outputs,
+                        nu,
+                    )?
+                };
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
@@ -925,6 +960,105 @@ where
 
         Ok(utxo)
     }
+}
+
+/// Returns `true` if `tx` or `pq_spent_outputs` carries post-quantum (PQ) transparent inputs,
+/// whose unlock scripts can reach up to ~2 MB and must be scanned and hashed off the Tokio
+/// runtime threads.
+fn has_pq_inputs(
+    tx: &Transaction,
+    pq_spent_outputs: &[(transparent::OutPoint, transparent::PqOutput)],
+) -> bool {
+    !pq_spent_outputs.is_empty()
+        || tx
+            .transparent_bundle()
+            .is_some_and(|bundle| !bundle.pq_inputs().is_empty())
+}
+
+/// Validates standardness, signature-operation limits, and ZIP-317 fee policy for a mempool
+/// transaction, then prepares its [`CachedFfiTransaction`].
+fn prepare_mempool_transaction(
+    unmined_tx: &UnminedTx,
+    spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
+    spent_outputs: Vec<transparent::Output>,
+    pq_spent_outputs: Vec<(transparent::OutPoint, transparent::PqOutput)>,
+    nu: NetworkUpgrade,
+) -> Result<(Amount<NonNegative>, u32, u32, Arc<CachedFfiTransaction>), TransactionError> {
+    let tx = &unmined_tx.transaction;
+
+    // Reject non-standard input scripts (oversized or non-push-only
+    // scriptSigs, and high-sigop P2SH redeem scripts) *before*
+    // doing expensive script verification, to avoid DoS attacks on
+    // the script interpreter.
+    check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
+
+    // Reject post-quantum (PQ) input scripts above the standard size limit, and fail
+    // PQ inputs that don't reveal the body of their coin with a script error, also before
+    // verifying any signature.
+    let pq_sigops = check::mempool_standard_pq_inputs(tx.as_ref(), &pq_spent_outputs)?;
+
+    // Reject transactions above the standard sigop limit before script verification
+    // checks every one of their signatures, in the same order as zcashd:
+    // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1901-L1905
+    //
+    // The P2SH count includes the signature checks of PQ inputs, as
+    // `CachedFfiTransaction::p2sh_sigops` does for block verification. Blocks that reuse
+    // this verification count `p2sh_sigops`, so the two counts must agree.
+    let sigops = tx.sigops();
+    let p2sh_sigops =
+        zebra_script::p2sh_sigop_count(tx.as_ref(), &spent_outputs).saturating_add(pq_sigops);
+    let total_sigops = sigops.saturating_add(p2sh_sigops);
+    if total_sigops > check::MAX_STANDARD_TX_SIGOPS {
+        return Err(TransactionError::NonStandardSigops {
+            sigops: total_sigops,
+        });
+    }
+
+    // Apply ZIP-317 policy before expensive cryptographic verification.
+    let miner_fee = miner_fee(tx.as_ref(), spent_utxos)?;
+    let unpaid_actions = transaction::zip317::unpaid_actions(unmined_tx, miner_fee);
+    transaction::zip317::mempool_checks(unpaid_actions, miner_fee, unmined_tx.size)?;
+
+    let cached_ffi_transaction = Arc::new(
+        CachedFfiTransaction::new(
+            tx.clone(),
+            Arc::new(spent_outputs),
+            Arc::new(pq_spent_outputs),
+            nu,
+        )
+        .map_err(|error| sighasher_error(error, tx.version(), nu))?,
+    );
+
+    Ok((miner_fee, sigops, p2sh_sigops, cached_ffi_transaction))
+}
+
+/// Runs CPU-bound post-quantum transaction preparation or signature-operation counting on the
+/// Rayon thread pool, so scanning and hashing large PQ unlock scripts never blocks a Tokio worker
+/// thread.
+async fn spawn_fifo_tx<T, F>(f: F) -> Result<T, TransactionError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, TransactionError> + Send + 'static,
+{
+    #[cfg(test)]
+    let recorded_threads = tests::PQ_OFFLOAD_THREADS.try_with(Clone::clone).ok();
+
+    primitives::spawn_fifo(move || {
+        #[cfg(test)]
+        if let Some(threads) = recorded_threads {
+            threads
+                .lock()
+                .expect("test thread recorder mutex is not poisoned")
+                .push((std::thread::current().id(), rayon::current_thread_index()));
+        }
+        f()
+    })
+    .await
+    .map_err(|_| {
+        BoxError::from(
+            "threadpool unexpectedly dropped response channel sender. Is Zebra shutting down?",
+        )
+    })?
 }
 
 /// Returns the verification error for an `error` from building the signature hasher of a

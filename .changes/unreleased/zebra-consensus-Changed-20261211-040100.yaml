@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Changed
+body: '`BlockTxVerifier` and `MempoolTxVerifier` no longer block Tokio async worker threads while scanning post-quantum (PQ) unlock scripts, hashing their revealed script bodies, counting signature operations, or preparing transaction sighashes, offloading that work onto the Rayon thread pool.'
+time: 2026-12-11T04:01:00.000000000Z
