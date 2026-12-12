@@ -55,6 +55,13 @@ pub enum AddressBookRequest {
     /// Apply a single [`MetaAddrChange`] to the address book.
     Change(MetaAddrChange),
 
+    /// Mark `addr` as failed after an outbound handshake rejected its obsolete
+    /// protocol `version`.
+    UpdateFailedWithVersion {
+        addr: crate::PeerSocketAddr,
+        version: crate::Version,
+    },
+
     /// Extend the address book with a batch of validated gossiped changes.
     ///
     /// The address book handles duplicate addresses internally.
@@ -84,10 +91,15 @@ pub enum AddressBookRequest {
     /// attempted by other tasks immediately afterwards.
     ReadyPeerCount,
 
-    /// Choose the next reconnection candidate, preferring any eligible address in
-    /// the given set ahead of other candidates, and mark it as
+    /// Choose the next reconnection candidate, draining ready `priority_addrs`
+    /// first (eligible or untried `priority_addrs` ahead of previously outdated
+    /// `priority_addrs`) before falling back to general candidates ordered by
+    /// `min_version`, and mark it as
     /// [`AttemptPending`](crate::PeerAddrState::AttemptPending) atomically.
-    NextReconnectPeerWithPriority(Arc<std::collections::HashSet<crate::PeerSocketAddr>>),
+    NextReconnectPeerWithPriority {
+        priority_addrs: Arc<std::collections::HashSet<crate::PeerSocketAddr>>,
+        min_version: Option<crate::Version>,
+    },
 }
 
 /// A response from the address book updater task.
@@ -155,6 +167,49 @@ impl AddressBookChangeSender {
             })
             .await
             .map_err(|_| AllAddressBookUpdaterSendersClosed)
+    }
+
+    /// Sends a failed-handshake update for `addr` that records its rejected
+    /// obsolete protocol `version`.
+    ///
+    /// Returns an error if the address book updater task has exited.
+    pub async fn send_failed_with_version(
+        &self,
+        addr: crate::PeerSocketAddr,
+        version: crate::Version,
+    ) -> Result<(), AllAddressBookUpdaterSendersClosed> {
+        self.0
+            .send(AddressBookCall {
+                request: AddressBookRequest::UpdateFailedWithVersion { addr, version },
+                rsp_tx: None,
+            })
+            .await
+            .map_err(|_| AllAddressBookUpdaterSendersClosed)
+    }
+
+    /// Attempts to enqueue `change` for the address book updater task without waiting.
+    ///
+    /// Returns an error if the queue is full or the address book updater task has exited.
+    pub fn try_send(
+        &self,
+        change: MetaAddrChange,
+    ) -> Result<(), mpsc::error::TrySendError<MetaAddrChange>> {
+        self.0
+            .try_send(AddressBookCall {
+                request: AddressBookRequest::Change(change),
+                rsp_tx: None,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(AddressBookCall {
+                    request: AddressBookRequest::Change(change),
+                    ..
+                }) => mpsc::error::TrySendError::Full(change),
+                mpsc::error::TrySendError::Closed(AddressBookCall {
+                    request: AddressBookRequest::Change(change),
+                    ..
+                }) => mpsc::error::TrySendError::Closed(change),
+                _ => unreachable!("constructed AddressBookRequest::Change above"),
+            })
     }
 }
 
@@ -224,6 +279,12 @@ impl AddressBookHandler {
                 AddressBookResponse::Updated(updated)
             }
 
+            AddressBookRequest::UpdateFailedWithVersion { addr, version } => {
+                let updated = address_book.update_failed_with_version(addr, version);
+
+                AddressBookResponse::Updated(updated)
+            }
+
             AddressBookRequest::ExtendGossiped(changes) => {
                 // Extend handles duplicate addresses internally.
                 address_book.extend(changes);
@@ -259,18 +320,53 @@ impl AddressBookHandler {
                 AddressBookResponse::ReadyPeerCount(ready_peer_count)
             }
 
-            AddressBookRequest::NextReconnectPeerWithPriority(priority_addrs) => {
+            AddressBookRequest::NextReconnectPeerWithPriority {
+                priority_addrs,
+                min_version,
+            } => {
                 let instant_now = Instant::now();
                 let chrono_now = Utc::now();
-                let next_peer = address_book
-                    .reconnection_peers(instant_now, chrono_now)
-                    .find(|peer| priority_addrs.contains(&peer.addr))
-                    .or_else(|| {
-                        address_book
-                            .reconnection_peers(instant_now, chrono_now)
-                            .next()
-                    })
-                    .map(|next_peer| MetaAddr::new_reconnect(next_peer.addr));
+                let next_peer = match min_version {
+                    Some(min_version) => (!priority_addrs.is_empty())
+                        .then(|| {
+                            address_book
+                                .reconnection_peers(instant_now, chrono_now)
+                                .find(|peer| {
+                                    priority_addrs.contains(&peer.addr)
+                                        && peer
+                                            .negotiated_version()
+                                            .is_none_or(|version| version >= min_version)
+                                })
+                                .or_else(|| {
+                                    address_book
+                                        .reconnection_peers(instant_now, chrono_now)
+                                        .find(|peer| priority_addrs.contains(&peer.addr))
+                                })
+                        })
+                        .flatten()
+                        .or_else(|| {
+                            address_book
+                                .reconnection_peers_for_min_version(
+                                    instant_now,
+                                    chrono_now,
+                                    min_version,
+                                )
+                                .next()
+                        }),
+                    None => (!priority_addrs.is_empty())
+                        .then(|| {
+                            address_book
+                                .reconnection_peers(instant_now, chrono_now)
+                                .find(|peer| priority_addrs.contains(&peer.addr))
+                        })
+                        .flatten()
+                        .or_else(|| {
+                            address_book
+                                .reconnection_peers(instant_now, chrono_now)
+                                .next()
+                        }),
+                }
+                .map(|next_peer| MetaAddr::new_reconnect(next_peer.addr));
                 let next_peer = next_peer.and_then(|change| address_book.update(change));
 
                 AddressBookResponse::NextReconnectPeer(next_peer)

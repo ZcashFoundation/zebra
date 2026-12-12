@@ -3495,3 +3495,308 @@ async fn ban_reports_are_sent_before_the_next_flush() {
     drop(misbehavior_tx);
     batch_task.await.expect("batch task should not panic");
 }
+
+/// When a gossiped peer (`negotiated_version: None`) fails an outbound handshake with
+/// `HandshakeError::ObsoleteVersion(version)`, the crawler must record `Some(version)` on its
+/// `Failed` address book entry so subsequent reconnection passes deprioritize it behind untried
+/// and unversioned failed peers instead of cycling it in the preferred tier.
+#[tokio::test(start_paused = true)]
+async fn crawler_records_obsolete_handshake_version_and_deprioritizes_gossiped_peer() {
+    use futures::SinkExt;
+    use tokio_util::codec::Framed;
+
+    use crate::{
+        address_book_updater::AddressBookRequest,
+        peer::MinimumPeerVersion,
+        protocol::external::{types::Nonce, AddrInVersion, Codec, Message, VersionMessage},
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::new_default_testnet();
+    let nu8_activation = zebra_chain::parameters::NetworkUpgrade::Nu8
+        .activation_height(&network)
+        .expect("public Testnet schedules NU8");
+    let pre_nu8_version =
+        crate::Version::min_remote_for_height(&network, nu8_activation.previous().unwrap());
+    let nu8_version = crate::Version::min_remote_for_height(&network, nu8_activation);
+    assert!(pre_nu8_version < nu8_version);
+
+    let config = Config {
+        network: network.clone(),
+        crawl_new_peer_interval: CRAWLER_TEST_CRAWL_NEW_PEER_INTERVAL,
+        initial_mainnet_peers: IndexSet::new(),
+        initial_testnet_peers: IndexSet::new(),
+        cache_dir: CacheDir::disabled(),
+        peerset_initial_target_size: 1,
+        ..Config::default()
+    };
+
+    let (
+        address_book,
+        bans_receiver,
+        address_book_updater,
+        address_book_service,
+        _address_metrics,
+        updater_guard,
+    ) = AddressBookUpdater::spawn(&config, config.listen_addr);
+
+    let obsolete_gossiped: PeerSocketAddr = "198.51.100.50:18233".parse().unwrap();
+    let timeout_gossiped: PeerSocketAddr = "198.51.100.51:18233".parse().unwrap();
+    let untried_gossiped: PeerSocketAddr = "198.51.100.52:18233".parse().unwrap();
+
+    // Seed `obsolete_gossiped` (with a newer untrusted timestamp so it dials first) and
+    // `timeout_gossiped` (with an older untrusted timestamp so it dials second), both starting
+    // with `negotiated_version: None`.
+    let now_32 = DateTime32::now();
+    for (offset, addr) in [(0, obsolete_gossiped), (5, timeout_gossiped)] {
+        address_book.lock().unwrap().update(
+            MetaAddr::new_gossiped_meta_addr(
+                addr,
+                PeerServices::NODE_NETWORK,
+                now_32
+                    .checked_sub(zebra_chain::serialization::Duration32::from_seconds(offset))
+                    .expect("timestamp is after epoch"),
+            )
+            .new_gossiped_change()
+            .expect("gossiped peer has services"),
+        );
+    }
+
+    let (chain_tip, best_tip) = zebra_chain::chain_tip::mock::MockChainTip::new();
+    best_tip.send_best_tip_height(nu8_activation);
+
+    let handshake = peer::Handshake::builder()
+        .with_config(config.clone())
+        .with_inbound_service(service_fn(|_req: Request| async move {
+            Ok::<Response, BoxError>(Response::Nil)
+        }))
+        .with_address_book_updater(address_book_updater.clone())
+        .with_bans(bans_receiver)
+        .with_advertised_services(PeerServices::NODE_NETWORK)
+        .with_user_agent("/test-local/".to_string())
+        .with_latest_chain_tip(chain_tip.clone())
+        .finish()
+        .expect("provided mandatory builder parameters");
+
+    let dialed_order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let outbound_connector = {
+        let dialed_order = dialed_order.clone();
+        let network = network.clone();
+        service_fn(move |req: OutboundConnectorRequest| {
+            dialed_order.lock().unwrap().push(req.addr);
+            let mut handshake = handshake.clone();
+            let network = network.clone();
+            async move {
+                if req.addr == obsolete_gossiped {
+                    // Drive a real `Handshake` exchange where the remote peer sends an obsolete
+                    // `Message::Version` (`pre_nu8_version < nu8_version`).
+                    let (local_stream, remote_stream) = tokio::io::duplex(65536);
+                    let remote_network = network.clone();
+                    let remote_addr = *req.addr;
+                    let remote_task = tokio::spawn(async move {
+                        let mut remote_conn = Framed::new(
+                            remote_stream,
+                            Codec::builder().for_network(&remote_network).finish(),
+                        );
+                        if matches!(remote_conn.next().await, Some(Ok(Message::Version(_)))) {
+                            let remote_version = VersionMessage {
+                                version: pre_nu8_version,
+                                services: PeerServices::NODE_NETWORK,
+                                timestamp: chrono::Utc::now(),
+                                address_recv: AddrInVersion::new(
+                                    remote_addr,
+                                    PeerServices::NODE_NETWORK,
+                                ),
+                                address_from: AddrInVersion::new(
+                                    remote_addr,
+                                    PeerServices::NODE_NETWORK,
+                                ),
+                                nonce: Nonce::default(),
+                                user_agent: "/pre-nu8-remote/".to_string(),
+                                start_height: zebra_chain::block::Height(0),
+                                relay: true,
+                            };
+                            let _ = remote_conn.send(remote_version.into()).await;
+                        }
+                    });
+
+                    let res = handshake
+                        .call(HandshakeRequest {
+                            data_stream: local_stream,
+                            connected_addr: ConnectedAddr::new_outbound_direct(req.addr),
+                            connection_tracker: req.connection_tracker,
+                        })
+                        .await;
+                    remote_task.abort();
+                    let client = res?;
+                    Ok::<(PeerSocketAddr, peer::Client), BoxError>((req.addr, client))
+                } else {
+                    Err::<(PeerSocketAddr, peer::Client), BoxError>(
+                        std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+                    )
+                }
+            }
+        })
+    };
+
+    let nil_peer_set = service_fn(|req| async move {
+        match req {
+            Request::Peers => Ok(Response::Peers(Vec::new())),
+            _ => unreachable!("unexpected request: {req:?}"),
+        }
+    });
+    let (peerset_tx, _peerset_rx) = mpsc::channel::<DiscoveredPeer>(4);
+    let (mut demand_tx, demand_rx) = mpsc::channel::<MorePeers>(4);
+    let (next_peer_service, crawl_service) =
+        crawler_services(address_book_service.clone(), nil_peer_set);
+    let active_outbound_connections = ActiveConnectionCounter::new_counter_with(1, "test outbound");
+
+    let minimum_peer_version = MinimumPeerVersion::new(chain_tip, &network);
+
+    let _ = demand_tx.try_send(MorePeers);
+    let crawl_task_handle = tokio::spawn(super::super::crawl_and_dial_with_min_version(
+        config,
+        demand_tx,
+        demand_rx,
+        next_peer_service,
+        crawl_service,
+        address_book_service.clone(),
+        outbound_connector,
+        peerset_tx,
+        active_outbound_connections,
+        address_book_updater,
+        minimum_peer_version,
+    ));
+
+    // Let `obsolete_gossiped` fail with `ObsoleteVersion(pre_nu8_version)`, which re-queues demand
+    // and then dials `timeout_gossiped` (failing later with a transport timeout).
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let _ = address_book_service
+        .clone()
+        .oneshot(AddressBookRequest::ReadyPeerCount)
+        .await
+        .expect("updater is running");
+
+    assert_eq!(
+        *dialed_order.lock().unwrap(),
+        vec![obsolete_gossiped, timeout_gossiped],
+    );
+
+    address_book.lock().unwrap().update(
+        MetaAddr::new_gossiped_meta_addr(untried_gossiped, PeerServices::NODE_NETWORK, now_32)
+            .new_gossiped_change()
+            .expect("gossiped peer has services"),
+    );
+
+    {
+        let mut book = address_book.lock().unwrap();
+        let recorded_obsolete = book
+            .get(obsolete_gossiped)
+            .expect("obsolete gossiped peer remains in address book");
+        assert_eq!(
+            recorded_obsolete.last_connection_state,
+            PeerAddrState::Failed
+        );
+        assert_eq!(
+            recorded_obsolete.negotiated_version(),
+            Some(pre_nu8_version),
+            "HandshakeError::ObsoleteVersion must record the peer's reported version",
+        );
+
+        let recorded_timeout = book
+            .get(timeout_gossiped)
+            .expect("timeout gossiped peer remains in address book");
+        assert_eq!(
+            recorded_timeout.last_connection_state,
+            PeerAddrState::Failed
+        );
+        assert_eq!(recorded_timeout.negotiated_version(), None);
+
+        // Even though `obsolete_gossiped` was attempted before `timeout_gossiped` (so `MetaAddr::cmp`
+        // would otherwise sort `obsolete_gossiped` ahead of `timeout_gossiped`), recording
+        // `Some(pre_nu8_version)` moves `obsolete_gossiped` behind both `untried_gossiped` and
+        // `timeout_gossiped` once their failure cooldowns expire.
+        let after_cooldown_instant = std::time::Instant::now()
+            + constants::MIN_PEER_RECONNECTION_DELAY
+            + Duration::from_secs(2);
+        let after_cooldown_chrono = chrono::Utc::now()
+            + chrono::Duration::from_std(
+                constants::MIN_PEER_RECONNECTION_DELAY + Duration::from_secs(2),
+            )
+            .expect("constant fits in chrono::Duration");
+        assert_eq!(
+            book.reconnection_peers_for_min_version(
+                after_cooldown_instant,
+                after_cooldown_chrono,
+                nu8_version,
+            )
+            .map(|peer| peer.addr())
+            .collect::<Vec<_>>(),
+            vec![untried_gossiped, timeout_gossiped, obsolete_gossiped],
+        );
+    }
+
+    stop_crawler(crawl_task_handle).await;
+    updater_guard.abort();
+}
+
+/// Startup `add_initial_peers` must record a peer's obsolete protocol version in `AddressBook`
+/// when its initial handshake fails with `HandshakeError::ObsoleteVersion`, so the crawler does
+/// not immediately redial it ahead of untried candidates.
+#[tokio::test]
+async fn initial_peer_obsolete_version_records_version_in_address_book() {
+    let _init_guard = zebra_test::init();
+
+    let addr: PeerSocketAddr = "127.1.1.9:8233".parse().unwrap();
+    let pre_nu8 = crate::Version(170_190);
+    let mut config = Config {
+        initial_mainnet_peers: IndexSet::new(),
+        initial_testnet_peers: IndexSet::new(),
+        cache_dir: CacheDir::disabled(),
+        listen_addr: "0.0.0.0:0".parse().unwrap(),
+        network: Mainnet,
+        peerset_initial_target_size: 1,
+        ..Config::default()
+    };
+    config
+        .initial_mainnet_peers
+        .insert(addr.remove_socket_addr_privacy().to_string());
+
+    let (
+        address_book,
+        _bans_receiver,
+        _address_book_updater,
+        address_book_service,
+        _address_metrics,
+        updater_task,
+    ) = AddressBookUpdater::spawn(&config, config.listen_addr);
+
+    let outbound_connector = service_fn(move |req: OutboundConnectorRequest| {
+        assert_eq!(req.addr, addr);
+        async move {
+            Err::<(PeerSocketAddr, peer::Client), BoxError>(
+                peer::HandshakeError::ObsoleteVersion(pre_nu8).into(),
+            )
+        }
+    });
+    let (peerset_tx, mut peerset_rx) = mpsc::channel::<DiscoveredPeer>(1);
+    tokio::time::timeout(
+        LISTENER_TEST_TIMEOUT,
+        add_initial_peers(config, outbound_connector, peerset_tx, address_book_service),
+    )
+    .await
+    .expect("the initial handshake should finish")
+    .expect("a failed handshake should not fail startup");
+    assert!(matches!(peerset_rx.next().now_or_never(), Some(None)));
+
+    {
+        let mut book = address_book.lock().unwrap();
+        let entry = book
+            .get(addr)
+            .expect("obsolete initial peer stays in address book");
+        assert_eq!(entry.last_connection_state, PeerAddrState::Failed);
+        assert_eq!(entry.negotiated_version(), Some(pre_nu8));
+    }
+    updater_task.abort();
+}

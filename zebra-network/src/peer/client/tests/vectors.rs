@@ -220,3 +220,46 @@ async fn client_service_propagates_panic_from_heartbeat_task() {
 
     let _ = poll!(client.ready());
 }
+
+/// Shutting down a failed client and then dropping it must send only one shutdown update,
+/// and must still deliver the update asynchronously if the updater queue is temporarily full.
+#[tokio::test]
+async fn client_shutdown_sends_single_update_even_when_queue_is_full() {
+    use crate::{address_book_updater, peer::ConnectedAddr, types::MetaAddr};
+
+    let _init_guard = zebra_test::init();
+
+    let book_addr = "198.51.100.42:8233".parse().unwrap();
+    let filler_addr = "198.51.100.43:8233".parse().unwrap();
+    let (updater_tx, mut updater_rx) = address_book_updater::change_channel(1);
+
+    // Fill the single-slot channel before the client shuts down.
+    updater_tx
+        .try_send(MetaAddr::new_initial_peer(filler_addr))
+        .expect("channel has capacity 1");
+
+    let (mut client, harness) = ClientTestHarness::build()
+        .with_connected_addr(ConnectedAddr::new_outbound_direct(book_addr))
+        .with_address_book_updater(updater_tx)
+        .finish();
+
+    // First `shutdown()` runs inside `poll_ready` when the error slot is populated.
+    harness.set_error(PeerError::Overloaded);
+    assert!(client.is_failed().await);
+
+    // Second `shutdown()` runs in `Drop`.
+    std::mem::drop(client);
+
+    // Drain the filler item, then allow the spawned fallback send to complete.
+    let first = updater_rx.recv().await.expect("filler item was queued");
+    let second = updater_rx
+        .recv()
+        .await
+        .expect("fallback task must deliver the shutdown update once capacity frees up");
+    tokio::task::yield_now().await;
+    assert!(
+        updater_rx.try_recv().is_err(),
+        "repeated Client::shutdown calls must not enqueue duplicate shutdown updates",
+    );
+    let _ = (first, second);
+}

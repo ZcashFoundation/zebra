@@ -77,6 +77,7 @@ impl ClientTestHarness {
             connection_task: None,
             heartbeat_task: None,
             connected_addr: None,
+            address_book_updater: None,
         }
     }
 
@@ -256,6 +257,7 @@ pub struct ClientTestHarnessBuilder<C = future::Ready<()>, H = future::Ready<()>
     services: Option<PeerServices>,
     connected_addr: Option<ConnectedAddr>,
     start_height: Option<Height>,
+    address_book_updater: Option<crate::address_book_updater::AddressBookChangeSender>,
 }
 
 impl<C, H> ClientTestHarnessBuilder<C, H>
@@ -287,6 +289,15 @@ where
         self
     }
 
+    /// Configure the address book updater handle notified on client shutdown.
+    pub(crate) fn with_address_book_updater(
+        mut self,
+        address_book_updater: crate::address_book_updater::AddressBookChangeSender,
+    ) -> Self {
+        self.address_book_updater = Some(address_book_updater);
+        self
+    }
+
     /// Configure the mock connection task future to use.
     pub fn with_connection_task<NewC>(
         self,
@@ -299,6 +310,7 @@ where
             services: self.services,
             connected_addr: self.connected_addr,
             start_height: self.start_height,
+            address_book_updater: self.address_book_updater,
         }
     }
 
@@ -314,6 +326,7 @@ where
             services: self.services,
             connected_addr: self.connected_addr,
             start_height: self.start_height,
+            address_book_updater: self.address_book_updater,
         }
     }
 
@@ -363,6 +376,7 @@ where
         let client = Client {
             connection_info,
             shutdown_tx: Some(shutdown_sender),
+            address_book_updater: self.address_book_updater,
             server_tx: client_request_sender,
             block_advert_tx,
             error_slot: error_slot.clone(),

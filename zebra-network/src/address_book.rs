@@ -435,6 +435,25 @@ impl AddressBook {
         updated
     }
 
+    /// Mark `addr` as failed after an outbound handshake rejected its obsolete
+    /// protocol `version`, recording `version` so reconnection selection can
+    /// deprioritize known-outdated peers behind eligible and untried candidates.
+    pub(crate) fn update_failed_with_version(
+        &mut self,
+        addr: PeerSocketAddr,
+        version: crate::Version,
+    ) -> Option<MetaAddr> {
+        let previous_len = self.by_addr.len();
+        let updated = self
+            .update_without_metrics_and_version(MetaAddr::new_errored(addr, None), Some(version));
+
+        if updated.is_some() || self.by_addr.len() != previous_len {
+            self.update_metrics(Instant::now(), Utc::now());
+        }
+
+        updated
+    }
+
     /// Applies `change`, without refreshing the address metrics.
     ///
     /// # Correctness
@@ -442,8 +461,16 @@ impl AddressBook {
     /// Callers must call [`AddressBook::update_metrics`] once they have finished applying
     /// changes, and only once: a refresh walks the address book several times, under the
     /// mutex, so refreshing per change makes a batch quadratic.
-    #[allow(clippy::unwrap_in_result)]
     fn update_without_metrics(&mut self, change: MetaAddrChange) -> Option<MetaAddr> {
+        self.update_without_metrics_and_version(change, None)
+    }
+
+    #[allow(clippy::unwrap_in_result)]
+    fn update_without_metrics_and_version(
+        &mut self,
+        change: MetaAddrChange,
+        reported_version: Option<crate::Version>,
+    ) -> Option<MetaAddr> {
         let addr = change.addr();
         let now = tokio::time::Instant::now();
         if self.self_addrs.get(&addr).is_some_and(|suppressed_at| {
@@ -492,7 +519,10 @@ impl AddressBook {
         let instant_now = Instant::now();
         let chrono_now = Utc::now();
 
-        let updated = change.apply_to_meta_addr(previous.clone(), instant_now, chrono_now);
+        let mut updated = change.apply_to_meta_addr(previous.clone(), instant_now, chrono_now);
+        if let (Some(updated), Some(version)) = (updated.as_mut(), reported_version) {
+            updated.set_negotiated_version(version);
+        }
 
         trace!(
             ?change,
@@ -746,6 +776,31 @@ impl AddressBook {
                     && self.is_ready_for_connection_attempt_with_ip(&peer.addr.ip(), chrono_now)
             })
             .cloned()
+    }
+
+    /// Return an iterator over peers that are due for a reconnection attempt,
+    /// preferring peers whose last negotiated or reported protocol version is
+    /// unknown or at least `min_version` ahead of peers known to use an older version.
+    pub(crate) fn reconnection_peers_for_min_version(
+        &'_ self,
+        instant_now: Instant,
+        chrono_now: chrono::DateTime<Utc>,
+        min_version: crate::Version,
+    ) -> impl Iterator<Item = MetaAddr> + '_ {
+        let eligible_or_unknown =
+            self.reconnection_peers(instant_now, chrono_now)
+                .filter(move |peer| {
+                    peer.negotiated_version()
+                        .is_none_or(|version| version >= min_version)
+                });
+        let known_outdated = self
+            .reconnection_peers(instant_now, chrono_now)
+            .filter(move |peer| {
+                peer.negotiated_version()
+                    .is_some_and(|version| version < min_version)
+            });
+
+        eligible_or_unknown.chain(known_outdated)
     }
 
     /// Return an iterator over all the peers in `state`,

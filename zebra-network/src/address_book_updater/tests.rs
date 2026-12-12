@@ -122,15 +122,34 @@ async fn address_book_service_serves_all_request_variants() {
         .oneshot(AddressBookRequest::NextReconnectPeer)
         .await
         .expect("service should be running");
-    match response {
+    let attempted_peer = match response {
         AddressBookResponse::NextReconnectPeer(Some(peer)) => {
             let gossiped: Vec<_> = (0..3).map(|number| gossiped_addr(number).into()).collect();
             assert!(
                 gossiped.contains(&peer.addr),
                 "the reconnection candidate should be one of the gossiped peers: {peer:?}",
             );
+            peer.addr
         }
         other => panic!("gossiped peers should be available for reconnection: {other:?}"),
+    };
+
+    // An `UpdateFailedWithVersion` request marks the attempted peer failed and records its version.
+    let obsolete_version = crate::Version(170_190);
+    let response = address_book_service
+        .clone()
+        .oneshot(AddressBookRequest::UpdateFailedWithVersion {
+            addr: attempted_peer,
+            version: obsolete_version,
+        })
+        .await
+        .expect("service should be running");
+    match response {
+        AddressBookResponse::Updated(Some(updated)) => {
+            assert_eq!(updated.addr, attempted_peer);
+            assert_eq!(updated.negotiated_version(), Some(obsolete_version));
+        }
+        other => panic!("expected Updated(Some(..)) from UpdateFailedWithVersion, got: {other:?}"),
     }
 }
 

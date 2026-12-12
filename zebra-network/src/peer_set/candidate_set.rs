@@ -191,16 +191,23 @@ pub(crate) async fn next_reconnect_peer(
     next_reconnect_peer_request(next_peer_service, AddressBookRequest::NextReconnectPeer).await
 }
 
-/// Like [`next_reconnect_peer`], but prefers any eligible peer in `priority_addrs`
-/// ahead of other candidates while still sharing [`NextPeerService`]'s rate limiter.
+/// Like [`next_reconnect_peer`], but drains ready peers in `priority_addrs`
+/// first (eligible or untried `priority_addrs` ahead of previously outdated
+/// `priority_addrs`) before preferring general candidates whose last known
+/// version meets `min_version` ahead of known-outdated candidates, while still
+/// sharing [`NextPeerService`]'s rate limiter.
 pub(crate) async fn next_reconnect_peer_with_priority(
     next_peer_service: &mut NextPeerService,
     priority_addrs: std::sync::Arc<std::collections::HashSet<crate::PeerSocketAddr>>,
+    min_version: Option<crate::Version>,
 ) -> Option<MetaAddr> {
-    let request = if priority_addrs.is_empty() {
+    let request = if priority_addrs.is_empty() && min_version.is_none() {
         AddressBookRequest::NextReconnectPeer
     } else {
-        AddressBookRequest::NextReconnectPeerWithPriority(priority_addrs)
+        AddressBookRequest::NextReconnectPeerWithPriority {
+            priority_addrs,
+            min_version,
+        }
     };
     next_reconnect_peer_request(next_peer_service, request).await
 }

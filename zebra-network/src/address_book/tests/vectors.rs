@@ -1042,3 +1042,267 @@ async fn peer_cache_roundtrip_skips_inbound_addrs() {
     let loaded = config.load_peer_cache().await.unwrap();
     assert_eq!(loaded, [outbound.addr()].into_iter().collect());
 }
+
+/// When an active connection on an IPv4 address or IPv6 `/64` shuts down, it must immediately
+/// leave `PeerAddrState::Responded` and `recently_live_peers`, while `most_recent_by_ip` retains
+/// its last response timestamp so sibling ports or `/64` addresses remain throttled for
+/// `MIN_PEER_RECONNECTION_DELAY` and peers on other IPs remain immediately dialable.
+#[test]
+fn shutdown_removes_peer_from_live_set_while_keeping_ip_reconnection_cooldown() {
+    use crate::{address_book_peers::AddressBookPeers, PeerAddrState};
+
+    let old_ipv4: crate::PeerSocketAddr = "198.51.100.10:8233".parse().unwrap();
+    let sibling_ipv4: crate::PeerSocketAddr = "198.51.100.10:8234".parse().unwrap();
+    let old_ipv6: crate::PeerSocketAddr = "[2001:db8::1]:8233".parse().unwrap();
+    let sibling_ipv6: crate::PeerSocketAddr = "[2001:db8::2]:8233".parse().unwrap();
+    let other_ip: crate::PeerSocketAddr = "198.51.100.99:8233".parse().unwrap();
+
+    let mut book = AddressBook::new(
+        "0.0.0.0:0".parse().unwrap(),
+        &Mainnet,
+        DEFAULT_MAX_CONNS_PER_IP,
+        Span::none(),
+    );
+    for addr in [old_ipv4, old_ipv6] {
+        book.update(MetaAddr::new_connected(
+            addr,
+            &PeerServices::NODE_NETWORK,
+            false,
+            "/old/".to_string(),
+            crate::Version(170_190),
+        ));
+    }
+    let now_32 = DateTime32::now();
+    for (offset, addr) in [(2, other_ip), (1, sibling_ipv4), (0, sibling_ipv6)] {
+        book.update(gossiped_change(
+            addr,
+            PeerServices::NODE_NETWORK,
+            now_32
+                .checked_sub(Duration32::from_seconds(offset))
+                .expect("timestamp is after epoch"),
+        ));
+    }
+
+    let chrono_now = Utc::now();
+    let instant_now = Instant::now();
+    assert_eq!(book.recently_live_peers(chrono_now).len(), 2);
+
+    // While `old_ipv4` and `old_ipv6` are connected, their siblings are throttled by
+    // `most_recent_by_ip`, whereas `other_ip` on a distinct IP is dialable.
+    assert_eq!(
+        book.reconnection_peers(instant_now, chrono_now)
+            .map(|peer| peer.addr())
+            .collect::<Vec<_>>(),
+        vec![other_ip],
+    );
+
+    // Shutting down both active connections immediately removes them from `Responded` and
+    // `recently_live_peers`, while retaining `most_recent_by_ip` so sibling ports and `/64`
+    // addresses cannot bypass the 119-second per-IP reconnection cooldown.
+    book.update(MetaAddr::new_shutdown(old_ipv4));
+    book.update(MetaAddr::new_shutdown(old_ipv6));
+    assert_address_book_invariants(&book);
+
+    assert_eq!(
+        book.get(old_ipv4)
+            .map(|entry| entry.last_connection_state()),
+        Some(PeerAddrState::Failed),
+    );
+    assert_eq!(
+        book.get(old_ipv6)
+            .map(|entry| entry.last_connection_state()),
+        Some(PeerAddrState::Failed),
+    );
+    assert!(book.recently_live_peers(Utc::now()).is_empty());
+
+    assert_eq!(
+        book.reconnection_peers(Instant::now(), Utc::now())
+            .map(|peer| peer.addr())
+            .collect::<Vec<_>>(),
+        vec![other_ip],
+    );
+
+    // Once `MIN_PEER_RECONNECTION_DELAY` elapses, the per-IP and `/64` cooldowns expire and
+    // both siblings (plus the shut-down peers after failure backoff) become dialable again.
+    let after_delay_instant =
+        Instant::now() + crate::constants::MIN_PEER_RECONNECTION_DELAY + Duration::from_secs(1);
+    let after_delay_chrono = Utc::now()
+        + chrono::Duration::from_std(
+            crate::constants::MIN_PEER_RECONNECTION_DELAY + Duration::from_secs(1),
+        )
+        .expect("constant fits in chrono::Duration");
+    let ready_after_delay: Vec<_> = book
+        .reconnection_peers(after_delay_instant, after_delay_chrono)
+        .map(|peer| peer.addr())
+        .collect();
+    assert!(ready_after_delay.contains(&sibling_ipv4));
+    assert!(ready_after_delay.contains(&sibling_ipv6));
+}
+
+/// Recording a failed handshake rejected for an obsolete protocol version must store that version
+/// on a previously unversioned gossiped peer, preserve it across later transport errors, and
+/// deprioritize the peer behind untried and unversioned failed peers.
+#[test]
+fn obsolete_version_failure_records_version_and_deprioritizes_gossiped_peer() {
+    use crate::PeerAddrState;
+
+    let nu8_min = crate::Version(170_210);
+    let pre_nu8 = crate::Version(170_190);
+
+    let obsolete_gossiped_addr: crate::PeerSocketAddr = "198.51.100.11:8233".parse().unwrap();
+    let timeout_gossiped_addr: crate::PeerSocketAddr = "198.51.100.12:8233".parse().unwrap();
+    let untried_gossiped_addr: crate::PeerSocketAddr = "198.51.100.13:8233".parse().unwrap();
+
+    let recent_seen = DateTime32::now()
+        .checked_sub(Duration32::from_seconds(60))
+        .expect("timestamp is after epoch");
+
+    let mut book = AddressBook::new(
+        "0.0.0.0:0".parse().unwrap(),
+        &Mainnet,
+        DEFAULT_MAX_CONNS_PER_IP,
+        Span::none(),
+    );
+    for addr in [
+        obsolete_gossiped_addr,
+        timeout_gossiped_addr,
+        untried_gossiped_addr,
+    ] {
+        book.update(gossiped_change(
+            addr,
+            PeerServices::NODE_NETWORK,
+            recent_seen,
+        ));
+    }
+
+    assert_eq!(
+        book.get(obsolete_gossiped_addr)
+            .unwrap()
+            .negotiated_version(),
+        None
+    );
+
+    // `obsolete_gossiped_addr` fails handshake with `ObsoleteVersion(pre_nu8)`, while
+    // `timeout_gossiped_addr` fails with an unversioned transport timeout.
+    book.update(MetaAddr::new_reconnect(obsolete_gossiped_addr));
+    let updated_obsolete = book
+        .update_failed_with_version(obsolete_gossiped_addr, pre_nu8)
+        .expect("obsolete version failure updates attempted gossiped peer");
+    assert_eq!(
+        updated_obsolete.last_connection_state(),
+        PeerAddrState::Failed
+    );
+    assert_eq!(updated_obsolete.negotiated_version(), Some(pre_nu8));
+
+    book.update(MetaAddr::new_reconnect(timeout_gossiped_addr));
+    let updated_timeout = book
+        .update(MetaAddr::new_errored(timeout_gossiped_addr, None))
+        .expect("transport failure updates attempted gossiped peer");
+    assert_eq!(
+        updated_timeout.last_connection_state(),
+        PeerAddrState::Failed
+    );
+    assert_eq!(updated_timeout.negotiated_version(), None);
+
+    let after_cooldown_instant =
+        Instant::now() + crate::constants::MIN_PEER_RECONNECTION_DELAY + Duration::from_secs(1);
+    let after_cooldown_chrono = Utc::now()
+        + chrono::Duration::from_std(
+            crate::constants::MIN_PEER_RECONNECTION_DELAY + Duration::from_secs(1),
+        )
+        .expect("constant fits in chrono::Duration");
+
+    assert_eq!(
+        book.reconnection_peers_for_min_version(
+            after_cooldown_instant,
+            after_cooldown_chrono,
+            nu8_min,
+        )
+        .map(|peer| peer.addr())
+        .collect::<Vec<_>>(),
+        vec![
+            untried_gossiped_addr,
+            timeout_gossiped_addr,
+            obsolete_gossiped_addr,
+        ],
+    );
+    assert_address_book_invariants(&book);
+}
+
+/// Reconnection selection for a raised minimum protocol version (such as Mainnet NU8 `170_210`)
+/// must prefer eligible and untried peers ahead of known-outdated peers, even if an outdated peer
+/// is still in `Responded`, while keeping outdated peers as a last-resort fallback in case they
+/// upgraded in place.
+#[test]
+fn reconnection_peers_for_min_version_deprioritizes_known_outdated_peers() {
+    let nu8_min = crate::Version(170_210);
+    let pre_nu8 = crate::Version(170_190);
+
+    let outdated_responded_addr: crate::PeerSocketAddr = "198.51.100.1:8233".parse().unwrap();
+    let eligible_responded_addr: crate::PeerSocketAddr = "198.51.100.2:8233".parse().unwrap();
+    let untried_gossiped_addr: crate::PeerSocketAddr = "198.51.100.3:8233".parse().unwrap();
+
+    let stale_instant = Instant::now() - crate::constants::MIN_PEER_RECONNECTION_DELAY * 2;
+    let stale_time = DateTime32::now()
+        .checked_sub(Duration32::from_seconds(300))
+        .expect("timestamp is after epoch");
+
+    let mut outdated_responded = MetaAddr::new_connected(
+        outdated_responded_addr,
+        &PeerServices::NODE_NETWORK,
+        false,
+        "/pre-nu8/".to_string(),
+        pre_nu8,
+    )
+    .into_new_meta_addr(stale_instant, stale_time);
+    outdated_responded.set_last_response(stale_time);
+
+    let mut eligible_responded = MetaAddr::new_connected(
+        eligible_responded_addr,
+        &PeerServices::NODE_NETWORK,
+        false,
+        "/nu8/".to_string(),
+        nu8_min,
+    )
+    .into_new_meta_addr(
+        stale_instant + Duration::from_secs(1),
+        stale_time.saturating_add(Duration32::from_seconds(1)),
+    );
+    eligible_responded.set_last_response(stale_time.saturating_add(Duration32::from_seconds(1)));
+
+    let untried_gossiped = MetaAddr::new_gossiped_meta_addr(
+        untried_gossiped_addr,
+        PeerServices::NODE_NETWORK,
+        stale_time,
+    );
+
+    let book = AddressBook::new_with_addrs(
+        "0.0.0.0:0".parse().unwrap(),
+        &Mainnet,
+        DEFAULT_MAX_CONNS_PER_IP,
+        MAX_ADDRS_IN_ADDRESS_BOOK,
+        Span::none(),
+        [outdated_responded, eligible_responded, untried_gossiped],
+    );
+
+    // Without version filtering, `outdated_responded` sorts first because its response timestamp is older.
+    assert_eq!(
+        book.reconnection_peers(Instant::now(), Utc::now())
+            .next()
+            .map(|peer| peer.addr()),
+        Some(outdated_responded_addr),
+    );
+
+    // With `nu8_min` (`170_210`), both the eligible peer and the untried gossiped peer precede the
+    // known-outdated peer, which remains available last in case its operator upgraded in place.
+    assert_eq!(
+        book.reconnection_peers_for_min_version(Instant::now(), Utc::now(), nu8_min)
+            .map(|peer| peer.addr())
+            .collect::<Vec<_>>(),
+        vec![
+            eligible_responded_addr,
+            untried_gossiped_addr,
+            outdated_responded_addr,
+        ],
+    );
+}
