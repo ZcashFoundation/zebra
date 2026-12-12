@@ -123,6 +123,19 @@ pub mod indexer_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
+    /// Zebra's indexer API.
+    ///
+    /// Each request message must encode to at most 16 KiB. The server rejects a
+    /// larger request with `OUT_OF_RANGE` before decoding it.
+    ///
+    /// The server allows at most 20 active streaming subscriptions per connection across
+    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all
+    /// slots on a connection are in use, a new subscription
+    /// fails with `RESOURCE_EXHAUSTED`. A subscription holds its slot until the
+    /// client has received the end of the stream, cancels the call, or closes its
+    /// connection. A client that stops reading keeps its slot, even after the
+    /// server stops sending to it, until the stream or connection is dropped.
+    /// `GetBlock` calls do not use a subscription slot.
     #[derive(Debug, Clone)]
     pub struct IndexerClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -440,6 +453,19 @@ pub mod indexer_server {
             request: tonic::Request<super::BlockRequest>,
         ) -> std::result::Result<tonic::Response<super::BlockAndHash>, tonic::Status>;
     }
+    /// Zebra's indexer API.
+    ///
+    /// Each request message must encode to at most 16 KiB. The server rejects a
+    /// larger request with `OUT_OF_RANGE` before decoding it.
+    ///
+    /// The server allows at most 20 active streaming subscriptions per connection across
+    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all
+    /// slots on a connection are in use, a new subscription
+    /// fails with `RESOURCE_EXHAUSTED`. A subscription holds its slot until the
+    /// client has received the end of the stream, cancels the call, or closes its
+    /// connection. A client that stops reading keeps its slot, even after the
+    /// server stops sending to it, until the stream or connection is dropped.
+    /// `GetBlock` calls do not use a subscription slot.
     #[derive(Debug)]
     pub struct IndexerServer<T> {
         inner: Arc<T>,
