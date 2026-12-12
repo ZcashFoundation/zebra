@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Changed
+body: "Changed the peer port checks to use the default peer-to-peer ports 8233 and 18233 instead of the RPC ports 8232 and 18232. `MetaAddr` ordering and `init` now prefer peers on 8233 and 18233. `MetaAddr::address_is_valid_for_outbound` and the `AddressBook` now reject 18233 on Mainnet and 8233 on the default Testnet, and still accept both ports on Regtest and configured testnets. `MetaAddr::peer_preference` now also rejects 8232 and 18232 without a network, so `MetaAddr` ordering ranks peers on those ports after other peers in the same connection state, and the errors for those ports name them as RPC ports."
+time: 2026-12-12T00:45:00.147044266Z

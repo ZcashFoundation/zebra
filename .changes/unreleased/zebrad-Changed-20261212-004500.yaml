@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: "Preferred peers on the default peer-to-peer ports 8233 and 18233. Mainnet nodes stopped connecting to peers on 18233 and public Testnet nodes stopped connecting to peers on 8233, and both warn at startup when their listener uses the other network's port. Regtest and custom testnets still accept peers and listeners on both ports. These checks had used the RPC ports 8232 and 18232 by mistake, and Zebra still skips peers on those RPC ports."
+time: 2026-12-12T00:45:00.147044266Z
