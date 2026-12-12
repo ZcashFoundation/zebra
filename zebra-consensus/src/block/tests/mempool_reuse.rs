@@ -11,8 +11,10 @@ use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, Share
 use tokio::sync::oneshot;
 use tower::{service_fn, util::BoxCloneService};
 use zebra_chain::{
-    amount::NonNegative, block::ChainHistoryBlockTxAuthCommitmentHash,
-    parameters::testnet::ConfiguredActivationHeights, transaction::VerifiedUnminedTx,
+    amount::NonNegative,
+    block::ChainHistoryBlockTxAuthCommitmentHash,
+    parameters::{testnet::ConfiguredActivationHeights, ShieldedPoolFreezes},
+    transaction::VerifiedUnminedTx,
 };
 use zebra_node_services::mempool;
 
@@ -521,7 +523,13 @@ async fn misses_and_ineligible_metadata_use_ordinary_verification() {
             time: block.header.time,
             network_upgrade: NetworkUpgrade::current(&network, height),
         };
-        assert!(tx::check_block_context_rules(&v4_spend, &context, &network).is_ok());
+        assert!(tx::check_block_context_rules(
+            &v4_spend,
+            &context,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network)
+        )
+        .is_ok());
     }
     let mut old_epoch = entry(v4_spend);
     old_epoch.height = Some(Height(0));
@@ -1121,7 +1129,14 @@ async fn resident_hit_still_rejects_a_missing_contextual_spend() {
             }
             .into(),
         );
-        let (state, read, _, _) = zs::init(zs::Config::ephemeral(), &network, Height(0), 0).await;
+        let (state, read, _, _) = zs::init(
+            zs::Config::ephemeral(),
+            &network,
+            Height(0),
+            ShieldedPoolFreezes::builtin(&network),
+            0,
+        )
+        .await;
         let state = Buffer::new(state, 10);
         state
             .clone()
@@ -1428,7 +1443,12 @@ impl Reuse {
         // The mempool records the tip height before the height it verified the transaction for.
         verified.height = self.mempool_height.previous().ok();
 
-        let rules = ReuseRules::new(&self.network, self.block.height, self.block.time);
+        let rules = ReuseRules::new(
+            &self.network,
+            ShieldedPoolFreezes::builtin(&self.network),
+            self.block.height,
+            self.block.time,
+        );
         match check_candidate(
             &verified,
             &variant.transaction,
@@ -1672,14 +1692,25 @@ async fn reuse_agrees_with_block_verification() {
 fn transaction_verified_for_a_later_epoch_is_not_reused() {
     let _init_guard = zebra_test::init();
     let network = differential_network();
-    let rules = ReuseRules::new(&network, Height(3), differential_block_time());
+    let rules = ReuseRules::new(
+        &network,
+        ShieldedPoolFreezes::builtin(&network),
+        Height(3),
+        differential_block_time(),
+    );
     let v4_spend = v4_spend();
     assert_eq!(rules.block.network_upgrade, NetworkUpgrade::Nu5);
     assert_eq!(
         NetworkUpgrade::current(&network, Height(4)),
         NetworkUpgrade::Nu6
     );
-    assert!(tx::check_block_context_rules(&v4_spend, &rules.block, &network).is_ok());
+    assert!(tx::check_block_context_rules(
+        &v4_spend,
+        &rules.block,
+        &network,
+        &ShieldedPoolFreezes::builtin(&network)
+    )
+    .is_ok());
 
     // The mempool verified the spend on the tip at height 3, for height 4, in the next network
     // upgrade.
@@ -1687,6 +1718,73 @@ fn transaction_verified_for_a_later_epoch_is_not_reused() {
     later_epoch.height = Some(Height(3));
     let result = check_candidate(&later_epoch, &v4_spend, v4_spend.hash(), &rules);
     assert_eq!(result, Ok(false));
+}
+
+/// The block verifier doesn't reuse a transaction that the mempool verified for a height below a
+/// pool's freeze height in a block at the freeze height, because the freeze height starts a
+/// verification rules epoch. The block context rules reject one that the mempool verified for the
+/// freeze height.
+#[test]
+fn transaction_verified_below_a_freeze_height_is_not_reused() {
+    use zebra_chain::shielded_pool::ShieldedPool;
+
+    let _init_guard = zebra_test::init();
+    let network = differential_network();
+    let time = differential_block_time();
+    let freeze_height = Height(3);
+    let freezes =
+        ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Orchard, freeze_height);
+
+    // The first Mainnet test transaction that only has Orchard actions.
+    let orchard = zebra_test::vectors::MAINNET_BLOCKS
+        .values()
+        .map(|bytes| {
+            Block::zcash_deserialize(&bytes[..]).expect("the test vector is a valid block")
+        })
+        .flat_map(|block| block.transactions.clone())
+        .find(|transaction| {
+            transaction.version() == 5
+                && transaction.inputs().is_empty()
+                && transaction.outputs().is_empty()
+                && transaction.orchard_actions().next().is_some()
+                && !transaction.has_sapling_shielded_data()
+                && transaction.lock_time().is_none()
+        })
+        .expect("the Mainnet test vectors have an Orchard-only transaction");
+
+    // The mempool verified the transaction on the tip at height 1, for height 2, below the freeze.
+    let mut below = entry(orchard.clone());
+    below.height = Some(Height(1));
+    // The mempool verified the transaction on the tip at height 2, for the freeze height.
+    let mut at = entry(orchard.clone());
+    at.height = Some(Height(2));
+
+    let rules = ReuseRules::new(&network, freezes, freeze_height, time);
+    assert_eq!(
+        check_candidate(&below, &orchard, orchard.hash(), &rules),
+        Ok(false)
+    );
+    assert_eq!(
+        check_candidate(&at, &orchard, orchard.hash(), &rules),
+        Err(TransactionError::FrozenShieldedPool {
+            pool: ShieldedPool::Orchard,
+            freeze_height,
+        })
+    );
+
+    // Without the freeze, both heights are in the block's epoch, and the block reuses both.
+    let unfrozen = ReuseRules::new(
+        &network,
+        ShieldedPoolFreezes::builtin(&network),
+        freeze_height,
+        time,
+    );
+    for candidate in [&below, &at] {
+        assert_eq!(
+            check_candidate(candidate, &orchard, orchard.hash(), &unfrozen),
+            Ok(true)
+        );
+    }
 }
 
 /// The same comparison for a shielded transaction with real proofs and signatures: the mempool

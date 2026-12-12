@@ -4,7 +4,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use zebra_chain::{
     block::Height,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
 };
 
 /// A range of heights in which every rule for verifying a transaction is the same, apart from the
@@ -16,9 +16,10 @@ use zebra_chain::{
 /// consensus branch ID that a version 4 transaction's signatures commit to, which the transaction
 /// doesn't contain, so the block context rules can't check it.
 ///
-/// An epoch starts at a network upgrade activation, or at the activation of the soft fork that
-/// temporarily disables Orchard actions, and ends before the next of these activations. The
-/// mempool clears and verifies its transactions again at the same heights.
+/// An epoch starts at a network upgrade activation, at the activation of the soft fork that
+/// temporarily disables Orchard actions, or at a shielded pool freeze height, and ends before the
+/// next of these activations. The mempool clears and verifies its transactions again at the same
+/// heights.
 ///
 /// # Correctness
 ///
@@ -37,8 +38,12 @@ pub(crate) struct VerificationRulesEpoch {
 }
 
 impl VerificationRulesEpoch {
-    /// Returns the epoch that contains `height` on `network`.
-    pub(crate) fn containing(network: &Network, height: Height) -> Self {
+    /// Returns the epoch that contains `height` on `network`, with `shielded_pool_freezes`.
+    pub(crate) fn containing(
+        network: &Network,
+        shielded_pool_freezes: &ShieldedPoolFreezes,
+        height: Height,
+    ) -> Self {
         // `activation_list()` builds the activation map, so build it once for both lookups.
         let activations = network.activation_list();
         let (&start, &network_upgrade) = activations
@@ -50,7 +55,7 @@ impl VerificationRulesEpoch {
             .next()
             .map(|(&end, _)| end);
 
-        rule_activations_inside_upgrades(network).fold(
+        rule_activations_inside_upgrades(network, shielded_pool_freezes).fold(
             Self {
                 network_upgrade,
                 start,
@@ -107,12 +112,16 @@ impl VerificationRulesEpoch {
 /// Returns the activation heights of the soft forks that change the rules for verifying a
 /// transaction inside a network upgrade.
 ///
-/// The rule of the soft fork that temporarily disables Orchard actions is also checked in
-/// `check_block_context_rules`. Epochs still split at its activation, because the mempool clears
-/// and verifies its transactions again there, so the epochs end where the mempool's
-/// verifications do.
-fn rule_activations_inside_upgrades(network: &Network) -> impl Iterator<Item = Height> {
+/// The rules of the soft fork that temporarily disables Orchard actions and of the shielded pool
+/// freezes are also checked in `check_block_context_rules`. Epochs still split at their
+/// activations, because the mempool clears and verifies its transactions again there, so the
+/// epochs end where the mempool's verifications do.
+fn rule_activations_inside_upgrades(
+    network: &Network,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
+) -> impl Iterator<Item = Height> {
     network
         .temporary_orchard_disabling_soft_fork_height()
         .into_iter()
+        .chain(shielded_pool_freezes.heights())
 }

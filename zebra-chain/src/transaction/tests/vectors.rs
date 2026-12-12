@@ -2571,3 +2571,90 @@ fn sighasher_checks_the_previous_output_count() {
         .sighasher(NetworkUpgrade::Nu5, outputs(0), Arc::new(Vec::new()))
         .expect("a coinbase input has no previous output");
 }
+
+/// A transaction uses a shielded pool when it has a spend, an output or an action in it,
+/// coinbase transactions included. JoinSplits are in none of these pools.
+#[test]
+fn uses_shielded_pool_counts_spends_outputs_and_actions() {
+    use crate::shielded_pool::ShieldedPool::{self, *};
+
+    let _init_guard = zebra_test::init();
+
+    let pools_used_by = |tx: &Transaction| -> Vec<ShieldedPool> {
+        ShieldedPool::ALL
+            .into_iter()
+            .filter(|pool| tx.uses_shielded_pool(*pool))
+            .collect()
+    };
+    let find = |version, kind: &dyn Fn(&Transaction) -> bool| {
+        arbitrary::transactions_from_blocks(Network::Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .find(|tx| tx.version() == version && kind(tx))
+            .expect("the Mainnet block test vectors have a transaction of each kind")
+    };
+    let only_spends =
+        |tx: &Transaction| tx.sapling_spends_count() > 0 && tx.sapling_outputs().next().is_none();
+    let only_outputs =
+        |tx: &Transaction| tx.sapling_spends_count() == 0 && tx.sapling_outputs().next().is_some();
+
+    let cases = [
+        (
+            "a V4 transaction with only Sapling spends",
+            find(4, &|tx| only_spends(tx) && tx.joinsplit_count() == 0),
+            vec![Sapling],
+        ),
+        (
+            "a V4 transaction with only Sapling outputs",
+            find(4, &|tx| only_outputs(tx) && tx.joinsplit_count() == 0),
+            vec![Sapling],
+        ),
+        (
+            "a V4 transaction with only JoinSplits",
+            find(4, &|tx| {
+                tx.joinsplit_count() > 0 && !tx.has_sapling_shielded_data()
+            }),
+            vec![],
+        ),
+        (
+            "a transparent V4 coinbase transaction",
+            find(4, &|tx| tx.is_coinbase() && !tx.has_shielded_data()),
+            vec![],
+        ),
+        (
+            "a V5 transaction with only Orchard actions",
+            find(5, &|tx| {
+                tx.has_orchard_shielded_data() && !tx.has_sapling_shielded_data()
+            }),
+            vec![Orchard],
+        ),
+        (
+            "a V5 transaction with Sapling and Orchard components",
+            find(5, &|tx| {
+                tx.has_orchard_shielded_data() && tx.has_sapling_shielded_data()
+            }),
+            vec![Sapling, Orchard],
+        ),
+    ];
+    for (name, tx, expected) in cases {
+        assert_eq!(pools_used_by(&tx), expected, "{name}");
+    }
+
+    // A V6 transaction with an Ironwood bundle, then with Orchard and Ironwood bundles.
+    let bundle = |pool| {
+        arbitrary::shielded::fake_bundle_for_branch(BranchId::Nu6_3, pool, 1, 1)
+            .expect("both pools are defined from NU6.3")
+    };
+    let ironwood = fake_v6_transaction(
+        NetworkUpgrade::Nu6_3,
+        None,
+        Some(bundle(::orchard::ValuePool::Ironwood)),
+    );
+    assert_eq!(pools_used_by(&ironwood), [Ironwood]);
+    let both = fake_v6_transaction(
+        NetworkUpgrade::Nu6_3,
+        Some(bundle(::orchard::ValuePool::Orchard)),
+        Some(bundle(::orchard::ValuePool::Ironwood)),
+    );
+    assert_eq!(pools_used_by(&both), [Orchard, Ironwood]);
+    assert_eq!(pools_used_by(&EMPTY_V5_TX), []);
+}

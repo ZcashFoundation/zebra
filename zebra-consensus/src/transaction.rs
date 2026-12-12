@@ -28,7 +28,7 @@ use zcash_protocol::value::ZatBalance;
 use zebra_chain::{
     amount::{Amount, NonNegative},
     block,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     serialization::DateTime32,
     transaction::{
         self, HashType, SigHash, Transaction, TxVersion, UnminedTx, UnminedTxId, VerifiedUnminedTx,
@@ -89,6 +89,7 @@ const POLL_MEMPOOL_DELAY: std::time::Duration = Duration::from_millis(50);
 /// module documentation for details.
 pub struct BlockTxVerifier<ZS> {
     network: Network,
+    shielded_pool_freezes: ShieldedPoolFreezes,
     state: Timeout<ZS>,
     script_verifier: script::Verifier,
 }
@@ -98,13 +99,25 @@ where
     ZS: Service<zs::Request, Response = zs::Response, Error = BoxError> + Send + Clone + 'static,
     ZS::Future: Send + 'static,
 {
-    /// Creates a new block transaction verifier.
+    /// Creates a new block transaction verifier, which applies the shielded pool freeze heights
+    /// built into this release for `network`.
     pub fn new(network: &Network, state: ZS) -> Self {
         Self {
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
             state: Timeout::new(state, UTXO_LOOKUP_TIMEOUT),
             script_verifier: script::Verifier,
         }
+    }
+
+    /// Returns this verifier, applying `shielded_pool_freezes` instead of the built-in freeze
+    /// heights.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 }
 
@@ -117,6 +130,7 @@ where
 /// module documentation for details.
 pub struct MempoolTxVerifier<ZS, Mempool> {
     network: Network,
+    shielded_pool_freezes: ShieldedPoolFreezes,
     state: Timeout<ZS>,
     mempool: Option<Timeout<Mempool>>,
     script_verifier: script::Verifier,
@@ -133,15 +147,27 @@ where
         + 'static,
     Mempool::Future: Send + 'static,
 {
-    /// Creates a new mempool transaction verifier.
+    /// Creates a new mempool transaction verifier, which applies the shielded pool freeze heights
+    /// built into this release for `network`.
     pub fn new(network: &Network, state: ZS, mempool_setup_rx: oneshot::Receiver<Mempool>) -> Self {
         Self {
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
             state: Timeout::new(state, UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
             mempool_setup_rx,
         }
+    }
+
+    /// Returns this verifier, applying `shielded_pool_freezes` instead of the built-in freeze
+    /// heights.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 }
 
@@ -160,6 +186,7 @@ where
     pub fn new_for_tests(network: &Network, state: ZS) -> Self {
         Self {
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
             state: Timeout::new(state, UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
@@ -283,6 +310,7 @@ where
     fn call(&mut self, req: BlockRequest) -> Self::Future {
         let script_verifier = self.script_verifier;
         let network = self.network.clone();
+        let shielded_pool_freezes = self.shielded_pool_freezes;
         let state = self.state.clone();
 
         let tx = req.transaction.clone();
@@ -308,6 +336,7 @@ where
                     network_upgrade: nu,
                 },
                 &network,
+                &shielded_pool_freezes,
             )?;
 
             tracing::trace!(?tx_id, "passed quick checks");
@@ -512,6 +541,7 @@ where
     fn call(&mut self, req: MempoolRequest) -> Self::Future {
         let script_verifier = self.script_verifier;
         let network = self.network.clone();
+        let shielded_pool_freezes = self.shielded_pool_freezes;
         let state = self.state.clone();
         let mempool = self.mempool.clone();
 
@@ -541,7 +571,13 @@ where
             }
 
             // Do quick checks first
-            check_common_consensus_rules(tx.as_ref(), height, nu, &network)?;
+            check_common_consensus_rules(
+                tx.as_ref(),
+                height,
+                nu,
+                &network,
+                &shielded_pool_freezes,
+            )?;
 
             tracing::trace!(?tx_id, "passed quick checks");
 
@@ -951,8 +987,15 @@ pub(crate) fn check_block_context_rules(
     tx: &Transaction,
     block: &BlockContext,
     network: &Network,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
 ) -> Result<(), TransactionError> {
-    check_common_consensus_rules(tx, block.height, block.network_upgrade, network)?;
+    check_common_consensus_rules(
+        tx,
+        block.height,
+        block.network_upgrade,
+        network,
+        shielded_pool_freezes,
+    )?;
     // Block transactions are checked against the block's own time directly.
     check::lock_time_has_passed(tx, block.height, block.time)?;
     // `dispatch_version_verification()` repeats this check for the transactions it verifies,
@@ -994,6 +1037,7 @@ fn check_common_consensus_rules(
     height: block::Height,
     network_upgrade: NetworkUpgrade,
     network: &Network,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
 ) -> Result<(), TransactionError> {
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
 
@@ -1013,6 +1057,19 @@ fn check_common_consensus_rules(
     // Transaction invariants that apply regardless of request type or transaction version.
     // These are pure consensus rules over the transaction structure and must always hold.
     check_transaction_invariants(tx, height, network)?;
+
+    // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
+    //
+    // The freeze persists across network upgrades, and applies to coinbase transactions too.
+    // It comes after the other structural rules, so a transaction that also breaks one of them
+    // gets that rule's error and misbehaviour score, and before the proofs and signatures are
+    // verified, so a transaction in a frozen pool is rejected cheaply.
+    if let Some((pool, freeze)) = shielded_pool_freezes.frozen_pool_used_by(tx, height) {
+        return Err(TransactionError::FrozenShieldedPool {
+            pool,
+            freeze_height: freeze.height,
+        });
+    }
 
     Ok(())
 }

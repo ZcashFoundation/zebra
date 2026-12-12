@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: Moved `ShieldedPool` to `zebra_chain::shielded_pool`. `methods::types::get_block_template::ShieldedPool` re-exports it, and it now also implements `Hash`, `Ord` and `PartialOrd`.
+time: 2026-12-10T22:35:54.116845811Z

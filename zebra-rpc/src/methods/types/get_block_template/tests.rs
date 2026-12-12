@@ -733,8 +733,8 @@ fn coinbase_skips_receivers_in_rejected_pools() {
 
         // The error names the pools, as the config does, when the address has a receiver that a
         // coinbase transaction at this height can pay without them.
-        let orchard_pool = super::ShieldedPool::of_orchard_receiver(&net, height);
-        let sapling_pool = super::ShieldedPool::of_sapling_receiver(&net, height);
+        let orchard_pool = super::orchard_receiver_pool(&net, height);
+        let sapling_pool = super::sapling_receiver_pool(&net, height);
         let names: Vec<_> = pools.iter().map(ToString::to_string).collect();
         assert_eq!(serde_json::json!(names), serde_json::json!(pools));
         let named = format!("rejected shielded pools ({})", names.join(", "));

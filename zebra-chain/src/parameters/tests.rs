@@ -661,3 +661,86 @@ fn duration_between_heights_matches_per_block_sum() {
         Duration::days(2)
     );
 }
+
+/// No release builds in a shielded pool freeze height until the freeze has been enforced.
+#[test]
+fn no_shielded_pool_freeze_height_is_built_in() {
+    let _init_guard = zebra_test::init();
+
+    for network in [
+        Mainnet,
+        Network::new_default_testnet(),
+        Network::new_regtest(Default::default()),
+    ] {
+        assert_eq!(
+            ShieldedPoolFreezes::builtin(&network),
+            ShieldedPoolFreezes::default(),
+            "{network}",
+        );
+    }
+}
+
+/// A pool is frozen from its freeze height, and its freeze applies only to transactions that use
+/// it.
+#[test]
+fn shielded_pool_freeze_applies_from_its_height() {
+    use crate::{shielded_pool::ShieldedPool::*, transaction::Transaction};
+
+    let _init_guard = zebra_test::init();
+
+    let freeze_height = block::Height(100);
+    let below = block::Height(99);
+    let above = block::Height(101);
+    let freezes = ShieldedPoolFreezes::default().with_configured_height(Sapling, freeze_height);
+    let freeze = ShieldedPoolFreeze {
+        height: freeze_height,
+        source: FreezeHeightSource::Configured,
+    };
+
+    assert_eq!(freezes.get(Sapling), Some(freeze));
+    assert_eq!(freezes.get(Orchard), None);
+    assert!(!freezes.is_frozen(Sapling, below));
+    assert!(freezes.is_frozen(Sapling, freeze_height));
+    assert!(freezes.is_frozen(Sapling, above));
+    assert!(!freezes.is_frozen(Orchard, above));
+
+    assert!(!freezes.is_freeze_height(below));
+    assert!(freezes.is_freeze_height(freeze_height));
+    assert!(!freezes.is_freeze_height(above));
+    assert_eq!(freezes.heights().collect::<Vec<_>>(), [freeze_height]);
+    assert_eq!(ShieldedPoolFreezes::default().heights().count(), 0);
+
+    let find = |kind: &dyn Fn(&Transaction) -> bool| {
+        crate::transaction::arbitrary::transactions_from_blocks(Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .find(|tx| kind(tx))
+            .expect("the Mainnet block test vectors have a transaction of each kind")
+    };
+    let sapling = find(&|tx| tx.uses_shielded_pool(Sapling));
+    let orchard = find(&|tx| tx.uses_shielded_pool(Orchard) && !tx.uses_shielded_pool(Sapling));
+
+    assert_eq!(freezes.frozen_pool_used_by(&sapling, below), None);
+    assert_eq!(
+        freezes.frozen_pool_used_by(&sapling, freeze_height),
+        Some((Sapling, freeze))
+    );
+    assert_eq!(
+        freezes.frozen_pool_used_by(&sapling, above),
+        Some((Sapling, freeze))
+    );
+    assert_eq!(freezes.frozen_pool_used_by(&orchard, above), None);
+
+    // A transaction that uses two frozen pools is reported in the first of them.
+    let both = find(&|tx| tx.uses_shielded_pool(Orchard) && tx.uses_shielded_pool(Sapling));
+    let all_frozen = freezes.with_configured_height(Orchard, below);
+    assert_eq!(
+        all_frozen.frozen_pool_used_by(&both, freeze_height),
+        Some((Sapling, freeze))
+    );
+    assert_eq!(
+        all_frozen
+            .frozen_pool_used_by(&both, below)
+            .map(|(pool, _)| pool),
+        Some(Orchard)
+    );
+}

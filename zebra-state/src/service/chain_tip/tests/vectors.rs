@@ -81,3 +81,54 @@ fn chain_tip_change_is_initially_not_ready() {
 
     assert_eq!(chain_tip_change.last_tip_change(), None);
 }
+
+/// The tip change resets when the next block is at a shielded pool freeze height, so that the
+/// mempool drops the transactions that the freeze makes invalid. Without a freeze, it grows there.
+#[test]
+fn chain_tip_change_resets_before_a_freeze_height() {
+    use std::sync::Arc;
+
+    use zebra_chain::{
+        block::{Block, Height},
+        parameters::ShieldedPoolFreezes,
+        serialization::ZcashDeserializeInto,
+        shielded_pool::ShieldedPool,
+    };
+
+    use super::super::{ChainTipBlock, TipAction};
+
+    let _init_guard = zebra_test::init();
+
+    let block = |bytes: &[u8]| {
+        ChainTipBlock::from(
+            bytes
+                .zcash_deserialize_into::<Arc<Block>>()
+                .expect("the test vector is a valid block"),
+        )
+    };
+    let block_1 = block(&zebra_test::vectors::BLOCK_MAINNET_1_BYTES);
+    let block_2 = block(&zebra_test::vectors::BLOCK_MAINNET_2_BYTES);
+    let frozen =
+        ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Sapling, Height(3));
+
+    for (freezes, expected) in [
+        (
+            ShieldedPoolFreezes::builtin(&Mainnet),
+            TipAction::grow_with(block_2.clone()),
+        ),
+        (frozen, TipAction::reset_with(block_2.clone())),
+    ] {
+        let (mut chain_tip_sender, _latest_chain_tip, chain_tip_change) =
+            ChainTipSender::new(None, &Mainnet);
+        let mut chain_tip_change = chain_tip_change.with_shielded_pool_freezes(freezes);
+
+        chain_tip_sender.set_finalized_tip(block_1.clone());
+        assert_eq!(
+            chain_tip_change.last_tip_change(),
+            Some(TipAction::reset_with(block_1.clone()))
+        );
+
+        chain_tip_sender.set_finalized_tip(block_2.clone());
+        assert_eq!(chain_tip_change.last_tip_change(), Some(expected));
+    }
+}

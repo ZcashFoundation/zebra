@@ -34,7 +34,7 @@ use tower::buffer::Buffer;
 use zebra_chain::{
     block::{self, CountedHeader, HeightDiff},
     diagnostic::CodeTimer,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     serialization::ZcashSerialize,
     subtree::NoteCommitmentSubtreeIndex,
 };
@@ -394,13 +394,15 @@ impl Drop for ReadStateService {
 impl StateService {
     const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
-    /// Creates a new state service for the state `config` and `network`.
+    /// Creates a new state service for the state `config` and `network`, with the shielded pool
+    /// freeze heights built into this release for `network`.
     ///
     /// Uses the `max_checkpoint_height` and `checkpoint_verify_concurrency_limit`
     /// to work out when it is near the final checkpoint.
     ///
     /// Returns the read-write and read-only state services,
     /// and read-only watch channels for its best chain tip.
+    #[cfg(any(test, feature = "proptest-impl"))]
     pub async fn new(
         config: Config,
         network: &Network,
@@ -411,6 +413,7 @@ impl StateService {
             config,
             network,
             max_checkpoint_height,
+            ShieldedPoolFreezes::builtin(network),
             checkpoint_verify_concurrency_limit,
             false,
         )
@@ -422,6 +425,7 @@ impl StateService {
         config: Config,
         network: &Network,
         max_checkpoint_height: block::Height,
+        shielded_pool_freezes: ShieldedPoolFreezes,
         checkpoint_verify_concurrency_limit: usize,
         debug_skip_format_upgrades: bool,
     ) -> (Self, ReadStateService, LatestChainTip, ChainTipChange) {
@@ -505,6 +509,7 @@ impl StateService {
 
         let (chain_tip_sender, latest_chain_tip, chain_tip_change) =
             ChainTipSender::new(initial_tip, network);
+        let chain_tip_change = chain_tip_change.with_shielded_pool_freezes(shielded_pool_freezes);
 
         let finalized_state_for_writing = finalized_state.clone();
         let should_use_finalized_block_write_sender = non_finalized_state.is_chain_set_empty();
@@ -2349,6 +2354,9 @@ impl Service<ReadRequest> for ReadStateService {
 /// The state uses the `max_checkpoint_height` and `checkpoint_verify_concurrency_limit`
 /// to work out when it is near the final checkpoint.
 ///
+/// The returned [`ChainTipChange`] resets at the `shielded_pool_freezes` heights, which must be
+/// the ones that the verifiers apply.
+///
 /// To share access to the state, wrap the returned service in a `Buffer`,
 /// or clone the returned [`ReadStateService`].
 ///
@@ -2359,6 +2367,7 @@ pub async fn init(
     config: Config,
     network: &Network,
     max_checkpoint_height: block::Height,
+    shielded_pool_freezes: ShieldedPoolFreezes,
     checkpoint_verify_concurrency_limit: usize,
 ) -> (
     BoxService<Request, Response, BoxError>,
@@ -2367,11 +2376,13 @@ pub async fn init(
     ChainTipChange,
 ) {
     let (state_service, read_only_state_service, latest_chain_tip, chain_tip_change) =
-        StateService::new(
+        StateService::new_with_debug(
             config,
             network,
             max_checkpoint_height,
+            shielded_pool_freezes,
             checkpoint_verify_concurrency_limit,
+            false,
         )
         .await;
 

@@ -409,6 +409,10 @@ impl StartCmd {
             &config.network.network,
         );
 
+        // The state and the verifiers must apply the same shielded pool freeze heights.
+        let shielded_pool_freezes =
+            zebra_chain::parameters::ShieldedPoolFreezes::builtin(&config.network.network);
+
         info!("opening database, this may take a few minutes");
 
         let (state_service, read_only_state_service, latest_chain_tip, chain_tip_change) =
@@ -416,6 +420,7 @@ impl StartCmd {
                 config.state.clone(),
                 &config.network.network,
                 max_checkpoint_height,
+                shielded_pool_freezes,
                 config.sync.checkpoint_verify_concurrency_limit
                     * (VERIFICATION_PIPELINE_SCALING_MULTIPLIER + 1),
             )

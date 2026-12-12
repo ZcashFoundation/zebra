@@ -931,6 +931,7 @@ fn nu8_block_with_v7_coinbase_states_its_subsidy_deposits_and_fees() {
                 network_upgrade: NetworkUpgrade::Nu8,
             },
             &network,
+            &zebra_chain::parameters::ShieldedPoolFreezes::builtin(&network)
         ),
         Err(TransactionError::V7ConsensusRule(
             unassigned_lockbox_error.to_string()

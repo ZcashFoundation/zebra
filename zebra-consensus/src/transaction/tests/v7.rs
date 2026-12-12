@@ -31,8 +31,12 @@ use zcash_transparent::{
 use zebra_chain::{
     amount::Amount,
     block::Height,
-    parameters::{test_networks, testnet::ConfiguredActivationHeights, Network, NetworkUpgrade},
+    parameters::{
+        test_networks, testnet::ConfiguredActivationHeights, Network, NetworkUpgrade,
+        ShieldedPoolFreezes,
+    },
     serialization::ZcashDeserializeInto,
+    shielded_pool::ShieldedPool,
     transaction::{
         self, arbitrary::fake_orchard_bundle, LockTime, Transaction, TransparentSigningKey,
         V7Coinbase,
@@ -432,10 +436,27 @@ async fn verdicts(
     height: Height,
     utxos: Utxos,
 ) -> [Result<(), TransactionError>; 2] {
+    verdicts_with_freezes(
+        transaction,
+        height,
+        utxos,
+        ShieldedPoolFreezes::builtin(&network()),
+    )
+    .await
+}
+
+/// Returns the verdicts of [`verdicts`] from verifiers that apply `freezes`.
+async fn verdicts_with_freezes(
+    transaction: &Arc<Transaction>,
+    height: Height,
+    utxos: Utxos,
+    freezes: ShieldedPoolFreezes,
+) -> [Result<(), TransactionError>; 2] {
     let network = network();
     let utxos = Arc::new(utxos);
 
     let block = BlockTxVerifier::new(&network, state(utxos.clone()))
+        .with_shielded_pool_freezes(freezes)
         .oneshot(BlockRequest {
             transaction_hash: transaction.hash(),
             transaction: transaction.clone(),
@@ -446,6 +467,7 @@ async fn verdicts(
         .await
         .map(|_response| ());
     let mempool = MempoolTxVerifier::new_for_tests(&network, state(utxos))
+        .with_shielded_pool_freezes(freezes)
         .oneshot(MempoolRequest {
             transaction: transaction.clone().into(),
             height,
@@ -496,7 +518,12 @@ fn v7_is_a_valid_version_from_nu8() {
             network_upgrade: NetworkUpgrade::current(&network, height),
         };
         assert_eq!(
-            check_block_context_rules(&transaction, &block, &network),
+            check_block_context_rules(
+                &transaction,
+                &block,
+                &network,
+                &ShieldedPoolFreezes::builtin(&network)
+            ),
             expected,
             "{height:?}"
         );
@@ -1377,6 +1404,170 @@ async fn v7_coinbase_follows_the_coinbase_rules() {
     );
 }
 
+/// From a pool's freeze height, both verifiers reject a V7 transaction with a bundle and a value
+/// pool delta in that pool, coinbase transactions included, without penalizing the peer that
+/// sent it, and the freeze still applies after a later network upgrade. The block context rules,
+/// which the block verifier runs alone on a transaction from the mempool, reject it too. They
+/// accept it below the freeze height, and when only other pools are frozen.
+///
+/// The bundles have zeroed proofs and signatures, which the verifiers would reject if they
+/// reached them: the freeze rejects the transactions first.
+#[tokio::test]
+async fn v7_transactions_in_a_frozen_pool_are_rejected() {
+    let network = network();
+    let block = BlockContext {
+        height: NU8_HEIGHT,
+        time: DateTime::<Utc>::MAX_UTC,
+        network_upgrade: NetworkUpgrade::Nu8,
+    };
+    let after_nu8 = (NU8_HEIGHT + 1).expect("the height is valid");
+    let frozen_from =
+        |pool, height| ShieldedPoolFreezes::default().with_configured_height(pool, height);
+
+    // The name of the case, the pool it has a component in, and the transaction.
+    let cases = [
+        (
+            "a Sapling withdrawal",
+            ShieldedPool::Sapling,
+            V7Parts {
+                deltas: vec![
+                    delta(BundleType::TRANSPARENT, 1_000),
+                    delta(BundleType::SAPLING, 500),
+                    delta(BundleType::FEE, -1_500),
+                ],
+                sapling: sapling_bundle(500),
+                ..valid_spend()
+            },
+        ),
+        (
+            "an Orchard withdrawal",
+            ShieldedPool::Orchard,
+            V7Parts {
+                deltas: vec![
+                    delta(BundleType::ORCHARD, 10_000),
+                    delta(BundleType::FEE, -10_000),
+                ],
+                orchard: shielded_bundle(
+                    Flags::CROSS_ADDRESS_DISABLED,
+                    10_000,
+                    BundleVersion::orchard_v3(),
+                ),
+                ..Default::default()
+            },
+        ),
+        (
+            "an Ironwood spend",
+            ShieldedPool::Ironwood,
+            V7Parts {
+                deltas: vec![
+                    delta(BundleType::IRONWOOD, 10_000),
+                    delta(BundleType::FEE, -10_000),
+                ],
+                ironwood: shielded_bundle(Flags::ENABLED, 10_000, BundleVersion::ironwood_v3()),
+                ..Default::default()
+            },
+        ),
+        (
+            "a coinbase with an Ironwood output",
+            ShieldedPool::Ironwood,
+            coinbase_with_deltas(
+                coinbase_bundle_stating(NU8_HEIGHT, 1_000, &[]),
+                &[
+                    (BundleType::COINBASE, 1_000),
+                    (BundleType::IRONWOOD, -1_000),
+                ],
+                &[],
+                shielded_bundle(Flags::SPENDS_DISABLED, -1_000, BundleVersion::ironwood_v3()),
+            ),
+        ),
+    ];
+
+    for (name, pool, parts) in cases {
+        let (transaction, library_verdict) = parts.build();
+        assert_eq!(library_verdict, Ok(()), "{name}");
+        assert!(transaction.uses_shielded_pool(pool), "{name}");
+
+        // Frozen at the transaction's height, and from a height before NU8 activated.
+        for freeze_height in [NU8_HEIGHT, CANOPY_HEIGHT] {
+            let frozen = TransactionError::FrozenShieldedPool {
+                pool,
+                freeze_height,
+            };
+            assert_eq!(frozen.mempool_misbehavior_score(), 0, "{name}");
+
+            let freezes = frozen_from(pool, freeze_height);
+            let expected_mempool_verdict = if transaction.is_coinbase() {
+                Err(TransactionError::CoinbaseInMempool)
+            } else {
+                Err(frozen.clone())
+            };
+            assert_eq!(
+                verdicts_with_freezes(&transaction, NU8_HEIGHT, Utxos::new(), freezes).await,
+                [Err(frozen.clone()), expected_mempool_verdict],
+                "{name}, frozen from {freeze_height:?}",
+            );
+            assert_eq!(
+                check_block_context_rules(&transaction, &block, &network, &freezes),
+                Err(frozen),
+                "{name}, frozen from {freeze_height:?}",
+            );
+        }
+
+        // Frozen after the transaction's height.
+        assert_eq!(
+            check_block_context_rules(
+                &transaction,
+                &block,
+                &network,
+                &frozen_from(pool, after_nu8)
+            ),
+            Ok(()),
+            "{name}",
+        );
+
+        // Every other pool frozen.
+        let others_frozen = ShieldedPool::ALL
+            .into_iter()
+            .filter(|other| *other != pool)
+            .fold(ShieldedPoolFreezes::default(), |freezes, other| {
+                freezes.with_configured_height(other, CANOPY_HEIGHT)
+            });
+        assert_eq!(
+            check_block_context_rules(&transaction, &block, &network, &others_frozen),
+            Ok(()),
+            "{name}",
+        );
+    }
+
+    // A value pool delta of any bundle variant puts a transaction in the delta's pool, even without
+    // a bundle in the pool. Zebra reads such a transaction, and `zcash_primitives` rejects it.
+    let (delta_only, library_verdict) = V7Parts {
+        deltas: vec![
+            delta(BundleType::TRANSPARENT, 1_000),
+            (BundleType::SAPLING, 1, 500),
+            delta(BundleType::FEE, -1_500),
+        ],
+        ..valid_spend()
+    }
+    .build();
+    assert!(library_verdict.is_err());
+    assert!(delta_only.uses_shielded_pool(ShieldedPool::Sapling));
+    assert!(!delta_only.uses_shielded_pool(ShieldedPool::Orchard));
+    assert!(!delta_only.uses_shielded_pool(ShieldedPool::Ironwood));
+
+    // A transaction with no shielded component is unaffected by any freeze.
+    let (transaction, _) = valid_spend().build();
+    let all_frozen = ShieldedPool::ALL
+        .into_iter()
+        .fold(ShieldedPoolFreezes::default(), |freezes, pool| {
+            freezes.with_configured_height(pool, CANOPY_HEIGHT)
+        });
+    assert_eq!(
+        check_block_context_rules(&transaction, &block, &network, &all_frozen),
+        Ok(()),
+    );
+}
+
 /// From NU8, both verifiers accept a signed V7 transaction that removes value from circulation
 /// (ZIP 233), including one whose removal is its only output. Without the NSM delta, a
 /// transaction with no outputs is rejected with `NoOutputs`. Before NU8, the V7 consensus branch
@@ -1520,12 +1711,24 @@ fn zip248_burn_vectors_pass_the_shared_rules_from_nu8() {
         assert!(!tx.zip233_amount().is_zero(), "{name}");
 
         assert_eq!(
-            check_common_consensus_rules(&tx, NU8_HEIGHT, NetworkUpgrade::Nu8, &network),
+            check_common_consensus_rules(
+                &tx,
+                NU8_HEIGHT,
+                NetworkUpgrade::Nu8,
+                &network,
+                &ShieldedPoolFreezes::builtin(&network)
+            ),
             Ok(()),
             "{name}"
         );
         assert_eq!(
-            check_common_consensus_rules(&tx, NU7_HEIGHT, NetworkUpgrade::Nu7, &network),
+            check_common_consensus_rules(
+                &tx,
+                NU7_HEIGHT,
+                NetworkUpgrade::Nu7,
+                &network,
+                &ShieldedPoolFreezes::builtin(&network)
+            ),
             Err(TransactionError::WrongConsensusBranchId),
             "{name}"
         );
