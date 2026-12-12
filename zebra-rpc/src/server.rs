@@ -167,6 +167,9 @@ impl RpcServer {
             .build(listen_addr)
             .await?;
 
+        metrics::gauge!("rpc.active_requests").increment(0.0);
+        metrics::counter!("rpc.connections.rejected.total").increment(0);
+
         info!("{OPENED_RPC_ENDPOINT_MSG}{}", server.local_addr()?);
 
         Ok(tokio::spawn(async move {
