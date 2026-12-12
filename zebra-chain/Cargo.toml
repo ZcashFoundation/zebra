@@ -49,7 +49,7 @@ proptest-impl = [
     "dep:zpq-blake2-160",
 ]
 
-bench = ["zebra-test"]
+bench = ["proptest-impl"]
 
 [dependencies]
 
