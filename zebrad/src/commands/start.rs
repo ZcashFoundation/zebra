@@ -180,14 +180,39 @@ fn check_tcp_slow_start_after_idle() {
 fn check_tcp_slow_start_after_idle() {}
 
 /// Returns an error if `mining.miner_address` has no receiver that the coinbase transaction of a
-/// block template can pay, because NU8 closes the Sapling pool to coinbase outputs, or because
-/// `mempool.reject_shielded_pools` leaves none.
+/// block template can pay, because it only has post-quantum or unrecognized receivers, because
+/// NU8 closes the Sapling pool to coinbase outputs, or because `mempool.reject_shielded_pools`
+/// leaves none.
 fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkError> {
     // Zebra starts without miner parameters when the miner address is missing or invalid.
     let network = &config.network.network;
     let Ok(miner_params) = MinerParams::new(network, config.mining.clone()) else {
         return Ok(());
     };
+
+    // A Unified Address whose only receivers are post-quantum P2SH or unrecognized typecodes has
+    // no shielded or legacy transparent (P2PKH or P2SH) receiver, so no block template coinbase
+    // transaction can ever pay it.
+    if !miner_params.has_shielded_component()
+        && miner_params.addr().to_transparent_address().is_none()
+    {
+        let detail = if miner_params
+            .addr()
+            .as_understood_unified_receivers()
+            .is_empty()
+        {
+            "mining.miner_address has no receiver that a block template coinbase transaction can \
+             pay"
+        } else {
+            "mining.miner_address has only a post-quantum P2SH receiver, which block template \
+             coinbase transactions cannot pay"
+        };
+        return Err(std::io::Error::other(format!(
+            "{detail}. Use an address with an Orchard or legacy transparent (P2PKH or P2SH) \
+             receiver"
+        ))
+        .into());
+    }
 
     // ZIP 219 forbids Sapling outputs in coinbase transactions from NU8, and asks block template
     // software to reject a Sapling-only miner address with a clear error.
@@ -199,7 +224,7 @@ fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkE
             "mining.miner_address has no receiver other than Sapling that a block template can \
              pay, and coinbase transactions can't pay into the Sapling pool from NU8 (ZIP 219), \
              which activates at height {} on {network}. Use a unified address with an Orchard or \
-             transparent receiver",
+             legacy transparent (P2PKH or P2SH) receiver",
             nu8.0,
         ))
         .into());
@@ -1526,5 +1551,102 @@ mod tests {
         assert!(!StartCmd::zcashd_compat_supervisor_should_exit(Err(
             join_err
         )));
+    }
+
+    /// Revision 2 Unified Addresses whose only receivers are post-quantum P2SH or unrecognized
+    /// typecodes cannot be paid by any block template coinbase transaction and must be rejected at
+    /// startup, while Revision 2 Unified Addresses with an Orchard or legacy P2PKH receiver start.
+    #[test]
+    fn post_quantum_and_unknown_only_miner_addresses_are_rejected_at_startup() {
+        use zebra_chain::parameters::{
+            testnet::ConfiguredActivationHeights, Network, NetworkKind::Mainnet,
+        };
+        use zebra_chain::transparent::{pq_address, PqFormat, PqLock, PqScheme};
+
+        use crate::components::mempool::config::ShieldedPool::{Ironwood, Orchard, Sapling};
+
+        // Shared ZIP 316 Revision 2 / ZIP 273 vectors from `pq_ua_lookup_vectors.json`.
+        const PQ_ONLY_MAINNET: &str =
+            "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58";
+        const PQ_WITH_EXPIRY_MAINNET: &str =
+            "tu1hqlp6sxr2sqh6xv5v77f6hgn6gysr4ag9psen325xfr26fs7a0tcdq7gf677vnh5d6sctj5lmc25f5k5xrp6lms3dpwqm6lwdy";
+        const PQ_AND_UNKNOWN_MAINNET: &str =
+            "tu1lmyt6mvgyxln5c96hsg7qnt4lrvw49yfn2s3lzy9nhu8zw70njktv2jxqzyh9xdjpv4uv5n6nkaumjk5v6z500n7g8rl4p9ypsftjysm4h5tc049tls7kjm6udqu9ql9y989w036e7vu2y";
+        const UNKNOWN_ONLY_MAINNET: &str =
+            "tu1hnyvmqa37u44xad2evkrx2saj477atmurftmws888vcq8cuadn32wlzj278s4dxg4m3ttjv4xmv343umswraxf";
+        const ORCHARD_AND_PQ_MAINNET: &str =
+            "tu1dzxx3k83tgyatunps4l7ws0865phznk4yjs0hvsd4m5fkuclwsen2njhd0prsrxzd2w8hjns4em7yg2lyxneq2xn6t3jtaagj3jc9st2qlql2f2ksmpsdfg2ycarjd2k7wccx2pyg57fhspcr7skr7y5as5epver";
+        const ORCHARD_PQ_AND_UNKNOWN_MAINNET: &str =
+            "tu13hyw3huz0z7h2us4zjdje98egp04xeljpjq98k8dxs5ymlkr0uh93m8738a9tmpn8hheeqg0g9z2dmcj5vspkkekgdwwjc65nsg54mty7v2vpn6mxdss8adjkwczgzejmcx59chxxnxeg749aecf54dc6267fmx0xes2zs42ddyn92au6dddmygawyq9232mgqr6tmpmweq5wzvl6x2qet";
+        const P2PKH_ONLY_R2_MAINNET: &str =
+            "tu16dk4wl785c4hzgse0h38aqra3mm0nuvy9xx0scyncg3lz9qt93l9xek092rv24vuaz2";
+        const PQ_ONLY_REGTEST: &str =
+            "turegtest1mhglswmzvy6tezcwhg9ka3gtk4wpz4d2fhncx0fyw0jyg5qcn4ex66te43g332hutsrayxuglaxlg46ry5uyjr6z";
+
+        let encoded_pq = pq_address::encode_lock(
+            Mainnet,
+            &PqLock {
+                format: PqFormat::ZERO,
+                scheme: PqScheme::BONSAI,
+                commitment: [0x42; 32],
+            },
+        )
+        .expect("format 0 Bonsai lock encodes as a Revision 2 tu1 lookup string");
+
+        for (addr, expected_fragment) in [
+            (PQ_ONLY_MAINNET, "post-quantum P2SH receiver"),
+            (PQ_WITH_EXPIRY_MAINNET, "post-quantum P2SH receiver"),
+            (PQ_AND_UNKNOWN_MAINNET, "post-quantum P2SH receiver"),
+            (encoded_pq.as_str(), "post-quantum P2SH receiver"),
+            (UNKNOWN_ONLY_MAINNET, "no receiver that a block template"),
+        ] {
+            let mut config = ZebradConfig::default();
+            config.mining.miner_address = Some(addr.parse().unwrap());
+            let err = StartCmd::default()
+                .override_config(config)
+                .expect_err("unpayable Revision 2 Unified Address must be rejected at startup");
+            let err = format!("{err:?}");
+            assert!(
+                err.contains(expected_fragment),
+                "expected `{expected_fragment}` in `{err}` for {addr}",
+            );
+        }
+
+        // Also reject PQ-only Unified Addresses on NU8 Regtest.
+        let mut regtest_config = ZebradConfig::default();
+        regtest_config.network.network = Network::new_regtest(
+            ConfiguredActivationHeights {
+                nu8: Some(10),
+                ..Default::default()
+            }
+            .into(),
+        );
+        regtest_config.mining.miner_address = Some(PQ_ONLY_REGTEST.parse().unwrap());
+        let err = StartCmd::default()
+            .override_config(regtest_config)
+            .expect_err("PQ-only Regtest miner address must be rejected at startup");
+        assert!(format!("{err:?}").contains("post-quantum P2SH receiver"));
+
+        // `Orchard + PqP2sh` (with or without unknown receivers) starts when Ironwood is open,
+        // and fails if Ironwood is in `mempool.reject_shielded_pools` because coinbase cannot fall
+        // back to the post-quantum P2SH receiver.
+        for addr in [ORCHARD_AND_PQ_MAINNET, ORCHARD_PQ_AND_UNKNOWN_MAINNET] {
+            let mut config = ZebradConfig::default();
+            config.mining.miner_address = Some(addr.parse().unwrap());
+            assert!(StartCmd::default().override_config(config.clone()).is_ok());
+
+            config.mempool.reject_shielded_pools = vec![Ironwood];
+            let err = StartCmd::default().override_config(config).expect_err(
+                "rejecting Ironwood leaves Orchard + PqP2sh without a payable receiver",
+            );
+            assert!(format!("{err:?}").contains("lists ironwood"));
+        }
+
+        // A Revision 2 `tu1...` Unified Address carrying a legacy P2PKH receiver starts even when
+        // every shielded pool is rejected.
+        let mut p2pkh_r2_config = ZebradConfig::default();
+        p2pkh_r2_config.mining.miner_address = Some(P2PKH_ONLY_R2_MAINNET.parse().unwrap());
+        p2pkh_r2_config.mempool.reject_shielded_pools = vec![Sapling, Orchard, Ironwood];
+        assert!(StartCmd::default().override_config(p2pkh_r2_config).is_ok());
     }
 }
