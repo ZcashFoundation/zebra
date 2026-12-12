@@ -7320,7 +7320,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-chain"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "bech32",
  "bitflags",
@@ -7391,7 +7391,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-consensus"
-version = "23.0.0"
+version = "24.0.0"
 dependencies = [
  "bellman",
  "blake2b_simd",
@@ -7526,7 +7526,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-rpc"
-version = "24.0.0"
+version = "25.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7612,7 +7612,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-state"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bincode",
  "chrono",
@@ -7687,7 +7687,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-utils"
-version = "11.1.1"
+version = "11.1.2"
 dependencies = [
  "clap",
  "color-eyre",
@@ -7707,7 +7707,7 @@ dependencies = [
 
 [[package]]
 name = "zebrad"
-version = "8.0.0-rc.1"
+version = "8.0.0"
 dependencies = [
  "abscissa_core",
  "bytes",

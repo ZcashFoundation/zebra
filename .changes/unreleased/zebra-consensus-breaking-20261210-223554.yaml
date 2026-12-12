@@ -1,4 +1,0 @@
-project: zebra-consensus
-kind: breaking
-body: Added the `FrozenShieldedPool` variant to `error::TransactionError`, which is not `#[non_exhaustive]`, so exhaustive matches on it need an arm for it. The transaction verifiers return it for a transaction with a component in a shielded pool that is frozen at its height, under the draft ZIP "Emergency Freeze of Shielded Pools". No release sets a freeze height yet.
-time: 2026-12-10T22:35:54.10091912Z

@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [24.0.0] - 2026-12-12
+
+### Breaking Changes
+
+- Added the `FrozenShieldedPool` variant to `error::TransactionError`, which is not `#[non_exhaustive]`, so exhaustive matches on it need an arm for it. The transaction verifiers return it for a transaction with a component in a shielded pool that is frozen at its height, under the draft ZIP "Emergency Freeze of Shielded Pools". No release sets a freeze height yet.
+
+### Added
+
+- Added `with_shielded_pool_freezes` to `transaction::BlockTxVerifier` and `transaction::MempoolTxVerifier`, which sets the shielded pool freeze heights that they apply. By default they apply the freeze heights built into the release for their network.
+
 ## [23.0.0] - 2026-12-11
 
 ### Breaking Changes

@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [22.0.0] - 2026-12-12
+
+### Breaking Changes
+
+- Added a `shielded_pool_freezes` argument to `init`. The returned `ChainTipChange` resets at each freeze height, like at a network upgrade activation, so the freeze heights must be the ones that the verifiers apply.
+
 ## [21.0.0] - 2026-12-11
 
 ### Fixed

@@ -1,6 +1,6 @@
 [package]
 name = "zebra-consensus"
-version = "23.0.0"
+version = "24.0.0"
 authors.workspace = true
 description = "Implementation of Zcash consensus checks"
 license.workspace = true
@@ -70,9 +70,9 @@ tower-fallback = { path = "../tower-fallback/", version = "0.2.45" }
 tower-batch-control = { path = "../tower-batch-control/", version = "2.1.0" }
 
 zebra-script = { path = "../zebra-script", version = "19.0.0" }
-zebra-state = { path = "../zebra-state", version = "21.0.0" }
+zebra-state = { path = "../zebra-state", version = "22.0.0" }
 zebra-node-services = { path = "../zebra-node-services", version = "18.0.0" }
-zebra-chain = { path = "../zebra-chain", version = "19.0.0" }
+zebra-chain = { path = "../zebra-chain", version = "19.1.0" }
 
 zcash_protocol.workspace = true
 

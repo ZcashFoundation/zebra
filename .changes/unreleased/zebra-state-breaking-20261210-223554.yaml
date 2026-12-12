@@ -1,4 +1,0 @@
-project: zebra-state
-kind: breaking
-body: Added a `shielded_pool_freezes` argument to `init`. The returned `ChainTipChange` resets at each freeze height, like at a network upgrade activation, so the freeze heights must be the ones that the verifiers apply.
-time: 2026-12-10T22:35:54.109522066Z

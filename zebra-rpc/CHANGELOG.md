@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [25.0.0] - 2026-12-12
+
+### Changed
+
+- Moved `ShieldedPool` to `zebra_chain::shielded_pool`. `methods::types::get_block_template::ShieldedPool` re-exports it, and it now also implements `Hash`, `Ord` and `PartialOrd`.
+
 ## [24.0.0] - 2026-12-11
 
 ### Breaking Changes
