@@ -7,6 +7,6 @@ packageOverrides:
 githubRelease:
   package: zebrad
   nameTemplate: "Zebra {version}"
-  notesFile: CHANGELOG.md
-  notesHeadingTemplate: "## [Zebra {version}]"
+  notesFile: .github/release-notes/zebrad.md
+  notesHeadingTemplate: "# Zebra {version}"
   makeLatest: auto

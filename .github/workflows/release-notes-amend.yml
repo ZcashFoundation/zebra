@@ -1,0 +1,111 @@
+# Re-renders and updates a published zebrad GitHub Release body from the approved
+# release record on `main` (used post-publish to attach `blog.url` or fix factual
+# operator guidance without moving tags).
+name: Amend GitHub Release Notes
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Zebra version without 'v' prefix (for example, 7.2.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Render and validate without updating the live GitHub Release"
+        required: true
+        default: true
+        type: boolean
+
+permissions: {}
+
+jobs:
+  amend:
+    name: Amend zebrad GitHub Release notes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment: release
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate and render release notes from main
+        id: render
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid version '${INPUT_VERSION}'. Pass a version without leading 'v', for example 7.2.0."
+            exit 1
+          fi
+
+          record=".github/release-notes/zebrad/v${INPUT_VERSION}.json"
+          if [[ ! -f "${record}" ]]; then
+            echo "::error::Missing release record ${record} on main."
+            exit 1
+          fi
+
+          rendered="${RUNNER_TEMP}/zebrad.md"
+          body="${RUNNER_TEMP}/release-body.md"
+          python3 .github/scripts/render-release-notes.py \
+            --record "${record}" \
+            --expected-version "${INPUT_VERSION}" \
+            --github-out "${rendered}"
+          python3 .github/scripts/render-release-notes.py \
+            --record "${record}" \
+            --expected-version "${INPUT_VERSION}" \
+            --github-out "${rendered}" \
+            --check \
+            --strict \
+            --print-metrics
+
+          if [[ "$(head -n 1 "${rendered}")" != "# Zebra ${INPUT_VERSION}" ]]; then
+            echo "::error::Expected line 1 of rendered release notes to be '# Zebra ${INPUT_VERSION}'."
+            exit 1
+          fi
+
+          # Match cargo-release notesHeadingTemplate (`# Zebra {version}`), which strips lines 1-2.
+          sed -n '3,$p' "${rendered}" > "${body}"
+          {
+            echo "## Amended GitHub Release Preview (v${INPUT_VERSION})"
+            echo
+            cat "${body}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "body_path=${body}" >> "${GITHUB_OUTPUT}"
+          echo "version=${INPUT_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Generate release app token
+        id: app-token
+        if: inputs.dry_run == false && vars.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Validate release app token
+        if: inputs.dry_run == false && steps.app-token.outputs.token == ''
+        run: |
+          echo "::error::Configure RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY in the release environment to amend live releases."
+          exit 1
+
+      - name: Update published GitHub Release
+        if: inputs.dry_run == false
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ steps.render.outputs.version }}
+          BODY_PATH: ${{ steps.render.outputs.body_path }}
+        run: |
+          set -euo pipefail
+          gh release view "v${VERSION}" --repo "${REPOSITORY}" >/dev/null
+          gh release edit "v${VERSION}" --repo "${REPOSITORY}" --notes-file "${BODY_PATH}"
