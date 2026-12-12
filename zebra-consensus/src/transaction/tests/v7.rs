@@ -1734,3 +1734,20 @@ fn zip248_burn_vectors_pass_the_shared_rules_from_nu8() {
         );
     }
 }
+
+#[test]
+fn zip248_burn_vectors_report_explicit_miner_fee() {
+    let _init_guard = zebra_test::init();
+
+    for (name, tx) in ZIP248_BURN_VECTORS {
+        let tx: Transaction = hex::decode(tx)
+            .expect("the vector is hex")
+            .zcash_deserialize_into()
+            .expect("the vector parses");
+        assert_eq!(
+            crate::transaction::miner_fee(&tx, &HashMap::new()),
+            Ok(10_000.try_into().expect("valid amount")),
+            "{name}"
+        );
+    }
+}
