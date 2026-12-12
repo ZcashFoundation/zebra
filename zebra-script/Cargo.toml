@@ -35,9 +35,14 @@ zcash_protocol = { workspace = true }
 # The PQ tests also check a spend with the PQ verifier of `zcash_transparent`.
 zcash_transparent = { workspace = true, features = ["pq-verification"] }
 zebra-test = { path = "../zebra-test" }
+gungraun = { workspace = true }
 
 # The tests build transactions with `Transaction::test_v*`, which are gated behind this feature.
 zebra-chain = { path = "../zebra-chain", version = "19.0.0", features = ["proptest-impl"] }
+
+[[bench]]
+name = "instruction_script"
+harness = false
 
 [lints]
 workspace = true

@@ -38,6 +38,18 @@ state version, when zebrad can upgrade it in place.
 
 Zebra also does [a smaller set of tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/tests-unit.yml) on tier 2 platforms using GitHub actions runners.
 
+## Instruction-count guard
+
+The [instruction-count guard](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/perf-guard.yml)
+runs automatically on PRs changing Rust or Cargo files. Valgrind Callgrind counts
+instructions for Orchard and Sapling proof/signature checks, Orchard tree updates,
+transparent scripts, and large-block decoding, on one thread. It compares the PR
+merged into its base with that base, and fails if any benchmark's `Ir` count rises
+more than 5%. Read the base and PR counts and percentage in the run summary; a newly
+introduced benchmark says `no baseline` until it exists on the base branch.
+An intentional increase needs maintainer review of the changed code and its
+comparison before merging. Do not raise the shared 5% limit to hide a regression.
+
 ## Automated Merges
 
 We use [GitHub's merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
