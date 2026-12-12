@@ -90,6 +90,12 @@ fn draw_block(
             Cell::from("coins"),
         ]),
         Row::new(vec![
+            Cell::from("pq"),
+            count(block.pq_transparent.inputs),
+            count(block.pq_transparent.outputs),
+            Cell::from("post-quantum transparent coins"),
+        ]),
+        Row::new(vec![
             Cell::from("sprout"),
             count(block.sprout.inputs),
             count(block.sprout.outputs),

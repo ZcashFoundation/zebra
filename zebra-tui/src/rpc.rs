@@ -174,13 +174,23 @@ pub struct RpcBlock {
 
 /// One transaction in a `getblock` verbosity 2 response.
 ///
-/// Only the lengths of the input and output lists are read.
+/// Only the lengths of the input and output lists, and the presence of a coinbase bundle, are
+/// read.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RpcTransaction {
     #[serde(default)]
     pub vin: Vec<RpcTransparentInput>,
     #[serde(default)]
     pub vout: Vec<IgnoredAny>,
+    /// The post-quantum transparent inputs of a v7 transaction.
+    #[serde(default)]
+    pub pqvin: Vec<IgnoredAny>,
+    /// The post-quantum transparent outputs of a v7 transaction.
+    #[serde(default)]
+    pub pqvout: Vec<IgnoredAny>,
+    /// The coinbase bundle of a v7 coinbase transaction, which has no coinbase input.
+    #[serde(default)]
+    pub coinbase: Option<IgnoredAny>,
     #[serde(default)]
     pub vjoinsplit: Vec<IgnoredAny>,
     #[serde(default, rename = "vShieldedSpend")]

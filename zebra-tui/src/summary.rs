@@ -28,6 +28,8 @@ pub struct BlockSummary {
     pub coinbase_count: usize,
     /// Transparent inputs exclude coinbase inputs, which spend no coin.
     pub transparent: InputOutputCounts,
+    /// Post-quantum transparent coins, which v7 transactions spend and create.
+    pub pq_transparent: InputOutputCounts,
     pub sprout_joinsplits: usize,
     /// Each JoinSplit spends two notes and creates two notes.
     pub sprout: InputOutputCounts,
@@ -60,6 +62,7 @@ pub fn summarize(block: &RpcBlock) -> BlockSummary {
         transaction_count: block.tx.len(),
         coinbase_count: 0,
         transparent: InputOutputCounts::default(),
+        pq_transparent: InputOutputCounts::default(),
         sprout_joinsplits: 0,
         sprout: InputOutputCounts::default(),
         sapling: InputOutputCounts::default(),
@@ -82,12 +85,16 @@ pub fn summarize(block: &RpcBlock) -> BlockSummary {
     };
 
     for tx in &block.tx {
+        // Before v7, a coinbase transaction has a coinbase input. A v7 coinbase transaction has
+        // no inputs, and has a coinbase bundle instead.
         let coinbase_inputs = tx.vin.iter().filter(|i| i.coinbase.is_some()).count();
-        if coinbase_inputs > 0 {
+        if coinbase_inputs > 0 || tx.coinbase.is_some() {
             summary.coinbase_count += 1;
         }
         summary.transparent.inputs += tx.vin.len() - coinbase_inputs;
         summary.transparent.outputs += tx.vout.len();
+        summary.pq_transparent.inputs += tx.pqvin.len();
+        summary.pq_transparent.outputs += tx.pqvout.len();
         summary.sprout_joinsplits += tx.vjoinsplit.len();
         summary.sapling.inputs += tx.sapling_spends.len();
         summary.sapling.outputs += tx.sapling_outputs.len();
@@ -147,7 +154,11 @@ mod tests {
               "vShieldedOutput": [{}, {}],
               "orchard": {"actions": [{}, {}]},
               "ironwood": {"actions": [{}, {}, {}, {}]} },
-            { }
+            { },
+            { "vin": [], "vout": [{}],
+              "coinbase": {"blockHeight": 10, "coinbaseData": "00"} },
+            { "vin": [{"txid": "dd", "vout": 0}], "vout": [],
+              "pqvin": [{}, {}], "pqvout": [{}, {}, {}] }
         ],
         "valuePools": [
             {"id": "transparent", "chainValueZat": 500, "valueDeltaZat": 300},
@@ -163,10 +174,17 @@ mod tests {
     #[test]
     fn counts_inputs_and_outputs_per_pool() {
         let summary = summarize(&block());
-        assert_eq!(summary.transaction_count, 3);
-        assert_eq!(summary.coinbase_count, 1);
+        assert_eq!(summary.transaction_count, 5);
+        assert_eq!(summary.coinbase_count, 2);
         assert_eq!(
             summary.transparent,
+            InputOutputCounts {
+                inputs: 3,
+                outputs: 4
+            }
+        );
+        assert_eq!(
+            summary.pq_transparent,
             InputOutputCounts {
                 inputs: 2,
                 outputs: 3
