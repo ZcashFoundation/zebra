@@ -23,7 +23,9 @@ use zebra_state::ValidateContextError;
 
 use crate::{
     block::MAX_BLOCK_SIGOPS,
-    transaction::check::{MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIGOPS},
+    transaction::check::{
+        MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIGOPS, MAX_STANDARD_TX_SIZE,
+    },
     BoxError,
 };
 
@@ -296,6 +298,18 @@ pub enum TransactionError {
     NonStandardSigops {
         /// The transaction's total number of legacy and P2SH signature operations.
         sigops: u32,
+    },
+
+    /// A mempool transaction exceeds the standard serialized transaction size limit ([ZIP 273]).
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273#relay-policy
+    #[error(
+        "mempool transaction is {size} bytes, \
+         above the {MAX_STANDARD_TX_SIZE} byte standardness limit"
+    )]
+    NonStandardTransactionSize {
+        /// The transaction's serialized size in bytes.
+        size: usize,
     },
 
     /// A legacy transparent input spends a post-quantum (PQ) coin.

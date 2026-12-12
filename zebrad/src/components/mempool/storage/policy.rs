@@ -14,7 +14,7 @@ use zebra_chain::transparent;
 // They are re-exported here for the storage-time policy checks, so the two paths can't drift apart.
 pub(super) use zebra_consensus::transaction::check::{
     are_inputs_standard, standard_script_kind, MAX_STANDARD_PQ_SCRIPTSIG_SIZE,
-    MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIGOPS,
+    MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIGOPS, MAX_STANDARD_TX_SIZE,
 };
 
 /// Maximum number of public keys allowed in a standard multisig script.
