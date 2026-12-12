@@ -1,19 +1,23 @@
 //! Transaction Queue.
 //!
-//! All transactions that are sent from RPC methods should be added to this queue for retries.
-//! Transactions can fail to be inserted to the mempool immediately by different reasons,
-//! like having not mined utxos.
+//! Transactions sent from RPC methods that fail with a transient or retryable error
+//! are added to this queue for retries across upcoming blocks (for example, when
+//! spending outputs that have not been mined yet).
 //!
-//! The [`Queue`] is just an `IndexMap` of transactions with insertion date.
-//! We use this data type because we want the transactions in the queue to be in order.
-//! The [`Runner`] component will do the processing in it's [`Runner::run()`] method.
+//! The [`Queue`] is an `IndexMap` of transactions with insertion timestamps.
+//! We use this data type because we want the transactions in the queue to stay in order.
+//! The [`Runner`] component processes queued transactions in [`Runner::run()`].
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, error::Error as StdError, sync::Arc};
 
 use chrono::Duration;
+use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use indexmap::IndexMap;
 use tokio::{
-    sync::broadcast::{self, error::TryRecvError},
+    sync::{
+        broadcast::{self, error::TryRecvError},
+        oneshot,
+    },
     time::Instant,
 };
 
@@ -25,12 +29,12 @@ use zebra_chain::{
     parameters::{Network, NetworkUpgrade},
     transaction::{Transaction, UnminedTx, UnminedTxId},
 };
+use zebra_consensus::error::TransactionError;
 use zebra_node_services::{
-    mempool::{Gossip, Request, Response},
+    mempool::{Gossip, NonRetryableError, Request, Response},
     BoxError,
 };
-
-use zebra_state::{MinedTx, ReadRequest, ReadResponse};
+use zebra_state::{ReadRequest, ReadResponse, ValidateContextError};
 
 #[cfg(test)]
 mod tests;
@@ -43,6 +47,97 @@ pub const CHANNEL_AND_QUEUE_CAPACITY: usize = 20;
 
 /// The height to use in spacing calculation if we don't have a chain tip.
 const NO_CHAIN_TIP_HEIGHT: Height = Height(1);
+
+/// Returns `true` if `unmined_tx` satisfies coin-independent mempool standardness size limits and
+/// `err` (when present) is transient or tip-dependent.
+pub(crate) fn should_retry_submission(
+    unmined_tx: &UnminedTx,
+    err: Option<&(dyn StdError + 'static)>,
+) -> bool {
+    has_standard_retry_sizes(unmined_tx) && err.is_none_or(is_retryable_mempool_error)
+}
+
+/// Returns `true` if `unmined_tx` stays within the coin-independent standard transaction size and
+/// input-script size limits.
+///
+/// Transactions exceeding [`MAX_STANDARD_TX_SIZE`], carrying a legacy `scriptSig` above
+/// [`MAX_STANDARD_SCRIPTSIG_SIZE`], or carrying a post-quantum unlock script above
+/// [`MAX_STANDARD_PQ_SCRIPTSIG_SIZE`] can never enter the mempool on future blocks, even when
+/// their spent outputs are currently missing.
+///
+/// [`MAX_STANDARD_TX_SIZE`]: zebra_consensus::transaction::check::MAX_STANDARD_TX_SIZE
+/// [`MAX_STANDARD_SCRIPTSIG_SIZE`]: zebra_consensus::transaction::check::MAX_STANDARD_SCRIPTSIG_SIZE
+/// [`MAX_STANDARD_PQ_SCRIPTSIG_SIZE`]: zebra_consensus::transaction::check::MAX_STANDARD_PQ_SCRIPTSIG_SIZE
+pub(crate) fn has_standard_retry_sizes(unmined_tx: &UnminedTx) -> bool {
+    use zebra_chain::transparent;
+    use zebra_consensus::transaction::check::{
+        MAX_STANDARD_PQ_SCRIPTSIG_SIZE, MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIZE,
+    };
+
+    if unmined_tx.size > MAX_STANDARD_TX_SIZE {
+        return false;
+    }
+
+    let tx = unmined_tx.transaction.as_ref();
+    let legacy_scripts_ok = tx.inputs().iter().all(|input| match input {
+        transparent::Input::PrevOut { unlock_script, .. } => {
+            unlock_script.as_raw_bytes().len() <= MAX_STANDARD_SCRIPTSIG_SIZE
+        }
+        transparent::Input::Coinbase { .. } => true,
+    });
+
+    legacy_scripts_ok
+        && tx
+            .pq_unlock_scripts()
+            .all(|unlock_script| unlock_script.len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE)
+}
+
+/// Returns `true` if a failed mempool submission should be retained in [`Queue`] and retried
+/// on subsequent blocks.
+///
+/// Permanent consensus or standardness rejections and already-present transactions return `false`
+/// so large (up to ~2 MB) invalid V7 post-quantum transactions do not occupy retry slots or
+/// re-run verification across blocks.
+pub(crate) fn is_retryable_mempool_error(mut err: &(dyn StdError + 'static)) -> bool {
+    loop {
+        if err.downcast_ref::<NonRetryableError>().is_some() {
+            return false;
+        }
+
+        if let Some(tx_error) = err.downcast_ref::<TransactionError>() {
+            return is_retryable_transaction_error(tx_error);
+        }
+
+        match err.source() {
+            Some(source) => err = source,
+            None => return true,
+        }
+    }
+}
+
+/// Returns `true` if `err` is a tip-dependent missing-input, lock-time, coinbase-maturity,
+/// unknown-anchor, or transient internal service failure that can succeed after upcoming blocks
+/// are committed.
+fn is_retryable_transaction_error(err: &TransactionError) -> bool {
+    match err {
+        TransactionError::TransparentInputNotFound
+        | TransactionError::LockedUntilAfterBlockHeight(_)
+        | TransactionError::LockedUntilAfterBlockTime(_)
+        | TransactionError::ImmatureTransparentCoinbaseSpend { .. }
+        | TransactionError::ValidateMempoolLockTimeError(_)
+        | TransactionError::InternalDowncastError(_) => true,
+        TransactionError::ValidateContextError(context_err) => matches!(
+            **context_err,
+            ValidateContextError::MissingTransparentOutput { .. }
+                | ValidateContextError::ImmatureTransparentCoinbaseSpend { .. }
+                | ValidateContextError::UnknownSproutAnchor { .. }
+                | ValidateContextError::UnknownSaplingAnchor { .. }
+                | ValidateContextError::UnknownOrchardAnchor { .. }
+                | ValidateContextError::UnknownIronwoodAnchor { .. }
+        ),
+        _ => false,
+    }
+}
 
 #[derive(Clone, Debug)]
 /// The queue is a container of transactions that are going to be
@@ -82,8 +177,18 @@ impl Queue {
         self.transactions.clone()
     }
 
-    /// Insert a transaction to the queue.
+    /// Insert a transaction into the queue if no entry with the same mined `txid` is already
+    /// queued.
+    ///
+    /// Keeping the first-seen variant prevents an unverified witness-malleated duplicate from
+    /// overwriting a pending transaction before its missing inputs arrive, while limiting each
+    /// `txid` to at most one retry slot.
     pub fn insert(&mut self, unmined_tx: UnminedTx) {
+        let mined_id = unmined_tx.id.mined_id();
+        if self.transactions.keys().any(|id| id.mined_id() == mined_id) {
+            return;
+        }
+
         self.transactions
             .insert(unmined_tx.id, (unmined_tx.transaction, Instant::now()));
 
@@ -95,7 +200,7 @@ impl Queue {
 
     /// Remove a transaction from the queue.
     pub fn remove(&mut self, unmined_id: UnminedTxId) {
-        self.transactions.swap_remove(&unmined_id);
+        self.transactions.shift_remove(&unmined_id);
     }
 
     /// Remove the oldest transaction from the queue.
@@ -112,6 +217,7 @@ impl Runner {
     }
 
     /// Get the queue transactions as a `Vec` of transactions.
+    #[cfg(test)]
     fn transactions_as_vec(&self) -> Vec<Arc<Transaction>> {
         let transactions = self.queue.transactions();
         transactions.iter().map(|t| t.1 .0.clone()).collect()
@@ -126,13 +232,14 @@ impl Runner {
     ///
     /// Creates a loop that will run each time a new block is mined.
     /// In this loop, get the transactions that are in the queue and:
-    /// - Check if they are now in the mempool and if so, delete the transaction from the queue.
-    /// - Check if the transaction is now part of a block in the state and if so,
+    /// - Check if they (or a same-`txid` witness variant) are now in the mempool and if so,
     ///   delete the transaction from the queue.
-    /// - With the transactions left in the queue, retry sending them to the mempool ignoring
-    ///   the result of this operation.
+    /// - Check if the transaction (or a same-`txid` witness variant) is now part of a block
+    ///   in the state and if so, delete the transaction from the queue.
+    /// - With the transactions left in the queue, retry sending them to the mempool,
+    ///   removing any that succeed or fail with a permanent rejection.
     ///
-    /// Additionally, each iteration of the above loop, will receive and insert to the queue
+    /// Additionally, each iteration of the above loop will receive and insert to the queue
     /// transactions that are pending in the channel.
     pub async fn run<Mempool, State, Tip>(
         mut self,
@@ -149,6 +256,9 @@ impl Runner {
             + 'static,
         Tip: ChainTip + Clone + Send + Sync + 'static,
     {
+        let mut pending_retries = FuturesUnordered::new();
+        let mut in_flight_ids = HashSet::new();
+
         loop {
             // if we don't have a chain use `NO_CHAIN_TIP_HEIGHT` to get block spacing
             let tip_height = match tip.best_tip_height() {
@@ -159,8 +269,32 @@ impl Runner {
             // get spacing between blocks
             let spacing = NetworkUpgrade::target_spacing_for_height(&network, tip_height);
 
-            // sleep until the next block
-            tokio::time::sleep(spacing.to_std().expect("should never be less than zero")).await;
+            // Poll in-flight retry receivers while sleeping until the next block-spacing tick so a
+            // 60s mempool `AwaitOutput` wait never delays the retry cadence or starves other
+            // queued transactions.
+            let sleep =
+                tokio::time::sleep(spacing.to_std().expect("should never be less than zero"));
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    Some((unmined_id, outcome)) = pending_retries.next(), if !pending_retries.is_empty() => {
+                        in_flight_ids.remove(&unmined_id);
+                        if Self::should_evict_after_retry_outcome(outcome) {
+                            self.queue.remove(unmined_id);
+                        }
+                    }
+                    () = &mut sleep => break,
+                }
+            }
+
+            // Drain any additional retry receivers that resolved on the same tick.
+            while let Some(Some((unmined_id, outcome))) = pending_retries.next().now_or_never() {
+                in_flight_ids.remove(&unmined_id);
+                if Self::should_evict_after_retry_outcome(outcome) {
+                    self.queue.remove(unmined_id);
+                }
+            }
 
             // get transactions from the channel
             loop {
@@ -202,8 +336,33 @@ impl Runner {
                         Self::check_state(state.clone(), self.transactions_as_hash_set()).await;
                     self.remove_committed(in_state);
 
-                    // retry what is left in the queue
-                    Self::retry(mempool.clone(), self.transactions_as_vec()).await;
+                    // retry queued transactions that do not still have a prior retry in flight,
+                    // evicting any that immediately succeed or permanently fail
+                    let candidates: Vec<Arc<Transaction>> = self
+                        .queue
+                        .transactions()
+                        .into_iter()
+                        .filter_map(|(id, (tx, _))| (!in_flight_ids.contains(&id)).then_some(tx))
+                        .collect();
+
+                    let (_, finished, receivers) =
+                        Self::dispatch_retries(mempool.clone(), candidates).await;
+                    self.remove_committed(finished);
+
+                    for (unmined_id, mut rsp_rx) in receivers {
+                        match rsp_rx.try_recv() {
+                            Ok(outcome) => {
+                                if Self::should_evict_after_retry_outcome(Ok(outcome)) {
+                                    self.queue.remove(unmined_id);
+                                }
+                            }
+                            Err(oneshot::error::TryRecvError::Closed) => {}
+                            Err(oneshot::error::TryRecvError::Empty) => {
+                                in_flight_ids.insert(unmined_id);
+                                pending_retries.push(async move { (unmined_id, rsp_rx.await) });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -243,9 +402,10 @@ impl Runner {
         }
     }
 
-    /// Check the mempool for given transactions.
+    /// Check the mempool for given transactions by mined `txid`.
     ///
-    /// Returns transactions that are in the mempool.
+    /// Returns queued [`UnminedTxId`]s whose `mined_id()` is already present in the mempool,
+    /// including when a different witness variant of the same V5+ transaction entered the mempool.
     async fn check_mempool<Mempool>(
         mempool: Mempool,
         transactions: HashSet<UnminedTxId>,
@@ -256,13 +416,18 @@ impl Runner {
         let mut response = HashSet::new();
 
         if !transactions.is_empty() {
-            let request = Request::TransactionsById(transactions);
+            let mined_ids = transactions.iter().map(UnminedTxId::mined_id).collect();
+            let request = Request::TransactionsByMinedId(mined_ids);
 
             // ignore any error coming from the mempool
             let mempool_response = mempool.oneshot(request).await;
             if let Ok(Response::Transactions(txs)) = mempool_response {
-                for tx in txs {
-                    response.insert(tx.id);
+                let mempool_mined_ids: HashSet<_> =
+                    txs.into_iter().map(|tx| tx.id.mined_id()).collect();
+                for tx_id in transactions {
+                    if mempool_mined_ids.contains(&tx_id.mined_id()) {
+                        response.insert(tx_id);
+                    }
                 }
             }
         }
@@ -272,7 +437,8 @@ impl Runner {
 
     /// Check the state for given transactions.
     ///
-    /// Returns transactions that are in the state.
+    /// Returns queued [`UnminedTxId`]s whose `mined_id()` has been mined in the best chain,
+    /// even if a different witness variant of the same V5+ transaction was mined.
     async fn check_state<State>(
         state: State,
         transactions: HashSet<UnminedTxId>,
@@ -291,8 +457,8 @@ impl Runner {
 
             // ignore any error coming from the state
             let state_response = state.clone().oneshot(request).await;
-            if let Ok(ReadResponse::Transaction(Some(MinedTx { tx, .. }))) = state_response {
-                response.insert(tx.unmined_id());
+            if let Ok(ReadResponse::Transaction(Some(_))) = state_response {
+                response.insert(t);
             }
         }
 
@@ -302,6 +468,7 @@ impl Runner {
     /// Retry sending given transactions to mempool.
     ///
     /// Returns the transaction ids that were retried.
+    #[cfg(test)]
     async fn retry<Mempool>(
         mempool: Mempool,
         transactions: Vec<Arc<Transaction>>,
@@ -309,20 +476,59 @@ impl Runner {
     where
         Mempool: Service<Request, Response = Response, Error = BoxError> + Clone + 'static,
     {
+        Self::dispatch_retries(mempool, transactions).await.0
+    }
+
+    /// Returns `true` if a completed mempool retry receiver indicates the transaction should be
+    /// evicted from [`Queue`] (either admitted into the mempool or rejected permanently).
+    fn should_evict_after_retry_outcome(
+        outcome: Result<Result<(), BoxError>, oneshot::error::RecvError>,
+    ) -> bool {
+        match outcome {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) if !is_retryable_mempool_error(err.as_ref()) => true,
+            Ok(Err(_)) | Err(_) => false,
+        }
+    }
+
+    /// Dispatch `Request::Queue` retries to `mempool` without awaiting verification completion
+    /// inline, returning `(retried, immediate_finished, pending_receivers)`.
+    async fn dispatch_retries<Mempool>(
+        mempool: Mempool,
+        transactions: Vec<Arc<Transaction>>,
+    ) -> (
+        HashSet<UnminedTxId>,
+        HashSet<UnminedTxId>,
+        Vec<(UnminedTxId, oneshot::Receiver<Result<(), BoxError>>)>,
+    )
+    where
+        Mempool: Service<Request, Response = Response, Error = BoxError> + Clone + 'static,
+    {
         let mut retried = HashSet::new();
+        let mut finished = HashSet::new();
+        let mut pending_receivers = Vec::new();
 
         for tx in transactions {
             let unmined = UnminedTx::from(tx);
-            let gossip = Gossip::Tx(unmined.clone());
+            let unmined_id = unmined.id;
+            let gossip = Gossip::Tx(unmined);
             let request = Request::Queue(vec![gossip]);
 
-            // Send to mempool and ignore any error
-            let _ = mempool.clone().oneshot(request).await;
+            if let Ok(Response::Queued(mut results)) = mempool.clone().oneshot(request).await {
+                if let Some(queue_result) = results.pop() {
+                    match queue_result {
+                        Ok(rsp_rx) => pending_receivers.push((unmined_id, rsp_rx)),
+                        Err(err) if !is_retryable_mempool_error(err.as_ref()) => {
+                            finished.insert(unmined_id);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
 
-            // return what we retried but don't delete from the queue,
-            // we might retry again in a next call.
-            retried.insert(unmined.id);
+            retried.insert(unmined_id);
         }
-        retried
+
+        (retried, finished, pending_receivers)
     }
 }

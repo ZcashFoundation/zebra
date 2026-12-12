@@ -326,3 +326,156 @@ async fn full_queue_can_retry_before_completed_task_exits() {
         Err(oneshot::error::TryRecvError::Empty)
     ));
 }
+
+/// Verification failures sent on `rsp_tx` must preserve the underlying error in
+/// `Error::source()` while keeping the `"failed to validate tx: ..."` display message.
+#[tokio::test]
+async fn responder_preserves_typed_error_source_on_rejection() {
+    use zebra_consensus::error::TransactionError;
+
+    let _init_guard = zebra_test::init();
+
+    let transaction = Network::Mainnet
+        .unmined_transactions_in_blocks(1..=1)
+        .next()
+        .expect("at least one test transaction")
+        .transaction;
+    let tx_id = transaction.id;
+
+    let mut downloads = Downloads::new(
+        BoxCloneService::new(service_fn(|_request| async move {
+            panic!("pushed transactions must not be downloaded");
+        })),
+        BoxCloneService::new(service_fn(|_request| async move {
+            Err(Box::new(TransactionError::WrongConsensusBranchId) as BoxError)
+        })),
+        BoxCloneService::new(service_fn(|request| async move {
+            match request {
+                zs::Request::Transaction(_) => Ok(zs::Response::Transaction(None)),
+                zs::Request::Tip => Ok(zs::Response::Tip(None)),
+                request => Err(format!("unexpected state request: {request:?}").into()),
+            }
+        })),
+        Arc::new(Notify::new()),
+    );
+
+    let (rsp_tx, rsp_rx) = oneshot::channel();
+    downloads
+        .download_if_needed_and_verify(Gossip::Tx(transaction), None, Some(rsp_tx))
+        .expect("download is queued");
+
+    let err = tokio::time::timeout(Duration::from_secs(1), rsp_rx)
+        .await
+        .expect("responder completes")
+        .expect("responder sends result")
+        .expect_err("invalid transaction fails");
+
+    let expected_msg = format!(
+        "failed to validate tx: {tx_id}, error: transaction did not pass consensus validation: {}",
+        TransactionError::WrongConsensusBranchId
+    );
+    assert_eq!(err.to_string(), expected_msg);
+
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    let mut found_tx_error = None;
+    while let Some(source) = current {
+        if let Some(tx_err) = source.downcast_ref::<TransactionError>() {
+            found_tx_error = Some(tx_err.clone());
+            break;
+        }
+        current = source.source();
+    }
+    assert_eq!(
+        found_tx_error,
+        Some(TransactionError::WrongConsensusBranchId),
+        "rsp_tx error must preserve typed TransactionError in Error::source() chain"
+    );
+
+    // Non-standard output rejections (e.g., dust PQ outputs) also preserve NonRetryableError.
+    let dust_v7 = zebra_chain::transaction::UnminedTx::from(Arc::new(
+        zebra_chain::transaction::Transaction::test_v7(
+            vec![],
+            vec![],
+            vec![],
+            vec![transparent::PqOutput {
+                value: 1.try_into().expect("valid amount"),
+                lock: transparent::PqLock {
+                    format: transparent::PqFormat::ZERO,
+                    scheme: transparent::PqScheme::BONSAI,
+                    commitment: [0x11; transparent::PQ_COMMITMENT_LEN],
+                },
+            }],
+            zebra_chain::transaction::LockTime::unlocked(),
+            Height(1_000),
+        ),
+    ));
+    let (rsp_tx, rsp_rx) = oneshot::channel();
+    downloads
+        .download_if_needed_and_verify(Gossip::Tx(dust_v7), None, Some(rsp_tx))
+        .expect("download is queued");
+
+    let dust_err = tokio::time::timeout(Duration::from_secs(1), rsp_rx)
+        .await
+        .expect("responder completes")
+        .expect("responder sends result")
+        .expect_err("dust PQ output fails standardness");
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(dust_err.as_ref());
+    let mut found_non_retryable = false;
+    while let Some(source) = current {
+        if source.downcast_ref::<NonRetryableError>().is_some() {
+            found_non_retryable = true;
+            break;
+        }
+        current = source.source();
+    }
+    assert!(
+        found_non_retryable,
+        "non-standard output rejection must carry NonRetryableError in Error::source() chain"
+    );
+}
+
+/// `MempoolError::AlreadyQueued` must remain retryable (`source() == None`) alongside `FullQueue`,
+/// `Disabled`, and `MissingOutput` so RPC retries are not suppressed when an in-flight ID-only
+/// peer download fails, whereas permanent or already-admitted errors expose `NonRetryableError`.
+#[test]
+fn mempool_error_retryability_treats_already_queued_as_retryable() {
+    use std::error::Error as _;
+
+    use crate::components::mempool::{
+        storage::{
+            ExactTipRejectionError, NonStandardTransactionError, SameEffectsChainRejectionError,
+            SameEffectsTipRejectionError,
+        },
+        MempoolError,
+    };
+
+    for retryable in [
+        MempoolError::AlreadyQueued,
+        MempoolError::FullQueue,
+        MempoolError::Disabled,
+        MempoolError::StorageEffectsTip(SameEffectsTipRejectionError::MissingOutput),
+    ] {
+        assert!(
+            retryable.source().is_none(),
+            "{retryable:?} must be retryable (no NonRetryableError source)"
+        );
+    }
+
+    for permanent in [
+        MempoolError::InMempool,
+        MempoolError::StorageExactTip(ExactTipRejectionError::FailedStandard(
+            NonStandardTransactionError::TransactionTooLarge,
+        )),
+        MempoolError::StorageEffectsTip(SameEffectsTipRejectionError::SpendConflict),
+        MempoolError::StorageEffectsChain(SameEffectsChainRejectionError::Mined),
+        MempoolError::NonStandardTransaction(NonStandardTransactionError::IsDust),
+    ] {
+        let source = permanent
+            .source()
+            .expect("non-retryable MempoolError must expose NonRetryableError source");
+        assert!(
+            source.downcast_ref::<NonRetryableError>().is_some(),
+            "{permanent:?} must downcast to NonRetryableError"
+        );
+    }
+}
