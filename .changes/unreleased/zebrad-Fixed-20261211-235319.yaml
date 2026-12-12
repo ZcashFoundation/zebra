@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Rejected `mining.miner_address` Unified Addresses whose only receivers are post-quantum P2SH or unrecognized typecodes at startup instead of failing later during `getblocktemplate` coinbase construction.
+time: 2026-12-11T23:53:19.000000000Z
