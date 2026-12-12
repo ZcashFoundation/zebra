@@ -751,9 +751,9 @@ pub trait Rpc {
     ///
     /// - Addresses that don't decode, or are for another network, return error `-5`; addresses
     ///   that decode but aren't transparent P2PKH return error `-8`. This follows zcashd for the
-    ///   common cases, but not exactly: zcashd returns `-8` for Sprout addresses and for unified
-    ///   addresses with unknown receivers, where Zebra returns `-5`, because Zebra's
-    ///   `primitives::Address` can't represent them at all. Zallet differs from both.
+    ///   common cases, but not exactly: zcashd returns `-8` for Sprout addresses, where Zebra
+    ///   returns `-5`, because Zebra's `primitives::Address` can't represent them at all. Zallet
+    ///   differs from both.
     #[method(name = "z_converttex")]
     async fn z_convert_tex(&self, address: String) -> Result<String>;
 
