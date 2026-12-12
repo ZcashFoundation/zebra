@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Stopped reporting and gossiping unmined dependent transactions as admitted when ZIP-401 mempool cost eviction removes their ancestor, preserved pending transaction gossip during mempool invalidation bursts, and avoided rejecting valid child transactions whose parent was mined during verification.
+time: 2026-12-11T23:57:00.000000000Z

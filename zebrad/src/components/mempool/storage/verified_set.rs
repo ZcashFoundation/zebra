@@ -14,13 +14,23 @@ use zebra_chain::{
 };
 use zebra_node_services::mempool::TransactionDependencies;
 
-use crate::components::mempool::pending_outputs::PendingOutputs;
-
 use super::super::SameEffectsTipRejectionError;
 
 // Imports for doc links
 #[allow(unused_imports)]
 use zebra_chain::transaction::MEMPOOL_TRANSACTION_COST_THRESHOLD;
+
+/// A transaction randomly selected for eviction by [ZIP-401] along with any
+/// unmined transactions that directly or indirectly spent its outputs.
+///
+/// [ZIP-401]: https://zips.z.cash/zip-0401
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvictedTxs {
+    /// The transaction randomly chosen by weighted eviction.
+    pub primary: VerifiedUnminedTx,
+    /// Transactions transitively removed because they directly or indirectly depended on `primary`.
+    pub dependents: Vec<VerifiedUnminedTx>,
+}
 
 /// The set of verified transactions stored in the mempool.
 ///
@@ -157,7 +167,6 @@ impl VerifiedSet {
         &mut self,
         mut transaction: VerifiedUnminedTx,
         spent_mempool_outpoints: Vec<transparent::OutPoint>,
-        pending_outputs: &mut PendingOutputs,
         height: Option<Height>,
     ) -> Result<(), SameEffectsTipRejectionError> {
         if self.has_spend_conflicts(&transaction.transaction) {
@@ -177,13 +186,13 @@ impl VerifiedSet {
         self.transaction_dependencies
             .add(tx_id, spent_mempool_outpoints);
 
-        // Inserts the transaction's legacy and PQ outputs into the internal caches and responds
-        // to pending output requests.
+        // Inserts the transaction's legacy and PQ outputs into the internal caches.
+        // `Storage::insert_and_evict` notifies `PendingOutputs` once the transaction survives
+        // any ZIP-401 eviction pass.
         let tx = &transaction.transaction.transaction;
         for (index, output) in transparent::created_outputs(tx) {
             let outpoint = transparent::OutPoint::from_usize(tx_id, index);
-            self.created_outputs.insert(outpoint, output.clone());
-            pending_outputs.respond(&outpoint, output);
+            self.created_outputs.insert(outpoint, output);
         }
 
         self.spent_outpoints.extend(tx.spent_outpoints());
@@ -230,8 +239,12 @@ impl VerifiedSet {
     ///
     /// [ZIP-401]: https://zips.z.cash/zip-0401
     #[allow(clippy::unwrap_in_result)]
-    pub fn evict_one(&mut self) -> Option<VerifiedUnminedTx> {
+    pub fn evict_one(&mut self) -> Option<EvictedTxs> {
         use rand::distr::{weighted::WeightedIndex, Distribution};
+
+        if self.transactions.is_empty() {
+            return None;
+        }
 
         let (keys, weights): (Vec<transaction::Hash>, Vec<u64>) = self
             .transactions
@@ -247,9 +260,15 @@ impl VerifiedSet {
             .get(dist.sample(&mut rand::rng()))
             .expect("should have a key at every index in the distribution");
 
-        // Removes the randomly selected transaction and all of its dependents from the set,
-        // then returns just the randomly selected transaction
-        self.remove(key_to_remove).pop()
+        // `Self::remove` orders transitively dependent transactions first and `key_to_remove` last.
+        let mut removed = self.remove(key_to_remove);
+        let primary = removed.pop()?;
+        debug_assert_eq!(primary.transaction.id.mined_id(), *key_to_remove);
+
+        Some(EvictedTxs {
+            primary,
+            dependents: removed,
+        })
     }
 
     /// Clears a list of mined transaction ids from the lists of dependencies for

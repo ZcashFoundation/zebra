@@ -905,3 +905,385 @@ fn mempool_tracks_created_pq_outputs_and_transitive_removal() {
     assert_eq!(storage.created_output(&parent_pq_outpoint), None);
     assert_eq!(storage.created_output(&child_pq_outpoint), None);
 }
+
+/// When ZIP-401 eviction selects an unmined 320,000-byte PQ parent whose outputs are spent by a
+/// 320,000-byte 0-conf PQ child:
+/// - only the randomly selected primary victim is added to `RandomlyEvicted` (60m chain-scoped);
+/// - transitively evicted dependents receive a tip-scoped `MissingOutput` rejection cleared on the
+///   next block;
+/// - if inserting the child triggered eviction of its own ancestor, `insert` returns `Err` instead
+///   of falsely reporting `Ok`; and
+/// - `insert_and_evict` reports only previously admitted residents that were evicted.
+#[test]
+fn mempool_transitive_pq_eviction_rejects_dependents_per_tip_and_reports_evicted_residents() {
+    let _init_guard = zebra_test::init();
+
+    let pq_tx_320k = |outpoints: [OutPoint; 2], lock_byte: u8| -> VerifiedUnminedTx {
+        let first_len = 160_000;
+        let probe_second_len = 159_000;
+        let build = |second_len: usize| -> UnminedTx {
+            Arc::new(Transaction::test_v7(
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    transparent::PqInput {
+                        outpoint: outpoints[0],
+                        sequence: u32::MAX,
+                        unlock_script: transparent::Script::new(&vec![lock_byte; first_len]),
+                    },
+                    transparent::PqInput {
+                        outpoint: outpoints[1],
+                        sequence: u32::MAX,
+                        unlock_script: transparent::Script::new(&vec![lock_byte; second_len]),
+                    },
+                ],
+                vec![
+                    transparent::PqOutput::new(
+                        Amount::try_from(20_000).expect("a valid amount"),
+                        bonsai_lock(lock_byte),
+                    ),
+                    transparent::PqOutput::new(
+                        Amount::try_from(20_000).expect("a valid amount"),
+                        bonsai_lock(lock_byte.wrapping_add(1)),
+                    ),
+                ],
+                LockTime::unlocked(),
+                Height(200),
+            ))
+            .into()
+        };
+        let probe = build(probe_second_len);
+        let second_len = probe_second_len + policy::MAX_STANDARD_TX_SIZE - probe.size;
+        assert!(second_len <= policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE);
+        let unmined = build(second_len);
+        assert_eq!(unmined.size, policy::MAX_STANDARD_TX_SIZE);
+        let fee = unmined.conventional_fee;
+        VerifiedUnminedTx::new(unmined, fee, 0, 2, Arc::new(Vec::new()))
+            .expect("the transaction pays its ZIP 317 fee")
+    };
+
+    let parent = pq_tx_320k(
+        [
+            PQ_OUTPOINT,
+            OutPoint {
+                hash: transaction::Hash([0x34; 32]),
+                index: 0,
+            },
+        ],
+        0x11,
+    );
+    let parent_id = parent.transaction.id;
+    let parent_hash = parent_id.mined_id();
+    let parent_outpoints = [
+        OutPoint::from_usize(parent_hash, 0),
+        OutPoint::from_usize(parent_hash, 1),
+    ];
+
+    let child = pq_tx_320k(parent_outpoints, 0x22);
+    let child_id = child.transaction.id;
+    let child_hash = child_id.mined_id();
+    let child_outpoint = OutPoint::from_usize(child_hash, 0);
+
+    assert_eq!(parent.cost(), 320_000);
+    assert_eq!(child.cost(), 320_000);
+
+    // 1. `tx_cost_limit = 320_000`: `parent` fits alone, and inserting `child` forces eviction.
+    // Observe both random draws (`parent` evicted vs `child` evicted).
+    let mut observed_parent_evicted = false;
+    let mut observed_child_evicted = false;
+    for _ in 0..256 {
+        let mut storage = Storage::new(&config::Config {
+            tx_cost_limit: 320_000,
+            eviction_memory_time: EVICTION_MEMORY_TIME,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            storage.insert_and_evict(parent.clone(), Vec::new(), None),
+            (Ok(parent_id), HashSet::new()),
+        );
+
+        let (result, evicted) =
+            storage.insert_and_evict(child.clone(), parent_outpoints.to_vec(), None);
+
+        match result {
+            Err(MempoolError::StorageEffectsTip(SameEffectsTipRejectionError::MissingOutput)) => {
+                observed_parent_evicted = true;
+
+                // Only the previously admitted `parent` is reported in `evicted`; `child` was never
+                // previously admitted and its failure is reported via `Err(MissingOutput)`.
+                assert_eq!(evicted, HashSet::from([parent_id]));
+                assert_eq!(storage.transaction_count(), 0);
+                assert_eq!(storage.total_cost(), 0);
+                assert!(storage.transaction_dependencies().dependencies().is_empty());
+                assert_eq!(storage.created_output(&parent_outpoints[0]), None);
+                assert_eq!(storage.created_output(&child_outpoint), None);
+
+                // `parent` (primary victim) is in 60-minute `RandomlyEvicted`, while `child`
+                // (transitively evicted dependent) has a tip-scoped `MissingOutput` rejection.
+                assert_eq!(
+                    storage.rejection_error(&parent_id),
+                    Some(SameEffectsChainRejectionError::RandomlyEvicted.into()),
+                );
+                assert_eq!(
+                    storage.rejection_error(&child_id),
+                    Some(SameEffectsTipRejectionError::MissingOutput.into()),
+                );
+                assert!(storage.is_rejected_same_effects(&parent_hash));
+                assert!(storage.is_rejected_same_effects(&child_hash));
+
+                // Advancing the chain tip (e.g. `parent` mined in the next block) clears `child`'s
+                // tip-scoped rejection while keeping `parent` in `RandomlyEvicted`, allowing
+                // `child` to enter the mempool immediately.
+                storage.clear_tip_rejections();
+                assert_eq!(
+                    storage.rejection_error(&parent_id),
+                    Some(SameEffectsChainRejectionError::RandomlyEvicted.into()),
+                );
+                assert_eq!(storage.rejection_error(&child_id), None);
+                assert!(!storage.is_rejected_same_effects(&child_hash));
+                assert_eq!(
+                    storage.insert_and_evict(child.clone(), Vec::new(), None),
+                    (Ok(child_id), HashSet::new()),
+                );
+            }
+            Err(MempoolError::StorageEffectsChain(
+                SameEffectsChainRejectionError::RandomlyEvicted,
+            )) => {
+                observed_child_evicted = true;
+                assert!(evicted.is_empty());
+                assert_eq!(storage.transaction_count(), 1);
+                assert!(storage.contains_transaction_exact(&parent_hash));
+                assert!(!storage.contains_transaction_exact(&child_hash));
+            }
+            other => panic!("inserting 320 KB child over 320 KB limit must fail, got {other:?}"),
+        }
+
+        if observed_parent_evicted && observed_child_evicted {
+            break;
+        }
+    }
+    assert!(
+        observed_parent_evicted && observed_child_evicted,
+        "expected both eviction draws in 256 trials: parent={observed_parent_evicted}, child={observed_child_evicted}"
+    );
+
+    // 2. `tx_cost_limit = 640_000`: both `parent` and `child` are previously admitted, and an
+    // independent 320,000-byte transaction evicts `parent` (transitively evicting `child`).
+    let unrelated = pq_tx_320k(
+        [
+            OutPoint {
+                hash: transaction::Hash([0x55; 32]),
+                index: 0,
+            },
+            OutPoint {
+                hash: transaction::Hash([0x56; 32]),
+                index: 0,
+            },
+        ],
+        0x44,
+    );
+    let unrelated_id = unrelated.transaction.id;
+
+    let mut observed_both_residents_evicted = false;
+    for _ in 0..256 {
+        let mut storage = Storage::new(&config::Config {
+            tx_cost_limit: 640_000,
+            eviction_memory_time: EVICTION_MEMORY_TIME,
+            ..Default::default()
+        });
+        assert_eq!(
+            storage.insert(parent.clone(), Vec::new(), None),
+            Ok(parent_id)
+        );
+        assert_eq!(
+            storage.insert(child.clone(), parent_outpoints.to_vec(), None),
+            Ok(child_id),
+        );
+        assert_eq!(storage.transaction_count(), 2);
+
+        let (result, evicted) = storage.insert_and_evict(unrelated.clone(), Vec::new(), None);
+        if result == Ok(unrelated_id) && evicted.contains(&parent_id) {
+            observed_both_residents_evicted = true;
+            assert_eq!(evicted, HashSet::from([parent_id, child_id]));
+            assert_eq!(storage.transaction_count(), 1);
+            assert!(storage.contains_transaction_exact(&unrelated_id.mined_id()));
+            assert_eq!(
+                storage.rejection_error(&parent_id),
+                Some(SameEffectsChainRejectionError::RandomlyEvicted.into()),
+            );
+            assert_eq!(
+                storage.rejection_error(&child_id),
+                Some(SameEffectsTipRejectionError::MissingOutput.into()),
+            );
+            break;
+        }
+    }
+    assert!(
+        observed_both_residents_evicted,
+        "expected parent draw to transitively evict both previously admitted residents"
+    );
+}
+
+/// Expiring a parent transaction must also return and reject its transitively removed 0-conf
+/// dependents (cancelling any pending output waiters on them), and `reject_if_needed_at_tip`
+/// must skip tip-scoped rejections from a stale tip or newly mined parent race while still
+/// caching genuine settled-tip missing-input rejections.
+#[tokio::test]
+async fn mempool_expired_parent_reports_transitive_dependents_and_skips_stale_tip_rejections() {
+    use zebra_chain::{block, parameters::NetworkUpgrade};
+    use zebra_consensus::error::TransactionError;
+
+    let _init_guard = zebra_test::init();
+
+    let v7_tx = |outpoints: &[OutPoint], expiry: Height, tag: u8| -> VerifiedUnminedTx {
+        let unmined: UnminedTx = Arc::new(Transaction::test_v7(
+            Vec::new(),
+            Vec::new(),
+            outpoints
+                .iter()
+                .map(|&outpoint| transparent::PqInput {
+                    outpoint,
+                    sequence: u32::MAX,
+                    unlock_script: transparent::Script::new(&[tag; 64]),
+                })
+                .collect(),
+            vec![transparent::PqOutput::new(
+                Amount::try_from(20_000).expect("valid amount"),
+                bonsai_lock(tag),
+            )],
+            LockTime::unlocked(),
+            expiry,
+        ))
+        .into();
+        let fee = unmined.conventional_fee;
+        VerifiedUnminedTx::new(unmined, fee, 0, 1, Arc::new(Vec::new()))
+            .expect("test transaction pays its ZIP 317 fee")
+    };
+
+    let mut storage = Storage::new(&config::Config {
+        tx_cost_limit: u64::MAX,
+        eviction_memory_time: EVICTION_MEMORY_TIME,
+        ..Default::default()
+    });
+
+    // 1. Transitive expiry: `parent` expires at Height(10), while `child` expires at Height(50).
+    let parent = v7_tx(&[PQ_OUTPOINT], Height(10), 0x31);
+    let parent_id = parent.transaction.id;
+    let parent_outpoint = OutPoint::from_usize(parent_id.mined_id(), 0);
+    let child = v7_tx(&[parent_outpoint], Height(50), 0x32);
+    let child_id = child.transaction.id;
+    let child_outpoint = OutPoint::from_usize(child_id.mined_id(), 0);
+
+    assert_eq!(
+        storage.insert(parent.clone(), Vec::new(), Some(Height(9))),
+        Ok(parent_id)
+    );
+    assert_eq!(
+        storage.insert(child.clone(), vec![parent_outpoint], Some(Height(9))),
+        Ok(child_id)
+    );
+
+    let grandchild_wait = storage.pending_outputs.queue(child_outpoint);
+    assert_eq!(storage.pending_outputs.len(), 1);
+
+    let expired_removed = storage.remove_expired_transactions(Height(10));
+    assert_eq!(
+        expired_removed,
+        HashSet::from([parent_id, child_id]),
+        "remove_expired_transactions must report transitively removed dependents too",
+    );
+    assert_eq!(
+        storage.rejection_error(&parent_id),
+        Some(SameEffectsChainRejectionError::Expired.into()),
+    );
+    assert_eq!(
+        storage.rejection_error(&child_id),
+        Some(SameEffectsTipRejectionError::MissingOutput.into()),
+    );
+    assert_eq!(storage.pending_outputs.len(), 0);
+    let wait_err = grandchild_wait
+        .await
+        .expect_err("cancelled waiter fails fast");
+    assert_eq!(
+        *wait_err.downcast::<TransactionError>().unwrap(),
+        TransactionError::TransparentInputNotFound,
+    );
+
+    // 2. Stale-tip and newly-mined-parent filtering in `reject_if_needed_at_tip`.
+    storage.clear();
+    let tip_a = (Height(100), block::Hash([0xaa; 32]));
+    let tip_b = (Height(101), block::Hash([0xbb; 32]));
+
+    // Stale `expected_tip` must not poison `child` at `tip_b`.
+    storage.reject_if_needed_at_tip(
+        child_id,
+        TransactionDownloadVerifyError::Invalid {
+            error: TransactionError::TransparentInputNotFound,
+            advertiser_addr: None,
+            transaction_upgrade: Some(NetworkUpgrade::Nu8),
+            verification_height: Height(101),
+            expected_tip: Some(tip_a),
+            enqueued_tip_hash: Some(tip_a.1),
+            spent_outpoints: vec![parent_outpoint],
+        },
+        Some(tip_b),
+        Some(tip_b.1),
+    );
+    assert_eq!(storage.rejection_error(&child_id), None);
+
+    // Record `parent` as mined in `tip_b` with `parent_outpoint` left unspent.
+    storage.reject_and_remove_same_effects(
+        &HashSet::from([parent_id.mined_id()]),
+        vec![parent.transaction.transaction.clone()],
+    );
+    storage.clear_tip_rejections();
+
+    // Even if a split-read race reported `tip_b`, `child` spending only `parent_outpoint` (which
+    // is unspent in `tip_b`) is not cached as rejected.
+    storage.reject_if_needed_at_tip(
+        child_id,
+        TransactionDownloadVerifyError::Invalid {
+            error: TransactionError::TransparentInputNotFound,
+            advertiser_addr: None,
+            transaction_upgrade: Some(NetworkUpgrade::Nu8),
+            verification_height: Height(102),
+            expected_tip: Some(tip_b),
+            enqueued_tip_hash: Some(tip_b.1),
+            spent_outpoints: vec![parent_outpoint],
+        },
+        Some(tip_b),
+        Some(tip_b.1),
+    );
+    assert_eq!(storage.rejection_error(&child_id), None);
+
+    // A settled-tip transaction that also spends a genuinely missing second input IS cached in
+    // `tip_rejected_exact` so peers cannot repeatedly force re-downloads.
+    let missing_second = OutPoint {
+        hash: transaction::Hash([0xfe; 32]),
+        index: 0,
+    };
+    let bogus_two_input = v7_tx(&[parent_outpoint, missing_second], Height(150), 0x33);
+    let bogus_id = bogus_two_input.transaction.id;
+    storage.reject_if_needed_at_tip(
+        bogus_id,
+        TransactionDownloadVerifyError::Invalid {
+            error: TransactionError::TransparentInputNotFound,
+            advertiser_addr: None,
+            transaction_upgrade: Some(NetworkUpgrade::Nu8),
+            verification_height: Height(102),
+            expected_tip: Some(tip_b),
+            enqueued_tip_hash: Some(tip_b.1),
+            spent_outpoints: vec![parent_outpoint, missing_second],
+        },
+        Some(tip_b),
+        Some(tip_b.1),
+    );
+    assert_eq!(
+        storage.rejection_error(&bogus_id),
+        Some(
+            ExactTipRejectionError::FailedVerification(TransactionError::TransparentInputNotFound)
+                .into()
+        ),
+    );
+}

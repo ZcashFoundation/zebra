@@ -50,7 +50,7 @@ use tower::{Service, ServiceExt};
 use tracing::Instrument;
 
 use zebra_chain::{
-    block::Height,
+    block::{self, Height},
     parameters::NetworkUpgrade,
     transaction::{self, UnminedTxId, VerifiedUnminedTx},
     transparent,
@@ -129,8 +129,9 @@ pub const MAX_INBOUND_CONCURRENCY_PER_PEER: usize = 5;
 struct CancelDownloadAndVerify;
 
 /// Errors that can occur while downloading and verifying a transaction.
+// Already heap-allocated inside `VerifyResult`, `Downloads::Item`, and `BoxError`.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::large_enum_variant)]
 pub enum TransactionDownloadVerifyError {
     InState,
 
@@ -147,6 +148,12 @@ pub enum TransactionDownloadVerifyError {
         transaction_upgrade: Option<NetworkUpgrade>,
         /// The candidate block height used for mempool consensus verification.
         verification_height: Height,
+        /// The best chain tip reported by the state before verification started.
+        expected_tip: Option<(Height, block::Hash)>,
+        /// The mempool's last seen chain tip hash when this task was queued, if provided.
+        enqueued_tip_hash: Option<block::Hash>,
+        /// Legacy and PQ outpoints spent by the transaction, populated on missing-input failures.
+        spent_outpoints: Vec<transparent::OutPoint>,
     },
 
     NonStandard(NonStandardTransactionError),
@@ -435,13 +442,25 @@ where
     /// When `source` is `Some`, the per-peer cap
     /// [`MAX_INBOUND_CONCURRENCY_PER_PEER`] is enforced; crawler-driven and
     /// locally-pushed transactions pass `None` and are not capped per peer.
-    #[instrument(skip(self, gossiped_tx), fields(txid = %gossiped_tx.id()))]
-    #[allow(clippy::unwrap_in_result)]
     pub fn download_if_needed_and_verify(
         &mut self,
         gossiped_tx: Gossip,
         source: Option<SocketAddr>,
+        rsp_tx: Option<oneshot::Sender<Result<(), BoxError>>>,
+    ) -> Result<(), MempoolError> {
+        self.download_if_needed_and_verify_with_tip(gossiped_tx, source, rsp_tx, None)
+    }
+
+    /// Queue a transaction for download (if needed) and verification, recording the mempool's
+    /// `enqueued_tip_hash` so stale-tip verification errors are not cached after a tip advance.
+    #[instrument(skip(self, gossiped_tx), fields(txid = %gossiped_tx.id()))]
+    #[allow(clippy::unwrap_in_result)]
+    pub(super) fn download_if_needed_and_verify_with_tip(
+        &mut self,
+        gossiped_tx: Gossip,
+        source: Option<SocketAddr>,
         mut rsp_tx: Option<oneshot::Sender<Result<(), BoxError>>>,
+        enqueued_tip_hash: Option<block::Hash>,
     ) -> Result<(), MempoolError> {
         let txid = gossiped_tx.id();
 
@@ -507,16 +526,17 @@ where
 
             trace!(?txid, "transaction is not in best chain");
 
-            let (tip_height, next_height) = match state.oneshot(zs::Request::Tip).await {
+            let (expected_tip, next_height) = match state.oneshot(zs::Request::Tip).await {
                 Ok(zs::Response::Tip(None)) => Ok((None, Height(0))),
-                Ok(zs::Response::Tip(Some((height, _hash)))) => {
+                Ok(zs::Response::Tip(Some((height, hash)))) => {
                     let next_height =
                         (height + 1).expect("valid heights are far below the maximum");
-                    Ok((Some(height), next_height))
+                    Ok((Some((height, hash)), next_height))
                 }
                 Ok(_) => unreachable!("wrong response"),
                 Err(e) => Err(TransactionDownloadVerifyError::StateError(e.into())),
             }?;
+            let tip_height = expected_tip.map(|(height, _)| height);
 
             trace!(?txid, ?next_height, "got next height");
 
@@ -590,11 +610,24 @@ where
             // Hide the transaction data to avoid filling the logs
             trace!(?txid, result = ?result.as_ref().map(|_tx| ()), "verified transaction for the mempool");
 
-            result.map_err(|error| TransactionDownloadVerifyError::Invalid {
-                error: error.into(),
-                advertiser_addr,
-                transaction_upgrade,
-                verification_height: next_height,
+            result.map_err(|error| {
+                let error: zebra_consensus::error::TransactionError = error.into();
+                let spent_outpoints = matches!(
+                    error,
+                    zebra_consensus::error::TransactionError::TransparentInputNotFound
+                )
+                .then(|| tx.transaction.spent_outpoints().collect())
+                .unwrap_or_default();
+
+                TransactionDownloadVerifyError::Invalid {
+                    error,
+                    advertiser_addr,
+                    transaction_upgrade,
+                    verification_height: next_height,
+                    expected_tip,
+                    enqueued_tip_hash,
+                    spent_outpoints,
+                }
             })
         }
         .map_ok(|(tx, spent_mempool_outpoints, tip_height)| {
@@ -618,6 +651,8 @@ where
         let results_sender = self.results_sender.clone();
         let task = tokio::spawn(async move {
             let fut = tokio::time::timeout(RATE_LIMIT_DELAY, fut);
+            let mut pending_err_rsp: Option<(oneshot::Sender<Result<(), BoxError>>, BoxError)> =
+                None;
 
             // Prefer the cancel handle if both are ready.
             let result = tokio::select! {
@@ -626,7 +661,7 @@ where
                     trace!("task cancelled prior to completion");
                     metrics::counter!("mempool.cancelled.verify.tasks.total").increment(1);
                     if let Some(rsp_tx) = rsp_tx.take() {
-                        let _ = rsp_tx.send(Err("verification cancelled".into()));
+                        pending_err_rsp = Some((rsp_tx, "verification cancelled".into()));
                     }
 
                     Ok(Err(Box::new((TransactionDownloadVerifyError::Cancelled, txid))))
@@ -635,7 +670,10 @@ where
                     verification
                         .inspect_err(|_elapsed| {
                             if let Some(rsp_tx) = rsp_tx.take() {
-                                let _ = rsp_tx.send(Err("timeout waiting for verification result".into()));
+                                pending_err_rsp = Some((
+                                    rsp_tx,
+                                    "timeout waiting for verification result".into(),
+                                ));
                             }
                         })
                         .map_err(|elapsed| (txid, elapsed))
@@ -649,7 +687,7 @@ where
                                             tx_id,
                                             error: tx_verifier_error.clone(),
                                         };
-                                        let _ = rsp_tx.send(Err(error.into()));
+                                        pending_err_rsp = Some((rsp_tx, error.into()));
                                     };
 
                                     Err(Box::new((tx_verifier_error, tx_id)))
@@ -659,8 +697,10 @@ where
                 },
             };
 
-            // Queue before notifying: the woken mempool must see the result even if this task
-            // has not exited yet. A dropped downloader needs no notification.
+            // Queue before notifying or answering `rsp_tx`: the woken mempool or retrying caller
+            // must see the result in `results` (so `poll_ready` drains it and releases
+            // `cancel_handles`) even if this task has not exited yet. A dropped downloader needs
+            // no notification.
             //
             // Only a verified transaction can be stored and announced. Failures wait for the next
             // mempool request or the queue checker's backstop, so each one doesn't trigger its own
@@ -668,6 +708,9 @@ where
             let is_verified = matches!(result, Ok(Ok(_)));
             if results_sender.send(result).is_ok() && is_verified {
                 transaction_verified.notify_one();
+            }
+            if let Some((rsp_tx, err)) = pending_err_rsp {
+                let _ = rsp_tx.send(Err(err));
             }
         });
 

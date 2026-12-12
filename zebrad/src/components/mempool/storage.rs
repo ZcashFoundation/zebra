@@ -18,13 +18,16 @@ use thiserror::Error;
 
 use zcash_script::solver;
 use zebra_chain::{
-    block::Height,
+    block::{self, Height},
     transaction::{self, Hash, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
     transparent,
 };
 use zebra_node_services::mempool::TransactionDependencies;
 
-use self::{eviction_list::EvictionList, verified_set::VerifiedSet};
+use self::{
+    eviction_list::EvictionList,
+    verified_set::{EvictedTxs, VerifiedSet},
+};
 use super::{
     config, downloads::TransactionDownloadVerifyError, pending_outputs::PendingOutputs,
     MempoolError,
@@ -301,6 +304,12 @@ pub struct Storage {
     // fields, then we can use an `EvictionList` just for the evicted list.
     chain_rejected_same_effects: HashMap<SameEffectsChainRejectionError, EvictionList>,
 
+    /// Transparent and PQ outpoints newly created and left unspent by the latest mined tip block.
+    ///
+    /// Used to avoid caching a false `TransparentInputNotFound` tip rejection when an in-flight
+    /// child missed its parent in state right before the parent was mined.
+    tip_mined_unspent_outpoints: HashSet<transparent::OutPoint>,
+
     /// The mempool transaction eviction age limit.
     /// Same as [`config::Config::eviction_memory_time`].
     eviction_memory_time: Duration,
@@ -333,6 +342,7 @@ impl Storage {
             tip_rejected_exact: Default::default(),
             tip_rejected_same_effects: Default::default(),
             chain_rejected_same_effects: Default::default(),
+            tip_mined_unspent_outpoints: Default::default(),
         }
     }
 
@@ -462,8 +472,10 @@ impl Storage {
     /// prevent this transaction from being inserted.
     /// These errors should not be propagated to peers, because the transactions are valid.
     ///
-    /// If inserting this transaction evicts other transactions, they will be tracked
-    /// as [`SameEffectsChainRejectionError::RandomlyEvicted`].
+    /// If inserting this transaction evicts other transactions, the randomly selected victim is
+    /// tracked as [`SameEffectsChainRejectionError::RandomlyEvicted`], and any transitively
+    /// evicted dependents are tracked for the current tip as
+    /// [`SameEffectsTipRejectionError::MissingOutput`].
     #[allow(clippy::unwrap_in_result)]
     pub fn insert(
         &mut self,
@@ -471,6 +483,19 @@ impl Storage {
         spent_mempool_outpoints: Vec<transparent::OutPoint>,
         height: Option<Height>,
     ) -> Result<UnminedTxId, MempoolError> {
+        self.insert_and_evict(tx, spent_mempool_outpoints, height).0
+    }
+
+    /// Insert a [`VerifiedUnminedTx`] into the mempool, caching any rejections, and return
+    /// both the insertion outcome for `tx` and the IDs of any **previously stored** transactions
+    /// that were evicted during this call (excluding `tx` itself if `tx` was immediately evicted).
+    #[allow(clippy::unwrap_in_result)]
+    pub(super) fn insert_and_evict(
+        &mut self,
+        tx: VerifiedUnminedTx,
+        spent_mempool_outpoints: Vec<transparent::OutPoint>,
+        height: Option<Height>,
+    ) -> (Result<UnminedTxId, MempoolError>, HashSet<UnminedTxId>) {
         // # Security
         //
         // This method must call `reject`, rather than modifying the rejection lists directly.
@@ -486,7 +511,7 @@ impl Storage {
                 "returning cached error for transaction",
             );
 
-            return Err(error);
+            return (Err(error), HashSet::new());
         }
 
         // If `tx` is already in the mempool, we don't change anything.
@@ -500,20 +525,17 @@ impl Storage {
                 "returning InMempool error for transaction that is already in the mempool",
             );
 
-            return Err(MempoolError::InMempool);
+            return (Err(MempoolError::InMempool), HashSet::new());
         }
 
         // Check that the transaction is standard.
-        self.reject_if_non_standard_tx(&tx)?;
+        if let Err(error) = self.reject_if_non_standard_tx(&tx) {
+            return (Err(error), HashSet::new());
+        }
 
         // Then, we try to insert into the pool. If this fails the transaction is rejected.
         let mut result = Ok(unmined_tx_id);
-        if let Err(rejection_error) = self.verified.insert(
-            tx,
-            spent_mempool_outpoints,
-            &mut self.pending_outputs,
-            height,
-        ) {
+        if let Err(rejection_error) = self.verified.insert(tx, spent_mempool_outpoints, height) {
             tracing::debug!(
                 ?tx_id,
                 ?rejection_error,
@@ -525,6 +547,8 @@ impl Storage {
             self.reject(unmined_tx_id, rejection_error.clone().into());
             result = Err(rejection_error.into());
         }
+
+        let mut evicted_previously_admitted = HashSet::new();
 
         // Once inserted, we evict transactions over the pool size limit per [ZIP-401];
         //
@@ -542,25 +566,58 @@ impl Storage {
             // > EvictTransaction MUST do the following:
             // > Select a random transaction to evict, with probability in direct proportion to
             // > eviction weight. (...) Remove it from the mempool.
-            let victim_tx = self
+            let EvictedTxs {
+                primary,
+                dependents,
+            } = self
                 .verified
                 .evict_one()
-                .expect("mempool is empty, but was expected to be full");
+                .expect("verified set is non-empty because total_cost exceeds tx_cost_limit");
 
             // > Add the txid and the current time to RecentlyEvicted, dropping the oldest entry in
             // > RecentlyEvicted if necessary to keep it to at most `eviction_memory_entries entries`.
+            //
+            // Only the randomly selected primary victim is added to ZIP-401 `RecentlyEvicted`.
+            // Transitively evicted 0-conf dependents were removed only because their ancestor's
+            // unmined output left the mempool, so they receive a tip-scoped `MissingOutput`
+            // rejection that clears on the next block.
+            let primary_id = primary.transaction.id;
             self.reject(
-                victim_tx.transaction.id,
+                primary_id,
                 SameEffectsChainRejectionError::RandomlyEvicted.into(),
             );
-
-            // If this transaction gets evicted, set its result to the same error
-            if victim_tx.transaction.id == unmined_tx_id {
+            if primary_id == unmined_tx_id {
                 result = Err(SameEffectsChainRejectionError::RandomlyEvicted.into());
+            } else {
+                evicted_previously_admitted.insert(primary_id);
+            }
+
+            for dependent in dependents {
+                let dependent_id = dependent.transaction.id;
+                self.reject(
+                    dependent_id,
+                    SameEffectsTipRejectionError::MissingOutput.into(),
+                );
+                if dependent_id == unmined_tx_id {
+                    result = Err(SameEffectsTipRejectionError::MissingOutput.into());
+                } else {
+                    evicted_previously_admitted.insert(dependent_id);
+                }
             }
         }
 
-        result
+        if result.is_ok() && !self.pending_outputs.is_empty() {
+            if let Some(inserted_tx) = self.verified.transactions().get(&tx_id) {
+                for (index, output) in
+                    transparent::created_outputs(&inserted_tx.transaction.transaction)
+                {
+                    let outpoint = transparent::OutPoint::from_usize(tx_id, index);
+                    self.pending_outputs.respond(&outpoint, output);
+                }
+            }
+        }
+
+        (result, evicted_previously_admitted)
     }
 
     /// Remove transactions from the mempool via exact [`UnminedTxId`].
@@ -608,6 +665,22 @@ impl Storage {
         mined_ids: &HashSet<transaction::Hash>,
         transactions: Vec<Arc<Transaction>>,
     ) -> RemovedTransactionIds {
+        let computed_hashes: Vec<transaction::Hash> = if mined_ids.is_empty() {
+            Vec::new()
+        } else {
+            transactions.iter().map(|tx| tx.hash()).collect()
+        };
+        self.reject_and_remove_same_effects_with_hashes(mined_ids, &computed_hashes, transactions)
+    }
+
+    /// Like [`Self::reject_and_remove_same_effects`], reusing precomputed `transaction_hashes`
+    /// aligned with `transactions` when available.
+    pub(super) fn reject_and_remove_same_effects_with_hashes(
+        &mut self,
+        mined_ids: &HashSet<transaction::Hash>,
+        transaction_hashes: &[transaction::Hash],
+        transactions: Vec<Arc<Transaction>>,
+    ) -> RemovedTransactionIds {
         let removed_mined = self
             .verified
             .remove_all_that(|tx| mined_ids.contains(&tx.transaction.id.mined_id()));
@@ -616,6 +689,26 @@ impl Storage {
             .iter()
             .flat_map(|tx| tx.spent_outpoints())
             .collect();
+        self.tip_mined_unspent_outpoints = if mined_ids.is_empty() {
+            HashSet::new()
+        } else {
+            transactions
+                .iter()
+                .enumerate()
+                .filter_map(|(tx_idx, tx)| {
+                    let tx_id = transaction_hashes
+                        .get(tx_idx)
+                        .copied()
+                        .unwrap_or_else(|| tx.hash());
+                    mined_ids.contains(&tx_id).then_some((tx_id, tx))
+                })
+                .flat_map(|(tx_id, tx)| {
+                    transparent::created_outputs(tx)
+                        .map(move |(index, _)| transparent::OutPoint::from_usize(tx_id, index))
+                })
+                .filter(|outpoint| !spent_outpoints.contains(outpoint))
+                .collect()
+        };
         let sprout_nullifiers: HashSet<_> = transactions
             .iter()
             .flat_map(|tx| tx.sprout_nullifiers().collect::<Vec<_>>())
@@ -693,6 +786,7 @@ impl Storage {
         self.pending_outputs.clear();
         self.tip_rejected_same_effects.clear();
         self.chain_rejected_same_effects.clear();
+        self.tip_mined_unspent_outpoints.clear();
         self.update_rejected_metrics();
     }
 
@@ -863,16 +957,20 @@ impl Storage {
                 self.tip_rejected_exact.insert(tx_id, e);
             }
             RejectionError::SameEffectsTip(e) => {
-                self.tip_rejected_same_effects.insert(tx_id.mined_id(), e);
+                let mined_id = tx_id.mined_id();
+                self.tip_rejected_same_effects.insert(mined_id, e);
+                self.pending_outputs.cancel(&mined_id);
             }
             RejectionError::SameEffectsChain(e) => {
+                let mined_id = tx_id.mined_id();
                 let eviction_memory_time = self.eviction_memory_time;
                 self.chain_rejected_same_effects
                     .entry(e)
                     .or_insert_with(|| {
                         EvictionList::new(MAX_EVICTION_MEMORY_ENTRIES, eviction_memory_time)
                     })
-                    .insert(tx_id.mined_id());
+                    .insert(mined_id);
+                self.pending_outputs.cancel(&mined_id);
             }
             RejectionError::NonStandardTransaction(e) => {
                 // Non-standard transactions are rejected based on their exact
@@ -920,6 +1018,16 @@ impl Storage {
             .filter(move |txid| self.contains_rejected(txid))
     }
 
+    /// Returns `true` if any transaction with `tx_id` (regardless of authorization digest)
+    /// is currently rejected for the current tip or chain.
+    pub(super) fn is_rejected_same_effects(&self, tx_id: &transaction::Hash) -> bool {
+        self.tip_rejected_same_effects.contains_key(tx_id)
+            || self
+                .chain_rejected_same_effects
+                .values()
+                .any(|set| set.contains_key(tx_id))
+    }
+
     /// Returns `true` if a transaction matching the supplied [`UnminedTxId`] is in
     /// the mempool rejected list.
     ///
@@ -930,7 +1038,25 @@ impl Storage {
 
     /// Add a transaction that failed download and verification to the rejected list
     /// if needed, depending on the reason for the failure.
+    #[allow(dead_code)]
     pub fn reject_if_needed(&mut self, tx_id: UnminedTxId, e: TransactionDownloadVerifyError) {
+        let current_tip = match &e {
+            TransactionDownloadVerifyError::Invalid { expected_tip, .. } => *expected_tip,
+            _ => None,
+        };
+        self.reject_if_needed_at_tip(tx_id, e, current_tip, None);
+    }
+
+    /// Add a transaction that failed download and verification to the rejected list if needed,
+    /// skipping tip-scoped consensus rejections whose verification ran against a stale chain tip
+    /// or missed inputs that were concurrently mined onto the current tip.
+    pub(super) fn reject_if_needed_at_tip(
+        &mut self,
+        tx_id: UnminedTxId,
+        e: TransactionDownloadVerifyError,
+        current_tip: Option<(Height, block::Hash)>,
+        last_seen_tip_hash: Option<block::Hash>,
+    ) {
         match e {
             // Rejecting a transaction already in state would speed up further
             // download attempts without checking the state. However it would
@@ -950,9 +1076,55 @@ impl Storage {
             // upgrade, etc. No reason to reject it.
             TransactionDownloadVerifyError::Cancelled => {}
 
-            // Consensus verification failed. Reject transaction to avoid
-            // having to download and verify it again just for it to fail again.
-            TransactionDownloadVerifyError::Invalid { error, .. }  => {
+            // Consensus verification failed. Reject transaction for the current tip only if the
+            // tip did not advance while the verification task was in flight.
+            TransactionDownloadVerifyError::Invalid {
+                error,
+                expected_tip,
+                enqueued_tip_hash,
+                spent_outpoints,
+                ..
+            } => {
+                let verified_at_current_tip = expected_tip == current_tip
+                    && match (expected_tip, last_seen_tip_hash) {
+                        (Some((_, tip_hash)), Some(seen_hash)) => tip_hash == seen_hash,
+                        _ => true,
+                    }
+                    && match (enqueued_tip_hash, last_seen_tip_hash) {
+                        (Some(enqueued_hash), Some(seen_hash)) => enqueued_hash == seen_hash,
+                        _ => true,
+                    };
+                if !verified_at_current_tip {
+                    tracing::debug!(
+                        ?tx_id,
+                        ?expected_tip,
+                        ?enqueued_tip_hash,
+                        ?current_tip,
+                        ?last_seen_tip_hash,
+                        "skipping tip rejection for transaction verified against a stale chain tip",
+                    );
+                    return;
+                }
+
+                // If every input spent by `tx_id` currently exists as an unspent output created by
+                // the latest tip block or by a resident mempool transaction, `TransparentInputNotFound`
+                // came from an in-flight read racing parent commit, so do not poison the child.
+                if matches!(
+                    error,
+                    zebra_consensus::error::TransactionError::TransparentInputNotFound
+                ) && !spent_outpoints.is_empty()
+                    && spent_outpoints.iter().all(|outpoint| {
+                        self.tip_mined_unspent_outpoints.contains(outpoint)
+                            || self.created_output(outpoint).is_some()
+                    })
+                {
+                    tracing::debug!(
+                        ?tx_id,
+                        "skipping tip rejection for TransparentInputNotFound whose inputs are now available",
+                    );
+                    return;
+                }
+
                 self.reject(tx_id, ExactTipRejectionError::FailedVerification(error).into())
             }
 
@@ -974,33 +1146,33 @@ impl Storage {
         &mut self,
         tip_height: zebra_chain::block::Height,
     ) -> HashSet<UnminedTxId> {
-        let mut tx_ids = HashSet::new();
-        let mut unmined_tx_ids = HashSet::new();
+        let mut expired_ids = HashSet::new();
 
         for (&tx_id, tx) in self.transactions() {
             if let Some(expiry_height) = tx.transaction.transaction.expiry_height() {
                 if tip_height >= expiry_height {
-                    tx_ids.insert(tx_id);
-                    unmined_tx_ids.insert(tx.transaction.id);
+                    expired_ids.insert(tx_id);
                 }
             }
         }
 
         // expiry height is effecting data, so we match by non-malleable TXID
-        self.verified
-            .remove_all_that(|tx| tx_ids.contains(&tx.transaction.id.mined_id()));
+        let removed_tx_ids = self
+            .verified
+            .remove_all_that(|tx| expired_ids.contains(&tx.transaction.id.mined_id()));
 
-        // also reject it
-        for id in tx_ids {
-            self.reject(
-                // It's okay to omit the auth digest here as we know that `reject()` will always
-                // use mined ids for `SameEffectsChainRejectionError`s.
-                UnminedTxId::Legacy(id),
-                SameEffectsChainRejectionError::Expired.into(),
-            );
+        // Reject directly expired transactions across the chain, and reject any transitively
+        // removed dependents for the current tip so pending output waiters wake immediately.
+        for &removed_id in &removed_tx_ids {
+            let reason = if expired_ids.contains(&removed_id.mined_id()) {
+                SameEffectsChainRejectionError::Expired.into()
+            } else {
+                SameEffectsTipRejectionError::MissingOutput.into()
+            };
+            self.reject(removed_id, reason);
         }
 
-        unmined_tx_ids
+        removed_tx_ids
     }
 
     /// Check if transaction should be downloaded and/or verified.

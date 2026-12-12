@@ -408,8 +408,7 @@ impl Mempool {
         chain_tip_change: ChainTipChange,
         misbehavior_sender: mpsc::Sender<zn::MisbehaviorReport>,
     ) -> (Self, MempoolTxSubscriber, Arc<Notify>) {
-        let (transaction_sender, _) =
-            tokio::sync::broadcast::channel(gossip::MAX_CHANGES_BEFORE_SEND * 2);
+        let (transaction_sender, _) = tokio::sync::broadcast::channel(gossip::CHANNEL_CAPACITY);
         let transaction_subscriber = MempoolTxSubscriber::new(transaction_sender.clone());
         let transaction_verified = Arc::new(Notify::new());
 
@@ -758,7 +757,12 @@ impl Service<Request> for Mempool {
 
             // Re-verify the transactions that were pending or valid at the previous tip.
             // This saves us the time and data needed to re-download them.
-            if let ActiveState::Enabled { tx_downloads, .. } = &mut self.active_state {
+            if let ActiveState::Enabled {
+                tx_downloads,
+                last_seen_tip_hash,
+                ..
+            } = &mut self.active_state
+            {
                 info!(
                     transactions = tx_retries.len(),
                     "re-verifying mempool transactions after a chain fork"
@@ -767,7 +771,12 @@ impl Service<Request> for Mempool {
                 for tx in tx_retries {
                     // This is just an efficiency optimisation, so we don't care if queueing
                     // transaction requests fails.
-                    let _result = tx_downloads.download_if_needed_and_verify(tx, None, None);
+                    let _result = tx_downloads.download_if_needed_and_verify_with_tip(
+                        tx,
+                        None,
+                        None,
+                        Some(*last_seen_tip_hash),
+                    );
                 }
             }
 
@@ -787,7 +796,12 @@ impl Service<Request> for Mempool {
             let mut invalidated_ids = HashSet::<_>::new();
             let mut mined_mempool_ids = HashSet::<_>::new();
 
-            let best_tip_height = self.latest_chain_tip.best_tip_height();
+            let best_tip = self.latest_chain_tip.best_tip_height_and_hash();
+            let best_tip_height = best_tip.map(|(height, _)| height);
+            let effective_tip_hash = match tip_action.as_ref() {
+                Some(TipAction::Grow { block }) => block.hash,
+                _ => *last_seen_tip_hash,
+            };
 
             // Clean up completed download tasks and add to mempool if successful.
             while let Poll::Ready(Some(result)) = pin!(&mut *tx_downloads).poll_next(cx) {
@@ -805,13 +819,22 @@ impl Service<Request> for Mempool {
                         // mempool's verification. See `VerifiedUnminedTx::height`.
                         if best_tip_height == expected_tip_height {
                             let tx_id = tx.transaction.id;
-                            let insert_result =
-                                storage.insert(tx, spent_mempool_outpoints, best_tip_height);
+                            let (insert_result, evicted_ids) = storage.insert_and_evict(
+                                tx,
+                                spent_mempool_outpoints,
+                                best_tip_height,
+                            );
 
                             tracing::trace!(
                                 ?insert_result,
+                                ?evicted_ids,
                                 "got Ok(_) transaction verify, tried to store",
                             );
+
+                            for &evicted_id in &evicted_ids {
+                                send_to_peers_ids.remove(&evicted_id);
+                            }
+                            invalidated_ids.extend(evicted_ids);
 
                             if let Ok(inserted_id) = insert_result {
                                 // Save transaction ids that we will send to peers
@@ -829,10 +852,11 @@ impl Service<Request> for Mempool {
                             tracing::trace!("chain grew during tx verification, retrying ..",);
 
                             // We don't care if re-queueing the transaction request fails.
-                            let _result = tx_downloads.download_if_needed_and_verify(
+                            let _result = tx_downloads.download_if_needed_and_verify_with_tip(
                                 tx.transaction.into(),
                                 None,
                                 rsp_tx,
+                                Some(effective_tip_hash),
                             );
                         }
                     }
@@ -843,6 +867,7 @@ impl Service<Request> for Mempool {
                             advertiser_addr: Some(advertiser_addr),
                             transaction_upgrade,
                             verification_height,
+                            ..
                         } = &error
                         {
                             let score = adjusted_mempool_misbehavior_score(
@@ -867,7 +892,12 @@ impl Service<Request> for Mempool {
                         metrics::counter!("mempool.failed.verify.tasks.total", "reason" => error.metric_label()).increment(1);
 
                         invalidated_ids.insert(tx_id);
-                        storage.reject_if_needed(tx_id, error);
+                        storage.reject_if_needed_at_tip(
+                            tx_id,
+                            error,
+                            best_tip,
+                            Some(effective_tip_hash),
+                        );
                     }
                     Err((tx_id, _elapsed)) => {
                         tracing::info!(
@@ -894,8 +924,12 @@ impl Service<Request> for Mempool {
                 tx_downloads.cancel(&mined_ids);
                 storage.clear_mined_dependencies(&mined_ids);
 
-                let storage::RemovedTransactionIds { mined, invalidated } =
-                    storage.reject_and_remove_same_effects(&mined_ids, block.transactions);
+                let storage::RemovedTransactionIds { mined, invalidated } = storage
+                    .reject_and_remove_same_effects_with_hashes(
+                        &mined_ids,
+                        &block.transaction_hashes,
+                        block.transactions,
+                    );
 
                 // Clear any transaction rejections if they might have become valid after
                 // the new block was added to the tip.
@@ -1073,11 +1107,21 @@ impl Service<Request> for Mempool {
                 Request::AwaitOutput(outpoint) => {
                     trace!(?req, "got mempool request");
 
-                    let response_fut = storage.pending_outputs.queue(outpoint);
-
                     if let Some(output) = storage.created_output(&outpoint) {
-                        storage.pending_outputs.respond(&outpoint, output)
+                        storage.pending_outputs.respond(&outpoint, output.clone());
+                        trace!("answered mempool request");
+                        return async move { Ok(Response::UnspentOutput(output)) }.boxed();
                     }
+
+                    if storage.is_rejected_same_effects(&outpoint.hash) {
+                        trace!(?req, "rejected AwaitOutput for rejected transaction");
+                        return async move {
+                            Err(TransactionError::TransparentInputNotFound.into())
+                        }
+                        .boxed();
+                    }
+
+                    let response_fut = storage.pending_outputs.queue(outpoint);
 
                     trace!("answered mempool request");
 
@@ -1125,10 +1169,11 @@ impl Service<Request> for Mempool {
                                 > {
                                     let (rsp_tx, rsp_rx) = oneshot::channel();
                                     storage.should_download_or_verify(gossiped_tx.id())?;
-                                    tx_downloads.download_if_needed_and_verify(
+                                    tx_downloads.download_if_needed_and_verify_with_tip(
                                         gossiped_tx,
                                         None,
                                         Some(rsp_tx),
+                                        Some(*last_seen_tip_hash),
                                     )?;
 
                                     Ok(rsp_rx)
@@ -1153,10 +1198,11 @@ impl Service<Request> for Mempool {
                         if storage.should_download_or_verify(candidate.id()).is_err() {
                             continue;
                         }
-                        let _ = tx_downloads.download_if_needed_and_verify(
+                        let _ = tx_downloads.download_if_needed_and_verify_with_tip(
                             candidate,
                             Some(source),
                             None,
+                            Some(*last_seen_tip_hash),
                         );
                     }
 

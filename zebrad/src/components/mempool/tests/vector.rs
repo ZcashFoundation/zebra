@@ -4520,3 +4520,1055 @@ async fn mempool_chains_unmined_pq_spends_and_rejects_cross_kind_unmined_spends(
     checker_handle.abort();
     Ok(())
 }
+
+/// Builds a signed, consensus-valid V7 PQ transaction of exact `target_size` bytes spending
+/// two specified PQ coins into `pq_outputs` while paying `fee` zatoshis.
+fn signed_v7_pq_spend_of_size(
+    target_size: usize,
+    key: &zebra_chain::transaction::PqSigningKey,
+    body: &[u8],
+    spent_coins: [(OutPoint, transparent::PqOutput); 2],
+    pq_outputs: Vec<transparent::PqOutput>,
+    fee: u64,
+) -> zebra_chain::transaction::UnminedTx {
+    use zcash_script::pq;
+    use zebra_chain::{
+        serialization::ZcashSerialize as _,
+        transaction::{test_signing_pq::pq_unlock_script, SigHasher},
+    };
+
+    let build_v7 = |scripts: [transparent::Script; 2]| -> Transaction {
+        let pq_inputs = spent_coins
+            .iter()
+            .zip(scripts)
+            .map(|((outpoint, _), unlock_script)| transparent::PqInput {
+                outpoint: *outpoint,
+                sequence: u32::MAX,
+                unlock_script,
+            })
+            .collect();
+        balanced_v7_tx(Vec::new(), Vec::new(), pq_inputs, pq_outputs.clone(), fee)
+    };
+
+    let unsigned = build_v7([transparent::Script::new(&[]), transparent::Script::new(&[])]);
+    let sighasher = SigHasher::new(
+        &unsigned,
+        NetworkUpgrade::Nu8,
+        Arc::new(Vec::new()),
+        Arc::new(spent_coins.to_vec()),
+    )
+    .unwrap();
+    let sig0 = key.sign_pq_input(&sighasher, 0);
+    let sig1 = key.sign_pq_input(&sighasher, 1);
+
+    let make_script = |sig: &[u8], last_filler: usize| {
+        assert!((256..=pq::MAX_ARGUMENT_BYTES).contains(&last_filler));
+        let full_filler = vec![0x33; pq::MAX_ARGUMENT_BYTES];
+        let tail_filler = vec![0x33; last_filler];
+        let mut args: Vec<&[u8]> = Vec::with_capacity(21);
+        args.push(sig);
+        args.extend(std::iter::repeat_n(full_filler.as_slice(), 19));
+        args.push(tail_filler.as_slice());
+        let script = pq_unlock_script(&args, body);
+        assert!(script.as_raw_bytes().len() <= tx::check::MAX_STANDARD_PQ_SCRIPTSIG_SIZE);
+        script
+    };
+
+    let first_last_filler = 3_500;
+    let probe_last_filler = 3_500;
+    let probe = build_v7([
+        make_script(&sig0, first_last_filler),
+        make_script(&sig1, probe_last_filler),
+    ]);
+    let probe_size = probe.zcash_serialized_size();
+    let second_last_filler = if target_size >= probe_size {
+        probe_last_filler + (target_size - probe_size)
+    } else {
+        probe_last_filler - (probe_size - target_size)
+    };
+    let signed = build_v7([
+        make_script(&sig0, first_last_filler),
+        make_script(&sig1, second_last_filler),
+    ]);
+    let unmined: zebra_chain::transaction::UnminedTx = Arc::new(signed).into();
+    assert_eq!(unmined.size, target_size);
+    unmined
+}
+
+/// Regression test for 0-conf post-quantum transitive eviction under `tx_cost_limit` pressure:
+/// - when inserting a 320,000-byte V7 0-conf PQ child `C` evicts its 320,000-byte unmined PQ
+///   parent `P`, `Mempool` returns `Err(MissingOutput)` to `C`'s caller, never announces `C` as
+///   `Added`/gossiped, emits `Invalidated` for evicted `P`, fails `AwaitOutput` fast on `P`
+///   without stalling 60s or scoring peers, and admits `C` once `P` is mined in the next block;
+/// - when both `P` and `C` were previously admitted and an independent 320,000-byte PQ transaction
+///   `D` evicts `P`, `Mempool` emits `Added({D})` and `Invalidated({P, C})` containing only the
+///   previously admitted evicted transactions.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempool_pq_transitive_eviction_propagates_invalidations_and_readmits_child_after_parent_mined(
+) -> Result<(), Report> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zebra_chain::transaction::{test_signing_pq::pq_unlock_script, PqSigningKey, SigHasher};
+
+    let _init_guard = zebra_test::init();
+
+    let nu8 = 10;
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu8: Some(nu8),
+            ..Default::default()
+        });
+
+    const OP_2DROP: u8 = 0x6d;
+    let key = PqSigningKey::from_seed(&[0x61; PqSigningKey::SEED_BYTES]);
+    let mut body = vec![OP_2DROP; 10];
+    body.extend(key.body());
+    let lock = transparent::PqLock {
+        format: transparent::PqFormat::ZERO,
+        scheme: transparent::PqScheme::BONSAI,
+        commitment: transparent::pq_commitment(&body),
+    };
+
+    let root_coin = transparent::PqOutput::new(Amount::try_from(50_000_000)?, lock);
+    let root_outpoints = [
+        OutPoint {
+            hash: zebra_chain::transaction::Hash([0x71; 32]),
+            index: 0,
+        },
+        OutPoint {
+            hash: zebra_chain::transaction::Hash([0x72; 32]),
+            index: 1,
+        },
+    ];
+
+    let parent_pq_out = transparent::PqOutput::new(Amount::try_from(45_000_000)?, lock);
+    let parent = signed_v7_pq_spend_of_size(
+        tx::check::MAX_STANDARD_TX_SIZE,
+        &key,
+        &body,
+        [
+            (root_outpoints[0], root_coin),
+            (root_outpoints[1], root_coin),
+        ],
+        vec![parent_pq_out, parent_pq_out],
+        10_000_000,
+    );
+    let parent_hash = parent.id.mined_id();
+    let parent_outpoints = [
+        OutPoint {
+            hash: parent_hash,
+            index: 0,
+        },
+        OutPoint {
+            hash: parent_hash,
+            index: 1,
+        },
+    ];
+
+    let child_pq_out = transparent::PqOutput::new(Amount::try_from(80_000_000)?, lock);
+    let child = signed_v7_pq_spend_of_size(
+        tx::check::MAX_STANDARD_TX_SIZE,
+        &key,
+        &body,
+        [
+            (parent_outpoints[0], parent_pq_out),
+            (parent_outpoints[1], parent_pq_out),
+        ],
+        vec![child_pq_out],
+        10_000_000,
+    );
+
+    // Compact PQ sibling spending `parent`'s output 0 to verify `AwaitOutput` fast-fail when
+    // `parent` is already in `RandomlyEvicted`.
+    let sibling = {
+        let single_key = PqSigningKey::from_seed(&[0x62; PqSigningKey::SEED_BYTES]);
+        let sibling_out =
+            transparent::PqOutput::new(Amount::try_from(40_000_000)?, single_key.lock());
+        let unsigned = balanced_v7_tx(
+            Vec::new(),
+            Vec::new(),
+            vec![transparent::PqInput {
+                outpoint: parent_outpoints[0],
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[]),
+            }],
+            vec![sibling_out],
+            5_000_000,
+        );
+        let sighasher = SigHasher::new(
+            &unsigned,
+            NetworkUpgrade::Nu8,
+            Arc::new(Vec::new()),
+            Arc::new(vec![(parent_outpoints[0], parent_pq_out)]),
+        )
+        .unwrap();
+        let sig_for_parent_lock = key.sign_pq_input(&sighasher, 0);
+        let mut args: Vec<&[u8]> = vec![&sig_for_parent_lock];
+        args.extend(std::iter::repeat_n(&[1u8][..], 20));
+        let signed = balanced_v7_tx(
+            Vec::new(),
+            Vec::new(),
+            vec![transparent::PqInput {
+                outpoint: parent_outpoints[0],
+                sequence: u32::MAX,
+                unlock_script: pq_unlock_script(&args, &body),
+            }],
+            vec![sibling_out],
+            5_000_000,
+        );
+        let unmined: zebra_chain::transaction::UnminedTx = Arc::new(signed).into();
+        unmined
+    };
+
+    let (unrelated, unrelated_utxos) =
+        signed_v7_pq_tx_of_size(tx::check::MAX_STANDARD_TX_SIZE, 0x91);
+
+    let queue_one = |mut svc: Buffer<BoxService<Request, Response, BoxError>, Request>,
+                     unmined: zebra_chain::transaction::UnminedTx| async move {
+        let Response::Queued(mut results) = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::Queue(vec![Gossip::Tx(unmined)]))
+            .await
+            .unwrap()
+        else {
+            unreachable!("Queue responds with Queued");
+        };
+        results.pop().unwrap().unwrap().await.unwrap()
+    };
+
+    // Part 1: `tx_cost_limit = 320_000`. `parent` is admitted; inserting 0-conf `child` evicts `parent`.
+    let mut verified_parent_eviction_flow = false;
+    for _ in 0..64 {
+        let parent_mined = Arc::new(AtomicBool::new(false));
+        let tip_height_state = Arc::new(std::sync::Mutex::new((
+            Height(nu8 - 1),
+            block::Hash([9; 32]),
+        )));
+        let base_utxos: Arc<HashMap<OutPoint, transparent::Utxo>> = Arc::new(
+            root_outpoints
+                .into_iter()
+                .map(|op| (op, transparent::Utxo::new_pq(root_coin, Height(1), false)))
+                .collect(),
+        );
+        let parent_mined_for_state = parent_mined.clone();
+        let tip_for_state = tip_height_state.clone();
+        let parent_tx_for_state = parent.transaction.clone();
+        let state_fn = tower::service_fn(move |req: zs::Request| {
+            let base_utxos = base_utxos.clone();
+            let parent_tx = parent_tx_for_state.clone();
+            let is_parent_mined = parent_mined_for_state.load(Ordering::SeqCst);
+            let (cur_height, cur_hash) = *tip_for_state.lock().unwrap();
+            async move {
+                let rsp = match req {
+                    zs::Request::Transaction(hash) => zs::Response::Transaction(
+                        (is_parent_mined && hash == parent_hash).then_some(parent_tx),
+                    ),
+                    zs::Request::Tip => zs::Response::Tip(Some((cur_height, cur_hash))),
+                    zs::Request::UnspentBestChainUtxo(outpoint) => {
+                        let utxo = if is_parent_mined {
+                            (outpoint == parent_outpoints[0] || outpoint == parent_outpoints[1])
+                                .then(|| {
+                                    transparent::Utxo::new_pq(parent_pq_out, Height(nu8 + 1), false)
+                                })
+                        } else {
+                            base_utxos.get(&outpoint).cloned()
+                        };
+                        zs::Response::UnspentBestChainUtxo(utxo)
+                    }
+                    zs::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                        zs::Response::ValidBestChainTipNullifiersAndAnchors
+                    }
+                    other => unreachable!("unexpected state request: {other:?}"),
+                };
+                Ok::<_, zs::BoxError>(rsp)
+            }
+        });
+
+        let (mut tips, latest_chain_tip, chain_tip_change) =
+            zebra_state::ChainTipSender::new(None, &network);
+        let peer_set: MockPeerSet = MockService::build().for_unit_tests();
+        let (mempool_setup_tx, mempool_setup_rx) = tokio::sync::oneshot::channel::<
+            Buffer<BoxService<Request, Response, BoxError>, Request>,
+        >();
+        let real_verifier =
+            tx::MempoolTxVerifier::new(&network, state_fn.clone(), mempool_setup_rx);
+        let (sync_status, mut recent_syncs) = SyncStatus::new();
+        let (misbehavior_tx, mut misbehavior_rx) = tokio::sync::mpsc::channel(10);
+        let (mut mempool, mempool_changes, transaction_verified) = Mempool::new(
+            &network,
+            &mempool::Config {
+                tx_cost_limit: 320_000,
+                ..Default::default()
+            },
+            Buffer::new(BoxService::new(peer_set), 1),
+            Buffer::new(BoxService::new(state_fn), 10),
+            Buffer::new(BoxService::new(real_verifier), 10),
+            sync_status,
+            latest_chain_tip,
+            chain_tip_change,
+            misbehavior_tx,
+        );
+        let mut changes = mempool_changes.subscribe();
+
+        tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+            hash: block::Hash([9; 32]),
+            height: Height(nu8 - 1),
+            time: chrono::Utc::now(),
+            transactions: Vec::new(),
+            transaction_hashes: Arc::from([]),
+            previous_block_hash: block::Hash([8; 32]),
+        });
+        mempool.enable(&mut recent_syncs).await;
+
+        let mempool_service = Buffer::new(BoxService::new(mempool), 10);
+        let _ = mempool_setup_tx.send(mempool_service.clone());
+
+        let mut checker_mempool = mempool_service.clone();
+        let checker_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = transaction_verified.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                let Ok(svc) = checker_mempool.ready().await else {
+                    break;
+                };
+                let _ = svc.call(Request::CheckForVerifiedTransactions).await;
+            }
+        });
+
+        timeout(
+            Duration::from_secs(10),
+            queue_one(mempool_service.clone(), parent.clone()),
+        )
+        .await
+        .expect("parent verification finishes")
+        .expect("320,000-byte parent PQ transaction fits in tx_cost_limit");
+
+        let added_parent = timeout(Duration::from_secs(3), changes.recv())
+            .await
+            .expect("parent Added notification arrives")
+            .expect("change channel open");
+        assert_eq!(
+            added_parent,
+            MempoolChange::added(HashSet::from([parent.id]))
+        );
+
+        let child_result = timeout(
+            Duration::from_secs(10),
+            queue_one(mempool_service.clone(), child.clone()),
+        )
+        .await
+        .expect("child verification finishes");
+
+        let child_err = child_result
+            .expect_err("inserting 320 KB child over 320 KB cost limit must return Err")
+            .downcast::<MempoolError>()
+            .expect("queue error downcasts to MempoolError");
+
+        if *child_err
+            == MempoolError::StorageEffectsChain(SameEffectsChainRejectionError::RandomlyEvicted)
+        {
+            // `child` itself was randomly picked; verify `child` was not broadcast as `Added`,
+            // then retry until `parent` is the chosen victim.
+            let change = timeout(Duration::from_secs(3), changes.recv())
+                .await
+                .expect("Invalidated notification arrives")
+                .expect("change channel open");
+            assert_eq!(
+                change,
+                MempoolChange::invalidated(HashSet::from([child.id]))
+            );
+            checker_handle.abort();
+            continue;
+        }
+
+        assert_eq!(
+            *child_err,
+            MempoolError::StorageEffectsTip(SameEffectsTipRejectionError::MissingOutput),
+            "transitively evicted 0-conf PQ child must fail with tip-scoped MissingOutput"
+        );
+
+        // `child` must NOT be broadcast as `Added` / gossiped, and `parent` must be reported in `Invalidated`.
+        let mut invalidated_seen = HashSet::new();
+        while let Ok(change) = changes.try_recv() {
+            assert!(
+                !change.is_added(),
+                "evicted 0-conf PQ child must never be broadcast as Added: {change:?}"
+            );
+            if change.kind() == zebra_node_services::mempool::MempoolChangeKind::Invalidated {
+                invalidated_seen.extend(change.into_tx_ids());
+            }
+        }
+        if invalidated_seen.is_empty() {
+            let change = timeout(Duration::from_secs(3), changes.recv())
+                .await
+                .expect("Invalidated notification arrives")
+                .expect("change channel open");
+            assert!(!change.is_added());
+            invalidated_seen.extend(change.into_tx_ids());
+        }
+        assert!(
+            invalidated_seen.contains(&parent.id),
+            "previously admitted evicted parent must be broadcast in Invalidated: {invalidated_seen:?}"
+        );
+
+        // Neither `parent` nor `child` remains in the mempool.
+        let Response::TransactionIds(ids) = mempool_service
+            .clone()
+            .oneshot(Request::TransactionIds)
+            .await
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        assert!(ids.is_empty());
+
+        // `Request::AwaitOutput` for an output of `RandomlyEvicted` `parent` must fail fast
+        // immediately instead of stalling for 60s.
+        let await_err = timeout(
+            Duration::from_secs(2),
+            mempool_service
+                .clone()
+                .oneshot(Request::AwaitOutput(parent_outpoints[0])),
+        )
+        .await
+        .expect("AwaitOutput on RandomlyEvicted parent must fail fast without stalling")
+        .expect_err("AwaitOutput on RandomlyEvicted parent must return Err");
+        assert_eq!(
+            *await_err
+                .downcast::<TransactionError>()
+                .expect("AwaitOutput error downcasts to TransactionError"),
+            TransactionError::TransparentInputNotFound,
+        );
+
+        // Advance the tip by an empty block (height `nu8`, `parent` NOT yet mined) and submit
+        // `sibling` from a peer: `AwaitOutput` still fails fast (< 5s, vs 60s timeout) with
+        // zero peer misbehavior penalty.
+        *tip_height_state.lock().unwrap() = (Height(nu8), block::Hash([10; 32]));
+        tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+            hash: block::Hash([10; 32]),
+            height: Height(nu8),
+            time: chrono::Utc::now(),
+            transactions: Vec::new(),
+            transaction_hashes: Arc::from([]),
+            previous_block_hash: block::Hash([9; 32]),
+        });
+        mempool_service
+            .clone()
+            .oneshot(Request::CheckForVerifiedTransactions)
+            .await
+            .unwrap();
+
+        let source: std::net::SocketAddr = "203.0.113.42:8233".parse().unwrap();
+        mempool_service
+            .clone()
+            .oneshot(Request::QueueFromPeer {
+                candidates: vec![Gossip::Tx(sibling.clone())],
+                source,
+            })
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let Response::RejectedTransactionIds(rejected) = mempool_service
+                    .clone()
+                    .oneshot(Request::RejectedTransactionIds(HashSet::from([sibling.id])))
+                    .await
+                    .unwrap()
+                else {
+                    unreachable!();
+                };
+                if rejected.contains(&sibling.id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("sibling spending RandomlyEvicted parent must fail fast without 60s stall");
+        assert!(
+            misbehavior_rx.try_recv().is_err(),
+            "fast-failed AwaitOutput on locally evicted parent must not penalize the peer"
+        );
+
+        // Now mine `parent` in the next block (height `nu8 + 1`). Because `child`'s transitive
+        // eviction rejection was tip-scoped (not 60-minute `RecentlyEvicted`), `child` can now
+        // be admitted immediately!
+        while changes.try_recv().is_ok() {}
+        parent_mined.store(true, Ordering::SeqCst);
+        *tip_height_state.lock().unwrap() = (Height(nu8 + 1), block::Hash([11; 32]));
+        tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+            hash: block::Hash([11; 32]),
+            height: Height(nu8 + 1),
+            time: chrono::Utc::now(),
+            transactions: vec![parent.transaction.clone()],
+            transaction_hashes: Arc::from([parent_hash]),
+            previous_block_hash: block::Hash([10; 32]),
+        });
+        mempool_service
+            .clone()
+            .oneshot(Request::CheckForVerifiedTransactions)
+            .await
+            .unwrap();
+
+        timeout(
+            Duration::from_secs(10),
+            queue_one(mempool_service.clone(), child.clone()),
+        )
+        .await
+        .expect("child verification after parent is mined finishes")
+        .expect("child must be admitted once its evicted parent is mined");
+
+        let added_child = timeout(Duration::from_secs(3), async {
+            loop {
+                let change = changes.recv().await.expect("change channel open");
+                if change.is_added() {
+                    break change;
+                }
+            }
+        })
+        .await
+        .expect("child Added notification arrives");
+        assert_eq!(added_child, MempoolChange::added(HashSet::from([child.id])));
+
+        let Response::TransactionIds(ids) = mempool_service
+            .clone()
+            .oneshot(Request::TransactionIds)
+            .await
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(ids, HashSet::from([child.id]));
+
+        checker_handle.abort();
+        verified_parent_eviction_flow = true;
+        break;
+    }
+    assert!(
+        verified_parent_eviction_flow,
+        "expected parent eviction draw within 64 trials"
+    );
+
+    // Part 2: `tx_cost_limit = 640_000`. Both `parent` and `child` are admitted first, then an
+    // independent 320,000-byte transaction `unrelated` evicts `parent` (and transitively `child`),
+    // emitting `Added({unrelated})` and `Invalidated({parent, child})` (only previously admitted
+    // evicted transactions).
+    let mut all_utxos: HashMap<OutPoint, transparent::Utxo> = root_outpoints
+        .into_iter()
+        .map(|op| (op, transparent::Utxo::new_pq(root_coin, Height(1), false)))
+        .collect();
+    all_utxos.extend(unrelated_utxos);
+    let all_utxos = Arc::new(all_utxos);
+
+    let mut verified_unrelated_evicts_chain = false;
+    for _ in 0..64 {
+        let all_utxos_for_state = all_utxos.clone();
+        let state_fn = tower::service_fn(move |req: zs::Request| {
+            let utxos = all_utxos_for_state.clone();
+            async move {
+                let rsp = match req {
+                    zs::Request::Transaction(_) => zs::Response::Transaction(None),
+                    zs::Request::Tip => {
+                        zs::Response::Tip(Some((Height(nu8 - 1), block::Hash([9; 32]))))
+                    }
+                    zs::Request::UnspentBestChainUtxo(outpoint) => {
+                        zs::Response::UnspentBestChainUtxo(utxos.get(&outpoint).cloned())
+                    }
+                    zs::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                        zs::Response::ValidBestChainTipNullifiersAndAnchors
+                    }
+                    other => unreachable!("unexpected state request: {other:?}"),
+                };
+                Ok::<_, zs::BoxError>(rsp)
+            }
+        });
+
+        let (mut tips, latest_chain_tip, chain_tip_change) =
+            zebra_state::ChainTipSender::new(None, &network);
+        let peer_set: MockPeerSet = MockService::build().for_unit_tests();
+        let (mempool_setup_tx, mempool_setup_rx) = tokio::sync::oneshot::channel::<
+            Buffer<BoxService<Request, Response, BoxError>, Request>,
+        >();
+        let real_verifier =
+            tx::MempoolTxVerifier::new(&network, state_fn.clone(), mempool_setup_rx);
+        let (sync_status, mut recent_syncs) = SyncStatus::new();
+        let (misbehavior_tx, _misbehavior_rx) = tokio::sync::mpsc::channel(10);
+        let (mut mempool, mempool_changes, transaction_verified) = Mempool::new(
+            &network,
+            &mempool::Config {
+                tx_cost_limit: 640_000,
+                ..Default::default()
+            },
+            Buffer::new(BoxService::new(peer_set), 1),
+            Buffer::new(BoxService::new(state_fn), 10),
+            Buffer::new(BoxService::new(real_verifier), 10),
+            sync_status,
+            latest_chain_tip,
+            chain_tip_change,
+            misbehavior_tx,
+        );
+        let mut changes = mempool_changes.subscribe();
+
+        tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+            hash: block::Hash([9; 32]),
+            height: Height(nu8 - 1),
+            time: chrono::Utc::now(),
+            transactions: Vec::new(),
+            transaction_hashes: Arc::from([]),
+            previous_block_hash: block::Hash([8; 32]),
+        });
+        mempool.enable(&mut recent_syncs).await;
+
+        let mempool_service = Buffer::new(BoxService::new(mempool), 10);
+        let _ = mempool_setup_tx.send(mempool_service.clone());
+
+        let mut checker_mempool = mempool_service.clone();
+        let checker_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = transaction_verified.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                let Ok(svc) = checker_mempool.ready().await else {
+                    break;
+                };
+                let _ = svc.call(Request::CheckForVerifiedTransactions).await;
+            }
+        });
+
+        queue_one(mempool_service.clone(), parent.clone())
+            .await
+            .expect("parent admitted");
+        assert_eq!(
+            timeout(Duration::from_secs(3), changes.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            MempoolChange::added(HashSet::from([parent.id]))
+        );
+
+        queue_one(mempool_service.clone(), child.clone())
+            .await
+            .expect("0-conf child admitted");
+        assert_eq!(
+            timeout(Duration::from_secs(3), changes.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            MempoolChange::added(HashSet::from([child.id]))
+        );
+
+        let unrelated_res = queue_one(mempool_service.clone(), unrelated.clone()).await;
+        let Response::TransactionIds(remaining_ids) = mempool_service
+            .clone()
+            .oneshot(Request::TransactionIds)
+            .await
+            .unwrap()
+        else {
+            unreachable!();
+        };
+
+        if unrelated_res.is_ok() && remaining_ids == HashSet::from([unrelated.id]) {
+            let mut seen_added = HashSet::new();
+            let mut seen_invalidated = HashSet::new();
+            for _ in 0..2 {
+                let change = timeout(Duration::from_secs(3), changes.recv())
+                    .await
+                    .expect("Added and Invalidated notifications arrive")
+                    .expect("change channel open");
+                match change.kind() {
+                    zebra_node_services::mempool::MempoolChangeKind::Added => {
+                        seen_added.extend(change.into_tx_ids());
+                    }
+                    zebra_node_services::mempool::MempoolChangeKind::Invalidated => {
+                        seen_invalidated.extend(change.into_tx_ids());
+                    }
+                    other => panic!("unexpected MempoolChangeKind: {other:?}"),
+                }
+            }
+            assert_eq!(seen_added, HashSet::from([unrelated.id]));
+            assert_eq!(
+                seen_invalidated,
+                HashSet::from([parent.id, child.id]),
+                "Invalidated must report only previously admitted evicted transactions"
+            );
+            checker_handle.abort();
+            verified_unrelated_evicts_chain = true;
+            break;
+        }
+
+        checker_handle.abort();
+    }
+    assert!(
+        verified_unrelated_evicts_chain,
+        "expected parent draw to transitively evict both previously admitted residents within 64 trials"
+    );
+
+    Ok(())
+}
+
+/// Regression test for mining a parent transaction while a valid child is mid-verification:
+/// 1. Child `C` misses parent `P` in `StateService` before `P` is mined and enters `AwaitOutput(P)`.
+/// 2. Sibling `S` also misses `P` in `StateService` right before `TipAction::Grow` mines `P`, and
+///    issues `AwaitOutput(P)` right after `TipAction::Grow` marks `P` as `Mined`.
+/// 3. Both in-flight verifications resolve promptly with retryable `TransparentInputNotFound`
+///    (without hanging 60 seconds), neither valid child is cached as rejected at the new tip,
+///    zero peer misbehavior is recorded, and submitting both children at the new tip succeeds
+///    immediately.
+#[tokio::test(flavor = "multi_thread")]
+async fn mined_parent_cancels_inflight_await_output_without_poisoning_children_at_new_tip(
+) -> Result<(), Report> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zebra_chain::transaction::{test_signing_pq::pq_unlock_script, PqSigningKey, SigHasher};
+
+    let _init_guard = zebra_test::init();
+
+    let nu8 = 10;
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu8: Some(nu8),
+            ..Default::default()
+        });
+
+    let key = PqSigningKey::from_seed(&[0x73; PqSigningKey::SEED_BYTES]);
+    let lock = key.lock();
+    let sign_single_pq = |outpoint: OutPoint,
+                          prev_coin: transparent::PqOutput,
+                          outputs: Vec<transparent::PqOutput>,
+                          fee_zats: u64|
+     -> zebra_chain::transaction::UnminedTx {
+        let unsigned = balanced_v7_tx(
+            Vec::new(),
+            Vec::new(),
+            vec![transparent::PqInput {
+                outpoint,
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[]),
+            }],
+            outputs.clone(),
+            fee_zats,
+        );
+        let sighasher = SigHasher::new(
+            &unsigned,
+            NetworkUpgrade::Nu8,
+            Arc::new(Vec::new()),
+            Arc::new(vec![(outpoint, prev_coin)]),
+        )
+        .unwrap();
+        let sig = key.sign_pq_input(&sighasher, 0);
+        let signed = balanced_v7_tx(
+            Vec::new(),
+            Vec::new(),
+            vec![transparent::PqInput {
+                outpoint,
+                sequence: u32::MAX,
+                unlock_script: pq_unlock_script(&[&sig], &key.body()),
+            }],
+            outputs,
+            fee_zats,
+        );
+        Arc::new(signed).into()
+    };
+
+    let root_outpoint = OutPoint {
+        hash: zebra_chain::transaction::Hash([0x81; 32]),
+        index: 0,
+    };
+    let root_coin = transparent::PqOutput::new(Amount::try_from(100_000_000)?, lock);
+    let parent_out_0 = transparent::PqOutput::new(Amount::try_from(45_000_000)?, lock);
+    let parent_out_1 = transparent::PqOutput::new(Amount::try_from(45_000_000)?, lock);
+    let parent = sign_single_pq(
+        root_outpoint,
+        root_coin,
+        vec![parent_out_0, parent_out_1],
+        10_000_000,
+    );
+    let parent_hash = parent.id.mined_id();
+    let parent_outpoints = [
+        OutPoint::from_usize(parent_hash, 0),
+        OutPoint::from_usize(parent_hash, 1),
+    ];
+
+    let child_coin = transparent::PqOutput::new(Amount::try_from(40_000_000)?, lock);
+    let child = sign_single_pq(
+        parent_outpoints[0],
+        parent_out_0,
+        vec![child_coin],
+        5_000_000,
+    );
+    let sibling = sign_single_pq(
+        parent_outpoints[1],
+        parent_out_1,
+        vec![child_coin],
+        5_000_000,
+    );
+
+    let parent_mined = Arc::new(AtomicBool::new(false));
+    let tip_state = Arc::new(std::sync::Mutex::new((
+        Height(nu8 - 1),
+        block::Hash([9; 32]),
+    )));
+    let child_missed_state = Arc::new(tokio::sync::Notify::new());
+    let sibling_missed_state = Arc::new(tokio::sync::Notify::new());
+    let release_sibling_after_grow = Arc::new(tokio::sync::Notify::new());
+    let hold_sibling_once = Arc::new(AtomicBool::new(true));
+
+    let parent_mined_for_state = parent_mined.clone();
+    let tip_for_state = tip_state.clone();
+    let parent_tx_for_state = parent.transaction.clone();
+    let child_missed_for_state = child_missed_state.clone();
+    let sibling_missed_for_state = sibling_missed_state.clone();
+    let release_sibling_for_state = release_sibling_after_grow.clone();
+    let hold_sibling_for_state = hold_sibling_once.clone();
+
+    let state_fn = tower::service_fn(move |req: zs::Request| {
+        let parent_tx = parent_tx_for_state.clone();
+        let is_parent_mined = parent_mined_for_state.load(Ordering::SeqCst);
+        let (cur_height, cur_hash) = *tip_for_state.lock().unwrap();
+        let child_missed = child_missed_for_state.clone();
+        let sibling_missed = sibling_missed_for_state.clone();
+        let release_sibling = release_sibling_for_state.clone();
+        let hold_sibling = hold_sibling_for_state.clone();
+        async move {
+            let rsp = match req {
+                zs::Request::Transaction(hash) => zs::Response::Transaction(
+                    (is_parent_mined && hash == parent_hash).then_some(parent_tx),
+                ),
+                zs::Request::Tip => zs::Response::Tip(Some((cur_height, cur_hash))),
+                zs::Request::UnspentBestChainUtxo(outpoint) => {
+                    let utxo = if is_parent_mined {
+                        if outpoint == parent_outpoints[0] {
+                            Some(transparent::Utxo::new_pq(parent_out_0, Height(nu8), false))
+                        } else if outpoint == parent_outpoints[1] {
+                            Some(transparent::Utxo::new_pq(parent_out_1, Height(nu8), false))
+                        } else {
+                            None
+                        }
+                    } else if outpoint == root_outpoint {
+                        Some(transparent::Utxo::new_pq(root_coin, Height(1), false))
+                    } else {
+                        if outpoint == parent_outpoints[0] {
+                            child_missed.notify_one();
+                        } else if outpoint == parent_outpoints[1]
+                            && hold_sibling.swap(false, Ordering::SeqCst)
+                        {
+                            sibling_missed.notify_one();
+                            release_sibling.notified().await;
+                        }
+                        None
+                    };
+                    zs::Response::UnspentBestChainUtxo(utxo)
+                }
+                zs::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                    zs::Response::ValidBestChainTipNullifiersAndAnchors
+                }
+                other => unreachable!("unexpected state request: {other:?}"),
+            };
+            Ok::<_, zs::BoxError>(rsp)
+        }
+    });
+
+    let (mut tips, latest_chain_tip, chain_tip_change) =
+        zebra_state::ChainTipSender::new(None, &network);
+    let peer_set: MockPeerSet = MockService::build().for_unit_tests();
+    let (mempool_setup_tx, mempool_setup_rx) =
+        tokio::sync::oneshot::channel::<Buffer<BoxService<Request, Response, BoxError>, Request>>();
+    let real_verifier = tx::MempoolTxVerifier::new(&network, state_fn.clone(), mempool_setup_rx);
+    let (sync_status, mut recent_syncs) = SyncStatus::new();
+    let (misbehavior_tx, mut misbehavior_rx) = tokio::sync::mpsc::channel(10);
+    let (mut mempool, mempool_changes, _transaction_verified) = Mempool::new(
+        &network,
+        &mempool::Config::default(),
+        Buffer::new(BoxService::new(peer_set), 1),
+        Buffer::new(BoxService::new(state_fn), 10),
+        Buffer::new(BoxService::new(real_verifier), 10),
+        sync_status,
+        latest_chain_tip,
+        chain_tip_change,
+        misbehavior_tx,
+    );
+    let mut changes = mempool_changes.subscribe();
+
+    tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+        hash: block::Hash([9; 32]),
+        height: Height(nu8 - 1),
+        time: chrono::Utc::now(),
+        transactions: Vec::new(),
+        transaction_hashes: Arc::from([]),
+        previous_block_hash: block::Hash([8; 32]),
+    });
+    mempool.enable(&mut recent_syncs).await;
+
+    let mempool_service = Buffer::new(BoxService::new(mempool), 10);
+    let _ = mempool_setup_tx.send(mempool_service.clone());
+
+    // Queue `child` via RPC `Request::Queue` (will park inside `PendingOutputs::queue(P:0)`) and
+    // `sibling` via `Request::QueueFromPeer` (held right after missing `P:1` in state so its
+    // `Request::AwaitOutput(P:1)` arrives right *after* `TipAction::Grow` marks `P` as `Mined`).
+    let Response::Queued(mut child_queued) = mempool_service
+        .clone()
+        .oneshot(Request::Queue(vec![Gossip::Tx(child.clone())]))
+        .await
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let child_rsp_rx = child_queued.pop().unwrap().expect("child queued");
+
+    let source: std::net::SocketAddr = "203.0.113.77:8233".parse().unwrap();
+    mempool_service
+        .clone()
+        .oneshot(Request::QueueFromPeer {
+            candidates: vec![Gossip::Tx(sibling.clone())],
+            source,
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(5), child_missed_state.notified())
+        .await
+        .expect("child reaches UnspentBestChainUtxo before parent is mined");
+    timeout(Duration::from_secs(5), sibling_missed_state.notified())
+        .await
+        .expect("sibling reaches UnspentBestChainUtxo before parent is mined");
+    // Give `child` a brief turn to register its `PendingOutputs` waiter on `mempool_service`.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Mine `parent` in `TipAction::Grow` at `Height(nu8)`.
+    parent_mined.store(true, Ordering::SeqCst);
+    *tip_state.lock().unwrap() = (Height(nu8), block::Hash([10; 32]));
+    tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+        hash: block::Hash([10; 32]),
+        height: Height(nu8),
+        time: chrono::Utc::now(),
+        transactions: vec![parent.transaction.clone()],
+        transaction_hashes: Arc::from([parent_hash]),
+        previous_block_hash: block::Hash([9; 32]),
+    });
+    mempool_service
+        .clone()
+        .oneshot(Request::CheckForVerifiedTransactions)
+        .await
+        .unwrap();
+
+    // Release `sibling` so its `AwaitOutput(P:1)` hits `is_rejected_same_effects(&parent_hash)`
+    // after `parent` is already marked `Mined`.
+    release_sibling_after_grow.notify_one();
+
+    // `child` must wake immediately from `PendingOutputs::cancel(&parent_hash)` (well under 60s)
+    // with retryable `TransparentInputNotFound`.
+    let child_initial_err = timeout(Duration::from_secs(3), child_rsp_rx)
+        .await
+        .expect("mined parent must cancel PendingOutputs without hanging 60s")
+        .expect("responder channel open")
+        .expect_err("stale-tip attempt that missed parent in state returns retryable Err");
+    let mut err_source = child_initial_err.source();
+    let mut saw_input_not_found = false;
+    while let Some(src) = err_source {
+        if src.downcast_ref::<TransactionError>()
+            == Some(&TransactionError::TransparentInputNotFound)
+        {
+            saw_input_not_found = true;
+            break;
+        }
+        err_source = src.source();
+    }
+    assert!(
+        saw_input_not_found,
+        "cancelled AwaitOutput must preserve retryable TransparentInputNotFound source: {child_initial_err:?}",
+    );
+
+    // Poll `Mempool` until both `child` and `sibling` have completed their failed stale-tip
+    // verifications and passed through `poll_ready` (`MempoolChange::invalidated`).
+    timeout(Duration::from_secs(5), async {
+        let mut drained_failures = HashSet::new();
+        loop {
+            mempool_service
+                .clone()
+                .oneshot(Request::CheckForVerifiedTransactions)
+                .await
+                .unwrap();
+            while let Ok(change) = changes.try_recv() {
+                if change.kind() == zebra_node_services::mempool::MempoolChangeKind::Invalidated {
+                    drained_failures.extend(change.into_tx_ids());
+                }
+            }
+            if drained_failures.contains(&child.id) && drained_failures.contains(&sibling.id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both in-flight stale-tip verifications must finish without hanging 60s");
+
+    // Neither `child` nor `sibling` may be poisoned in `RejectedTransactionIds` at the new tip!
+    let Response::RejectedTransactionIds(rejected_at_new_tip) = mempool_service
+        .clone()
+        .oneshot(Request::RejectedTransactionIds(HashSet::from([
+            child.id, sibling.id,
+        ])))
+        .await
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    assert!(
+        rejected_at_new_tip.is_empty(),
+        "valid children racing parent block commit must not be cached as rejected at the new tip: {rejected_at_new_tip:?}",
+    );
+    assert!(
+        misbehavior_rx.try_recv().is_err(),
+        "mined-parent AwaitOutput race must not score peer misbehavior",
+    );
+
+    // Submitting `child` and `sibling` at the new tip (`Height(nu8)`) must succeed immediately!
+    while changes.try_recv().is_ok() {}
+    for valid_child in [&child, &sibling] {
+        let Response::Queued(mut queued) = mempool_service
+            .clone()
+            .oneshot(Request::Queue(vec![Gossip::Tx(valid_child.clone())]))
+            .await
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        let rsp_rx = queued
+            .pop()
+            .unwrap()
+            .expect("re-submission at new tip must not be rejected or AlreadyQueued");
+        // Drive queue check once verification notifies or completes.
+        let verify_fut = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = mempool_service
+                    .clone()
+                    .oneshot(Request::CheckForVerifiedTransactions)
+                    .await;
+            }
+        };
+        let admit_res = tokio::select! {
+            res = timeout(Duration::from_secs(10), rsp_rx) => res,
+            _ = verify_fut => unreachable!(),
+        };
+        admit_res
+            .expect("child verification at new tip finishes")
+            .expect("responder channel open")
+            .expect("valid child must be admitted at new tip once parent is mined");
+    }
+
+    let Response::TransactionIds(admitted_ids) = mempool_service
+        .clone()
+        .oneshot(Request::TransactionIds)
+        .await
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    assert_eq!(admitted_ids, HashSet::from([child.id, sibling.id]));
+
+    Ok(())
+}
