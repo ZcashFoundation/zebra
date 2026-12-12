@@ -2356,8 +2356,14 @@ impl Service<ReadRequest> for ReadStateService {
 /// The state uses the `max_checkpoint_height` and `checkpoint_verify_concurrency_limit`
 /// to work out when it is near the final checkpoint.
 ///
-/// The returned [`ChainTipChange`] resets at the `shielded_pool_freezes` heights, which must be
-/// the ones that the verifiers apply.
+/// The state checks each block against the `shielded_pool_freezes` heights right before it adds
+/// the block to its non-finalized chains. A block with a component in a frozen shielded pool,
+/// and the blocks on top of it, fail to commit. The state follows them apart from its valid
+/// chains, to warn the operator when the rest of the network builds on them, and nothing can
+/// query them.
+///
+/// The returned [`ChainTipChange`] resets at the same heights, which must be the ones that the
+/// mempool transaction verifier applies.
 ///
 /// To share access to the state, wrap the returned service in a `Buffer`,
 /// or clone the returned [`ReadStateService`].

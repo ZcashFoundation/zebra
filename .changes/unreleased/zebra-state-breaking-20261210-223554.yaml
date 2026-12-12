@@ -1,4 +1,4 @@
 project: zebra-state
 kind: breaking
-body: Added a `shielded_pool_freezes` argument to `init`. The returned `ChainTipChange` resets at each freeze height, like at a network upgrade activation, so the freeze heights must be the ones that the verifiers apply.
+body: Added a `shielded_pool_freezes` argument to `init`. The state checks each block against these freeze heights right before it adds the block to its non-finalized chains, and fails the commit of a block with a component in a frozen shielded pool, or of a block on top of one, with the new `ValidateContextError::FrozenShieldedPool` and `ValidateContextError::FrozenShieldedPoolAncestor` errors. The returned `ChainTipChange` resets at each freeze height, like at a network upgrade activation, so the freeze heights must be the ones that the mempool transaction verifier applies.
 time: 2026-12-10T22:35:54.109522066Z

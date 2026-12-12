@@ -330,7 +330,7 @@ proptest! {
             network_upgrade: NetworkUpgrade::current(&network, block_height),
         };
         prop_assume!(
-            transaction::check_block_context_rules(&transaction, &block, &network, &ShieldedPoolFreezes::builtin(&network)).is_ok(),
+            transaction::check_block_context_rules(&transaction, &block, &network).is_ok(),
             "the block context rules reject the transaction at the block"
         );
         let verified = mempool_response.transaction;
@@ -400,7 +400,7 @@ proptest! {
                 network_upgrade,
             };
             prop_assert!(
-                transaction::check_block_context_rules(&transaction, &block, &network, &ShieldedPoolFreezes::builtin(&network)).is_ok(),
+                transaction::check_block_context_rules(&transaction, &block, &network).is_ok(),
                 "the transaction passes the block context rules at {height:?}",
             );
         }

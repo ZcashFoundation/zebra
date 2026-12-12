@@ -13,7 +13,8 @@ use indexmap::IndexMap;
 use tokio::sync::watch;
 use zebra_chain::{
     block::{self, Block, Hash, Height},
-    parameters::{Network, ShieldedPoolFreezes},
+    parameters::{Network, ShieldedPoolFreeze, ShieldedPoolFreezes},
+    shielded_pool::ShieldedPool,
     sprout::{self},
     transparent,
 };
@@ -36,6 +37,17 @@ use crate::{
 
 mod backup;
 mod chain;
+
+/// The most chains that the non-finalized state keeps for blocks that a shielded pool freeze
+/// rejects.
+const MAX_FREEZE_REJECTED_CHAINS: usize = 2;
+
+/// The most blocks that a chain that a shielded pool freeze rejects can be above the tip of the
+/// best valid chain.
+///
+/// The valid chains stop growing when the network builds on a rejected block instead, so
+/// nothing else limits the length, and the memory, of a rejected chain.
+const MAX_FREEZE_REJECTED_BLOCKS_AHEAD: u32 = 100;
 
 #[cfg(test)]
 pub(crate) use backup::MIN_DURATION_BETWEEN_BACKUP_UPDATES;
@@ -65,6 +77,24 @@ pub struct NonFinalizedState {
     /// Blocks that have been invalidated in, and removed from, the non finalized
     /// state.
     invalidated_blocks: IndexMap<Height, Arc<Vec<ContextuallyVerifiedBlock>>>,
+
+    /// The shielded pool freeze heights that blocks are checked against, right before they are
+    /// added to [`Self::chain_set`].
+    shielded_pool_freezes: ShieldedPoolFreezes,
+
+    /// Chains that are valid apart from a block with a component in a frozen shielded pool, in
+    /// ascending work order.
+    ///
+    /// These chains are never in [`Self::chain_set`], so they are never the best chain and they
+    /// are never finalized. Nothing reads them, and the copies of the state that other
+    /// components get don't have them. They are only kept to warn the operator when the rest of
+    /// the network builds on a block that this node rejects. See
+    /// [`Self::freeze_rejection`].
+    freeze_rejected_chain_set: BTreeSet<Arc<Chain>>,
+
+    /// The hashes of the blocks that were dropped with a chain from
+    /// [`Self::freeze_rejected_chain_set`], until the write task reports them.
+    dropped_freeze_rejected_hashes: Vec<block::Hash>,
 
     /// Note commitment trees that were computed before the commit of the block they belong to.
     ///
@@ -135,6 +165,10 @@ impl Clone for NonFinalizedState {
             // Only the write task reports evicted blocks.
             evicted_block_hashes: Vec::new(),
             invalidated_blocks: self.invalidated_blocks.clone(),
+            shielded_pool_freezes: self.shielded_pool_freezes,
+            // Only the write task follows the chains that a shielded pool freeze rejects.
+            freeze_rejected_chain_set: BTreeSet::new(),
+            dropped_freeze_rejected_hashes: Vec::new(),
             precomputed_trees: None,
             prepared_chain: self.prepared_chain.clone(),
             should_count_metrics: self.should_count_metrics,
@@ -160,6 +194,9 @@ impl NonFinalizedState {
             }),
             evicted_block_hashes: Vec::new(),
             invalidated_blocks: Default::default(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
+            freeze_rejected_chain_set: BTreeSet::new(),
+            dropped_freeze_rejected_hashes: Vec::new(),
             precomputed_trees: None,
             prepared_chain: watch::Sender::new(None),
             should_count_metrics: true,
@@ -218,10 +255,11 @@ impl NonFinalizedState {
         .await
     }
 
-    /// Does what [`Self::with_backup`] does, but doesn't restore a block with a component in a
-    /// pool that `shielded_pool_freezes` freezes at its height.
+    /// Does what [`Self::with_backup`] does, but checks blocks against `shielded_pool_freezes`
+    /// before adding them to the valid chains, and doesn't restore a block with a component in
+    /// a pool that they freeze at its height.
     pub(crate) async fn with_backup_and_shielded_pool_freezes(
-        self,
+        mut self,
         backup_dir_path: Option<PathBuf>,
         finalized_state: &ZebraDb,
         should_restore_backup: bool,
@@ -232,6 +270,7 @@ impl NonFinalizedState {
         watch::Sender<NonFinalizedState>,
         WatchReceiver<NonFinalizedState>,
     ) {
+        self.shielded_pool_freezes = shielded_pool_freezes;
         let with_watch_channel = |non_finalized_state: NonFinalizedState| {
             let (sender, receiver) = watch::channel(non_finalized_state.clone());
             (non_finalized_state, sender, WatchReceiver::new(receiver))
@@ -417,6 +456,12 @@ impl NonFinalizedState {
         self.update_metrics_bars();
     }
 
+    /// Sets the shielded pool freeze heights that blocks are checked against.
+    #[cfg(test)]
+    pub(crate) fn set_shielded_pool_freezes(&mut self, shielded_pool_freezes: ShieldedPoolFreezes) {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+    }
+
     /// Sets the maximum [`Self::index_entry_count`] of all chains.
     #[cfg(test)]
     pub(crate) fn set_max_index_entries(&mut self, max_index_entries: Option<usize>) {
@@ -524,6 +569,35 @@ impl NonFinalizedState {
             }
         }
 
+        // The chains that a shielded pool freeze rejects follow the finalized root like side
+        // chains do.
+        #[allow(clippy::mutable_key_type)]
+        let rejected_chains = mem::take(&mut self.freeze_rejected_chain_set);
+        for mut rejected_chain in rejected_chains {
+            if rejected_chain.non_finalized_root_hash() != best_chain_root.hash {
+                self.drop_freeze_rejected_chain(&rejected_chain);
+                continue;
+            }
+
+            let mut_rejected_chain = Arc::make_mut(&mut rejected_chain);
+            mut_rejected_chain.detach_index_entries_at(best_chain_root.height);
+            let (rejected_chain_root, _treestate) = mut_rejected_chain.pop_root();
+            assert_eq!(rejected_chain_root.hash, best_chain_root.hash);
+
+            if mut_rejected_chain
+                .divergent_index_entries(&shared_best_chain)
+                .is_some_and(|divergent| {
+                    mut_rejected_chain.index_removals_since_rebuild >= divergent
+                })
+            {
+                mut_rejected_chain.share_indexes_with(&shared_best_chain);
+            }
+
+            if !rejected_chain.is_empty() {
+                self.freeze_rejected_chain_set.insert(rejected_chain);
+            }
+        }
+
         // Remove all invalidated_blocks at or below the finalized height
         self.invalidated_blocks
             .retain(|height, _blocks| *height >= best_chain_root.height);
@@ -546,11 +620,38 @@ impl NonFinalizedState {
         let parent_hash = prepared.block.header.previous_block_hash;
         let (height, hash) = (prepared.height, prepared.hash);
 
-        let parent_chain = self.parent_chain(parent_hash)?;
+        // A block on a chain that a shielded pool freeze rejects is validated on that chain.
+        let freeze_rejection = self.freeze_rejection(&prepared.block, height, parent_hash);
+        if let Some(error) = &freeze_rejection {
+            if self.is_past_freeze_rejected_limit(height, finalized_state) {
+                return Err(error.clone());
+            }
+        }
+        let parent_chain = match self.find_freeze_rejected_chain(parent_hash) {
+            Some(rejected_chain) => {
+                if rejected_chain.non_finalized_tip_hash() == parent_hash {
+                    rejected_chain
+                } else {
+                    Arc::new(
+                        rejected_chain
+                            .fork(parent_hash)
+                            .expect("the chain has the parent block"),
+                    )
+                }
+            }
+            None => self.parent_chain(parent_hash)?,
+        };
 
         // If the block is invalid, return the error,
         // and drop the cloned parent Arc, or newly created chain fork.
         let modified_chain = self.validate_and_commit(parent_chain, prepared, finalized_state)?;
+
+        // A block that is valid apart from a shielded pool freeze is kept outside the valid
+        // chains, and its commit fails.
+        if let Some(error) = freeze_rejection {
+            self.insert_freeze_rejected(modified_chain, parent_hash);
+            return Err(error);
+        }
 
         // If the block is valid:
         // - add the new chain fork or updated chain to the set of recent chains
@@ -563,6 +664,149 @@ impl NonFinalizedState {
         self.update_metrics_for_committed_block(height, hash);
 
         Ok(())
+    }
+
+    /// Returns the error for `block` at `height` on the parent `parent_hash`, if a shielded pool
+    /// freeze rejects it: because it has a component in a pool that is frozen at its height, or
+    /// because its parent is on a chain that a freeze rejects.
+    ///
+    /// This is the rule of the draft ZIP "Emergency Freeze of Shielded Pools"
+    /// (<https://github.com/zcash/zips/pull/1540>). The block verifier checks every other rule,
+    /// so a block that only breaks this one is fully verified.
+    fn freeze_rejection(
+        &self,
+        block: &Block,
+        height: block::Height,
+        parent_hash: block::Hash,
+    ) -> Option<ValidateContextError> {
+        if let Some((pool, freeze)) = self.frozen_pool_used_by(block, height) {
+            return Some(ValidateContextError::FrozenShieldedPool {
+                pool,
+                freeze_height: freeze.height,
+            });
+        }
+
+        self.freeze_rejected_contains(parent_hash).then_some(
+            ValidateContextError::FrozenShieldedPoolAncestor {
+                ancestor_hash: parent_hash,
+            },
+        )
+    }
+
+    /// Returns the first pool that is frozen at `height` and that a transaction of `block` has
+    /// a component in, with its freeze.
+    pub(crate) fn frozen_pool_used_by(
+        &self,
+        block: &Block,
+        height: block::Height,
+    ) -> Option<(ShieldedPool, ShieldedPoolFreeze)> {
+        block.transactions.iter().find_map(|transaction| {
+            self.shielded_pool_freezes
+                .frozen_pool_used_by(transaction, height)
+        })
+    }
+
+    /// Keeps `chain`, whose tip block a shielded pool freeze rejects, outside the valid chains.
+    /// `parent_hash` is the parent of its tip.
+    ///
+    /// Keeps the [`MAX_FREEZE_REJECTED_CHAINS`] chains with the most work.
+    fn insert_freeze_rejected(&mut self, chain: Arc<Chain>, parent_hash: block::Hash) {
+        self.freeze_rejected_chain_set
+            .retain(|rejected| rejected.non_finalized_tip_hash() != parent_hash);
+        self.freeze_rejected_chain_set.insert(chain);
+
+        while self.freeze_rejected_chain_set.len() > MAX_FREEZE_REJECTED_CHAINS {
+            let least_work = self
+                .freeze_rejected_chain_set
+                .pop_first()
+                .expect("the set has more than one chain");
+            self.drop_freeze_rejected_chain(&least_work);
+        }
+    }
+
+    /// Records the blocks of `chain`, which was removed from
+    /// [`Self::freeze_rejected_chain_set`], that no other chain has.
+    fn drop_freeze_rejected_chain(&mut self, chain: &Chain) {
+        // Chains contain all their non-finalized ancestors, so once a block is in another
+        // chain, so are all the blocks below it.
+        let dropped = chain
+            .blocks
+            .values()
+            .rev()
+            .map(|block| block.hash)
+            .take_while(|hash| {
+                !self.any_chain_contains(hash) && self.find_freeze_rejected_chain(*hash).is_none()
+            })
+            .collect::<Vec<_>>();
+        self.dropped_freeze_rejected_hashes.extend(dropped);
+    }
+
+    /// Returns the hashes of the blocks that were dropped with a chain that a shielded pool
+    /// freeze rejects, and forgets them.
+    ///
+    /// The state service treats the blocks on these chains as sent to the block write task, so
+    /// that the blocks on top of them reach it. It has to forget the ones that were dropped.
+    pub(crate) fn take_dropped_freeze_rejected_hashes(&mut self) -> Vec<block::Hash> {
+        let mut dropped = mem::take(&mut self.dropped_freeze_rejected_hashes);
+        dropped.retain(|hash| {
+            !self.any_chain_contains(hash) && self.find_freeze_rejected_chain(*hash).is_none()
+        });
+        dropped
+    }
+
+    /// Returns `true` if a block at `height` is too far above the tip of the best valid chain
+    /// to be kept on a chain that a shielded pool freeze rejects.
+    fn is_past_freeze_rejected_limit(
+        &self,
+        height: block::Height,
+        finalized_state: &ZebraDb,
+    ) -> bool {
+        let best_tip_height = self
+            .best_tip()
+            .map(|(height, _hash)| height)
+            .or_else(|| finalized_state.finalized_tip_height())
+            .unwrap_or(block::Height::MIN);
+
+        height.0
+            > best_tip_height
+                .0
+                .saturating_add(MAX_FREEZE_REJECTED_BLOCKS_AHEAD)
+    }
+
+    /// Returns the chain with the most work that has the block `hash`, if this state keeps
+    /// that block outside its valid chains, because a shielded pool freeze rejects it or one of
+    /// its ancestors.
+    ///
+    /// A rejected chain shares its first blocks with a valid chain. Those blocks aren't
+    /// rejected, so this returns `None` for them.
+    pub(crate) fn find_freeze_rejected_chain(&self, hash: block::Hash) -> Option<Arc<Chain>> {
+        if self.any_chain_contains(&hash) {
+            return None;
+        }
+
+        self.freeze_rejected_chain_set
+            .iter()
+            .rev()
+            .find(|rejected| rejected.contains_block_hash(hash))
+            .cloned()
+    }
+
+    /// Returns `true` if `hash` is a block that this state keeps outside its valid chains,
+    /// because a shielded pool freeze rejects it or one of its ancestors.
+    pub(crate) fn freeze_rejected_contains(&self, hash: block::Hash) -> bool {
+        self.find_freeze_rejected_chain(hash).is_some()
+    }
+
+    /// Returns the tip of the chain with the most work that a shielded pool freeze rejects, and
+    /// the number of blocks that it is above `best_tip_height`, the height of the best valid
+    /// chain's tip.
+    pub(crate) fn freeze_rejected_tip(
+        &self,
+        best_tip_height: block::Height,
+    ) -> Option<(block::Height, block::Hash, u32)> {
+        let (height, hash) = self.freeze_rejected_chain_set.last()?.non_finalized_tip();
+
+        Some((height, hash, height.0.saturating_sub(best_tip_height.0)))
     }
 
     /// Invalidate block with hash `block_hash` and all descendants from the non-finalized state. Insert
@@ -733,9 +977,18 @@ impl NonFinalizedState {
         );
 
         let (height, hash) = (prepared.height, prepared.hash);
+        let parent_hash = prepared.block.header.previous_block_hash;
+        let freeze_rejection = self.freeze_rejection(&prepared.block, height, parent_hash);
 
         // If the block is invalid, return the error, and drop the newly created chain fork
         let chain = self.validate_and_commit(Arc::new(chain), prepared, finalized_state)?;
+
+        // A block that is valid apart from a shielded pool freeze is kept outside the valid
+        // chains, and its commit fails.
+        if let Some(error) = freeze_rejection {
+            self.insert_freeze_rejected(chain, parent_hash);
+            return Err(error);
+        }
 
         // If the block is valid, add the new chain fork to the set of recent chains.
         self.insert(chain);
@@ -771,6 +1024,12 @@ impl NonFinalizedState {
 
         let parent_hash = contextual.block.header.previous_block_hash;
         let (height, hash) = (contextual.height, contextual.hash);
+
+        // The validation of the proposal checked the shielded pool freezes, and a solved proposal
+        // has the proposal's transactions.
+        if let Some(error) = self.freeze_rejection(&contextual.block, height, parent_hash) {
+            return Err(error);
+        }
 
         let mut replaced_proposal = None;
         let chain = if parent_hash == finalized_state.finalized_tip_hash() {

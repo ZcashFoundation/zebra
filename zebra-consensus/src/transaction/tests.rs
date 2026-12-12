@@ -744,12 +744,7 @@ async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
         .expect("a V4 transaction with a Sapling bundle");
     let deposit = with_sapling_value_balance(&v4, -1);
     assert_eq!(
-        super::check_block_context_rules(
-            &deposit,
-            &block_at(nu8_height),
-            &network,
-            &ShieldedPoolFreezes::builtin(&network)
-        ),
+        super::check_block_context_rules(&deposit, &block_at(nu8_height), &network),
         Err(TransactionError::NegativeSaplingValueBalance),
     );
 
@@ -777,8 +772,7 @@ async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
         super::check_block_context_rules(
             &with_sapling_output(&v4_coinbase),
             &block_at(nu8_height),
-            &network,
-            &ShieldedPoolFreezes::builtin(&network)
+            &network
         ),
         Err(TransactionError::CoinbaseHasSaplingOutputs),
     );
@@ -798,8 +792,7 @@ async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
             &nu7_deposit,
             nu8_height,
             NetworkUpgrade::Nu8,
-            &network,
-            &ShieldedPoolFreezes::builtin(&network)
+            &network
         ),
         Err(TransactionError::WrongConsensusBranchId),
     );
@@ -808,8 +801,7 @@ async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
             &nu7_deposit,
             pre_nu8_height,
             NetworkUpgrade::Nu7,
-            &network,
-            &ShieldedPoolFreezes::builtin(&network)
+            &network
         ),
         Ok(()),
     );
@@ -4231,29 +4223,15 @@ async fn orchard_disabling_soft_fork_accepts_orchard_actions_below_activation_he
     );
 }
 
-/// Returns the verdicts of the block and the mempool transaction verifiers on `tx` at `height`,
-/// when they apply `freezes`. Their state service panics if they call it.
-async fn verdicts_with_freezes(
+/// Returns the verdict of the mempool transaction verifier on `tx` at `height`, when it applies
+/// `freezes`. Its state service panics if the verifier calls it.
+async fn mempool_verdict_with_freezes(
     network: &Network,
     freezes: ShieldedPoolFreezes,
     tx: &Arc<Transaction>,
     height: Height,
-) -> [Result<(), TransactionError>; 2] {
-    let block = BlockTxVerifier::new(
-        network,
-        service_fn(|_| async { unreachable!("the state service should not be called") }),
-    )
-    .with_shielded_pool_freezes(freezes)
-    .oneshot(BlockRequest {
-        transaction_hash: tx.hash(),
-        transaction: tx.clone(),
-        known_utxos: Arc::new(HashMap::new()),
-        height,
-        time: DateTime::<Utc>::MAX_UTC,
-    })
-    .await
-    .map(|_response| ());
-    let mempool = MempoolTxVerifier::new_for_tests(
+) -> Result<(), TransactionError> {
+    MempoolTxVerifier::new_for_tests(
         network,
         service_fn(|_| async { unreachable!("the state service should not be called") }),
     )
@@ -4263,17 +4241,17 @@ async fn verdicts_with_freezes(
         height,
     })
     .await
-    .map(|_response| ());
-
-    [block, mempool]
+    .map(|_response| ())
 }
 
-/// From a pool's freeze height, the block and the mempool transaction verifiers reject a
-/// transaction with a component in that pool, coinbase transactions included, before they query
-/// the state, and without penalizing the peer that sent it. Below the freeze height, and when only
-/// the other pools are frozen, the rules that blocks and the mempool share accept it.
+/// From a pool's freeze height, the mempool transaction verifier rejects a transaction with a
+/// component in that pool before it queries the state, without penalizing the peer that sent it.
+/// Below the freeze height, and when only the other pools are frozen, the freeze rule accepts it.
+///
+/// The rules that blocks and the mempool share don't include the freezes: the state checks them
+/// when it commits a block.
 #[tokio::test]
-async fn shielded_pool_freeze_rejects_pool_components_in_blocks_and_mempool() {
+async fn shielded_pool_freeze_rejects_pool_components_in_the_mempool() {
     use ::orchard::{bundle::Flags, ValuePool};
     use zebra_chain::{
         shielded_pool::ShieldedPool::{self, *},
@@ -4392,8 +4370,12 @@ async fn shielded_pool_freeze_rejects_pool_components_in_blocks_and_mempool() {
             time: DateTime::<Utc>::MAX_UTC,
             network_upgrade: NetworkUpgrade::current(&network, height),
         };
-        let shared_rules =
-            |freezes| super::check_block_context_rules(&tx, &block, &network, &freezes);
+        let freeze_rule = |freezes| super::check_shielded_pool_freezes(&tx, height, &freezes);
+        assert_eq!(
+            super::check_block_context_rules(&tx, &block, &network),
+            Ok(()),
+            "{name}"
+        );
 
         // Frozen below, then at, the transaction's height.
         let below = height
@@ -4417,12 +4399,13 @@ async fn shielded_pool_freeze_rejects_pool_components_in_blocks_and_mempool() {
                 Err(frozen.clone())
             };
             assert_eq!(
-                verdicts_with_freezes(&network, frozen_from(freeze_height), &tx, height).await,
-                [Err(frozen.clone()), expected_mempool_verdict],
+                mempool_verdict_with_freezes(&network, frozen_from(freeze_height), &tx, height)
+                    .await,
+                expected_mempool_verdict,
                 "{name}, frozen from {freeze_height:?}",
             );
             assert_eq!(
-                shared_rules(frozen_from(freeze_height)),
+                freeze_rule(frozen_from(freeze_height)),
                 Err(frozen),
                 "{name}, frozen from {freeze_height:?}",
             );
@@ -4430,9 +4413,9 @@ async fn shielded_pool_freeze_rejects_pool_components_in_blocks_and_mempool() {
 
         // Frozen above the transaction's height, or not frozen.
         let above = (height + 1).expect("the test heights are small");
-        assert_eq!(shared_rules(frozen_from(above)), Ok(()), "{name}");
+        assert_eq!(freeze_rule(frozen_from(above)), Ok(()), "{name}");
         assert_eq!(
-            shared_rules(ShieldedPoolFreezes::default()),
+            freeze_rule(ShieldedPoolFreezes::default()),
             Ok(()),
             "{name}"
         );
@@ -4444,7 +4427,7 @@ async fn shielded_pool_freeze_rejects_pool_components_in_blocks_and_mempool() {
             .fold(ShieldedPoolFreezes::default(), |freezes, other| {
                 freezes.with_configured_height(other, below)
             });
-        assert_eq!(shared_rules(others_frozen), Ok(()), "{name}");
+        assert_eq!(freeze_rule(others_frozen), Ok(()), "{name}");
     }
 }
 
@@ -4529,70 +4512,6 @@ async fn shielded_pool_freeze_accepts_transactions_without_shielded_components()
         response.is_ok(),
         "a transaction without shielded components must be accepted while every pool is frozen, \
          got: {response:?}",
-    );
-}
-
-/// The block transaction verifier fully verifies, and accepts, an Orchard transaction one block
-/// below the Orchard freeze height.
-#[tokio::test]
-async fn shielded_pool_freeze_accepts_pool_components_below_the_freeze_height() {
-    use zebra_chain::shielded_pool::ShieldedPool;
-
-    let _init_guard = zebra_test::init();
-
-    // An unmodified Orchard-only V5 transaction from the test vectors, so that its proofs are
-    // valid.
-    let network = Network::new_default_testnet();
-    let tx = v5_transactions(network.block_iter())
-        .rev()
-        .find(|transaction| {
-            transaction.inputs().is_empty()
-                && transaction.outputs().is_empty()
-                && transaction.sapling_spends().next().is_none()
-                && transaction.sapling_outputs().next().is_none()
-                && transaction.joinsplit_count() == 0
-        })
-        .expect("V5 tx with only Orchard actions");
-    let height = tx.expiry_height().expect("V5 tx has an expiry height");
-    let freezes = ShieldedPoolFreezes::default().with_configured_height(
-        ShieldedPool::Orchard,
-        (height + 1).expect("height is too large"),
-    );
-
-    // The only state request for an Orchard-only transaction verified as part of a block is the
-    // nullifier and anchor check.
-    let mut state: MockService<zebra_state::Request, zebra_state::Response, _, _> =
-        MockService::build().for_prop_tests();
-    let verifier =
-        BlockTxVerifier::new(&network, state.clone()).with_shielded_pool_freezes(freezes);
-
-    tokio::spawn(async move {
-        state
-            .expect_request_that(|req| {
-                matches!(
-                    req,
-                    zebra_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
-                )
-            })
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zebra_state::Response::ValidBestChainTipNullifiersAndAnchors);
-    });
-
-    let response = verifier
-        .oneshot(BlockRequest {
-            transaction_hash: tx.hash(),
-            transaction: Arc::new(tx),
-            known_utxos: Arc::new(HashMap::new()),
-            height,
-            time: DateTime::<Utc>::MAX_UTC,
-        })
-        .await;
-
-    assert!(
-        response.is_ok(),
-        "an Orchard transaction must be accepted below the Orchard freeze height, got: \
-         {response:?}",
     );
 }
 

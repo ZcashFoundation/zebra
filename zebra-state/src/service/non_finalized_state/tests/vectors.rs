@@ -3693,3 +3693,122 @@ fn backup_restore_drops_blocks_in_frozen_shielded_pools() -> Result<()> {
 
     Ok(())
 }
+
+/// The state checks the shielded pool freezes right before it adds a block to its valid chains.
+/// It keeps a block with a component in a frozen pool, and the blocks after it, in chains outside
+/// the valid chain set: their commits fail, they don't change the best chain, the copies of the
+/// state don't have them, and they follow the finalized root.
+#[test]
+fn blocks_in_a_frozen_pool_are_kept_outside_the_valid_chains() -> Result<()> {
+    use zebra_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool::Sapling};
+
+    use crate::{
+        service::write::validate_and_commit_non_finalized,
+        tests::setup::{new_state_with_mainnet_genesis, with_sapling_coinbase_output},
+        ValidateContextError,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let block = |height: u32| -> Arc<Block> {
+        zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS[&height]
+            .zcash_deserialize_into()
+            .expect("the test vector is a valid block")
+    };
+    // Block 3 with a Sapling output in its coinbase transaction. Its header is unchanged, so it
+    // has the hash of block 3, and block 4 is on top of it.
+    let frozen_block = with_sapling_coinbase_output(&block(3));
+    assert_eq!(frozen_block.hash(), block(3).hash());
+    let frozen_from =
+        |height| ShieldedPoolFreezes::default().with_configured_height(Sapling, height);
+
+    // Below the freeze height, the block is committed to the valid chains.
+    let (finalized_state, mut state, _genesis) = new_state_with_mainnet_genesis();
+    state.shielded_pool_freezes = frozen_from(Height(4));
+    for block in [block(1), block(2), frozen_block.clone()] {
+        validate_and_commit_non_finalized(&finalized_state.db, &mut state, block.prepare())?;
+    }
+    assert_eq!(state.best_tip(), Some((Height(3), frozen_block.hash())));
+    assert_eq!(state.freeze_rejected_tip(Height(3)), None);
+
+    // From the freeze height, its commit fails, and so do the commits of the blocks after it.
+    let (mut finalized_state, mut state, _genesis) = new_state_with_mainnet_genesis();
+    state.shielded_pool_freezes = frozen_from(Height(3));
+    for height in 1..=2 {
+        validate_and_commit_non_finalized(
+            &finalized_state.db,
+            &mut state,
+            block(height).prepare(),
+        )?;
+    }
+    assert_eq!(
+        validate_and_commit_non_finalized(&finalized_state.db, &mut state, frozen_block.prepare()),
+        Err(ValidateContextError::FrozenShieldedPool {
+            pool: Sapling,
+            freeze_height: Height(3),
+        })
+    );
+    for height in 4..=5 {
+        assert_eq!(
+            validate_and_commit_non_finalized(
+                &finalized_state.db,
+                &mut state,
+                block(height).prepare()
+            ),
+            Err(ValidateContextError::FrozenShieldedPoolAncestor {
+                ancestor_hash: block(height - 1).hash(),
+            })
+        );
+    }
+
+    // Nodes that haven't adopted the freeze still relay these blocks.
+    for error in [
+        ValidateContextError::FrozenShieldedPool {
+            pool: Sapling,
+            freeze_height: Height(3),
+        },
+        ValidateContextError::FrozenShieldedPoolAncestor {
+            ancestor_hash: block(3).hash(),
+        },
+    ] {
+        assert_eq!(error.misbehavior_score(), 0);
+    }
+
+    // The valid chains don't have these blocks, and the state follows them outside of them.
+    let best_tip = Some((Height(2), block(2).hash()));
+    let rejected_tip = Some((Height(5), block(5).hash(), 3));
+    assert_eq!(state.chain_count(), 1);
+    assert_eq!(state.best_tip(), best_tip);
+    assert_eq!(state.freeze_rejected_tip(Height(2)), rejected_tip);
+    for height in 3..=5 {
+        assert!(!state.any_chain_contains(&block(height).hash()));
+        assert!(state.any_block_by_hash(block(height).hash()).is_none());
+        assert!(state.freeze_rejected_contains(block(height).hash()));
+    }
+    // The rejected chain shares its first blocks with the valid chain.
+    assert!(!state.freeze_rejected_contains(block(2).hash()));
+
+    // The copies of the state that other components get don't have the rejected chains.
+    let copy = state.clone();
+    assert_eq!(copy.best_tip(), best_tip);
+    assert_eq!(copy.freeze_rejected_tip(Height(2)), None);
+    assert!(!copy.freeze_rejected_contains(block(3).hash()));
+
+    // A block whose parent isn't known is rejected as usual, and isn't kept.
+    assert_eq!(
+        validate_and_commit_non_finalized(&finalized_state.db, &mut state, block(7).prepare()),
+        Err(ValidateContextError::NotReadyToBeCommitted)
+    );
+    assert_eq!(state.freeze_rejected_tip(Height(2)), rejected_tip);
+
+    // Finalizing the root of the valid chain keeps the rejected chain.
+    let finalized_root = state.finalize();
+    finalized_state
+        .commit_finalized_direct(finalized_root, None, "test")
+        .expect("the root of the best chain is valid");
+    assert_eq!(state.best_tip(), best_tip);
+    assert_eq!(state.freeze_rejected_tip(Height(2)), rejected_tip);
+    assert!(state.take_dropped_freeze_rejected_hashes().is_empty());
+
+    Ok(())
+}

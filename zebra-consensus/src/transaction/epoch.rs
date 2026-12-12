@@ -112,10 +112,10 @@ impl VerificationRulesEpoch {
 /// Returns the activation heights of the soft forks that change the rules for verifying a
 /// transaction inside a network upgrade.
 ///
-/// The rules of the soft fork that temporarily disables Orchard actions and of the shielded pool
-/// freezes are also checked in `check_block_context_rules`. Epochs still split at their
-/// activations, because the mempool clears and verifies its transactions again there, so the
-/// epochs end where the mempool's verifications do.
+/// The rule of the soft fork that temporarily disables Orchard actions is also checked in
+/// `check_block_context_rules`, and the state checks the shielded pool freezes when it commits a
+/// block. Epochs still split at their activations, because the mempool clears and verifies its
+/// transactions again there, so the epochs end where the mempool's verifications do.
 fn rule_activations_inside_upgrades(
     network: &Network,
     shielded_pool_freezes: &ShieldedPoolFreezes,
