@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: '`getaddressbalance` now accepts an optional `chainInfo` boolean in request objects; when `true`, it returns `hash` and `height` from the same chain snapshot as the transparent address `balance` and `received`. Post-quantum lookup balances come from a separate read that Zebra checks against the best chain tip before and after it, so they are not guaranteed to match `hash` if the best chain switches away and back during the call, or if a standalone `zebra-rpc` reading a secondary copy of the state catches up with Zebra between the two reads ([#12663](https://github.com/ZcashFoundation/zebra/issues/12663)).'
+time: 2026-11-26T12:58:31.41417032Z

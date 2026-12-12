@@ -240,7 +240,7 @@ pub trait Rpc {
     #[method(name = "getblockchaininfo")]
     async fn get_blockchain_info(&self) -> Result<GetBlockchainInfoResponse>;
 
-    /// Returns the total balance of a provided `addresses` in an [`AddressBalance`] instance.
+    /// Returns the total balance of the provided `addresses` in a [`GetAddressBalanceResponse`] instance.
     ///
     /// zcashd reference: [`getaddressbalance`](https://zcash.github.io/rpc/getaddressbalance.html)
     /// method: post
@@ -248,23 +248,29 @@ pub trait Rpc {
     ///
     /// # Parameters
     ///
-    /// - `address_strings`: (object, example={"addresses": ["tmYXBYJj1K7vhejSec5osXK2QsGa5MTisUQ"]}) A JSON map with a single entry
+    /// - `address_strings`: (object or string, example={"addresses": ["tmYXBYJj1K7vhejSec5osXK2QsGa5MTisUQ"]}) A JSON object or single address string
     ///     - `addresses`: (array of strings) A list of base-58 encoded transparent addresses or post-quantum lookup strings.
+    ///     - `chainInfo`: (boolean, optional, default=false) Include chain tip `hash` and `height`
+    ///       from the same state snapshot in the response.
     ///
     /// # Notes
     ///
     /// The addresses can include post-quantum (PQ) lookup strings. A lookup string is a ZIP 316
     /// Revision 2 `tu` Unified Address whose only receiver is one PQ receiver. The balance and
     /// the received total then include the PQ coins locked to the key that the string names. A
-    /// key whose scheme consensus rules do not define holds no coins, so it adds zero. The node
-    /// reads both kinds at one best chain tip. At most 10,000 addresses of both kinds are
-    /// accepted.
+    /// key whose scheme consensus rules do not define holds no coins, so it adds zero. At most
+    /// 10,000 addresses of both kinds are accepted.
     ///
-    /// zcashd also accepts a single string parameter instead of an array of strings, but Zebra
-    /// doesn't because lightwalletd always calls this RPC with an array of addresses.
+    /// Like zcashd, Zebra accepts either an object with an `addresses` array or a single
+    /// transparent address string, and returns both `balance` and `received` as integer Zatoshis.
     ///
-    /// zcashd also returns the total amount of Zatoshis received by the addresses, but Zebra
-    /// doesn't because lightwalletd doesn't use that information.
+    /// `chainInfo` is a Zebra extension that zcashd doesn't document. It defaults to `false`, so
+    /// zcashd-style requests keep their response shape. When it is `true`, Zebra also includes the
+    /// chain tip `hash` and `height` from the same state snapshot as the transparent balance.
+    /// The PQ balance is read separately, and Zebra checks that the best chain tip is the same
+    /// before and after the reads, so the PQ part is not guaranteed to match the returned tip.
+    /// If the state has no blocks yet, the request fails with a `No blocks in state` error
+    /// instead of returning a balance without chain info.
     ///
     /// The RPC documentation says that the returned object has a string `balance` field, but
     /// zcashd actually [returns an
@@ -1751,9 +1757,12 @@ where
     ) -> Result<GetAddressBalanceResponse> {
         let ValidAddresses { transparent, pq } =
             address_strings.valid_addresses(self.network.kind())?;
+        let chain_info = address_strings.chain_info();
 
+        // The transparent answer holds the tip for `chainInfo`, so a request for chain info
+        // reads the transparent index even without a transparent address.
         let mut requests = Vec::new();
-        if reads_transparent_index(&address_strings, &transparent) {
+        if reads_transparent_index(&address_strings, &transparent) || chain_info {
             requests.push(ReadRequest::AddressBalance(transparent));
         }
         if !pq.is_empty() {
@@ -1762,10 +1771,19 @@ where
 
         // Any state error fails the call, so a wallet never reads a zero balance as "no funds".
         let mut total = GetAddressBalanceResponse::default();
+        let mut tip = None;
         for response in read_at_one_tip(&self.read_state, requests).await? {
             match response {
-                ReadResponse::AddressBalance { balance, received }
-                | ReadResponse::PqKeyBalance { balance, received } => {
+                ReadResponse::AddressBalance {
+                    balance,
+                    received,
+                    tip: snapshot_tip,
+                } => {
+                    total.balance += u64::from(balance);
+                    total.received = total.received.saturating_add(received);
+                    tip = snapshot_tip;
+                }
+                ReadResponse::PqKeyBalance { balance, received } => {
                     // Each balance is at most the money supply, so the sum of two balances
                     // fits in a `u64`.
                     total.balance += u64::from(balance);
@@ -1775,7 +1793,12 @@ where
             }
         }
 
-        Ok(total)
+        if !chain_info {
+            return Ok(total);
+        }
+
+        let (height, hash) = tip.ok_or_misc_error("No blocks in state")?;
+        Ok(total.with_chain_info(hash, height))
     }
 
     // TODO: use HexData or GetRawTransaction::Bytes to handle the transaction data argument
@@ -4573,16 +4596,28 @@ impl GetBlockchainInfoResponse {
 pub struct GetAddressBalanceRequest {
     /// A list of transparent address strings.
     addresses: Vec<String>,
+    /// Whether to return chain info (`hash` and `height`) along with the balance.
+    #[serde(
+        default,
+        rename = "chainInfo",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    chain_info: bool,
 }
 
 impl From<DGetAddressBalanceRequest> for GetAddressBalanceRequest {
     fn from(address_strings: DGetAddressBalanceRequest) -> Self {
         match address_strings {
-            DGetAddressBalanceRequest::Addresses { addresses } => {
-                GetAddressBalanceRequest { addresses }
-            }
+            DGetAddressBalanceRequest::Addresses {
+                addresses,
+                chain_info,
+            } => GetAddressBalanceRequest {
+                addresses,
+                chain_info,
+            },
             DGetAddressBalanceRequest::Address(address) => GetAddressBalanceRequest {
                 addresses: vec![address],
+                chain_info: false,
             },
         }
     }
@@ -4592,8 +4627,12 @@ impl From<DGetAddressBalanceRequest> for GetAddressBalanceRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Deserialize, JsonSchema)]
 #[serde(untagged)]
 enum DGetAddressBalanceRequest {
-    /// A list of address strings.
-    Addresses { addresses: Vec<String> },
+    /// A list of address strings, with an optional `chainInfo` flag.
+    Addresses {
+        addresses: Vec<String>,
+        #[serde(default, rename = "chainInfo")]
+        chain_info: bool,
+    },
     /// A single address string.
     Address(String),
 }
@@ -4737,7 +4776,32 @@ impl ValidateAddresses for GetAddressBalanceRequest {
 impl GetAddressBalanceRequest {
     /// Creates a new `AddressStrings` given a vector.
     pub fn new(addresses: Vec<String>) -> GetAddressBalanceRequest {
-        GetAddressBalanceRequest { addresses }
+        GetAddressBalanceRequest {
+            addresses,
+            chain_info: false,
+        }
+    }
+
+    /// Creates a new [`GetAddressBalanceRequest`] with an explicit `chain_info` flag.
+    pub fn new_with_chain_info(
+        addresses: Vec<String>,
+        chain_info: bool,
+    ) -> GetAddressBalanceRequest {
+        GetAddressBalanceRequest {
+            addresses,
+            chain_info,
+        }
+    }
+
+    /// Sets whether to include chain info (`hash` and `height`) in the response.
+    pub fn with_chain_info(mut self, chain_info: bool) -> Self {
+        self.chain_info = chain_info;
+        self
+    }
+
+    /// Returns whether chain info (`hash` and `height`) was requested.
+    pub fn chain_info(&self) -> bool {
+        self.chain_info
     }
 
     /// Creates a new [`AddressStrings`] from a given vector, returns an error if any addresses are incorrect.
@@ -4752,7 +4816,7 @@ impl GetAddressBalanceRequest {
             index_transparent_address(address)?;
         }
 
-        Ok(Self { addresses })
+        Ok(Self::new(addresses))
     }
 }
 
@@ -4770,11 +4834,74 @@ impl GetAddressBalanceRequest {
     Getters,
     new,
 )]
+#[serde(try_from = "DGetAddressBalanceResponse")]
 pub struct GetAddressBalanceResponse {
     /// The total transparent balance.
     balance: u64,
     /// The total received balance, including change.
     pub received: u64,
+    /// The hash of the best chain tip block used for the query, in RPC byte order.
+    #[new(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opthex")]
+    #[getter(skip)]
+    hash: Option<block::Hash>,
+    /// The height of the best chain tip block used for the query.
+    #[new(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[getter(skip)]
+    height: Option<block::Height>,
+}
+
+impl GetAddressBalanceResponse {
+    /// Returns the hash of the chain tip used for the query, if `chainInfo` was requested.
+    ///
+    /// Named `tip_hash` so it doesn't shadow [`std::hash::Hash::hash`].
+    pub fn tip_hash(&self) -> Option<block::Hash> {
+        self.hash
+    }
+
+    /// Returns the height of the chain tip used for the query, if `chainInfo` was requested.
+    pub fn tip_height(&self) -> Option<block::Height> {
+        self.height
+    }
+
+    /// Sets the chain tip `hash` and `height` on this balance response.
+    pub fn with_chain_info(mut self, hash: block::Hash, height: block::Height) -> Self {
+        self.hash = Some(hash);
+        self.height = Some(height);
+        self
+    }
+}
+
+/// An intermediate type used to deserialize [`GetAddressBalanceResponse`].
+#[derive(serde::Deserialize)]
+struct DGetAddressBalanceResponse {
+    balance: u64,
+    received: u64,
+    #[serde(default, with = "opthex")]
+    hash: Option<block::Hash>,
+    #[serde(default)]
+    height: Option<block::Height>,
+}
+
+impl TryFrom<DGetAddressBalanceResponse> for GetAddressBalanceResponse {
+    type Error = &'static str;
+
+    fn try_from(response: DGetAddressBalanceResponse) -> std::result::Result<Self, Self::Error> {
+        let DGetAddressBalanceResponse {
+            balance,
+            received,
+            hash,
+            height,
+        } = response;
+
+        let response = Self::new(balance, received);
+        match (hash, height) {
+            (None, None) => Ok(response),
+            (Some(hash), Some(height)) => Ok(response.with_chain_info(hash, height)),
+            _ => Err("chain info must include both `hash` and `height`"),
+        }
+    }
 }
 
 #[deprecated(note = "Use `GetAddressBalanceResponse` instead.")]
