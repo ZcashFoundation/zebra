@@ -119,5 +119,9 @@ harness = false
 name = "sapling"
 harness = false
 
+[[bench]]
+name = "v7_verification"
+harness = false
+
 [lints]
 workspace = true

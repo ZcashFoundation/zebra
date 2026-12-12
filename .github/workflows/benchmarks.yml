@@ -18,6 +18,7 @@ env:
     criterion -p zebra-consensus --bench groth16
     criterion -p zebra-consensus --bench halo2
     criterion -p zebra-consensus --bench sapling
+    criterion -p zebra-consensus --bench v7_verification
     criterion -p zebra-chain --bench transaction
     criterion -p zebra-chain --bench block --features bench
     criterion -p zebra-chain --bench redpallas
