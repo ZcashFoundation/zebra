@@ -259,7 +259,7 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-26.04
-    if: always()
+    if: ${{ !cancelled() }}
     needs:
       - changes
       - run-unit-tests

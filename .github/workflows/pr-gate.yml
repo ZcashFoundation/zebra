@@ -414,7 +414,7 @@ jobs:
     # GitHub does not evaluate `name` expressions for a job it skips, so those runs
     # reported the raw expression text.
     runs-on: ubuntu-26.04
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [changes, changelog-gate, changelog-fragments, release-readiness]
     timeout-minutes: 5
     steps:

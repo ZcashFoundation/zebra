@@ -307,7 +307,7 @@ jobs:
 
   lint:
     runs-on: ubuntu-26.04
-    if: always()
+    if: ${{ !cancelled() }}
     needs:
       - changes
       - clippy
