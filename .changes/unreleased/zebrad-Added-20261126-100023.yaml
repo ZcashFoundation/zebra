@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: '`getaddresstxids` now accepts an optional `chainInfo` boolean in request objects; when `true`, it returns `{"txids", "hash", "height"}`, where `hash` and `height` come from the same chain snapshot as the transparent address results. Post-quantum lookup results come from a separate read that Zebra checks against the best chain tip before and after it, so they are not guaranteed to match `hash` if the best chain switches away and back during the call, or if a standalone `zebra-rpc` reading a secondary copy of the state catches up with Zebra between the two reads ([#12575](https://github.com/ZcashFoundation/zebra/issues/12575)).'
+time: 2026-11-26T10:00:23.261243997Z

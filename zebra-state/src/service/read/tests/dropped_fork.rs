@@ -167,7 +167,7 @@ fn address_reads_retry_a_dropped_fork_with_a_new_snapshot() {
             ADDRESS_HEIGHTS_FULL_RANGE,
             None,
         )
-        .map(|tx_ids| tx_ids.into_values().collect::<Vec<_>>());
+        .map(|(tx_ids, _tip)| tx_ids.into_values().collect::<Vec<_>>());
         (tx_ids.map_err(|error| error.to_string()), calls.get())
     };
 
