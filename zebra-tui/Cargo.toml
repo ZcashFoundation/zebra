@@ -25,3 +25,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 ureq = { version = "3.3", default-features = false, features = ["json"] }
+
+[lints]
+workspace = true
