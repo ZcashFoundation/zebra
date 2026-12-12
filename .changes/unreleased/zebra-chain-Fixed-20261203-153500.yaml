@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Fixed
+body: 'Fixed `Amount` formatting: negative amounts now display with a single minus sign, and zero no longer displays as `-0`.'
+time: 2026-12-03T15:35:00Z

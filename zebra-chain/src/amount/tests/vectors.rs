@@ -371,3 +371,30 @@ fn test_sum() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn display_formats_signed_zatoshi() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let max: Amount = MAX_MONEY.try_into()?;
+    let one: Amount = 1.try_into()?;
+    let zero: Amount = Amount::zero();
+    let minus_one: Amount = (-1).try_into()?;
+    let min: Amount = (-MAX_MONEY).try_into()?;
+
+    assert_eq!(one.to_string(), "1");
+    assert_eq!(minus_one.to_string(), "-1");
+    assert_eq!(zero.to_string(), "0");
+
+    // The sign flag is separate from the digits, so format flags stay consistent.
+    assert_eq!(format!("{one:+}"), "+1");
+    assert_eq!(format!("{minus_one:+}"), "-1");
+    assert_eq!(format!("{zero:+}"), "+0");
+    assert_eq!(format!("{minus_one:>3}"), " -1");
+    assert_eq!(format!("{minus_one:05}"), "-0001");
+
+    assert_eq!(max.to_string(), "2100000000000000");
+    assert_eq!(min.to_string(), "-2100000000000000");
+
+    Ok(())
+}
