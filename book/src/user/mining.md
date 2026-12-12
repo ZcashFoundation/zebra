@@ -68,6 +68,12 @@ The draft [ZIP 219](https://zips.z.cash/zip-0219), [Disabling Sapling Pool Depos
 
 Once the configured network has an NU8 activation height, Zebra refuses to start when `miner_address` has only a Sapling receiver, because it couldn't pay that address from NU8. Before NU8, a Sapling address and the Sapling receiver of a Unified Address are still paid. On Regtest, `generatetoaddress` returns an error that names ZIP 219 for such an address from the NU8 height.
 
+#### Shielded pool freezes
+
+[#shielded-pool-freezes]: #shielded-pool-freezes
+
+From the freeze height of a [shielded pool freeze](shielded-pool-freeze.md), coinbase transactions can't pay into the frozen pool. The coinbase transaction of a block template skips each `miner_address` receiver in a pool that is frozen at its height, like a receiver in a [rejected pool][#rejected-shielded-pools]. When the frozen pools leave no receiver to pay, `getblocktemplate` returns an error that names them, and Zebra logs a warning at startup with the first height where that happens. A Unified Address with a transparent receiver can always be paid.
+
 ### Extra coinbase data
 
 [#extra-coinbase-data]: #extra-coinbase-data

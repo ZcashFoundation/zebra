@@ -92,7 +92,10 @@ use tokio::{
 use tower::{builder::ServiceBuilder, util::BoxService, ServiceExt};
 use tracing::Instrument;
 
-use zebra_chain::{block::genesis::regtest_genesis_block, parameters::NetworkUpgrade};
+use zebra_chain::{
+    block::genesis::regtest_genesis_block,
+    parameters::{NetworkUpgrade, ShieldedPoolFreezes},
+};
 use zebra_consensus::router::BackgroundTaskHandles;
 use zebra_rpc::{
     config::rpc::StaticCredentialsError, methods::RpcImpl, server::RpcServer, MinerParams,
@@ -222,6 +225,39 @@ fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkE
             .join(", "),
     ))
     .into())
+}
+
+/// Logs a warning if a shielded pool freeze leaves `mining.miner_address` without a receiver
+/// that a block template can pay from the freeze height, because the frozen pools have all its
+/// shielded receivers.
+///
+/// From that height, `getblocktemplate` returns an error instead of a template.
+fn warn_if_frozen_pools_leave_miner_address_without_receiver(
+    config: &ZebradConfig,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
+) {
+    let network = &config.network.network;
+    let Ok(miner_params) = MinerParams::new(network, config.mining.clone()) else {
+        return;
+    };
+
+    if let Some((height, pools)) = miner_params
+        .first_height_frozen_pools_leave_without_receiver(network, shielded_pool_freezes)
+    {
+        warn!(
+            height = ?height,
+            "the frozen shielded pools ({}) leave mining.miner_address without a receiver that a \
+             block template can pay from height {}, so getblocktemplate will fail from that \
+             height. Use a unified address with a transparent receiver, or a receiver in a pool \
+             that isn't frozen",
+            pools
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            height.0,
+        );
+    }
 }
 
 /// Report credential configuration errors while preserving panic diagnostics for other RPC failures.
@@ -404,14 +440,28 @@ impl StartCmd {
         };
 
         info!("initializing node state");
-        let (_, max_checkpoint_height) = zebra_consensus::router::init_checkpoint_list(
-            config.consensus.clone(),
-            &config.network.network,
-        );
+        let (checkpoint_list, max_checkpoint_height) =
+            zebra_consensus::router::init_checkpoint_list(
+                config.consensus.clone(),
+                &config.network.network,
+            );
 
-        // The state and the verifiers must apply the same shielded pool freeze heights.
-        let shielded_pool_freezes =
-            zebra_chain::parameters::ShieldedPoolFreezes::builtin(&config.network.network);
+        // The state, the verifiers, and block templates must apply the same shielded pool freeze
+        // heights. `override_config()` has already refused the configured heights that this
+        // release rejects.
+        let shielded_pool_freezes = config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)?;
+        for (pool, freeze) in shielded_pool_freezes.iter() {
+            info!(
+                %pool,
+                height = ?freeze.height,
+                source = %freeze.source,
+                "the {pool} pool is frozen from height {}",
+                freeze.height.0,
+            );
+        }
+        warn_if_frozen_pools_leave_miner_address_without_receiver(&config, &shielded_pool_freezes);
 
         info!("opening database, this may take a few minutes");
 
@@ -428,6 +478,16 @@ impl StartCmd {
 
         info!("logging database metrics on startup");
         read_only_state_service.log_db_metrics();
+
+        // Zebra doesn't verify the blocks that it already has, so check that they follow the
+        // freezes before syncing on top of them. The check skips the blocks up to a checkpoint
+        // in the full checkpoint list that the stored chain has.
+        read_only_state_service
+            .check_stored_chain_shielded_pool_freezes(
+                shielded_pool_freezes,
+                checkpoint_list.clone(),
+            )
+            .await?;
 
         let state = ServiceBuilder::new()
             .buffer(Self::state_buffer_bound())
@@ -555,9 +615,11 @@ impl StartCmd {
             Some(submit_block_channel.sender()),
             config.mempool.reject_shielded_pools.clone(),
         );
-        let rpc_impl = rpc_impl.with_end_of_support_height(
-            sync::end_of_support::end_of_support_height(&config.network.network),
-        );
+        let rpc_impl = rpc_impl
+            .with_end_of_support_height(sync::end_of_support::end_of_support_height(
+                &config.network.network,
+            ))
+            .with_shielded_pool_freezes(shielded_pool_freezes);
 
         // Keep a block template ready for the `getblocktemplate` RPC, if this node is configured
         // for mining, and something can actually ask for a template. Without the RPC server and
@@ -1100,6 +1162,11 @@ impl config::Override<ZebradConfig> for StartCmd {
         pools.extend(&self.reject_shielded_pool);
         check_miner_address_receivers(&config)?;
 
+        config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+
         if config.zcashd_compat.enabled && config.zcashd_compat.manage_zcashd {
             zcashd_compat::reject_peer_selection_extra_args(
                 &config.zcashd_compat.zcashd_extra_args,
@@ -1304,6 +1371,41 @@ mod tests {
                 .contains("zcashd-compat mode could not resolve zcashd_path"),
             "unexpected error: {error}"
         );
+    }
+
+    /// Zebra refuses to start with a configured shielded pool freeze height at or below the last
+    /// checkpoint, including when checkpoint sync is off, and starts with a higher one.
+    #[test]
+    fn configured_shielded_pool_freeze_heights_are_checked_at_startup() {
+        for checkpoint_sync in [true, false] {
+            let mut config = ZebradConfig::default();
+            config.consensus.checkpoint_sync = checkpoint_sync;
+            let max_checkpoint = config.network.network.checkpoint_list().max_height();
+
+            config.consensus.shielded_pool_freeze_heights.ironwood = Some(max_checkpoint);
+            let error = StartCmd::default()
+                .override_config(config.clone())
+                .expect_err("the height is at the last checkpoint");
+            let error = format!("{error:?}");
+            assert!(
+                error.contains("consensus.shielded_pool_freeze_heights.ironwood")
+                    && error.contains("at or below the last checkpoint"),
+                "{error}"
+            );
+
+            config.consensus.shielded_pool_freeze_heights.ironwood = max_checkpoint + 1;
+            let config = StartCmd::default()
+                .override_config(config)
+                .expect("the height is above the last checkpoint");
+            let freezes = config
+                .consensus
+                .shielded_pool_freezes(&config.network.network)
+                .expect("the height is valid");
+            assert_eq!(
+                freezes.heights().collect::<Vec<_>>(),
+                [(max_checkpoint + 1).unwrap()]
+            );
+        }
     }
 
     /// Zebra refuses to start when `mempool.reject_shielded_pools`, with the pools that

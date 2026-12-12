@@ -76,6 +76,7 @@ mod pending_utxos;
 mod precomputed_trees;
 mod queued_blocks;
 pub(crate) mod read;
+pub(crate) mod shielded_pool_freeze;
 mod traits;
 mod write;
 
@@ -489,11 +490,12 @@ impl StateService {
         let skip_backup_task = config.debug_skip_non_finalized_state_backup_task;
         let (non_finalized_state, non_finalized_state_sender, non_finalized_state_receiver) =
             NonFinalizedState::new(network)
-                .with_backup(
+                .with_backup_and_shielded_pool_freezes(
                     backup_dir_path.clone(),
                     &finalized_state.db,
                     is_finalized_tip_past_max_checkpoint,
                     config.debug_skip_non_finalized_state_backup_task,
+                    shielded_pool_freezes,
                 )
                 .await;
 

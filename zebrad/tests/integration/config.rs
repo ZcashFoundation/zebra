@@ -1188,6 +1188,57 @@ fn config_mempool_reject_shielded_pools() {
     }
 }
 
+/// `consensus.shielded_pool_freeze_heights` sets a freeze height for each pool, in TOML or in a
+/// three-level environment variable. An unknown pool is a config error.
+#[test]
+fn config_consensus_shielded_pool_freeze_heights() {
+    use zebra_chain::block::Height;
+
+    let env = EnvGuard::new();
+    let mut file = Builder::new()
+        .suffix(".toml")
+        .tempfile()
+        .expect("create temp file");
+    file.write_all(
+        b"[consensus.shielded_pool_freeze_heights]\nsapling = 3000000\nironwood = 3100000\n",
+    )
+    .expect("write");
+    let load = || ZebradConfig::load(Some(file.path().to_path_buf()));
+    let heights = load()
+        .expect("the freeze heights are valid")
+        .consensus
+        .shielded_pool_freeze_heights;
+    assert_eq!(heights.sapling, Some(Height(3_000_000)));
+    assert_eq!(heights.orchard, None);
+    assert_eq!(heights.ironwood, Some(Height(3_100_000)));
+
+    env.set_var(
+        "ZEBRA_CONSENSUS__SHIELDED_POOL_FREEZE_HEIGHTS__ORCHARD",
+        "3200000",
+    );
+    let heights = load()
+        .expect("the freeze heights are valid")
+        .consensus
+        .shielded_pool_freeze_heights;
+    assert_eq!(heights.sapling, Some(Height(3_000_000)));
+    assert_eq!(heights.orchard, Some(Height(3_200_000)));
+
+    env.set_var(
+        "ZEBRA_CONSENSUS__SHIELDED_POOL_FREEZE_HEIGHTS__ORCHARD",
+        "not a height",
+    );
+    load().expect_err("an invalid height is a config error");
+
+    let mut file = Builder::new()
+        .suffix(".toml")
+        .tempfile()
+        .expect("create temp file");
+    file.write_all(b"[consensus.shielded_pool_freeze_heights]\nsaplnig = 3000000\n")
+        .expect("write");
+    ZebradConfig::load(Some(file.path().to_path_buf()))
+        .expect_err("an unknown pool is a config error");
+}
+
 // --- Sensitive env deny-list behaviour ---
 
 #[test]
