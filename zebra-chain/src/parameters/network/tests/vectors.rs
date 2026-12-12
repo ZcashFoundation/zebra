@@ -358,7 +358,7 @@ fn implicit_nu7_activation_matches_explicit_nu7() -> Result<(), ParametersBuilde
         .0;
     let with_nu7_and_nu8 = |nu7, nu8| ConfiguredActivationHeights {
         nu7,
-        nu8: Some(nu8),
+        nu8,
         ..(&Network::new_default_testnet().activation_list()).into()
     };
     let funding_stream_ranges = |activation_heights| -> Result<_, ParametersBuilderError> {
@@ -375,17 +375,27 @@ fn implicit_nu7_activation_matches_explicit_nu7() -> Result<(), ParametersBuilde
             .collect::<Vec<_>>())
     };
 
-    let explicit = funding_stream_ranges(with_nu7_and_nu8(Some(nu7), nu7 + 1))?;
+    let explicit = funding_stream_ranges(with_nu7_and_nu8(Some(nu7), None))?;
+    let expected_split_at_nu7 = vec![
+        explicit[0].clone(),
+        explicit[1].clone(),
+        explicit[2].start..Height(nu7),
+        Height(nu7)..explicit[2].end,
+    ];
     for implicit in [
         // NU8 at NU7's height replaces NU7's entry in the activation list.
-        with_nu7_and_nu8(Some(nu7), nu7),
-        with_nu7_and_nu8(None, nu7),
+        with_nu7_and_nu8(Some(nu7), Some(nu7)),
+        with_nu7_and_nu8(None, Some(nu7)),
     ] {
         assert_eq!(
             NetworkUpgrade::Nu7.activation_height(&test_networks::with_activations(implicit)),
             Some(Height(nu7)),
         );
-        assert_eq!(funding_stream_ranges(implicit)?, explicit, "{implicit:?}");
+        assert_eq!(
+            funding_stream_ranges(implicit)?,
+            expected_split_at_nu7,
+            "{implicit:?}"
+        );
 
         testnet::Parameters::build()
             .with_activation_heights(implicit)?
