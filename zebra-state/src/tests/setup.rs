@@ -193,3 +193,45 @@ pub(crate) fn v7_transaction(
         Height(0),
     )
 }
+
+/// Returns `block` with a Sapling output in its coinbase transaction, which becomes a V4
+/// transaction.
+///
+/// The header of the block is unchanged, so the returned block has the hash of `block`, and the
+/// blocks on top of `block` are also on top of it. Its header doesn't commit to its transactions,
+/// which the state doesn't check.
+pub(crate) fn with_sapling_coinbase_output(block: &Arc<Block>) -> Arc<Block> {
+    use zebra_chain::{
+        amount::{Amount, NegativeAllowed},
+        transaction::arbitrary::v5_transactions,
+    };
+
+    // A Sapling output needs no anchor, and the state doesn't verify its proof.
+    let fixture = v5_transactions(Mainnet.block_iter())
+        .find(|tx| tx.sapling_outputs().next().is_some())
+        .expect("the Mainnet test vectors have a V5 Sapling output");
+    let fixture_bundle = fixture
+        .sapling_bundle()
+        .expect("the fixture has a Sapling bundle");
+    let sapling_bundle = sapling_crypto::Bundle::from_parts(
+        Vec::new(),
+        fixture_bundle.shielded_outputs()[..1].to_vec(),
+        Amount::<NegativeAllowed>::zero()
+            .try_into()
+            .expect("zero is a valid balance"),
+        *fixture_bundle.authorization(),
+    );
+
+    let mut block = Block::clone(block);
+    let coinbase = &block.transactions[0];
+    let coinbase = Transaction::test_v4(
+        coinbase.inputs(),
+        coinbase.outputs(),
+        LockTime::unlocked(),
+        Height(0),
+    )
+    .with_sapling_bundle(sapling_bundle);
+    block.transactions[0] = Arc::new(coinbase);
+
+    Arc::new(block)
+}

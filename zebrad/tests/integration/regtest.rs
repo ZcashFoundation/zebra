@@ -30,6 +30,7 @@ mod nu7;
 mod nu8;
 mod nu8_pq;
 mod script_cache;
+mod shielded_pool_freeze;
 
 /// Checks that the Regtest genesis block can be validated.
 #[tokio::test]

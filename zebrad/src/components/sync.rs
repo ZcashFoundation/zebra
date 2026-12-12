@@ -1913,8 +1913,8 @@ where
                 source: BlockError::Other(_),
             } => false,
             // `Other` is the Orchard-disable rejection on the block path; its input-alignment
-            // error is mempool-only. `FrozenShieldedPool`, the shielded pool freeze rejection, is
-            // a block validation error in the same way.
+            // error is mempool-only. The shielded pool freeze rejection comes from the state, as
+            // a `Commit` error, and is a block validation error too.
             VerifyBlockError::Block {
                 source: BlockError::Transaction(error),
             }

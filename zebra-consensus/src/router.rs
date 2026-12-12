@@ -446,7 +446,9 @@ where
         .instrument(Span::current()),
     );
 
-    // The block and transaction verifiers must apply the same shielded pool freeze heights.
+    // The mempool transaction verifier applies the shielded pool freeze heights, and the block
+    // verifier only reuses a mempool verification from the same side of each of them. The state
+    // checks the freezes for blocks, with the same heights.
     let shielded_pool_freezes = config.shielded_pool_freezes(network).expect(
         "zebrad refuses to start with configured shielded pool freeze heights that this release \
          rejects, before it initializes the verifiers",
@@ -454,8 +456,7 @@ where
 
     // transaction verification
 
-    let block_transaction = transaction::BlockTxVerifier::new(network, state_service.clone())
-        .with_shielded_pool_freezes(shielded_pool_freezes);
+    let block_transaction = transaction::BlockTxVerifier::new(network, state_service.clone());
     let block_transaction = Buffer::new(BoxService::new(block_transaction), VERIFIER_BUFFER_BOUND);
 
     let mempool_transaction =

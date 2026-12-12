@@ -49,7 +49,8 @@ use crate::{error::TransactionError, BoxError};
 
 use super::{
     super::{
-        check, check_block_context_rules, check_common_consensus_rules, v7_bundle_with_sighashes,
+        check, check_block_context_rules, check_common_consensus_rules,
+        check_shielded_pool_freezes, v7_bundle_with_sighashes,
         verify_v7_transaction_network_upgrade, BlockContext, BlockRequest, BlockTxVerifier,
         MempoolRequest, MempoolTxVerifier,
     },
@@ -436,27 +437,10 @@ async fn verdicts(
     height: Height,
     utxos: Utxos,
 ) -> [Result<(), TransactionError>; 2] {
-    verdicts_with_freezes(
-        transaction,
-        height,
-        utxos,
-        ShieldedPoolFreezes::builtin(&network()),
-    )
-    .await
-}
-
-/// Returns the verdicts of [`verdicts`] from verifiers that apply `freezes`.
-async fn verdicts_with_freezes(
-    transaction: &Arc<Transaction>,
-    height: Height,
-    utxos: Utxos,
-    freezes: ShieldedPoolFreezes,
-) -> [Result<(), TransactionError>; 2] {
     let network = network();
     let utxos = Arc::new(utxos);
 
     let block = BlockTxVerifier::new(&network, state(utxos.clone()))
-        .with_shielded_pool_freezes(freezes)
         .oneshot(BlockRequest {
             transaction_hash: transaction.hash(),
             transaction: transaction.clone(),
@@ -467,7 +451,6 @@ async fn verdicts_with_freezes(
         .await
         .map(|_response| ());
     let mempool = MempoolTxVerifier::new_for_tests(&network, state(utxos))
-        .with_shielded_pool_freezes(freezes)
         .oneshot(MempoolRequest {
             transaction: transaction.clone().into(),
             height,
@@ -476,6 +459,23 @@ async fn verdicts_with_freezes(
         .map(|_response| ());
 
     [block, mempool]
+}
+
+/// Returns the verdict of the mempool transaction verifier for `transaction` at `height`, when
+/// it applies `freezes` and the chain holds no UTXOs.
+async fn mempool_verdict_with_freezes(
+    transaction: &Arc<Transaction>,
+    height: Height,
+    freezes: ShieldedPoolFreezes,
+) -> Result<(), TransactionError> {
+    MempoolTxVerifier::new_for_tests(&network(), state(Arc::new(Utxos::new())))
+        .with_shielded_pool_freezes(freezes)
+        .oneshot(MempoolRequest {
+            transaction: transaction.clone().into(),
+            height,
+        })
+        .await
+        .map(|_response| ())
 }
 
 /// The V7 version rule accepts a V7 transaction from NU8 and at no earlier network upgrade,
@@ -518,12 +518,7 @@ fn v7_is_a_valid_version_from_nu8() {
             network_upgrade: NetworkUpgrade::current(&network, height),
         };
         assert_eq!(
-            check_block_context_rules(
-                &transaction,
-                &block,
-                &network,
-                &ShieldedPoolFreezes::builtin(&network)
-            ),
+            check_block_context_rules(&transaction, &block, &network),
             expected,
             "{height:?}"
         );
@@ -1404,13 +1399,15 @@ async fn v7_coinbase_follows_the_coinbase_rules() {
     );
 }
 
-/// From a pool's freeze height, both verifiers reject a V7 transaction with a bundle and a value
-/// pool delta in that pool, coinbase transactions included, without penalizing the peer that
-/// sent it, and the freeze still applies after a later network upgrade. The block context rules,
-/// which the block verifier runs alone on a transaction from the mempool, reject it too. They
-/// accept it below the freeze height, and when only other pools are frozen.
+/// From a pool's freeze height, the mempool transaction verifier rejects a V7 transaction with a
+/// bundle and a value pool delta in that pool, without penalizing the peer that sent it, and the
+/// freeze still applies after a later network upgrade. The freeze rule accepts the transaction
+/// below the freeze height, and when only other pools are frozen.
 ///
-/// The bundles have zeroed proofs and signatures, which the verifiers would reject if they
+/// The block context rules, which the block verifier runs alone on a transaction from the
+/// mempool, don't include the freezes: the state checks them when it commits a block.
+///
+/// The bundles have zeroed proofs and signatures, which the mempool verifier would reject if it
 /// reached them: the freeze rejects the transactions first.
 #[tokio::test]
 async fn v7_transactions_in_a_frozen_pool_are_rejected() {
@@ -1502,25 +1499,25 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected() {
                 Err(frozen.clone())
             };
             assert_eq!(
-                verdicts_with_freezes(&transaction, NU8_HEIGHT, Utxos::new(), freezes).await,
-                [Err(frozen.clone()), expected_mempool_verdict],
+                mempool_verdict_with_freezes(&transaction, NU8_HEIGHT, freezes).await,
+                expected_mempool_verdict,
                 "{name}, frozen from {freeze_height:?}",
             );
             assert_eq!(
-                check_block_context_rules(&transaction, &block, &network, &freezes),
+                check_shielded_pool_freezes(&transaction, NU8_HEIGHT, &freezes),
                 Err(frozen),
                 "{name}, frozen from {freeze_height:?}",
             );
         }
+        assert_eq!(
+            check_block_context_rules(&transaction, &block, &network),
+            Ok(()),
+            "{name}",
+        );
 
         // Frozen after the transaction's height.
         assert_eq!(
-            check_block_context_rules(
-                &transaction,
-                &block,
-                &network,
-                &frozen_from(pool, after_nu8)
-            ),
+            check_shielded_pool_freezes(&transaction, NU8_HEIGHT, &frozen_from(pool, after_nu8)),
             Ok(()),
             "{name}",
         );
@@ -1533,7 +1530,7 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected() {
                 freezes.with_configured_height(other, CANOPY_HEIGHT)
             });
         assert_eq!(
-            check_block_context_rules(&transaction, &block, &network, &others_frozen),
+            check_shielded_pool_freezes(&transaction, NU8_HEIGHT, &others_frozen),
             Ok(()),
             "{name}",
         );
@@ -1563,7 +1560,7 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected() {
             freezes.with_configured_height(pool, CANOPY_HEIGHT)
         });
     assert_eq!(
-        check_block_context_rules(&transaction, &block, &network, &all_frozen),
+        check_shielded_pool_freezes(&transaction, NU8_HEIGHT, &all_frozen),
         Ok(()),
     );
 }
@@ -1711,24 +1708,12 @@ fn zip248_burn_vectors_pass_the_shared_rules_from_nu8() {
         assert!(!tx.zip233_amount().is_zero(), "{name}");
 
         assert_eq!(
-            check_common_consensus_rules(
-                &tx,
-                NU8_HEIGHT,
-                NetworkUpgrade::Nu8,
-                &network,
-                &ShieldedPoolFreezes::builtin(&network)
-            ),
+            check_common_consensus_rules(&tx, NU8_HEIGHT, NetworkUpgrade::Nu8, &network),
             Ok(()),
             "{name}"
         );
         assert_eq!(
-            check_common_consensus_rules(
-                &tx,
-                NU7_HEIGHT,
-                NetworkUpgrade::Nu7,
-                &network,
-                &ShieldedPoolFreezes::builtin(&network)
-            ),
+            check_common_consensus_rules(&tx, NU7_HEIGHT, NetworkUpgrade::Nu7, &network),
             Err(TransactionError::WrongConsensusBranchId),
             "{name}"
         );

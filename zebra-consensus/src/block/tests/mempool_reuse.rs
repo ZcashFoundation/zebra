@@ -523,13 +523,7 @@ async fn misses_and_ineligible_metadata_use_ordinary_verification() {
             time: block.header.time,
             network_upgrade: NetworkUpgrade::current(&network, height),
         };
-        assert!(tx::check_block_context_rules(
-            &v4_spend,
-            &context,
-            &network,
-            &ShieldedPoolFreezes::builtin(&network)
-        )
-        .is_ok());
+        assert!(tx::check_block_context_rules(&v4_spend, &context, &network).is_ok());
     }
     let mut old_epoch = entry(v4_spend);
     old_epoch.height = Some(Height(0));
@@ -1704,13 +1698,7 @@ fn transaction_verified_for_a_later_epoch_is_not_reused() {
         NetworkUpgrade::current(&network, Height(4)),
         NetworkUpgrade::Nu6
     );
-    assert!(tx::check_block_context_rules(
-        &v4_spend,
-        &rules.block,
-        &network,
-        &ShieldedPoolFreezes::builtin(&network)
-    )
-    .is_ok());
+    assert!(tx::check_block_context_rules(&v4_spend, &rules.block, &network).is_ok());
 
     // The mempool verified the spend on the tip at height 3, for height 4, in the next network
     // upgrade.
@@ -1722,8 +1710,11 @@ fn transaction_verified_for_a_later_epoch_is_not_reused() {
 
 /// The block verifier doesn't reuse a transaction that the mempool verified for a height below a
 /// pool's freeze height in a block at the freeze height, because the freeze height starts a
-/// verification rules epoch. The block context rules reject one that the mempool verified for the
-/// freeze height.
+/// verification rules epoch.
+///
+/// The block context rules don't include the freezes, so a transaction in the frozen pool that
+/// was verified for the freeze height can be reused: the mempool verifier never accepts one, and
+/// the state rejects the block when it commits it.
 #[test]
 fn transaction_verified_below_a_freeze_height_is_not_reused() {
     use zebra_chain::shielded_pool::ShieldedPool;
@@ -1766,10 +1757,7 @@ fn transaction_verified_below_a_freeze_height_is_not_reused() {
     );
     assert_eq!(
         check_candidate(&at, &orchard, orchard.hash(), &rules),
-        Err(TransactionError::FrozenShieldedPool {
-            pool: ShieldedPool::Orchard,
-            freeze_height,
-        })
+        Ok(true)
     );
 
     // Without the freeze, both heights are in the block's epoch, and the block reuses both.

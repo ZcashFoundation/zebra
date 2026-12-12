@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: Added two warnings for shielded pool freezes. Zebra fully verifies a block before it rejects it because of a freeze, follows the blocks that other nodes build on it without making them part of its chain, and warns when they are at least 10 blocks ahead of its best chain. It also warns, on Mainnet, at every 2,000 consecutive best chain blocks without a transaction in a shielded pool that it hasn't frozen. See the [Shielded Pool Freezes](https://zebra.zfnd.org/user/shielded-pool-freeze.html) page.
+time: 2026-12-11T19:00:00.000000000Z
