@@ -1,0 +1,4 @@
+project: zebra-state
+kind: breaking
+body: 'Changed `ReadResponse::PqKeyBalance` to include `tip: Option<(block::Height, block::Hash)>`, `ReadResponse::PqKeysTransactionIds` from a tuple variant to a struct variant `{ tx_ids, tip }`, and `PqKeyUtxos::new` to take the tip as a third argument. Update matches and constructors to use the named fields and pass the tip ([#12840](https://github.com/ZcashFoundation/zebra/issues/12840)).'
+time: 2026-12-11T11:34:11.589017805Z

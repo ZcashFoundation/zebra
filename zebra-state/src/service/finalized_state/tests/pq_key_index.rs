@@ -385,19 +385,23 @@ fn finalized_reads_answer_pq_key_queries_in_chain_order() {
     let chain = test_chain();
     let state = finalized_with(&chain.blocks);
     let keys = HashSet::from([chain.a, chain.b, chain.c]);
+    let tip = Some((Height(3), chain.blocks[3].hash()));
 
     let utxos = |max_entries| {
-        read::pq_key_utxos(
+        let utxos = read::pq_key_utxos(
             || None::<Arc<Chain>>,
             &state.db,
             keys.clone(),
             ADDRESS_HEIGHTS_FULL_RANGE,
             max_entries,
         )
-        .expect("the PQ key read succeeds")
-        .utxos()
-        .map(|(output, txid, location)| (*output, *txid, *location))
-        .collect::<Vec<_>>()
+        .expect("the PQ key read succeeds");
+        assert_eq!(*utxos.last_height_and_hash(), tip, "the finalized tip");
+
+        utxos
+            .utxos()
+            .map(|(output, txid, location)| (*output, *txid, *location))
+            .collect::<Vec<_>>()
     };
     let b_coins = [
         (
@@ -416,21 +420,22 @@ fn finalized_reads_answer_pq_key_queries_in_chain_order() {
 
     assert_eq!(
         read::pq_key_balance(|| None, &state.db, keys.clone()).expect("the PQ key read succeeds"),
-        (amount(35_000), 75_000),
+        ((amount(35_000), 75_000), tip),
         "B holds both unspent coins; A, B and C received 30,000, 35,000 and 10,000",
     );
 
     let tx_ids = |max_entries| {
-        read::pq_key_tx_ids(
+        let (tx_ids, read_tip) = read::pq_key_tx_ids(
             || None::<Arc<Chain>>,
             &state.db,
             keys.clone(),
             ADDRESS_HEIGHTS_FULL_RANGE,
             max_entries,
         )
-        .expect("the PQ key read succeeds")
-        .into_values()
-        .collect::<Vec<_>>()
+        .expect("the PQ key read succeeds");
+        assert_eq!(read_tip, tip, "the finalized tip");
+
+        tx_ids.into_values().collect::<Vec<_>>()
     };
     let all_tx_ids = [
         chain.fund.hash(),
@@ -460,18 +465,22 @@ fn reads_merge_the_finalized_index_with_the_best_chain() {
     );
 
     let keys = HashSet::from([chain.a, chain.b, chain.c]);
+    let tip = Some((Height(3), chain.blocks[3].hash()));
     let utxos = |max_entries| {
-        read::pq_key_utxos(
+        let utxos = read::pq_key_utxos(
             || Some(best_chain.clone()),
             &state.db,
             keys.clone(),
             ADDRESS_HEIGHTS_FULL_RANGE,
             max_entries,
         )
-        .expect("the PQ key read succeeds")
-        .utxos()
-        .map(|(output, txid, location)| (*output, *txid, *location))
-        .collect::<Vec<_>>()
+        .expect("the PQ key read succeeds");
+        assert_eq!(*utxos.last_height_and_hash(), tip, "the best chain tip");
+
+        utxos
+            .utxos()
+            .map(|(output, txid, location)| (*output, *txid, *location))
+            .collect::<Vec<_>>()
     };
     let b_coins = [
         (
@@ -493,12 +502,15 @@ fn reads_merge_the_finalized_index_with_the_best_chain() {
     assert_eq!(utxos(Some(1)), b_coins[..1]);
 
     let balance = |keys: &[transparent::PqLock]| {
-        read::pq_key_balance(
+        let (balance, read_tip) = read::pq_key_balance(
             || Some(best_chain.clone()),
             &state.db,
             keys.iter().copied().collect(),
         )
-        .expect("the PQ key read succeeds")
+        .expect("the PQ key read succeeds");
+        assert_eq!(read_tip, tip, "the best chain tip");
+
+        balance
     };
     assert_eq!(
         balance(&[chain.a]),
@@ -521,16 +533,20 @@ fn reads_merge_the_finalized_index_with_the_best_chain() {
     );
 
     let tx_ids = |range, max_entries| {
-        read::pq_key_tx_ids(
+        let (tx_ids, read_tip) = read::pq_key_tx_ids(
             || Some(best_chain.clone()),
             &state.db,
             keys.clone(),
             range,
             max_entries,
         )
-        .expect("the PQ key read succeeds")
-        .into_values()
-        .collect::<Vec<transaction::Hash>>()
+        .expect("the PQ key read succeeds");
+        assert_eq!(
+            read_tip, tip,
+            "the best chain tip, whatever the height range"
+        );
+
+        tx_ids.into_values().collect::<Vec<transaction::Hash>>()
     };
     let all_tx_ids = [
         chain.fund.hash(),
@@ -681,7 +697,7 @@ fn pq_key_reads_retry_a_dropped_fork_with_a_new_snapshot() {
     let balance = |chains: &[Option<Arc<Chain>>], keys: &[transparent::PqLock]| {
         let (latest_chain, calls) = snapshots(chains);
         let balance = read::pq_key_balance(latest_chain, &state.db, keys.iter().copied().collect());
-        (balance.ok(), calls.get())
+        (balance.ok().map(|(balance, _tip)| balance), calls.get())
     };
     let tx_id_count = |chains: &[Option<Arc<Chain>>]| {
         let (latest_chain, calls) = snapshots(chains);
@@ -692,7 +708,7 @@ fn pq_key_reads_retry_a_dropped_fork_with_a_new_snapshot() {
             ADDRESS_HEIGHTS_FULL_RANGE,
             None,
         );
-        (tx_ids.map(|tx_ids| tx_ids.len()).ok(), calls.get())
+        (tx_ids.map(|(tx_ids, _tip)| tx_ids.len()).ok(), calls.get())
     };
 
     // A read that took the dropped fork takes a new snapshot. Here the new best chain has no
@@ -902,11 +918,9 @@ fn assert_reads(
 ) {
     for (key, (balance, utxos, tx_ids)) in expected {
         let keys = HashSet::from([*key]);
-        assert_eq!(
-            read::pq_key_balance(|| best_chain.cloned(), db, keys.clone()).unwrap(),
-            *balance,
-            "balance of {key:?} {step}",
-        );
+        let (read_balance, balance_tip) =
+            read::pq_key_balance(|| best_chain.cloned(), db, keys.clone()).unwrap();
+        assert_eq!(read_balance, *balance, "balance of {key:?} {step}");
 
         let read_utxos = read::pq_key_utxos(
             || best_chain.cloned(),
@@ -916,13 +930,14 @@ fn assert_reads(
             None,
         )
         .unwrap();
+        let utxos_tip = *read_utxos.last_height_and_hash();
         let read_utxos: BTreeMap<_, _> = read_utxos
             .utxos()
             .map(|(output, _txid, location)| (*location, *output))
             .collect();
         assert_eq!(read_utxos, *utxos, "coins of {key:?} {step}");
 
-        let read_tx_ids = read::pq_key_tx_ids(
+        let (read_tx_ids, tx_ids_tip) = read::pq_key_tx_ids(
             || best_chain.cloned(),
             db,
             keys,
@@ -931,6 +946,13 @@ fn assert_reads(
         )
         .unwrap();
         assert_eq!(read_tx_ids, *tx_ids, "transactions of {key:?} {step}");
+
+        assert!(balance_tip.is_some(), "the state has blocks {step}");
+        assert_eq!(
+            [utxos_tip, tx_ids_tip],
+            [balance_tip; 2],
+            "reads of one snapshot report one tip {step}",
+        );
     }
 }
 

@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Fixed
+body: Fixed `RpcImpl::get_address_balance`, `get_address_tx_ids` and `get_address_utxos` so they read transparent addresses and post-quantum lookup strings from the same state snapshot and retry when the snapshots disagree, instead of comparing the best chain tip before and after the reads ([#12840](https://github.com/ZcashFoundation/zebra/issues/12840)).
+time: 2026-12-11T13:39:51.099665935Z

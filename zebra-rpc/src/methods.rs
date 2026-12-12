@@ -266,11 +266,10 @@ pub trait Rpc {
     ///
     /// `chainInfo` is a Zebra extension that zcashd doesn't document. It defaults to `false`, so
     /// zcashd-style requests keep their response shape. When it is `true`, Zebra also includes the
-    /// chain tip `hash` and `height` from the same state snapshot as the transparent balance.
-    /// The PQ balance is read separately, and Zebra checks that the best chain tip is the same
-    /// before and after the reads, so the PQ part is not guaranteed to match the returned tip.
-    /// If the state has no blocks yet, the request fails with a `No blocks in state` error
-    /// instead of returning a balance without chain info.
+    /// chain tip `hash` and `height` from the same state snapshot as the balance. With PQ lookup
+    /// strings, Zebra reads the transparent and PQ balances at that tip. If the state has no
+    /// blocks yet, the request fails with a `No blocks in state` error instead of returning a
+    /// balance without chain info.
     ///
     /// The RPC documentation says that the returned object has a string `balance` field, but
     /// zcashd actually [returns an
@@ -513,9 +512,8 @@ pub trait Rpc {
     /// - The addresses can include post-quantum (PQ) lookup strings, as in `getaddressbalance`.
     ///   The response lists each transaction once, in chain order, even when it touches
     ///   addresses of both kinds. The address limit and the transaction limit count both kinds
-    ///   together. With `chainInfo`, the `hash` and `height` come from the transparent index
-    ///   snapshot. The PQ index is read separately, and Zebra checks that the best chain tip is
-    ///   the same before and after the reads.
+    ///   together. Zebra reads both kinds at one best chain tip, and with `chainInfo`, the
+    ///   `hash` and `height` are that tip.
     #[method(name = "getaddresstxids")]
     async fn get_address_tx_ids(
         &self,
@@ -552,7 +550,8 @@ pub trait Rpc {
     /// The response lists the outputs of both kinds in chain order. A PQ output's `address` is
     /// the canonical lookup string of its key, its `script` is empty, and its `outputIndex`
     /// counts the transaction's legacy outputs first. The address limit, `maxEntries` and the
-    /// output limit count both kinds together.
+    /// output limit count both kinds together. Zebra reads both kinds at one best chain tip, and
+    /// with `chainInfo`, the `hash` and `height` are that tip.
     ///
     /// lightwalletd always uses the multi-address request, without chaininfo:
     /// <https://github.com/zcash/lightwalletd/blob/master/frontend/service.go#L402>
@@ -1759,10 +1758,8 @@ where
             address_strings.valid_addresses(self.network.kind())?;
         let chain_info = address_strings.chain_info();
 
-        // The transparent answer holds the tip for `chainInfo`, so a request for chain info
-        // reads the transparent index even without a transparent address.
         let mut requests = Vec::new();
-        if reads_transparent_index(&address_strings, &transparent) || chain_info {
+        if reads_transparent_index(&address_strings, &transparent, &pq, chain_info) {
             requests.push(ReadRequest::AddressBalance(transparent));
         }
         if !pq.is_empty() {
@@ -1771,19 +1768,15 @@ where
 
         // Any state error fails the call, so a wallet never reads a zero balance as "no funds".
         let mut total = GetAddressBalanceResponse::default();
-        let mut tip = None;
-        for response in read_at_one_tip(&self.read_state, requests).await? {
+        let (responses, tip) = read_at_one_tip(&self.read_state, requests).await?;
+        for response in responses {
             match response {
                 ReadResponse::AddressBalance {
-                    balance,
-                    received,
-                    tip: snapshot_tip,
-                } => {
-                    total.balance += u64::from(balance);
-                    total.received = total.received.saturating_add(received);
-                    tip = snapshot_tip;
+                    balance, received, ..
                 }
-                ReadResponse::PqKeyBalance { balance, received } => {
+                | ReadResponse::PqKeyBalance {
+                    balance, received, ..
+                } => {
                     // Each balance is at most the money supply, so the sum of two balances
                     // fits in a `u64`.
                     total.balance += u64::from(balance);
@@ -2788,9 +2781,7 @@ where
         let latest_chain_tip = self.latest_chain_tip.clone();
 
         let ValidAddresses { transparent, pq } = request.valid_addresses(self.network.kind())?;
-        // The transparent answer holds the tip for `chainInfo`, so a request for chain info
-        // reads the transparent index even without a transparent address.
-        let transparent = (reads_transparent_index(&request, &transparent) || request.chain_info)
+        let transparent = reads_transparent_index(&request, &transparent, &pq, request.chain_info)
             .then_some(&transparent);
         let mut tip_height = best_chain_tip_height(&latest_chain_tip)?;
 
@@ -2883,10 +2874,8 @@ where
             cap.saturating_add(1)
         };
 
-        // The transparent answer holds the tip for `chainInfo`, so a request for chain info
-        // reads the transparent index even without a transparent address.
         let mut requests = Vec::new();
-        if reads_transparent_index(&utxos_request, &transparent) || utxos_request.chain_info {
+        if reads_transparent_index(&utxos_request, &transparent, &pq, utxos_request.chain_info) {
             requests.push(ReadRequest::UtxosByAddresses {
                 addresses: transparent,
                 height_range: height_range.clone(),
@@ -2903,7 +2892,8 @@ where
 
         let mut utxos = None;
         let mut pq_utxos = None;
-        for response in read_at_one_tip(&self.read_state, requests).await? {
+        let (responses, tip) = read_at_one_tip(&self.read_state, requests).await?;
+        for response in responses {
             match response {
                 ReadResponse::AddressUtxos(answer) => utxos = Some(answer),
                 ReadResponse::PqKeyUtxos(answer) => pq_utxos = Some(answer),
@@ -2981,10 +2971,7 @@ where
         if !utxos_request.chain_info {
             Ok(GetAddressUtxosResponse::Utxos(response_utxos))
         } else {
-            let (height, hash) = utxos
-                .as_ref()
-                .and_then(|utxos| *utxos.last_height_and_hash())
-                .ok_or_misc_error("No blocks in state")?;
+            let (height, hash) = tip.ok_or_misc_error("No blocks in state")?;
 
             Ok(GetAddressUtxosResponse::UtxosAndChainInfo(
                 GetAddressUtxosResponseObject {
@@ -4159,36 +4146,44 @@ where
 /// The attempts that [`read_at_one_tip`] makes before it gives up.
 const ONE_TIP_ATTEMPTS: usize = 4;
 
-/// Sends `requests` to `read_state` and returns the responses in request order, all read from
-/// one best chain.
+/// Sends the address index `requests` to `read_state`, and returns the responses in request
+/// order with the tip of the chain snapshot that every response was read at. The tip is `None`
+/// if the state has no blocks, or if there are no requests.
 ///
 /// An address RPC reads transparent addresses and post-quantum (PQ) keys with separate
-/// requests. A block committed between the two requests could count a coin that moves from one
-/// kind to the other twice, or not at all. This function therefore reads the best chain tip
-/// before and after the requests, and retries if the tip changed. It sends a single request
-/// without reading the tip.
+/// requests, and each request reads its own snapshot of the best chain. A block committed
+/// between the two requests could count a coin that moves from one kind to the other twice, or
+/// not at all. This function therefore accepts the responses only when they report the same
+/// snapshot tip, and otherwise sends all the requests again. A block hash commits to the whole
+/// chain below it, so responses with the same tip height and hash describe the same chain.
 ///
 /// # Errors
 ///
-/// Returns the first state error, or a [`server::error::LegacyCode::Misc`] error if the best
-/// chain tip changes during every attempt.
+/// Returns the first state error, or a [`server::error::LegacyCode::Misc`] error if the
+/// responses report different snapshot tips in every attempt.
 async fn read_at_one_tip<ReadState>(
     read_state: &ReadState,
     requests: Vec<ReadRequest>,
-) -> Result<Vec<ReadResponse>>
+) -> Result<(Vec<ReadResponse>, Option<(Height, block::Hash)>)>
 where
     ReadState: ReadStateService,
 {
     if requests.len() <= 1 {
-        return read_in_order(read_state, requests).await;
+        let responses = read_in_order(read_state, requests).await?;
+        let tip = responses.first().and_then(address_index_snapshot_tip);
+
+        return Ok((responses, tip));
     }
 
     for _ in 0..ONE_TIP_ATTEMPTS {
-        let tip_before = read_best_chain_tip(read_state).await?;
         let responses = read_in_order(read_state, requests.clone()).await?;
 
-        if read_best_chain_tip(read_state).await? == tip_before {
-            return Ok(responses);
+        let mut tips = responses.iter().map(address_index_snapshot_tip);
+        let tip = tips
+            .next()
+            .expect("there are at least two requests, so there are at least two responses");
+        if tips.all(|other_tip| other_tip == tip) {
+            return Ok((responses, tip));
         }
     }
 
@@ -4216,22 +4211,17 @@ where
     Ok(responses)
 }
 
-/// Returns the height and hash of the best chain tip in `read_state`, or `None` if the state
-/// has no blocks.
-async fn read_best_chain_tip<ReadState>(
-    read_state: &ReadState,
-) -> Result<Option<(Height, block::Hash)>>
-where
-    ReadState: ReadStateService,
-{
-    match read_state
-        .clone()
-        .oneshot(ReadRequest::Tip)
-        .await
-        .map_misc_error()?
-    {
-        ReadResponse::Tip(tip) => Ok(tip),
-        response => unreachable!("unmatched response to a Tip request: {response:?}"),
+/// Returns the height and hash of the tip of the chain snapshot that an address index
+/// `response` was read at, or `None` if the state had no blocks.
+fn address_index_snapshot_tip(response: &ReadResponse) -> Option<(Height, block::Hash)> {
+    match response {
+        ReadResponse::AddressBalance { tip, .. }
+        | ReadResponse::PqKeyBalance { tip, .. }
+        | ReadResponse::AddressesTransactionIds { tip, .. }
+        | ReadResponse::PqKeysTransactionIds { tip, .. } => *tip,
+        ReadResponse::AddressUtxos(utxos) => *utxos.last_height_and_hash(),
+        ReadResponse::PqKeyUtxos(utxos) => *utxos.last_height_and_hash(),
+        _ => unreachable!("address RPCs only read the address indexes: {response:?}"),
     }
 }
 
@@ -4699,16 +4689,20 @@ pub trait ValidateAddresses {
 }
 
 /// Returns `true` if an address RPC reads the transparent address index for `request`: when
-/// the request names a transparent address, or names no address.
+/// the request names a transparent address, names no address, or asks for `chain_info` without
+/// a post-quantum (PQ) key to read. Chain info is the tip of an index snapshot, so it needs at
+/// least one index read.
 ///
 /// An empty request then reads the state as it did before lookup strings existed. A request
 /// that names only lookup strings whose schemes consensus rules do not define reads nothing,
-/// because no coin has those locks.
+/// because no coin has those locks, unless it needs a snapshot tip for `chain_info`.
 fn reads_transparent_index(
     request: &impl ValidateAddresses,
     transparent: &HashSet<Address>,
+    pq: &HashSet<transparent::PqLock>,
+    chain_info: bool,
 ) -> bool {
-    !transparent.is_empty() || request.addresses().is_empty()
+    !transparent.is_empty() || request.addresses().is_empty() || (chain_info && pq.is_empty())
 }
 
 /// Returns an error if a request has more than [`MAX_REQUEST_ADDRESSES`] addresses.
@@ -6036,8 +6030,8 @@ fn stale_address_tx_ids_tip_height(
 /// index when `transparent` is `Some`, and from the post-quantum (PQ) index when `pq` is not
 /// empty. Each index returns at most `max_entries` transaction IDs.
 ///
-/// Returns the transaction IDs in chain order, and the tip of the transparent index snapshot
-/// if that index was read.
+/// Returns the transaction IDs in chain order, and the tip of the chain snapshot that every
+/// index was read at. The tip is `None` if the state has no blocks, or if no index was read.
 async fn read_address_tx_ids<ReadState>(
     read_state: &ReadState,
     transparent: Option<&HashSet<Address>>,
@@ -6070,17 +6064,11 @@ where
     // A transaction that spends a legacy coin into a PQ coin is in both answers, at the same
     // location, so the map keeps it once. The map is in location order, which is chain order.
     let mut tx_ids = BTreeMap::new();
-    let mut tip = None;
-    for response in read_at_one_tip(read_state, requests).await? {
+    let (responses, tip) = read_at_one_tip(read_state, requests).await?;
+    for response in responses {
         match response {
-            ReadResponse::AddressesTransactionIds {
-                tx_ids: answer,
-                tip: snapshot_tip,
-            } => {
-                tx_ids.extend(answer);
-                tip = snapshot_tip;
-            }
-            ReadResponse::PqKeysTransactionIds(answer) => tx_ids.extend(answer),
+            ReadResponse::AddressesTransactionIds { tx_ids: answer, .. }
+            | ReadResponse::PqKeysTransactionIds { tx_ids: answer, .. } => tx_ids.extend(answer),
             _ => unreachable!("unmatched response to a transaction IDs request"),
         }
     }
