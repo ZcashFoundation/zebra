@@ -387,6 +387,18 @@ jobs:
           for project in $projects; do
             changie batch major --dry-run --project "$project" > /dev/null
           done
+      - name: Validate unreleased fragment metadata
+        run: |
+          shopt -s nullglob
+          failed=0
+          for f in .changes/unreleased/*.yaml; do
+            out="$(python3 .github/scripts/changie_yaml.py --inspect "$f" < "$f")"
+            if ! jq -e '.valid_custom == true' >/dev/null <<< "$out"; then
+              printf '%s\n' "$out" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   # No ruleset context pins this worker's display name; the ruleset requires `pr-gate-result`.
   # It runs on every event for a Release PR, including body edits and unrelated labels:

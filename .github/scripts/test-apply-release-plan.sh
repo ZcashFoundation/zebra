@@ -21,7 +21,8 @@ done
 # The apply script calls its sibling scripts, so the fixture carries copies.
 mkdir -p "${fixture}/.github/scripts"
 cp "${scripts}/apply-release-plan.sh" "${scripts}/batch-release-changelogs.sh" \
-  "${scripts}/plan-release-versions.sh" "${scripts}/check-release-readiness.sh" \
+  "${scripts}/plan-release-versions.sh" "${scripts}/changie_yaml.py" \
+  "${scripts}/check-release-readiness.sh" \
   "${scripts}/validate-release-changelogs.sh" "${fixture}/.github/scripts/"
 
 git -C "$fixture" init --quiet

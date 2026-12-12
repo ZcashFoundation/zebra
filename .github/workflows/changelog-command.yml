@@ -93,12 +93,35 @@ jobs:
             project: zebrad
             kind: Added
             body: <entry> ([#${{ github.event.issue.number }}](https://github.com/ZcashFoundation/zebra/pull/${{ github.event.issue.number }}))
+            custom:
+              Area: node
+            ```
+
+            When affected operators must act (always for `zebrad` `breaking` or `Removed`
+            fragments, and on other `zebrad` kinds only when operators affected by this
+            release must act before or during upgrade), also set `Action`:
+
+            ```yaml
+            project: zebrad
+            kind: breaking
+            body: <entry> ([#${{ github.event.issue.number }}](https://github.com/ZcashFoundation/zebra/pull/${{ github.event.issue.number }}))
+            custom:
+              Area: rpc-grpc
+              Action: 'If you <condition>, <action>.'
             ```
 
             Rules:
             - `kind` is exactly one of: breaking, Added, Changed, Deprecated, Removed, Fixed,
               Security. Note `breaking` is lowercase: it is the kind's key, and changie renders
               it as the `Breaking Changes` section.
+            - For `zebrad` fragments, optionally include `custom.Area` from: `node`, `mining`,
+              `rpc-grpc`, `state`, `observability`, `network-mempool`, `build-packaging`.
+              Omit `custom:` on library crate fragments.
+            - For `zebrad` fragments, include `custom.Action` (mandatory for `breaking` or
+              `Removed`; optional on other kinds when the Drop-in Test shows affected operators
+              must act). It must be a single line <= 300 characters starting with `If you `,
+              `If your `, `Before upgrading, `, or `After upgrading, `, naming exact flags,
+              config keys, env vars, RPCs, or metric names, with no HTML, alerts, or headings.
             - `body` is a single entry ending with the PR link shown above, and it is a YAML
               scalar: single-quote it and double any apostrophe inside it when it contains a
               colon followed by a space, or starts with a character YAML treats specially.

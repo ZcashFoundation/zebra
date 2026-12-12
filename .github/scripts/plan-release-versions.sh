@@ -20,6 +20,8 @@
 
 set -euo pipefail
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 if [[ $# -ne 1 ]]; then
   echo "usage: $0 <base-revision>" >&2
   exit 2
@@ -126,8 +128,9 @@ done
 while IFS= read -r fragment; do
   [[ "$fragment" == *.yaml ]] || continue
   content="$(read_base "$fragment")"
-  project="$(sed -n 's/^project: *//p' <<< "$content")"
-  kind="$(sed -n "s/^kind: *//p" <<< "$content" | tr -d "\"'")"
+  inspect_json="$(python3 "${script_dir}/changie_yaml.py" --inspect "$fragment" <<< "$content" 2>/dev/null || true)"
+  project="$(jq -r '.project // empty' <<< "$inspect_json")"
+  kind="$(jq -r '.kind // empty' <<< "$inspect_json")"
   fragment_level="${kind_level[$kind]:-}"
 
   if [[ -z "${old[$project]:-}" || -z "$fragment_level" ]]; then
