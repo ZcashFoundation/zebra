@@ -1212,6 +1212,18 @@ fn config_consensus_shielded_pool_freeze_heights() {
     assert_eq!(heights.orchard, None);
     assert_eq!(heights.ironwood, Some(Height(3_100_000)));
 
+    // No environment variable is set yet, so only the unknown pool can make this load fail.
+    let mut typo_file = Builder::new()
+        .suffix(".toml")
+        .tempfile()
+        .expect("create temp file");
+    typo_file
+        .write_all(b"[consensus.shielded_pool_freeze_heights]\nsaplnig = 3000000\n")
+        .expect("write");
+    let error = ZebradConfig::load(Some(typo_file.path().to_path_buf()))
+        .expect_err("an unknown pool is a config error");
+    assert!(error.to_string().contains("saplnig"), "{error}");
+
     env.set_var(
         "ZEBRA_CONSENSUS__SHIELDED_POOL_FREEZE_HEIGHTS__ORCHARD",
         "3200000",
@@ -1228,15 +1240,6 @@ fn config_consensus_shielded_pool_freeze_heights() {
         "not a height",
     );
     load().expect_err("an invalid height is a config error");
-
-    let mut file = Builder::new()
-        .suffix(".toml")
-        .tempfile()
-        .expect("create temp file");
-    file.write_all(b"[consensus.shielded_pool_freeze_heights]\nsaplnig = 3000000\n")
-        .expect("write");
-    ZebradConfig::load(Some(file.path().to_path_buf()))
-        .expect_err("an unknown pool is a config error");
 }
 
 // --- Sensitive env deny-list behaviour ---
