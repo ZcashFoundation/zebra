@@ -54,6 +54,7 @@ pub(crate) const MAX_EVICTION_MEMORY_ENTRIES: usize = 40_000;
 /// or lock times. These rejections are only valid for the current tip.
 ///
 /// Each committed block clears these rejections, because new blocks can supply missing inputs.
+/// It keeps the transactions refused for their shielded pool, which no block changes.
 #[derive(Error, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Arbitrary))]
 #[allow(dead_code)]
@@ -154,6 +155,75 @@ pub enum NonStandardTransactionError {
     TooManySigops,
     #[error("transaction has non-standard inputs")]
     NonStandardInputs,
+    #[error("transaction uses the {0} pool, which mempool.reject_shielded_pools refuses")]
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    RejectedShieldedPool(config::ShieldedPool),
+}
+
+/// Checks that a transaction's outputs are standard, like the output checks in zcashd's
+/// `IsStandardTx()`:
+/// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L108-L132>
+///
+/// The mempool runs this before verification, and again when it stores a transaction.
+pub(crate) fn check_standard_outputs(
+    transaction: &Transaction,
+    max_datacarrier_bytes: u32,
+) -> Result<(), NonStandardTransactionError> {
+    // Rule: outputs must be standard script kinds, with special handling for OP_RETURN.
+    let mut data_out_count = 0u32;
+
+    for output in transaction.outputs() {
+        let lock_script = &output.lock_script;
+        let script_len = lock_script.as_raw_bytes().len();
+
+        match policy::standard_script_kind(lock_script) {
+            // Rule: output script must be standard (P2PKH/P2SH/P2PK/multisig/OP_RETURN).
+            None => return Err(NonStandardTransactionError::ScriptPubKeyNonStandard),
+            Some(solver::ScriptKind::NullData { .. }) => {
+                // Rule: OP_RETURN script size is limited.
+                // Cast is safe: u32 always fits in usize on 32-bit and 64-bit platforms.
+                if script_len > max_datacarrier_bytes as usize {
+                    return Err(NonStandardTransactionError::DataCarrierTooLarge);
+                }
+                // Rule: count OP_RETURN outputs to enforce the one-output limit.
+                data_out_count += 1;
+            }
+            Some(solver::ScriptKind::MultiSig { pubkeys, .. }) => {
+                // Rule: multisig must be at most 3-of-3 for standardness.
+                // Note: This check is technically subsumed by the unconditional BareMultiSig
+                // rejection below, but we keep it to distinguish the two error reasons
+                // (ScriptPubKeyNonStandard for >3 keys vs BareMultiSig for valid multisig).
+                if pubkeys.len() > policy::MAX_STANDARD_MULTISIG_PUBKEYS {
+                    return Err(NonStandardTransactionError::ScriptPubKeyNonStandard);
+                }
+                // Rule: bare multisig outputs are non-standard (fIsBareMultisigStd = false).
+                return Err(NonStandardTransactionError::BareMultiSig);
+            }
+            Some(_) => {
+                // Rule: non-OP_RETURN outputs must not be dust.
+                if output.is_dust() {
+                    return Err(NonStandardTransactionError::IsDust);
+                }
+            }
+        }
+    }
+
+    // Rule: only one OP_RETURN output is permitted.
+    if data_out_count > 1 {
+        return Err(NonStandardTransactionError::MultiOpReturn);
+    }
+
+    // Rule: post-quantum (PQ) outputs must not be dust. The legacy dust formula, applied to the
+    // 42 bytes of a PQ output, makes a PQ output below 57 zatoshis dust.
+    if transaction
+        .pq_outputs()
+        .iter()
+        .any(transparent::PqOutput::is_dust)
+    {
+        return Err(NonStandardTransactionError::IsDust);
+    }
+
+    Ok(())
 }
 
 /// Represents a set of transactions that have been removed from the mempool, either because
@@ -184,7 +254,7 @@ pub struct Storage {
 
     /// The set of transactions rejected due to bad authorizations, or for other
     /// reasons, and their rejection reasons. These rejections only apply to the
-    /// current tip.
+    /// current tip, except for the transactions refused for their shielded pool.
     ///
     /// Only transactions with the exact [`UnminedTxId`] are invalid.
     tip_rejected_exact: HashMap<UnminedTxId, ExactTipRejectionError>,
@@ -255,6 +325,18 @@ impl Storage {
     /// Currently, we implement: per-transaction sigops limit, standard input script checks,
     /// input scriptSig size/push-only checks, standard output script checks (including OP_RETURN
     /// limits), and dust checks.
+    ///
+    /// For post-quantum (PQ) inputs and outputs, we implement part of the relay policy of
+    /// [ZIP 273]: the PQ input script size limit, PQ checks in the sigops limit, and PQ output
+    /// dust checks. We don't implement:
+    ///
+    /// - the 320,000-byte limit on the size of a whole transaction, for every transaction. The
+    ///   block size limit still applies.
+    /// - spends of PQ outputs of unmined transactions: the transaction verifier rejects a PQ
+    ///   input whose coin is not in the best chain with
+    ///   `TransactionError::PqInputNotInBestChain`.
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273
     fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
         use zcash_script::script::{self, Evaluable as _};
 
@@ -279,6 +361,15 @@ impl Storage {
                 return self
                     .reject_non_standard(tx, NonStandardTransactionError::ScriptSigNotPushOnly);
             }
+        }
+
+        // Rule: post-quantum (PQ) input scripts must be within the standard PQ size limit. The
+        // legacy size and push-only rules above don't apply to PQ inputs.
+        if transaction
+            .pq_unlock_scripts()
+            .any(|script| script.len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE)
+        {
+            return self.reject_non_standard(tx, NonStandardTransactionError::ScriptSigTooLarge);
         }
 
         if !spent_outputs.is_empty() {
@@ -308,67 +399,18 @@ impl Storage {
                 return self.reject_non_standard(tx, NonStandardTransactionError::TooManySigops);
             }
         } else {
-            // No spent outputs available (e.g. shielded-only transaction).
-            // Only check legacy sigops.
-            if tx.legacy_sigop_count > policy::MAX_STANDARD_TX_SIGOPS {
+            // No legacy spent outputs (e.g. a shielded-only transaction, or one whose inputs are
+            // all PQ). The P2SH count holds only the signature checks of PQ inputs, so check the
+            // total.
+            if tx.block_sigop_count() > policy::MAX_STANDARD_TX_SIGOPS {
                 return self.reject_non_standard(tx, NonStandardTransactionError::TooManySigops);
             }
         }
 
-        // Rule: outputs must be standard script kinds, with special handling for OP_RETURN.
-        let mut data_out_count = 0u32;
-
-        for output in transaction.outputs() {
-            let lock_script = &output.lock_script;
-            let script_len = lock_script.as_raw_bytes().len();
-            let script_kind = policy::standard_script_kind(lock_script);
-
-            match script_kind {
-                None => {
-                    // Rule: output script must be standard (P2PKH/P2SH/P2PK/multisig/OP_RETURN).
-                    return self.reject_non_standard(
-                        tx,
-                        NonStandardTransactionError::ScriptPubKeyNonStandard,
-                    );
-                }
-                Some(solver::ScriptKind::NullData { .. }) => {
-                    // Rule: OP_RETURN script size is limited.
-                    // Cast is safe: u32 always fits in usize on 32-bit and 64-bit platforms.
-                    if script_len > self.max_datacarrier_bytes as usize {
-                        return self.reject_non_standard(
-                            tx,
-                            NonStandardTransactionError::DataCarrierTooLarge,
-                        );
-                    }
-                    // Rule: count OP_RETURN outputs to enforce the one-output limit.
-                    data_out_count += 1;
-                }
-                Some(solver::ScriptKind::MultiSig { pubkeys, .. }) => {
-                    // Rule: multisig must be at most 3-of-3 for standardness.
-                    // Note: This check is technically subsumed by the unconditional BareMultiSig
-                    // rejection below, but we keep it to distinguish the two error reasons
-                    // (ScriptPubKeyNonStandard for >3 keys vs BareMultiSig for valid multisig).
-                    if pubkeys.len() > policy::MAX_STANDARD_MULTISIG_PUBKEYS {
-                        return self.reject_non_standard(
-                            tx,
-                            NonStandardTransactionError::ScriptPubKeyNonStandard,
-                        );
-                    }
-                    // Rule: bare multisig outputs are non-standard (fIsBareMultisigStd = false).
-                    return self.reject_non_standard(tx, NonStandardTransactionError::BareMultiSig);
-                }
-                Some(_) => {
-                    // Rule: non-OP_RETURN outputs must not be dust.
-                    if output.is_dust() {
-                        return self.reject_non_standard(tx, NonStandardTransactionError::IsDust);
-                    }
-                }
-            }
-        }
-
-        // Rule: only one OP_RETURN output is permitted.
-        if data_out_count > 1 {
-            return self.reject_non_standard(tx, NonStandardTransactionError::MultiOpReturn);
+        if let Err(rejection_error) =
+            check_standard_outputs(transaction, self.max_datacarrier_bytes)
+        {
+            return self.reject_non_standard(tx, rejection_error);
         }
 
         Ok(())
@@ -634,8 +676,19 @@ impl Storage {
     }
 
     /// Clears rejections that only apply to the current tip.
+    ///
+    /// Keeps the transactions refused for their shielded pool: the node refuses them until it
+    /// restarts, and forgetting them would download each of them again after every block.
+    /// [`Self::limit_rejection_list_memory()`] still bounds how many are kept.
     pub fn clear_tip_rejections(&mut self) {
-        self.tip_rejected_exact.clear();
+        self.tip_rejected_exact.retain(|_, error| {
+            matches!(
+                error,
+                ExactTipRejectionError::FailedStandard(
+                    NonStandardTransactionError::RejectedShieldedPool(_)
+                )
+            )
+        });
         self.tip_rejected_same_effects.clear();
         self.update_rejected_metrics();
     }
@@ -718,6 +771,7 @@ impl Storage {
         tx_ids.into_iter().filter_map(|tx_id| {
             self.transactions()
                 .get(&tx_id.mined_id())
+                .filter(|tx| tx.transaction.id == tx_id)
                 .map(|tx| &tx.transaction)
         })
     }
@@ -877,6 +931,9 @@ impl Storage {
             TransactionDownloadVerifyError::Invalid { error, .. }  => {
                 self.reject(tx_id, ExactTipRejectionError::FailedVerification(error).into())
             }
+
+            // Rejected as non-standard before verification, cached like the storage-time check.
+            TransactionDownloadVerifyError::NonStandard(error) => self.reject(tx_id, error.into()),
         }
     }
 

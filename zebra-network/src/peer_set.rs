@@ -8,8 +8,8 @@ mod stall_tracker;
 mod unready_service;
 
 pub(crate) use candidate_set::{
-    crawl_once, crawler_services, next_reconnect_peer, ready_peer_count, CrawlService,
-    NextPeerService,
+    crawl_once, crawler_services, next_reconnect_peer_with_priority, ready_peer_count,
+    CrawlService, NextPeerService,
 };
 pub(crate) use inventory_registry::InventoryChange;
 pub(crate) use limit::{ActiveConnectionCounter, ConnectionTracker};
@@ -208,7 +208,7 @@ impl<C: ChainTip + Clone + Send + 'static> Service<Request> for AdvertisePeers<C
 }
 
 fn broadcast_peer_count(network: &Network, peers: usize) -> usize {
-    if network.is_regtest() {
+    if network.broadcast_to_all_peers() {
         peers
     } else {
         peers.div_ceil(3)

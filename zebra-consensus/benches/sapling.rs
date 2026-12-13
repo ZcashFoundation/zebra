@@ -74,7 +74,7 @@ fn extract_sapling_items_from_blocks() -> Vec<SaplingItem> {
 
             let all_previous_outputs: Arc<Vec<transparent::Output>> = Arc::new(Vec::new());
 
-            let Ok(sighasher) = tx.sighasher(nu, all_previous_outputs) else {
+            let Ok(sighasher) = tx.sighasher(nu, all_previous_outputs, Arc::new(Vec::new())) else {
                 continue;
             };
 

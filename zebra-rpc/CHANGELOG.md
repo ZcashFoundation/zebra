@@ -5,6 +5,90 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [24.0.0] - 2026-12-11
+
+### Breaking Changes
+
+- Updated `zcash_keys` to 0.18.0-pre.1, whose `address::Address` is returned by `MinerParams::addr`, `zcash_address` to 0.15.0-pre.1, whose `ZcashAddress` is in `config::mining::Config`, and `zcash_protocol` to 0.12.0-pre.1, whose `MemoBytes` is returned by `MinerParams::memo`. The `authdigest` of a V7 transaction with transparent or post-quantum inputs changes in `getrawtransaction`, `getblock` and `getblocktemplate`, following the updated [ZIP 248](https://zips.z.cash/zip-0248).
+
+### Fixed
+
+- Rejected trailing bytes after a transaction in `sendrawtransaction` and lightwalletd `SendTransaction` with deserialization error code `-22` instead of silently dropping them.
+
+## [23.0.0] - 2026-12-10
+
+### Breaking Changes
+
+- `getaddressbalance`, `getaddresstxids` and `getaddressutxos` accept post-quantum (PQ) lookup strings beside transparent addresses. They read the transparent and PQ indexes at one best chain tip, merge the answers in chain order, list each transaction once, and apply the 10,000 address limit, `maxEntries` and the 100,000 result limit to both kinds together. A lookup string whose scheme consensus rules do not define adds nothing, and a request that names only such strings reads no state. A PQ UTXO has the canonical lookup string as its `address`, an empty `script`, and an `outputIndex` that counts the legacy outputs first. `Utxo::address` returns the new `UtxoAddress`, which serializes as a string, and `Utxo::new` and `Utxo::into_parts` take and return it. `ValidateAddresses::valid_addresses` takes a `NetworkKind` and returns the new `ValidAddresses`. `gettxout` returns null for a PQ output, and `z_listunifiedreceivers` omits a PQ receiver.
+- Updated `zcash_keys` to 0.18.0-pre.0, whose `address::Address` is returned by `MinerParams::addr`, `zcash_address` to 0.15.0-pre.0, whose `ZcashAddress` is in `config::mining::Config`, and `zcash_protocol` to 0.12.0-pre.0, whose `MemoBytes` is returned by `MinerParams::memo`.
+- Changed BlockchainValuePoolBalances from a six-element array to a seven-element array. The seventh entry reports the fdldf balance. Decoding a valuePools list now requires seven entries.
+
+### Added
+
+- Added `pqvin` and `pqvout` to verbose v7 transaction objects, listing post-quantum transparent inputs and outputs, and `PqInput`, `PqScriptSig` and `PqOutput`; both fields are omitted when empty. At `getblock` verbosity 3, each `pqvin` entry has a `prevout` (`PqPrevout`) with the PQ coin it spends. `zebra_rpc::client` re-exports `PqInput`, `PqScriptSig`, `PqOutput`, `PqPrevout` and `UtxoAddress`.
+- Added `value_pool_deltas` and `coinbase` to `client::TransactionObject` for V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)), with the types `client::ValuePoolDelta`, `CoinbaseObject`, `LockboxDeposit`, `MinerPoll` and `MinerSignal`. `TransactionObject::new` leaves them empty.
+- Included Future Dev and Legal Defense Fund (FDLDF) deposits in v7 coinbase templates on custom networks with an active funding stream for it.
+
+### Changed
+
+- Changed `TransactionTemplate::new_coinbase()` to skip the Sapling receiver of the miner address from NU8, which the draft [ZIP 219](https://zips.z.cash/zip-0219) closes to coinbase outputs, and to return an error naming ZIP 219 when the address has no other receiver. Added `MinerParams::is_sapling_only()`.
+- Changed `client::TransactionTemplate::new_coinbase` and `new_coinbase_with_parent_pools` to build a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8, except at a height that has lockbox disbursements.
+- Raised the MSRV to 1.91.
+- Allowed block templates from NU8 to include V7 transactions that remove value from circulation under ZIP 233. The template's own coinbase still removes no value.
+
+### Fixed
+
+- Preserved the original error code and message when `generate` or `generatetoaddress` fails in its internal `getblocktemplate` or `submitblock` call, instead of returning code -1 with a formatted `ErrorObject` string.
+
+## [22.0.0] - 2026-12-07
+
+### Added
+
+- Added `ShieldedPool`, `RpcImpl::new_with_options` and `MinerParams::has_receiver_outside`, for the shielded pools that the coinbase transactions this node builds must not pay into.
+
+### Changed
+
+- Served `getblock` verbosity 0, `getrawtransaction` verbosity 0, and indexer gRPC `GetBlock` from stored raw bytes via `ReadRequest::RawBlock` and `ReadRequest::AnyChainRawTransaction`, and switched `z_gettreestate` to `ReadRequest::BlockHeader` while returning "the requested block is not in the main chain" if an active pool tree is missing after its header.
+- Enabled `TCP_NODELAY` on the indexer and lightwalletd gRPC servers to avoid Nagle and delayed-ACK stalls on small RPC responses.
+- Use table-driven hex encoding for RPC block and transaction responses and verbose transaction byte fields, and serialize each transaction once when building `TransactionObject` without changing RPC output or errors.
+- Forwarded canonical JSON-RPC 2.0 requests and their responses through the HTTP compatibility middleware unchanged, and converted JSON-RPC 1.0 responses by splicing only their head and tail instead of re-parsing large results.
+
+## [21.0.0] - 2026-12-01
+
+### Breaking Changes
+
+- `client::GetBlockchainInfoResponse::new` and `methods::BlockObject::new` take a new `nsm_value_balance: Option<GetBlockchainInfoBalance>` parameter after `value_pools`. ([#12325](https://github.com/ZcashFoundation/zebra/pull/12325))
+- Added optional static credentials to `config::rpc::Config`, with the public `config::rpc::RedactedString` password type and `config::rpc::StaticCredentialsError` validation error. Update exhaustive struct literals with the new fields or use `..Default::default()`. ([#12403](https://github.com/ZcashFoundation/zebra/pull/12403))
+- Added a mempool change subscriber parameter to `RpcImpl::spawn_block_template_updater`, so the block template updater can rebuild templates when the mempool verifies a transaction.
+
+### Added
+
+- Added `client::GetBlockchainInfoBalance::nsm`, which builds the Network Sustainability Mechanism (NSM) value balance entry for a network and height, `monitored` from the block before NU7 activation, and the `client::GetBlockchainInfoResponse::nsm_value_balance` and `methods::BlockObject::nsm_value_balance` accessors for the `nsmValueBalance` field of `getblockchaininfo` and verbose `getblock` responses. The accessors return `None` for responses from nodes that do not report `nsmValueBalance`. ([#12325](https://github.com/ZcashFoundation/zebra/pull/12325))
+- Added `metrics::describe()`, which describes every metric the crate records, with its unit and a one-line description, and `metrics::LABELS`, which lists the label keys of each labelled metric.
+- Added the `rpc.getblocktemplate.build.duration_seconds` and `rpc.getblocktemplate.first_template.duration_seconds` histograms, and the `rpc.submitblock.outcomes.total` counter with an `outcome` label.
+
+### Changed
+
+- Decode large submitted blocks and block proposals in parallel, off the async executor.
+- `submitblock` gives a solved block proposal the decoded transactions of the proposal that Zebra validated, instead of decoding them again.
+- `HexData` decodes hex strings with a lookup table, which is faster for block data. Invalid strings get the same errors as before.
+- Changed `getblocktemplate` transaction templates to count transparent sigops with the Rust counter in `zebra-script` instead of zcashd's C++ interpreter. The counts are the same.
+- The block template updater builds a coinbase-only template on a block that is still being verified, from the early mining work that the state publishes for that block, and `getblocktemplate` serves that template as soon as the block is the best chain tip. The block template updater only precomputes templates once the read state answers `ReadRequest::MiningCandidateChanges`.
+- The block template updater validates each template it publishes as a block proposal, one at a time. It validates a template once its parent block is the chain tip. It drops a validation after 30 seconds, or when a template is published on another block. A template that isn't validated is verified like any other block when a miner submits it.
+- `submit_block` returns `SubmitBlockErrorResponse::Inconclusive` for a block that is not verified and committed within 30 seconds, instead of waiting until the block is committed or dropped. The block is still verified in the background.
+
+## [20.0.0] - 2026-11-16
+
+### Changed
+
+- Body-dependent block RPC methods backed by primary state report incomplete stored blocks as errors, distinct from unknown blocks. Standalone secondary sync retains finalized-tip updates until the complete tip body is visible.
+- Stop enabling unused dependency features.
+
+### Fixed
+
+- RPC requests without valid cookie credentials now get an HTTP 401 response with a `WWW-Authenticate` header and a JSON-RPC error body instead of an empty reply ([#9190](https://github.com/ZcashFoundation/zebra/issues/9190)).
+- The build script no longer reruns, rebuilding `zebra-rpc` and the crates that depend on it, when an unrelated file in the crate changes or when a copy such as a Docker image layer rounds file modification times to whole seconds ([#11854](https://github.com/ZcashFoundation/zebra/pull/11854)).
+
 ## [19.0.0] - 2026-10-22
 
 ### Breaking Changes

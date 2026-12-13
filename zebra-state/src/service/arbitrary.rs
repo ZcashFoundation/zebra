@@ -243,6 +243,7 @@ pub async fn populated_state_with_debug(
         Config::ephemeral(),
         network,
         Height::MAX,
+        zebra_chain::parameters::ShieldedPoolFreezes::builtin(network),
         0,
         debug_skip_format_upgrades,
     )

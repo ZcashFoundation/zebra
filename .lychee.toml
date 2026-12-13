@@ -62,6 +62,9 @@ cache = true
 # Maximum age of cached results
 max_cache_age = "7d"
 
+# Recheck server errors on the next run instead of failing on a cached one.
+cache_exclude_status = "500.."
+
 # Maximum concurrent requests
 max_concurrency = 8
 
@@ -74,3 +77,9 @@ include_mail = false
 # Retry configuration
 max_retries = 3
 retry_wait_time = 10
+
+# GitHub answers bursts of page requests from shared runner addresses with 503s,
+# so space them out. About 500 GitHub links then take a few minutes.
+[hosts."github.com"]
+concurrency = 2
+request_interval = "500ms"

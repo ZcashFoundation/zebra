@@ -1,5 +1,7 @@
 //! Tests for types and functions for the `getblocktemplate` RPC.
 
+mod prop;
+
 use anyhow::anyhow;
 use std::iter;
 use zebra_chain::amount::Amount;
@@ -13,6 +15,7 @@ use zebra_chain::{
     block::Height,
     parameters::{
         subsidy::FundingStreamReceiver::{Deferred, Ecc, MajorGrants, ZcashFoundation},
+        test_networks,
         testnet::{self, ConfiguredActivationHeights, ConfiguredFundingStreams},
         Network, NetworkUpgrade,
     },
@@ -23,7 +26,7 @@ use zebra_chain::{
 use crate::client::TransactionTemplate;
 use crate::config::mining::{default_miner_address, MinerAddressType};
 
-use super::MinerParams;
+use super::{MinerParams, ShieldedPool::*};
 
 /// PoW test networks can restart a stalled chain, but must still be synchronized.
 #[test]
@@ -159,7 +162,8 @@ fn template_reports_selected_transaction_dependencies() {
         dependencies,
         None,
         Some(Amount::zero()),
-    );
+    )
+    .unwrap();
     let chain_info = GetBlockTemplateChainInfo {
         expected_difficulty: CompactDifficulty::from(ExpandedDifficulty::from(U256::one())),
         chain_value_pools: Default::default(),
@@ -185,7 +189,8 @@ fn template_reports_selected_transaction_dependencies() {
         long_poll_id,
         selected,
         None,
-    );
+    )
+    .unwrap();
     let [parent_index, child_index] = [parent_hash, child_hash].map(|hash| {
         template
             .transactions
@@ -207,9 +212,9 @@ fn template_reports_selected_transaction_dependencies() {
 
 /// Tests that coinbase transactions can be generated.
 ///
-/// The shielded outputs need proofs, so this test needs to be run with the `--release` flag.
+/// The shielded outputs need proofs. The workspace `dev` profile optimizes the proving crates, so
+/// this test runs without `--release`.
 #[test]
-#[ignore]
 fn coinbase() -> anyhow::Result<()> {
     let regtest = testnet::Parameters::build()
         .with_slow_start_interval(Height::MIN)
@@ -249,7 +254,10 @@ fn coinbase() -> anyhow::Result<()> {
         ])
         .to_network()?;
 
-    for net in Network::iter().chain(iter::once(regtest)) {
+    for net in test_networks::public()
+        .into_iter()
+        .chain(iter::once(regtest))
+    {
         for nu in NetworkUpgrade::iter().filter(|nu| nu >= &NetworkUpgrade::Sapling) {
             if let Some(height) = nu.activation_height(&net) {
                 for addr_type in MinerAddressType::iter() {
@@ -263,18 +271,32 @@ fn coinbase() -> anyhow::Result<()> {
                         continue;
                     }
 
-                    TransactionTemplate::new_coinbase_with_parent_pools(
+                    let coinbase = TransactionTemplate::new_coinbase_with_parent_pools(
                         &net,
                         height,
                         &MinerParams::from(addr),
                         Amount::zero(),
                         Some(Amount::zero()),
-                    )?
-                    .data()
-                    .as_ref()
-                    // Deserialization contains checks for elementary consensus rules, which must
-                    // pass.
-                    .zcash_deserialize_into::<Transaction>()?;
+                    );
+
+                    // ZIP 219 forbids Sapling outputs in coinbase transactions from NU8, so a
+                    // coinbase transaction can't pay a Sapling address.
+                    if addr_type == MinerAddressType::Sapling
+                        && NetworkUpgrade::current(&net, height) >= NetworkUpgrade::Nu8
+                    {
+                        assert!(
+                            coinbase.is_err_and(|error| error.to_string().contains("(ZIP 219)")),
+                            "{nu:?} on {net:?}"
+                        );
+                        continue;
+                    }
+
+                    coinbase?
+                        .data()
+                        .as_ref()
+                        // Deserialization contains checks for elementary consensus rules, which must
+                        // pass.
+                        .zcash_deserialize_into::<Transaction>()?;
                 }
             }
         }
@@ -646,6 +668,207 @@ fn coinbase_at_nu6_3_routes_shielded_output_to_ironwood() {
         .expect("Ironwood coinbase output is recoverable with the zero outgoing viewing key");
 }
 
+/// The coinbase skips each miner address receiver that it would pay into a rejected pool at its
+/// height, ending at the transparent receiver. It fails when no receiver is left, naming the
+/// rejected pools when they are the reason, and `has_receiver_outside` gives the same answer for
+/// the last regime of a network.
+#[test]
+fn coinbase_skips_receivers_in_rejected_pools() {
+    // Unified addresses with only an Orchard receiver, and with an Orchard and a Sapling one.
+    const ORCHARD: &str = "u1hmfjpqdxaec3mvqypl7fkqcy53u438csydljpuepsfs7jx6sjwyznuzlna8qsslj3tg6sn9ua4q653280aqv4m2fjd4csptwxq3fjpwy";
+    const SHIELDED: &str = "u1447hfyu2pd04u5tpxzwt383pnvlvkscun86qjaduvpnk34w2j83usfuyd68s5l7h03x6q5hl0dncgl0js73h5wcw8phcurtp6mue5kegek20me0cql39xh666gn0pp2qv8lcdvvgsqwy5ameux6usxuq88ds0wht0kzu75275cg56cw2";
+
+    let net = Network::Mainnet;
+    let nu6_3 = NetworkUpgrade::Nu6_3.activation_height(&net).unwrap();
+    let before = nu6_3.previous().unwrap();
+    let canopy = NetworkUpgrade::Canopy.activation_height(&net).unwrap();
+    let unified = default_miner_address(net.kind(), &MinerAddressType::Unified);
+    let sapling_addr = default_miner_address(net.kind(), &MinerAddressType::Sapling);
+
+    // The last regime of a network that activates NU7 but never NU8 pays an Orchard receiver into
+    // the Ironwood pool and still pays a Sapling receiver, like Mainnet at NU6.3. The last regime
+    // of one that never activates NU6.3 pays an Orchard receiver into the Orchard pool, and the
+    // last regime of one that never activates NU5 can't pay it.
+    let regtest = |activation_heights: ConfiguredActivationHeights| {
+        Network::new_regtest(activation_heights.into())
+    };
+    let without_nu8 = regtest(ConfiguredActivationHeights {
+        nu7: Some(1),
+        ..Default::default()
+    });
+    let without_nu6_3 = regtest(ConfiguredActivationHeights {
+        nu6_2: Some(1),
+        ..Default::default()
+    });
+    let without_nu5 = regtest(Default::default());
+    let scheduled = |net| NetworkUpgrade::Nu5.activation_height(net).is_some();
+    assert!(scheduled(&without_nu6_3) && !scheduled(&without_nu5));
+    let nu6_3_height = |net| NetworkUpgrade::Nu6_3.activation_height(net);
+    assert_eq!(nu6_3_height(&without_nu6_3), None);
+    assert!(nu6_3_height(&without_nu8).is_some());
+    assert_eq!(NetworkUpgrade::Nu8.activation_height(&without_nu8), None);
+
+    for (address, pools, height, paid) in [
+        (ORCHARD, vec![], canopy, "no receiver"),
+        (ORCHARD, vec![Sapling], canopy, "no receiver"),
+        (SHIELDED, vec![Sapling], canopy, "no receiver"),
+        (SHIELDED, vec![Orchard, Ironwood], canopy, "sapling"),
+        (unified, vec![Sapling], canopy, "transparent"),
+        (ORCHARD, vec![Orchard], before, "no receiver"),
+        (ORCHARD, vec![Orchard], nu6_3, "ironwood"),
+        (ORCHARD, vec![Ironwood], before, "orchard"),
+        (ORCHARD, vec![Ironwood], nu6_3, "no receiver"),
+        (SHIELDED, vec![Orchard, Sapling], before, "no receiver"),
+        (unified, vec![Ironwood], before, "orchard"),
+        (unified, vec![Orchard], before, "sapling"),
+        (unified, vec![Orchard], nu6_3, "ironwood"),
+        (unified, vec![Ironwood], nu6_3, "sapling"),
+        (unified, vec![Sapling, Ironwood], nu6_3, "transparent"),
+        (sapling_addr, vec![Orchard, Ironwood], nu6_3, "sapling"),
+        (sapling_addr, vec![Sapling], nu6_3, "no receiver"),
+    ] {
+        let mut params = MinerParams::from(Address::decode(&net, address).unwrap());
+        params.rejected_pools = pools.clone();
+        let coinbase = TransactionTemplate::new_coinbase(&net, height, &params, Amount::zero());
+
+        // The error names the pools, as the config does, when the address has a receiver that a
+        // coinbase transaction at this height can pay without them.
+        let orchard_pool = super::orchard_receiver_pool(&net, height);
+        let sapling_pool = super::sapling_receiver_pool(&net, height);
+        let names: Vec<_> = pools.iter().map(ToString::to_string).collect();
+        assert_eq!(serde_json::json!(names), serde_json::json!(pools));
+        let named = format!("rejected shielded pools ({})", names.join(", "));
+        if let Err(error) = &coinbase {
+            let is_named = error.to_string().contains(&named);
+            assert_eq!(
+                is_named,
+                params.can_be_paid_outside(&[], orchard_pool, sapling_pool),
+                "{error}"
+            );
+        }
+
+        // Startup judges the address as the coinbase pays it from the last network upgrade on.
+        let last_net = match height {
+            height if height == nu6_3 => &without_nu8,
+            height if height == before => &without_nu6_3,
+            _ => &without_nu5,
+        };
+        assert_eq!(
+            params.has_receiver_outside(&pools, last_net),
+            coinbase.is_ok(),
+            "{address}, {pools:?}, {height:?}"
+        );
+
+        let tx: Result<Transaction, _> =
+            coinbase.map(|tx| tx.data.as_ref().zcash_deserialize_into().unwrap());
+        let paid_pool = match &tx {
+            Err(_) => "no receiver",
+            Ok(tx) if tx.has_sapling_shielded_data() => "sapling",
+            Ok(tx) if tx.has_orchard_shielded_data() => "orchard",
+            Ok(tx) if tx.has_ironwood_shielded_data() => "ironwood",
+            Ok(_) => "transparent",
+        };
+        assert_eq!(paid_pool, paid, "{address}, {height:?}");
+
+        // A coinbase that pays no shielded pool pays the address's transparent receiver: its
+        // outputs are those of a coinbase for the transparent address alone. The default
+        // transparent address is the transparent receiver of the default unified address.
+        if let (Ok(tx), "transparent") = (&tx, paid) {
+            let transparent = default_miner_address(net.kind(), &MinerAddressType::Transparent);
+            let params = MinerParams::from(Address::decode(&net, transparent).unwrap());
+            let expected: Transaction =
+                TransactionTemplate::new_coinbase(&net, height, &params, Amount::zero())
+                    .unwrap()
+                    .data
+                    .as_ref()
+                    .zcash_deserialize_into()
+                    .unwrap();
+            assert_eq!(tx.outputs(), expected.outputs(), "{address}, {height:?}");
+        }
+    }
+}
+
+/// From NU8, ZIP 219 forbids Sapling outputs in coinbase transactions. The coinbase skips a Sapling
+/// receiver from NU8, and fails with an error that names ZIP 219 when the miner address has no
+/// other receiver. Startup refuses such an address on a network that schedules NU8.
+#[test]
+fn coinbase_skips_sapling_receivers_from_nu8() {
+    use zcash_keys::address::UnifiedAddress;
+    use zebra_chain::parameters::test_networks;
+
+    let _init_guard = zebra_test::init();
+    let heights = |nu8| ConfiguredActivationHeights {
+        nu7: Some(5),
+        nu8,
+        ..Default::default()
+    };
+    let net = test_networks::with_activations(heights(Some(10)));
+    let without_nu8 = test_networks::with_activations(heights(None));
+    let nu8 = NetworkUpgrade::Nu8.activation_height(&net).unwrap();
+    let before = nu8.previous().unwrap();
+
+    let decode = |addr_type| Address::decode(&net, default_miner_address(net.kind(), addr_type));
+    let sapling_addr = decode(&MinerAddressType::Sapling).expect("hard-coded address is valid");
+    let Some(Address::Unified(unified)) = decode(&MinerAddressType::Unified) else {
+        panic!("hard-coded Unified address is valid");
+    };
+    let sapling = unified.sapling().cloned();
+    let transparent = unified
+        .transparent()
+        .and_then(zcash_keys::address::TransparentReceiver::legacy)
+        .cloned();
+    assert!(sapling.is_some() && transparent.is_some() && unified.orchard().is_some());
+    let unified_with = |sapling, transparent| {
+        Address::Unified(Box::new(
+            UnifiedAddress::from_receivers(None, sapling, transparent, None, None)
+                .expect("the address has a receiver"),
+        ))
+    };
+    let sapling_ua = unified_with(sapling, None);
+    let sapling_transparent_ua = unified_with(sapling, transparent);
+
+    for (address, height, paid) in [
+        (&sapling_addr, before, "sapling"),
+        (&sapling_addr, nu8, "no receiver"),
+        (&sapling_ua, nu8, "no receiver"),
+        (&sapling_transparent_ua, before, "sapling"),
+        (&sapling_transparent_ua, nu8, "transparent"),
+    ] {
+        let params = MinerParams::from(address.clone());
+        let coinbase = TransactionTemplate::new_coinbase(&net, height, &params, Amount::zero());
+        if let Err(error) = &coinbase {
+            assert!(error.to_string().contains("(ZIP 219)"), "{error}");
+        }
+
+        let tx: Result<Transaction, _> =
+            coinbase.map(|tx| tx.data.as_ref().zcash_deserialize_into().unwrap());
+        let paid_pool = match &tx {
+            Err(_) => "no receiver",
+            Ok(tx) if tx.has_sapling_shielded_data() => "sapling",
+            Ok(tx) if tx.has_orchard_shielded_data() || tx.has_ironwood_shielded_data() => {
+                "orchard"
+            }
+            Ok(_) => "transparent",
+        };
+        assert_eq!(paid_pool, paid, "{height:?}");
+    }
+
+    let full_ua = Address::Unified(unified);
+    for (address, is_sapling_only) in [
+        (&sapling_addr, true),
+        (&sapling_ua, true),
+        (&sapling_transparent_ua, false),
+        (&full_ua, false),
+    ] {
+        let params = MinerParams::from(address.clone());
+        assert_eq!(params.is_sapling_only(&net), is_sapling_only);
+        assert_eq!(params.has_receiver_outside(&[], &net), !is_sapling_only);
+        // A network that never schedules NU8 always pays a Sapling receiver.
+        assert!(!params.is_sapling_only(&without_nu8));
+        assert!(params.has_receiver_outside(&[], &without_nu8));
+    }
+}
+
 /// Coinbase fee metadata reports the value collected, with ZIP 235 rounded once per block.
 #[test]
 fn coinbase_fee_metadata_matches_collected_fees() {
@@ -786,4 +1009,232 @@ fn coinbase_pays_nsm_subsidy() {
         Some(coinbase)
     );
     assert!(cache.get(height, fee, Some(Amount::zero())).is_none());
+}
+
+/// The offset of the nonce in a serialized block header: it follows the version, the previous
+/// block hash, the Merkle root, the block commitments, the time and the difficulty threshold.
+const HEADER_NONCE_OFFSET: usize = 4 + 32 + 32 + 32 + 4 + 4;
+
+/// Returns the bytes of a block with several transactions.
+fn proposal_bytes() -> Vec<u8> {
+    zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES.to_vec()
+}
+
+/// A solved block gets the decoded transactions of the validated proposal with the same
+/// transaction bytes, and is the block that the decoder returns for its bytes.
+#[test]
+fn solved_block_reuses_validated_proposal_transactions() {
+    use std::sync::Arc;
+
+    use zebra_chain::block::Block;
+
+    use super::proposal::ProposalTransactions;
+
+    let _init_guard = zebra_test::init();
+
+    let proposal_bytes = proposal_bytes();
+    let proposal: Arc<Block> = proposal_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+    assert!(proposal.transactions.len() > 1);
+
+    let proposals = ProposalTransactions::default();
+    assert_eq!(
+        proposals.block_with_validated_transactions(&proposal_bytes),
+        None,
+        "a block that wasn't validated as a proposal is left for the decoder",
+    );
+
+    proposals.insert(proposal.clone(), &proposal_bytes);
+
+    // Solving a proposal only changes the nonce and solution in its header.
+    let mut solved_bytes = proposal_bytes.clone();
+    solved_bytes[HEADER_NONCE_OFFSET] ^= 1;
+
+    let solved = proposals
+        .block_with_validated_transactions(&solved_bytes)
+        .expect("a solved block has the transaction bytes of its proposal");
+    let decoded: Block = solved_bytes
+        .zcash_deserialize_into()
+        .expect("only the nonce changed");
+
+    assert_eq!(solved, decoded);
+    assert_ne!(solved.hash(), proposal.hash());
+    assert!(
+        solved
+            .transactions
+            .iter()
+            .zip(&proposal.transactions)
+            .all(|(solved, proposal)| Arc::ptr_eq(solved, proposal)),
+        "the proposal's transactions are reused rather than decoded again",
+    );
+}
+
+/// Bytes that differ from a validated proposal after the header are left for the decoder, so
+/// their transactions are never assumed.
+#[test]
+fn solved_block_requires_the_exact_transaction_bytes() {
+    use std::sync::Arc;
+
+    use zebra_chain::block::{Block, MAX_BLOCK_BYTES};
+
+    use super::proposal::ProposalTransactions;
+
+    let _init_guard = zebra_test::init();
+
+    let proposal_bytes = proposal_bytes();
+    let proposal: Arc<Block> = proposal_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+
+    let proposals = ProposalTransactions::default();
+    proposals.insert(proposal.clone(), &proposal_bytes);
+
+    let mut changed_transaction = proposal_bytes.clone();
+    *changed_transaction.last_mut().expect("a block has bytes") ^= 1;
+    assert_eq!(
+        proposals.block_with_validated_transactions(&changed_transaction),
+        None
+    );
+
+    let missing_byte = &proposal_bytes[..proposal_bytes.len() - 1];
+    assert_eq!(
+        proposals.block_with_validated_transactions(missing_byte),
+        None
+    );
+
+    let mut extra_byte = proposal_bytes.clone();
+    extra_byte.push(0);
+    assert_eq!(
+        proposals.block_with_validated_transactions(&extra_byte),
+        None
+    );
+
+    let header_only = &proposal_bytes[..HEADER_NONCE_OFFSET];
+    assert_eq!(
+        proposals.block_with_validated_transactions(header_only),
+        None
+    );
+    assert_eq!(proposals.block_with_validated_transactions(&[]), None);
+
+    // The decoder rejects bytes past the block size limit, so they are left for it, even when
+    // they match a proposal that was kept with them.
+    let mut oversized = proposal_bytes.clone();
+    oversized.resize(
+        usize::try_from(MAX_BLOCK_BYTES).expect("the block size limit fits in memory") + 1,
+        0,
+    );
+    proposals.insert(proposal, &oversized);
+    assert_eq!(
+        proposals.block_with_validated_transactions(&oversized),
+        None
+    );
+}
+
+/// Only the latest validated proposals are kept.
+#[test]
+fn proposal_transactions_are_bounded() {
+    use std::sync::Arc;
+
+    use zebra_chain::block::Block;
+
+    use super::proposal::{ProposalTransactions, MAX_PROPOSAL_TRANSACTIONS};
+
+    let _init_guard = zebra_test::init();
+
+    let proposal_bytes = proposal_bytes();
+    let proposal: Arc<Block> = proposal_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+
+    // Bytes after the block make each proposal's transaction bytes different.
+    let proposal_with_suffix = |suffix: u8| {
+        let mut bytes = proposal_bytes.clone();
+        bytes.push(suffix);
+        bytes
+    };
+
+    let proposals = ProposalTransactions::default();
+    for suffix in 0..=MAX_PROPOSAL_TRANSACTIONS {
+        let suffix = u8::try_from(suffix).expect("the proposal limit is small");
+        proposals.insert(proposal.clone(), &proposal_with_suffix(suffix));
+        // Keeping the same proposal again doesn't use another slot.
+        proposals.insert(proposal.clone(), &proposal_with_suffix(suffix));
+    }
+
+    assert_eq!(
+        proposals.block_with_validated_transactions(&proposal_with_suffix(0)),
+        None
+    );
+    for suffix in 1..=MAX_PROPOSAL_TRANSACTIONS {
+        let suffix = u8::try_from(suffix).expect("the proposal limit is small");
+        assert!(proposals
+            .block_with_validated_transactions(&proposal_with_suffix(suffix))
+            .is_some());
+    }
+
+    // A proposal that is validated again is the latest one again, so the next proposal replaces
+    // another one.
+    proposals.insert(proposal.clone(), &proposal_with_suffix(1));
+    proposals.insert(proposal, &proposal_with_suffix(0));
+
+    assert!(proposals
+        .block_with_validated_transactions(&proposal_with_suffix(1))
+        .is_some());
+    assert_eq!(
+        proposals.block_with_validated_transactions(&proposal_with_suffix(2)),
+        None
+    );
+}
+
+/// A coinbase transaction can't pay a post-quantum (PQ) P2SH receiver ([ZIP 273]), so a miner
+/// address whose only receiver is one has no receiver that it can pay, and an Orchard receiver
+/// beside one is paid like an Orchard-only address.
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273
+#[test]
+fn miner_addresses_with_a_pq_receiver_are_paid_only_at_their_other_receivers() {
+    use zcash_address::unified::{
+        self, Container, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision,
+    };
+    use zebra_chain::parameters::test_networks;
+
+    let _init_guard = zebra_test::init();
+
+    let net = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(5),
+        nu8: Some(10),
+        ..Default::default()
+    });
+
+    let (network_type, _, default_ua) = unified::Address::decode(default_miner_address(
+        net.kind(),
+        &MinerAddressType::Unified,
+    ))
+    .expect("the default Unified miner address decodes");
+    let orchard = default_ua
+        .items()
+        .into_iter()
+        .find(|item| matches!(item, Receiver::Orchard(_)))
+        .expect("the default Unified miner address has an Orchard receiver");
+    let pq = Receiver::PqP2sh(PqP2shReceiver::from_parts(PqScheme::BONSAI, [7; 32]));
+    let address = |items: Vec<Receiver>| {
+        let encoded = unified::Address::try_from_items(
+            Revision::R2,
+            items.into_iter().map(unified::Uitem::Data).collect(),
+        )
+        .expect("the items make a valid Unified Address")
+        .encode(&network_type);
+        MinerParams::from(Address::decode(&net, &encoded).expect("the address decodes"))
+    };
+
+    let pq_only = address(vec![pq.clone()]);
+    assert!(!pq_only.can_be_paid_outside(&[], Some(Ironwood), Some(Sapling)));
+    assert!(!pq_only.has_receiver_outside(&[], &net));
+    assert!(!pq_only.has_shielded_component());
+
+    let orchard_and_pq = address(vec![orchard, pq]);
+    assert!(orchard_and_pq.has_receiver_outside(&[], &net));
+    assert!(!orchard_and_pq.has_receiver_outside(&[Ironwood], &net));
+    assert!(orchard_and_pq.has_shielded_component());
 }

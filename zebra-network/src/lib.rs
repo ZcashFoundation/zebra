@@ -152,6 +152,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub mod address_book_peers;
 pub mod config;
 pub mod constants;
+pub mod metrics;
 
 mod address_book;
 mod address_book_updater;
@@ -202,7 +203,9 @@ pub use crate::{
     },
     policies::RetryLimit,
     protocol::{
-        external::{Version, VersionMessage, MAX_TX_INV_IN_SENT_MESSAGE},
+        external::{
+            compact, connection_limit_key, Version, VersionMessage, MAX_TX_INV_IN_SENT_MESSAGE,
+        },
         internal::{InventoryResponse, Request, Response},
     },
 };

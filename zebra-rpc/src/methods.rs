@@ -33,11 +33,11 @@
 
 use std::{
     cmp,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     ops::RangeInclusive,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use chrono::Utc;
@@ -48,7 +48,7 @@ use hex::{FromHex, ToHex};
 use indexmap::IndexMap;
 use jsonrpsee::core::{async_trait, RpcResult as Result};
 use jsonrpsee_proc_macros::rpc;
-use jsonrpsee_types::{ErrorCode, ErrorObject};
+use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned};
 use schemars::JsonSchema;
 use tokio::{
     sync::{broadcast, mpsc, watch},
@@ -60,24 +60,24 @@ use tracing::Instrument;
 use zcash_address::{unified::Encoding, TryFromAddress};
 use zcash_protocol::consensus::{self, Parameters};
 use zebra_chain::{
-    amount::{Amount, NegativeAllowed},
+    amount::{Amount, NegativeAllowed, NonNegative},
     block::{self, Block, Commitment, Height, SerializedBlock, TryIntoHeight},
     chain_sync_status::ChainSyncStatus,
     chain_tip::{ChainTip, NetworkChainTipHeightEstimator},
     parameters::{
         subsidy::{
             block_subsidy, founders_reward, funding_stream_address, funding_stream_values,
-            miner_subsidy, FundingStreamReceiver,
+            lockbox_id, miner_subsidy, nsm_value_balance_before,
         },
-        ConsensusBranchId, Network, NetworkUpgrade,
+        ConsensusBranchId, Network, NetworkKind, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
     serialization::{
-        BytesInDisplayOrder, DateTime32, Duration32, ZcashDeserialize, ZcashDeserializeInto,
+        BytesInDisplayOrder, DateTime32, Duration32, SerializationError, ZcashDeserialize,
         ZcashSerialize,
     },
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, SerializedTransaction, Transaction, UnminedTx},
-    transparent::{self, Address, OutputIndex},
+    transparent::{self, pq_address, Address, OutputIndex},
     value_balance::ValueBalance,
     work::{
         difficulty::{CompactDifficulty, ExpandedDifficulty, ParameterDifficulty, U256},
@@ -86,10 +86,10 @@ use zebra_chain::{
 };
 use zebra_consensus::{router::service_trait::BlockVerifierService, RouterError};
 use zebra_network::{address_book_peers::AddressBookPeers, types::PeerServices, PeerSocketAddr};
-use zebra_node_services::mempool::{self, CreatedOrSpent, MempoolService};
+use zebra_node_services::mempool::{self, CreatedOrSpent, MempoolService, MempoolTxSubscriber};
 use zebra_state::{
     AnyTx, HashOrHeight, OutputLocation, ReadRequest, ReadResponse, ReadState as ReadStateService,
-    State as StateService, TransactionLocation,
+    State as StateService,
 };
 
 use crate::{
@@ -120,7 +120,7 @@ use types::{
         precompute,
         proposal::proposal_block_from_template,
         BlockTemplateResponse, BlockTemplateTimeSource, GetBlockTemplateHandler,
-        GetBlockTemplateParameters, GetBlockTemplateResponse, MinerParams,
+        GetBlockTemplateParameters, GetBlockTemplateResponse, MinerParams, ShieldedPool,
     },
     get_blockchain_info::GetBlockchainInfoBalance,
     get_mempool_info::GetMempoolInfoResponse,
@@ -130,7 +130,10 @@ use types::{
     long_poll::{LongPollId, LongPollInput},
     network_info::{GetNetworkInfoResponse, NetworkInfo},
     peer_info::PeerInfo,
-    submit_block::{SubmitBlockErrorResponse, SubmitBlockParameters, SubmitBlockResponse},
+    submit_block::{
+        SubmitBlockErrorResponse, SubmitBlockParameters, SubmitBlockResponse, SUBMIT_BLOCK_TIMEOUT,
+        SUBMIT_BLOCK_VERIFY_TIMEOUT,
+    },
     subsidy::GetBlockSubsidyResponse,
     transaction::TransactionObject,
     unified_address::ZListUnifiedReceiversResponse,
@@ -171,6 +174,10 @@ pub(super) const PARAM_VERBOSITY_DESC: &str = "Whether to include verbose output
 pub(super) const PARAM_N_DESC: &str = "The output index in the transaction.";
 pub(super) const PARAM_INCLUDE_MEMPOOL_DESC: &str =
     "Whether to include mempool transactions in the response.";
+
+/// The `z_gettreestate` error for a block that isn't in the main chain, or that left it while the
+/// request was answered.
+const BLOCK_NOT_IN_MAIN_CHAIN: &str = "the requested block is not in the main chain";
 
 #[cfg(test)]
 mod tests;
@@ -225,6 +232,9 @@ pub trait Rpc {
     ///
     /// # Notes
     ///
+    /// The `valuePools` entry with ID `fdldf` reports the accumulated Future Dev and Legal Defense
+    /// Fund Lockbox balance in ZEC and zatoshis. It contributes to `chainSupply`.
+    ///
     /// Some fields from the zcashd reference are missing from Zebra's [`GetBlockchainInfoResponse`]. It only contains the fields
     /// [required for lightwalletd support.](https://github.com/zcash/lightwalletd/blob/v0.4.9/common/common.go#L72-L89)
     #[method(name = "getblockchaininfo")]
@@ -239,9 +249,16 @@ pub trait Rpc {
     /// # Parameters
     ///
     /// - `address_strings`: (object, example={"addresses": ["tmYXBYJj1K7vhejSec5osXK2QsGa5MTisUQ"]}) A JSON map with a single entry
-    ///     - `addresses`: (array of strings) A list of base-58 encoded addresses.
+    ///     - `addresses`: (array of strings) A list of base-58 encoded transparent addresses or post-quantum lookup strings.
     ///
     /// # Notes
+    ///
+    /// The addresses can include post-quantum (PQ) lookup strings. A lookup string is a ZIP 316
+    /// Revision 2 `tu` Unified Address whose only receiver is one PQ receiver. The balance and
+    /// the received total then include the PQ coins locked to the key that the string names. A
+    /// key whose scheme consensus rules do not define holds no coins, so it adds zero. The node
+    /// reads both kinds at one best chain tip. At most 10,000 addresses of both kinds are
+    /// accepted.
     ///
     /// zcashd also accepts a single string parameter instead of an array of strings, but Zebra
     /// doesn't because lightwalletd always calls this RPC with an array of addresses.
@@ -299,13 +316,23 @@ pub trait Rpc {
     ///
     /// The `size` field is only returned with verbosity>=2.
     ///
+    /// Verbose responses include the `fdldf` balance in `valuePools` when block balances are
+    /// available. The entry includes `valueDelta` and `valueDeltaZat` when the block's change
+    /// is known.
+    ///
     /// Verbosity 3 adds a `prevout` object to each transparent input and a `fee` field to each
     /// non-coinbase transaction, matching Bitcoin Core's `getblock` verbosity 3.
     ///
     /// Verbosity 3 resolves each spent output by reading its parent transaction, so it is more
     /// expensive than lower verbosities.
     ///
+    /// V7 transactions have the same extra fields as in `getrawtransaction`.
+    ///
     /// The undocumented `chainwork` field is not returned.
+    ///
+    /// With verbosity>=2, v7 transaction objects include `pqvin` and `pqvout` only when the
+    /// transaction has post-quantum inputs or outputs. Each `pqvout[].n` continues the output
+    /// numbering after the legacy outputs.
     #[method(name = "getblock")]
     async fn get_block(
         &self,
@@ -427,6 +454,14 @@ pub trait Rpc {
     /// - `txid`: (string, required, example="mytxid") The transaction ID of the transaction to be returned.
     /// - `verbose`: (number, optional, default=0, example=1) If 0, return a string of hex-encoded data, otherwise return a JSON object.
     /// - `blockhash` (string, optional) The block in which to look for the transaction
+    ///
+    /// # Notes
+    ///
+    /// The JSON object of a V7 transaction has `valuePoolDeltas`. A V7 coinbase transaction has an
+    /// empty `vin`, and a `coinbase` object with its block height and miner data.
+    /// Verbose v7 transaction output includes `pqvin` and `pqvout` only when the
+    /// transaction has post-quantum inputs or outputs. Each `pqvout[].n` continues the
+    /// output numbering after the legacy outputs.
     #[method(name = "getrawtransaction")]
     async fn get_raw_transaction(
         &self,
@@ -466,6 +501,10 @@ pub trait Rpc {
     /// - It is recommended that users call the method with start/end heights such that the response can't be too large.
     /// - At most 10,000 addresses are accepted, and a query matching more than 100,000
     ///   transactions is rejected; narrow the height range instead.
+    /// - The addresses can include post-quantum (PQ) lookup strings, as in `getaddressbalance`.
+    ///   The response lists each transaction once, in chain order, even when it touches
+    ///   addresses of both kinds. The address limit and the transaction limit count both kinds
+    ///   together.
     #[method(name = "getaddresstxids")]
     async fn get_address_tx_ids(&self, request: GetAddressTxIdsRequest) -> Result<Vec<String>>;
 
@@ -494,6 +533,12 @@ pub trait Rpc {
     ///
     /// At most 10,000 addresses are accepted. Without `maxEntries`, a query matching more than
     /// 100,000 outputs is rejected, and so is a larger `maxEntries`.
+    ///
+    /// The addresses can include post-quantum (PQ) lookup strings, as in `getaddressbalance`.
+    /// The response lists the outputs of both kinds in chain order. A PQ output's `address` is
+    /// the canonical lookup string of its key, its `script` is empty, and its `outputIndex`
+    /// counts the transaction's legacy outputs first. The address limit, `maxEntries` and the
+    /// output limit count both kinds together.
     ///
     /// lightwalletd always uses the multi-address request, without chaininfo:
     /// <https://github.com/zcash/lightwalletd/blob/master/frontend/service.go#L402>
@@ -585,6 +630,9 @@ pub trait Rpc {
     /// # Notes
     ///
     ///  - `jsonparametersobject` holds a single field, workid, that must be included in submissions if provided by the server.
+    ///  - Returns `inconclusive` if the block isn't verified and committed within 30 seconds, for
+    ///    example because its parent block is still being verified, or never arrives. Zebra keeps
+    ///    verifying the block, and commits and announces it if it is valid.
     #[method(name = "submitblock")]
     async fn submit_block(
         &self,
@@ -711,7 +759,7 @@ pub trait Rpc {
 
     /// Returns the recommended standard fee per logical action, in zatoshis.
     ///
-    /// Currently returns the ZIP 317 marginal fee for the next block, with `version` 0:
+    /// Currently returns a fixed fee for the next block, with `version` 0:
     /// 5000 zatoshis before Mainnet height 3,590,000, and 1000 zatoshis from that height
     /// and on test networks. This will be replaced by a dynamic estimate without changing
     /// the parameters or result shape.
@@ -737,6 +785,9 @@ pub trait Rpc {
     /// # Notes
     ///
     /// If `height` is not supplied, uses the tip height.
+    /// An active FDLDF stream follows Deferred in `lockboxstreams` when both are present.
+    /// Each has a per-block value in ZEC and zatoshis, contributes to `lockboxtotal`, and omits
+    /// `address`.
     #[method(name = "getblocksubsidy")]
     async fn get_block_subsidy(&self, height: Option<u32>) -> Result<GetBlockSubsidyResponse>;
 
@@ -760,7 +811,8 @@ pub trait Rpc {
     ///
     /// # Notes
     ///
-    /// - No notes
+    /// - The response omits a post-quantum (PQ) receiver. The response has no field for one,
+    ///   and a PQ commitment is not a transparent address.
     #[method(name = "z_listunifiedreceivers")]
     async fn z_list_unified_receivers(
         &self,
@@ -865,6 +917,12 @@ pub trait Rpc {
     /// - `txid`: (string, required, example="mytxid") The transaction ID that contains the output.
     /// - `n`: (number, required) The output index number.
     /// - `include_mempool` (bool, optional, default=true) Whether to include the mempool in the search.
+    ///
+    /// # Notes
+    ///
+    /// - The response is null for a post-quantum (PQ) output. The response has no field that
+    ///   can carry a PQ lock, and a PQ commitment is not a transparent address. Use
+    ///   `getaddressutxos` with the lookup string of the output's key instead.
     #[method(name = "gettxout")]
     async fn get_tx_out(
         &self,
@@ -936,9 +994,43 @@ where
     /// Handler for the `getblocktemplate` RPC.
     gbt: GetBlockTemplateHandler<BlockVerifierRouter, SyncStatus>,
 
+    /// The last best tip publication a template was served for, shared by all RPC clones.
+    first_template_tip: FirstTemplateTip,
+
     /// Per-instance wall clock for deterministic mining deadline and rollback tests.
     #[cfg(test)]
     template_clock: Option<Arc<std::sync::atomic::AtomicU32>>,
+}
+
+/// The last best tip publication that a block template was served for, shared by all RPC clones.
+#[derive(Clone, Debug, Default)]
+struct FirstTemplateTip(Arc<Mutex<Option<(block::Hash, Instant)>>>);
+
+impl FirstTemplateTip {
+    /// Records the time from the publication of the best tip `hash` to now, if `hash` is still
+    /// the best tip and no template was recorded for this publication yet, including a return
+    /// to an earlier tip.
+    ///
+    /// Returns whether it recorded a sample.
+    fn record(&self, chain_tip: &impl ChainTip, hash: block::Hash) -> bool {
+        // Reading the publication while holding the lock stops a clone that read an older
+        // publication from replacing a newer one that another clone recorded.
+        let mut recorded = self
+            .0
+            .lock()
+            .expect("the lock is only held to compare and replace a value, which can't panic");
+        let Some(changed_at) = chain_tip.best_tip_changed_at(hash) else {
+            return false;
+        };
+        if *recorded == Some((hash, changed_at)) {
+            return false;
+        }
+
+        metrics::histogram!("rpc.getblocktemplate.first_template.duration_seconds")
+            .record(changed_at.elapsed().as_secs_f64());
+        *recorded = Some((hash, changed_at));
+        true
+    }
 }
 
 /// A type alias for the last event logged by the server.
@@ -1003,6 +1095,48 @@ where
         VersionString: ToString + Clone + Send + 'static,
         UserAgentString: ToString + Clone + Send + 'static,
     {
+        Self::new_with_options(
+            network,
+            mining_config,
+            debug_force_finished_sync,
+            build_version,
+            user_agent,
+            mempool,
+            state,
+            read_state,
+            block_verifier_router,
+            sync_status,
+            latest_chain_tip,
+            address_book,
+            last_warn_error_log_rx,
+            mined_block_sender,
+            Vec::new(),
+        )
+    }
+
+    /// Creates an RPC handler that builds no coinbase output in `rejected_shielded_pools`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options<VersionString, UserAgentString>(
+        network: Network,
+        mining_config: config::mining::Config,
+        debug_force_finished_sync: bool,
+        build_version: VersionString,
+        user_agent: UserAgentString,
+        mempool: Mempool,
+        state: State,
+        read_state: ReadState,
+        block_verifier_router: BlockVerifierRouter,
+        sync_status: SyncStatus,
+        latest_chain_tip: Tip,
+        address_book: AddressBook,
+        last_warn_error_log_rx: LoggedLastEvent,
+        mined_block_sender: Option<mpsc::Sender<(block::Hash, block::Height)>>,
+        rejected_shielded_pools: Vec<ShieldedPool>,
+    ) -> (Self, JoinHandle<()>)
+    where
+        VersionString: ToString + Clone + Send + 'static,
+        UserAgentString: ToString + Clone + Send + 'static,
+    {
         let (runner, queue_sender) = Queue::start();
 
         let mut build_version = build_version.to_string();
@@ -1019,6 +1153,7 @@ where
             block_verifier_router,
             sync_status,
             mined_block_sender,
+            rejected_shielded_pools,
         );
 
         let rpc_impl = RpcImpl {
@@ -1036,6 +1171,7 @@ where
             address_book,
             last_warn_error_log_rx,
             gbt,
+            first_template_tip: Default::default(),
             #[cfg(test)]
             template_clock: None,
         };
@@ -1048,6 +1184,14 @@ where
         );
 
         (rpc_impl, rpc_tx_queue_task_handle)
+    }
+
+    /// Records the first template served on the current best tip publication, then converts
+    /// `template` into the RPC response.
+    fn served_block_template(&self, template: BlockTemplateResponse) -> GetBlockTemplateResponse {
+        self.first_template_tip
+            .record(&self.latest_chain_tip, template.previous_block_hash);
+        template.into()
     }
 
     /// Reads wall time for template deadlines and serve-time timestamp validation.
@@ -1064,22 +1208,46 @@ where
     /// `getblocktemplate` calls only validate the tip against the state instead of reading the
     /// mempool, selecting transactions, and building a coinbase transaction.
     ///
+    /// The task also rebuilds the template when `mempool_changes` reports a newly verified
+    /// transaction, and validates each template as a block proposal, so a solved template is
+    /// not validated again when it is submitted.
+    ///
     /// Returns `None` if mining isn't configured.
-    pub fn spawn_block_template_updater(&self) -> Option<JoinHandle<()>> {
+    pub fn spawn_block_template_updater(
+        &self,
+        mempool_changes: &MempoolTxSubscriber,
+    ) -> Option<JoinHandle<()>> {
         let miner_params = self.gbt.miner_params()?.clone();
         let template_cache = self.gbt.template_cache()?.clone();
 
+        // Subscribe before the updater starts, so its first template is validated too.
+        let validate_templates = precompute::validate_templates(
+            template_cache.subscribe(),
+            self.network.clone(),
+            self.gbt.block_verifier_router(),
+            self.gbt.proposal_transactions().clone(),
+            self.latest_chain_tip.clone(),
+        );
+        let update_templates = precompute::run(
+            self.network.clone(),
+            miner_params,
+            self.gbt.coinbase_cache(),
+            template_cache,
+            self.mempool.clone(),
+            mempool_changes.subscribe(),
+            self.read_state.clone(),
+            self.latest_chain_tip.clone(),
+            self.gbt.sync_status(),
+        );
+
         Some(tokio::spawn(
-            precompute::run(
-                self.network.clone(),
-                miner_params,
-                self.gbt.coinbase_cache(),
-                template_cache,
-                self.mempool.clone(),
-                self.read_state.clone(),
-                self.latest_chain_tip.clone(),
-                self.gbt.sync_status(),
-            )
+            async move {
+                // The validation only ends with the task, so the task ends with the updater.
+                tokio::select! {
+                    () = update_templates => {}
+                    () = validate_templates => {}
+                }
+            }
             .in_current_span(),
         ))
     }
@@ -1243,6 +1411,90 @@ where
         self.max_address_query_results = max_address_query_results;
         self
     }
+
+    async fn get_raw_transaction_bytes(
+        &self,
+        txid: transaction::Hash,
+    ) -> Result<GetRawTransactionResponse> {
+        match self
+            .read_state
+            .clone()
+            .oneshot(zebra_state::ReadRequest::AnyChainRawTransaction(txid))
+            .await
+            .map_misc_error()?
+        {
+            zebra_state::ReadResponse::RawTransaction(Some(hex)) => {
+                Ok(GetRawTransactionResponse::Raw(hex))
+            }
+            zebra_state::ReadResponse::RawTransaction(None) => {
+                Err("Transaction not found in mempool or best chain")
+                    .map_error(server::error::LegacyCode::InvalidAddressOrKey)
+            }
+            _ => unreachable!("unmatched response to an `AnyChainRawTransaction` request"),
+        }
+    }
+
+    async fn fetch_treestate_header(
+        &self,
+        hash_or_height: HashOrHeight,
+    ) -> Result<(Arc<block::Header>, block::Hash, Height)> {
+        let header_response = match self
+            .read_state
+            .clone()
+            .ready()
+            .and_then(|service| service.call(zebra_state::ReadRequest::BlockHeader(hash_or_height)))
+            .await
+        {
+            Ok(response) => response,
+            // `ReadStateService` signals an unknown header with this message rather than an
+            // `Option`; preserve operational and corruption errors as `LegacyCode::Misc` (-1).
+            Err(error) if error.to_string() == "block hash or height not found" => {
+                // Reference for the legacy error code:
+                // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/blockchain.cpp#L629>
+                return Err(BLOCK_NOT_IN_MAIN_CHAIN)
+                    .map_error(server::error::LegacyCode::InvalidParameter);
+            }
+            Err(error) => return Err(error).map_misc_error(),
+        };
+        let zebra_state::ReadResponse::BlockHeader {
+            header,
+            hash,
+            height,
+            ..
+        } = header_response
+        else {
+            unreachable!("unmatched response to a BlockHeader request");
+        };
+
+        Ok((header, hash, height))
+    }
+
+    async fn fetch_active_pool_treestate(
+        &self,
+        upgrade: consensus::NetworkUpgrade,
+        height: Height,
+        request: zebra_state::ReadRequest,
+        extract: fn(zebra_state::ReadResponse) -> Option<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if !self.network.is_nu_active(upgrade, height.into()) {
+            return Ok(None);
+        }
+
+        let response = self
+            .read_state
+            .clone()
+            .ready()
+            .and_then(|service| service.call(request))
+            .await
+            .map_misc_error()?;
+
+        let Some(treestate) = extract(response) else {
+            return Err(BLOCK_NOT_IN_MAIN_CHAIN)
+                .map_error(server::error::LegacyCode::InvalidParameter);
+        };
+
+        Ok(Some(treestate))
+    }
 }
 
 #[async_trait]
@@ -1362,6 +1614,8 @@ where
             )
         };
 
+        // The fallback tip below has no balances, so it has no NSM value balance either.
+        let tip_pool_values_found = tip_pool_values_rsp.is_ok();
         let (size_on_disk, (tip_height, tip_hash), value_balance, difficulty) = {
             use zebra_state::ReadResponse::*;
 
@@ -1464,6 +1718,9 @@ where
             estimated_height,
             chain_supply: GetBlockchainInfoBalance::chain_supply(value_balance),
             value_pools: GetBlockchainInfoBalance::value_pools(value_balance, None),
+            nsm_value_balance: tip_pool_values_found.then(|| {
+                nsm_value_balance_entry(network, tip_height, value_balance.nsm_amount(), None)
+            }),
             upgrades,
             consensus,
             headers: tip_height,
@@ -1484,25 +1741,33 @@ where
         &self,
         address_strings: GetAddressBalanceRequest,
     ) -> Result<GetAddressBalanceResponse> {
-        let valid_addresses = address_strings.valid_addresses()?;
+        let ValidAddresses { transparent, pq } =
+            address_strings.valid_addresses(self.network.kind())?;
 
-        let request = zebra_state::ReadRequest::AddressBalance(valid_addresses);
-        let response = self
-            .read_state
-            .clone()
-            .oneshot(request)
-            .await
-            .map_misc_error()?;
-
-        match response {
-            zebra_state::ReadResponse::AddressBalance { balance, received } => {
-                Ok(GetAddressBalanceResponse {
-                    balance: u64::from(balance),
-                    received,
-                })
-            }
-            _ => unreachable!("Unexpected response from state service: {response:?}"),
+        let mut requests = Vec::new();
+        if reads_transparent_index(&address_strings, &transparent) {
+            requests.push(ReadRequest::AddressBalance(transparent));
         }
+        if !pq.is_empty() {
+            requests.push(ReadRequest::PqKeyBalance(pq));
+        }
+
+        // Any state error fails the call, so a wallet never reads a zero balance as "no funds".
+        let mut total = GetAddressBalanceResponse::default();
+        for response in read_at_one_tip(&self.read_state, requests).await? {
+            match response {
+                ReadResponse::AddressBalance { balance, received }
+                | ReadResponse::PqKeyBalance { balance, received } => {
+                    // Each balance is at most the money supply, so the sum of two balances
+                    // fits in a `u64`.
+                    total.balance += u64::from(balance);
+                    total.received = total.received.saturating_add(received);
+                }
+                _ => unreachable!("Unexpected response from state service: {response:?}"),
+            }
+        }
+
+        Ok(total)
     }
 
     // TODO: use HexData or GetRawTransaction::Bytes to handle the transaction data argument
@@ -1518,8 +1783,15 @@ where
         // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/rawtransaction.cpp#L1259-L1260>
         let raw_transaction_bytes = Vec::from_hex(raw_transaction_hex)
             .map_error(server::error::LegacyCode::Deserialization)?;
-        let raw_transaction = Transaction::zcash_deserialize(&*raw_transaction_bytes)
+        let mut undecoded_bytes = raw_transaction_bytes.as_slice();
+        let raw_transaction = Transaction::zcash_deserialize(&mut undecoded_bytes)
             .map_error(server::error::LegacyCode::Deserialization)?;
+        if !undecoded_bytes.is_empty() {
+            return Err(SerializationError::Parse(
+                "trailing bytes after transaction",
+            ))
+            .map_error(server::error::LegacyCode::Deserialization);
+        }
 
         let transaction_hash = raw_transaction.hash();
 
@@ -1584,7 +1856,7 @@ where
                 .map_error(server::error::LegacyCode::InvalidParameter)?;
 
         if verbosity == 0 {
-            let request = zebra_state::ReadRequest::Block(hash_or_height);
+            let request = zebra_state::ReadRequest::RawBlock(hash_or_height);
             let response = self
                 .read_state
                 .clone()
@@ -1593,10 +1865,10 @@ where
                 .map_misc_error()?;
 
             match response {
-                zebra_state::ReadResponse::Block(Some(block)) => {
-                    Ok(GetBlockResponse::Raw(block.into()))
+                zebra_state::ReadResponse::RawBlock(Some(block)) => {
+                    Ok(GetBlockResponse::Raw(block))
                 }
-                zebra_state::ReadResponse::Block(None) => {
+                zebra_state::ReadResponse::RawBlock(None) => {
                     Err("Block not found").map_error(server::error::LegacyCode::InvalidParameter)
                 }
                 _ => unreachable!("unmatched response to a block request"),
@@ -1797,12 +2069,18 @@ where
                 unreachable!("unmatched response to a BlockInfo request");
             };
 
+            // The balances before the genesis block are zero. For other blocks, the parent's
+            // balances can be missing if a reorg occurs between the two reads. In that case, the
+            // change is not known, so the response does not include it.
             let delta = block_info.as_ref().and_then(|d| {
                 let value_pools = d.value_pools().constrain::<NegativeAllowed>().ok()?;
-                let prev_value_pools = prev_block_info
-                    .map(|d| d.value_pools().constrain::<NegativeAllowed>())
-                    .unwrap_or(Ok(ValueBalance::<NegativeAllowed>::zero()))
-                    .ok()?;
+                let prev_value_pools = match prev_block_info {
+                    Some(prev) => prev.value_pools().constrain::<NegativeAllowed>().ok()?,
+                    None if previous_block_hash == GENESIS_PREVIOUS_BLOCK_HASH => {
+                        ValueBalance::<NegativeAllowed>::zero()
+                    }
+                    None => return None,
+                };
                 (value_pools - prev_value_pools).ok()
             });
             let size = size.or(block_info.as_ref().map(|d| d.size() as usize));
@@ -1824,6 +2102,14 @@ where
                 chain_supply: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools())),
+                nsm_value_balance: block_info.as_ref().map(|d| {
+                    nsm_value_balance_entry(
+                        &network,
+                        height,
+                        d.value_pools().nsm_amount(),
+                        delta.map(|delta| delta.nsm_amount()),
+                    )
+                }),
                 value_pools: block_info
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
                 size: size.map(|size| size as i64),
@@ -2180,6 +2466,11 @@ where
             None
         };
 
+        // Serve raw transactions from the state's stored bytes, without deserializing them.
+        if !verbose {
+            return self.get_raw_transaction_bytes(txid).await;
+        }
+
         // If the tx wasn't in the mempool, check the state.
         match self
             .read_state
@@ -2188,7 +2479,7 @@ where
             .await
             .map_misc_error()?
         {
-            zebra_state::ReadResponse::AnyChainTransaction(Some(tx)) => Ok(if verbose {
+            zebra_state::ReadResponse::AnyChainTransaction(Some(tx)) => Ok(
                 if let Some((caller_block_hash, in_best_chain)) = caller_block_context {
                     // Use the caller-provided block context to avoid TOCTOU races
                     // between the validation query and the transaction fetch.
@@ -2263,12 +2554,8 @@ where
                             )),
                         ),
                     }
-                }
-            } else {
-                let tx: Arc<Transaction> = tx.into();
-                let hex = tx.into();
-                GetRawTransactionResponse::Raw(hex)
-            }),
+                },
+            ),
 
             zebra_state::ReadResponse::AnyChainTransaction(None) => {
                 Err("Transaction not found in mempool or best chain")
@@ -2280,108 +2567,72 @@ where
     }
 
     async fn z_get_treestate(&self, hash_or_height: String) -> Result<GetTreestateResponse> {
-        let mut read_state = self.read_state.clone();
-        let network = self.network.clone();
-
         let hash_or_height =
             HashOrHeight::new(&hash_or_height, self.latest_chain_tip.best_tip_height())
                 // Reference for the legacy error code:
                 // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/blockchain.cpp#L629>
                 .map_error(server::error::LegacyCode::InvalidParameter)?;
 
-        // Fetch the block referenced by [`hash_or_height`] from the state.
+        // Fetch the block header referenced by [`hash_or_height`] from the state.
         //
         // # Concurrency
         //
         // For consistency, this lookup must be performed first, then all the other lookups must
         // be based on the hash. The tree lookups check every chain, so a reorg that moves the
-        // block onto a side chain after this lookup can't make its treestate disappear.
+        // block onto a side chain after this lookup can't make its treestate disappear. If the
+        // block is invalidated, or reorged away and pruned, before the tree lookups, they find
+        // nothing, and the request fails as if the block were missing.
         //
-        // TODO: If this RPC is called a lot, just get the block header, rather than the whole block.
-        let block = match read_state
-            .ready()
-            .and_then(|service| service.call(zebra_state::ReadRequest::Block(hash_or_height)))
-            .await
-            .map_misc_error()?
-        {
-            zebra_state::ReadResponse::Block(Some(block)) => block,
-            zebra_state::ReadResponse::Block(None) => {
-                // Reference for the legacy error code:
-                // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/blockchain.cpp#L629>
-                return Err("the requested block is not in the main chain")
-                    .map_error(server::error::LegacyCode::InvalidParameter);
-            }
-            _ => unreachable!("unmatched response to a block request"),
-        };
+        let (header, hash, height) = self.fetch_treestate_header(hash_or_height).await?;
 
-        let hash = hash_or_height
-            .hash_or_else(|_| Some(block.hash()))
-            .expect("block hash");
+        let time = u32::try_from(header.time.timestamp())
+            .expect("timestamps of valid blocks always fit into u32");
 
-        let height = hash_or_height
-            .height_or_else(|_| block.coinbase_height())
-            .expect("verified blocks have a coinbase height");
-
-        let time = u32::try_from(block.header.time.timestamp())
-            .expect("Timestamps of valid blocks always fit into u32.");
-
-        let sapling = if network.is_nu_active(consensus::NetworkUpgrade::Sapling, height.into()) {
-            match read_state
-                .ready()
-                .and_then(|service| {
-                    service.call(zebra_state::ReadRequest::AnyChainSaplingTree(hash))
-                })
-                .await
-                .map_misc_error()?
-            {
-                zebra_state::ReadResponse::SaplingTree(tree) => {
-                    tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
-                }
-                _ => unreachable!("unmatched response to a Sapling tree request"),
-            }
-        } else {
-            None
-        };
+        let sapling = self
+            .fetch_active_pool_treestate(
+                consensus::NetworkUpgrade::Sapling,
+                height,
+                zebra_state::ReadRequest::AnyChainSaplingTree(hash),
+                |response| match response {
+                    zebra_state::ReadResponse::SaplingTree(tree) => {
+                        tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
+                    }
+                    _ => unreachable!("unmatched response to a Sapling tree request"),
+                },
+            )
+            .await?;
         let (sapling_tree, sapling_root) =
             sapling.map_or((None, None), |(tree, root)| (Some(tree), Some(root)));
 
-        let orchard = if network.is_nu_active(consensus::NetworkUpgrade::Nu5, height.into()) {
-            match read_state
-                .ready()
-                .and_then(|service| {
-                    service.call(zebra_state::ReadRequest::AnyChainOrchardTree(hash))
-                })
-                .await
-                .map_misc_error()?
-            {
-                zebra_state::ReadResponse::OrchardTree(tree) => {
-                    tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
-                }
-                _ => unreachable!("unmatched response to an Orchard tree request"),
-            }
-        } else {
-            None
-        };
+        let orchard = self
+            .fetch_active_pool_treestate(
+                consensus::NetworkUpgrade::Nu5,
+                height,
+                zebra_state::ReadRequest::AnyChainOrchardTree(hash),
+                |response| match response {
+                    zebra_state::ReadResponse::OrchardTree(tree) => {
+                        tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
+                    }
+                    _ => unreachable!("unmatched response to an Orchard tree request"),
+                },
+            )
+            .await?;
         let (orchard_tree, orchard_root) =
             orchard.map_or((None, None), |(tree, root)| (Some(tree), Some(root)));
 
-        let ironwood = if network.is_nu_active(consensus::NetworkUpgrade::Nu6_3, height.into()) {
-            match read_state
-                .ready()
-                .and_then(|service| {
-                    service.call(zebra_state::ReadRequest::AnyChainIronwoodTree(hash))
-                })
-                .await
-                .map_misc_error()?
-            {
-                zebra_state::ReadResponse::IronwoodTree(tree) => {
-                    tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
-                }
-                _ => unreachable!("unmatched response to an Ironwood tree request"),
-            }
-        } else {
-            None
-        };
+        let ironwood = self
+            .fetch_active_pool_treestate(
+                consensus::NetworkUpgrade::Nu6_3,
+                height,
+                zebra_state::ReadRequest::AnyChainIronwoodTree(hash),
+                |response| match response {
+                    zebra_state::ReadResponse::IronwoodTree(tree) => {
+                        tree.map(|t| (t.to_rpc_bytes(), t.root().bytes_in_display_order().to_vec()))
+                    }
+                    _ => unreachable!("unmatched response to an Ironwood tree request"),
+                },
+            )
+            .await?;
         // Only present from NU6.3, so pre-NU6.3 responses keep the sprout/sapling/orchard shape.
         let ironwood = ironwood
             .map(|(tree, root)| Treestate::new(trees::Commitments::new(Some(root), Some(tree))));
@@ -2498,7 +2749,6 @@ where
     }
 
     async fn get_address_tx_ids(&self, request: GetAddressTxIdsRequest) -> Result<Vec<String>> {
-        let mut read_state = self.read_state.clone();
         let latest_chain_tip = self.latest_chain_tip.clone();
 
         let height_range = build_height_range(
@@ -2507,63 +2757,57 @@ where
             best_chain_tip_height(&latest_chain_tip)?,
         )?;
 
-        let valid_addresses = request.valid_addresses()?;
+        let ValidAddresses { transparent, pq } = request.valid_addresses(self.network.kind())?;
 
-        // Ask for one more than the cap, so an oversized result can be detected.
+        // Ask each index for one more than the cap, so an oversized result can be detected.
         let cap = self.max_address_query_results;
-        let request = zebra_state::ReadRequest::TransactionIdsByAddresses {
-            addresses: valid_addresses,
-            height_range,
-            max_entries: Some(cap.saturating_add(1)),
-        };
-        let response = read_state
-            .ready()
-            .and_then(|service| service.call(request))
-            .await
-            .map_misc_error()?;
+        let max_entries = Some(cap.saturating_add(1));
+        let mut requests = Vec::new();
+        if reads_transparent_index(&request, &transparent) {
+            requests.push(ReadRequest::TransactionIdsByAddresses {
+                addresses: transparent,
+                height_range: height_range.clone(),
+                max_entries,
+            });
+        }
+        if !pq.is_empty() {
+            requests.push(ReadRequest::TransactionIdsByPqKeys {
+                keys: pq,
+                height_range,
+                max_entries,
+            });
+        }
 
-        let hashes = match response {
-            zebra_state::ReadResponse::AddressesTransactionIds(hashes) => {
-                if hashes.len() > cap {
-                    return Err(format!(
-                        "more than {cap} transactions match; narrow the height range"
-                    ))
-                    .map_error(server::error::LegacyCode::InvalidParameter);
-                }
-
-                let mut last_tx_location = TransactionLocation::from_usize(Height(0), 0);
-
-                hashes
-                    .iter()
-                    .map(|(tx_loc, tx_id)| {
-                        // Check that the returned transactions are in chain order.
-                        assert!(
-                            *tx_loc > last_tx_location,
-                            "Transactions were not in chain order:\n\
-                                 {tx_loc:?} {tx_id:?} was after:\n\
-                                 {last_tx_location:?}",
-                        );
-
-                        last_tx_location = *tx_loc;
-
-                        tx_id.to_string()
-                    })
-                    .collect()
+        // A transaction that spends a legacy coin into a PQ coin is in both answers, at the
+        // same location, so the map keeps it once. The map is in location order, which is
+        // chain order.
+        let mut tx_ids = BTreeMap::new();
+        for response in read_at_one_tip(&self.read_state, requests).await? {
+            match response {
+                ReadResponse::AddressesTransactionIds(answer)
+                | ReadResponse::PqKeysTransactionIds(answer) => tx_ids.extend(answer),
+                _ => unreachable!("unmatched response to a transaction IDs request"),
             }
-            _ => unreachable!("unmatched response to a TransactionsByAddresses request"),
-        };
+        }
 
-        Ok(hashes)
+        // Each answer holds the first matches in chain order, so the merged map holds more
+        // than `cap` transactions exactly when more than `cap` transactions match.
+        if tx_ids.len() > cap {
+            return Err(format!(
+                "more than {cap} transactions match; narrow the height range"
+            ))
+            .map_error(server::error::LegacyCode::InvalidParameter);
+        }
+
+        Ok(tx_ids.values().map(ToString::to_string).collect())
     }
 
     async fn get_address_utxos(
         &self,
         utxos_request: GetAddressUtxosRequest,
     ) -> Result<GetAddressUtxosResponse> {
-        let mut read_state = self.read_state.clone();
-        let mut response_utxos = vec![];
-
-        let valid_addresses = utxos_request.valid_addresses()?;
+        let ValidAddresses { transparent, pq } =
+            utxos_request.valid_addresses(self.network.kind())?;
 
         // Clamp rather than error: a start height above the chain selects nothing, which is
         // already what the request means.
@@ -2572,6 +2816,7 @@ where
                 .unwrap_or(u32::MAX)
                 .min(Height::MAX.0),
         );
+        let height_range = start_height..=Height::MAX;
         // Cast is safe: `usize` is at least 32 bits on all supported platforms.
         let requested_entries = utxos_request.max_entries as usize;
         let cap = self.max_address_query_results;
@@ -2587,25 +2832,38 @@ where
             cap.saturating_add(1)
         };
 
-        // get utxos data for addresses
-        let request = zebra_state::ReadRequest::UtxosByAddresses {
-            addresses: valid_addresses,
-            height_range: start_height..=Height::MAX,
-            max_entries: Some(max_entries),
-        };
-        let response = read_state
-            .ready()
-            .and_then(|service| service.call(request))
-            .await
-            .map_misc_error()?;
-        let utxos = match response {
-            zebra_state::ReadResponse::AddressUtxos(utxos) => utxos,
-            _ => unreachable!("unmatched response to a UtxosByAddresses request"),
-        };
+        // The transparent answer holds the tip for `chainInfo`, so a request for chain info
+        // reads the transparent index even without a transparent address.
+        let mut requests = Vec::new();
+        if reads_transparent_index(&utxos_request, &transparent) || utxos_request.chain_info {
+            requests.push(ReadRequest::UtxosByAddresses {
+                addresses: transparent,
+                height_range: height_range.clone(),
+                max_entries: Some(max_entries),
+            });
+        }
+        if !pq.is_empty() {
+            requests.push(ReadRequest::UtxosByPqKeys {
+                keys: pq,
+                height_range,
+                max_entries: Some(max_entries),
+            });
+        }
 
+        let mut utxos = None;
+        let mut pq_utxos = None;
+        for response in read_at_one_tip(&self.read_state, requests).await? {
+            match response {
+                ReadResponse::AddressUtxos(answer) => utxos = Some(answer),
+                ReadResponse::PqKeyUtxos(answer) => pq_utxos = Some(answer),
+                _ => unreachable!("unmatched response to a UTXOs request"),
+            }
+        }
+
+        let mut response_utxos = vec![];
         let mut last_output_location = OutputLocation::from_usize(Height(0), 0, 0);
 
-        for utxo_data in utxos.utxos() {
+        for utxo_data in utxos.iter().flat_map(|utxos| utxos.utxos()) {
             let address = utxo_data.0;
             let txid = *utxo_data.1;
             let height = utxo_data.2.height();
@@ -2623,17 +2881,42 @@ where
             );
 
             let entry = Utxo {
-                address,
+                address: address.into(),
                 txid,
                 output_index,
                 script,
                 satoshis,
                 height,
             };
-            response_utxos.push(entry);
+            response_utxos.push((output_location, entry));
 
             last_output_location = output_location;
         }
+
+        let network = self.network.kind();
+        for (output, txid, location) in pq_utxos.iter().flat_map(|utxos| utxos.utxos()) {
+            let address = pq_address::encode_lock(network, &output.lock).expect(
+                "the state returns coins locked to the requested keys, \
+                 and every key that a lookup string names has format 0",
+            );
+            let entry = Utxo {
+                address: UtxoAddress::Pq(address),
+                txid: *txid,
+                output_index: location.output_index(),
+                // A PQ coin has no script.
+                script: transparent::Script::new(&[]),
+                satoshis: u64::from(output.value()),
+                height: location.height(),
+            };
+            response_utxos.push((*location, entry));
+        }
+
+        // Both answers are in chain order, and a legacy output never shares a location with a
+        // PQ output, so sorting by location merges them in chain order. Each answer holds the
+        // first `max_entries` matches, so the first `max_entries` merged outputs are the first
+        // `max_entries` matches of both kinds.
+        response_utxos.sort_by_key(|(location, _)| *location);
+        response_utxos.truncate(max_entries);
 
         if response_utxos.len() > cap {
             return Err(format!(
@@ -2642,11 +2925,14 @@ where
             .map_error(server::error::LegacyCode::InvalidParameter);
         }
 
+        let response_utxos = response_utxos.into_iter().map(|(_, entry)| entry).collect();
+
         if !utxos_request.chain_info {
             Ok(GetAddressUtxosResponse::Utxos(response_utxos))
         } else {
             let (height, hash) = utxos
-                .last_height_and_hash()
+                .as_ref()
+                .and_then(|utxos| *utxos.last_height_and_hash())
                 .ok_or_misc_error("No blocks in state")?;
 
             Ok(GetAddressUtxosResponse::UtxosAndChainInfo(
@@ -2745,6 +3031,7 @@ where
                 &self.network,
                 latest_chain_tip,
                 sync_status,
+                self.gbt.proposal_transactions(),
             )
             .await;
         }
@@ -2769,7 +3056,7 @@ where
             .precomputed_block_template(client_long_poll_id, long_poll_started)
             .await
         {
-            return Ok(template.into());
+            return Ok(self.served_block_template(template));
         }
 
         // - Checks and fetches that can change during long polling
@@ -2914,7 +3201,7 @@ where
                         .precomputed_block_template(client_long_poll_id, long_poll_started)
                         .await
                     {
-                        return Ok(template.into());
+                        return Ok(self.served_block_template(template));
                     }
                 }
 
@@ -2939,7 +3226,6 @@ where
         //
         // Apart from random weighted transaction selection,
         // the template only depends on the previously fetched data.
-        // This processing never fails.
 
         tracing::debug!(
             mempool_tx_hashes = ?mempool_txs
@@ -2950,6 +3236,7 @@ where
         );
 
         let height = chain_info.tip_height.next().map_misc_error()?;
+        let build_started = std::time::Instant::now();
 
         // Randomly select some mempool transactions.
         let coinbase_cache = self.gbt.coinbase_cache();
@@ -2963,7 +3250,8 @@ where
             mempool_tx_deps,
             Some(&coinbase_cache),
             parent_nsm_value_balance,
-        );
+        )
+        .map_misc_error()?;
 
         tracing::debug!(
             selected_mempool_tx_hashes = ?mempool_txs
@@ -2983,7 +3271,9 @@ where
             server_long_poll_id,
             mempool_txs,
             submit_old,
-        );
+        )?;
+        metrics::histogram!("rpc.getblocktemplate.build.duration_seconds")
+            .record(build_started.elapsed().as_secs_f64());
 
         // Coinbase construction can take seconds. Recheck the whole advertised range after it,
         // just as the cache does, rather than returning timestamps invalidated by clock rollback.
@@ -2991,7 +3281,7 @@ where
             <= self
                 .template_clock_now()
                 .saturating_add(Duration32::from_hours(2)))
-        .then(|| template.into())
+        .then(|| self.served_block_template(template))
         .ok_or_misc_error("local clock moved backwards while building the block template")
     }
 
@@ -3002,15 +3292,32 @@ where
     ) -> Result<SubmitBlockResponse> {
         let mut block_verifier_router = self.gbt.block_verifier_router();
 
-        let block: Block = match block_bytes.zcash_deserialize_into() {
-            Ok(block_bytes) => block_bytes,
+        // A solved block template has the transaction bytes of a block proposal that Zebra has
+        // validated, so its transactions are already decoded. Large blocks decode their
+        // transactions on Rayon, so keep that off the async executor.
+        let block = match self
+            .gbt
+            .proposal_transactions()
+            .block_with_validated_transactions(&block_bytes)
+        {
+            Some(block) => Ok(block),
+            None => tokio::task::spawn_blocking(move || {
+                Block::zcash_deserialize_parallel(&mut block_bytes.as_slice())
+            })
+            .await
+            .map_misc_error()?,
+        };
+        let block: Block = match block {
+            Ok(block) => block,
             Err(error) => {
                 tracing::info!(
                     ?error,
                     "submit block failed: block bytes could not be deserialized into a structurally valid block"
                 );
 
-                return Ok(SubmitBlockErrorResponse::Rejected.into());
+                return Ok(
+                    SubmitBlockResponse::from(SubmitBlockErrorResponse::Rejected).with_metrics(),
+                );
             }
         };
 
@@ -3019,14 +3326,50 @@ where
             .ok_or_error(0, "coinbase height not found")?;
         let block_hash = block.hash();
 
-        let block_verifier_router_response = block_verifier_router
-            .ready()
-            .await
-            .map_err(|error| ErrorObject::owned(0, error.to_string(), None::<()>))?
-            .call(zebra_consensus::Request::Commit(Arc::new(block)))
-            .await;
+        // The request is boxed, so it can move to another task if it outlasts this call.
+        let mut commit = Box::pin(async move {
+            let response = block_verifier_router
+                .ready()
+                .await
+                .map_err(|error| ErrorObject::owned(0, error.to_string(), None::<()>))?
+                .call(zebra_consensus::Request::Commit(Arc::new(block)))
+                .await;
 
-        let chain_error = match block_verifier_router_response {
+            Ok::<_, ErrorObjectOwned>(response)
+        });
+
+        // The verifier doesn't answer for a block while its parent is being verified, or if its
+        // parent never arrives.
+        let Ok(block_verifier_router_response) =
+            tokio::time::timeout(SUBMIT_BLOCK_TIMEOUT, &mut commit).await
+        else {
+            tracing::info!(
+                ?block_hash,
+                ?height,
+                "submit block is still being verified, answering before it is committed"
+            );
+
+            // Dropping the request would stop the verification of a block that hasn't reached
+            // the state yet. So it carries on in the background, and the block is announced
+            // like any other mined block if it is committed.
+            let gbt = self.gbt.clone();
+            tokio::spawn(async move {
+                if let Ok(Ok(Ok(hash))) =
+                    tokio::time::timeout(SUBMIT_BLOCK_VERIFY_TIMEOUT, commit).await
+                {
+                    tracing::info!(?hash, ?height, "submit block accepted after its answer");
+
+                    // The gossip task announces the block as a new chain tip if this fails.
+                    let _ = gbt.advertise_mined_block(hash, height);
+                }
+            });
+
+            return Ok(
+                SubmitBlockResponse::from(SubmitBlockErrorResponse::Inconclusive).with_metrics(),
+            );
+        };
+
+        let chain_error = match block_verifier_router_response? {
             // Currently, this match arm returns `null` (Accepted) for blocks committed
             // to any chain, but Accepted is only for blocks in the best chain.
             //
@@ -3040,7 +3383,7 @@ where
                     .advertise_mined_block(hash, height)
                     .map_error_with_prefix(0, "failed to send mined block to gossip task")?;
 
-                return Ok(SubmitBlockResponse::Accepted);
+                return Ok(SubmitBlockResponse::Accepted.with_metrics());
             }
 
             // Turns BoxError into Result<VerifyChainError, BoxError>,
@@ -3086,7 +3429,7 @@ where
             Err(_unknown_error_type) => SubmitBlockErrorResponse::Rejected,
         };
 
-        Ok(response.into())
+        Ok(SubmitBlockResponse::from(response).with_metrics())
     }
 
     async fn get_mining_info(&self) -> Result<GetMiningInfoResponse> {
@@ -3339,12 +3682,13 @@ where
             block_subsidy(height, &net).map_misc_error()?
         };
 
-        let (lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
+        let (mut lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
             funding_stream_values(height, &net, subsidy)
                 .map_misc_error()?
                 .into_iter()
-                // Separate the funding streams into deferred and non-deferred streams
-                .partition(|(receiver, _)| matches!(receiver, FundingStreamReceiver::Deferred));
+                .partition(|(receiver, _)| lockbox_id(*receiver).is_some());
+
+        lockbox_streams.sort_unstable_by_key(|(receiver, _)| lockbox_id(*receiver));
 
         let [lockbox_total, funding_streams_total] =
             [&lockbox_streams, &funding_streams].map(|streams| {
@@ -3451,7 +3795,11 @@ where
                             .expect("using data already decoded as valid");
                     p2sh = Some(addr.payment_address().unwrap_or_default());
                 }
-                _ => (),
+                // The response has no field for a post-quantum (PQ) P2SH receiver or an unknown
+                // receiver. A PQ receiver names a PQ key, not a transparent address
+                // (see `transparent::pq_address`).
+                zcash_address::unified::Receiver::PqP2sh(_)
+                | zcash_address::unified::Receiver::Unknown { .. } => (),
             }
         }
 
@@ -3508,10 +3856,7 @@ where
             // with the same height across different forks would be identical.
             rpc.gbt.randomize_coinbase_data();
 
-            let block_template = rpc
-                .get_block_template(None)
-                .await
-                .map_error(server::error::LegacyCode::default())?;
+            let block_template = rpc.get_block_template(None).await?;
 
             let GetBlockTemplateResponse::TemplateMode(block_template) = block_template else {
                 return Err(ErrorObject::borrowed(
@@ -3534,10 +3879,7 @@ where
                     .map_error(server::error::LegacyCode::default())?,
             );
 
-            let r = rpc
-                .submit_block(hex_proposal_block, None)
-                .await
-                .map_error(server::error::LegacyCode::default())?;
+            let r = rpc.submit_block(hex_proposal_block, None).await?;
             match r {
                 SubmitBlockResponse::Accepted => { /* pass */ }
                 SubmitBlockResponse::ErrorResponse(response) => {
@@ -3707,7 +4049,8 @@ where
                 let index: usize = n.try_into().expect("u32 always fits in usize");
                 let output = match outputs.get(index) {
                     Some(output) => output,
-                    // return null if the output is not found
+                    // Return null if the output is not found. `outputs()` holds only legacy
+                    // outputs, so this also returns null for a post-quantum output.
                     None => return Ok(GetTxOutResponse(None)),
                 };
 
@@ -3760,6 +4103,85 @@ where
     latest_chain_tip
         .best_tip_height()
         .ok_or_misc_error("No blocks in state")
+}
+
+/// The attempts that [`read_at_one_tip`] makes before it gives up.
+const ONE_TIP_ATTEMPTS: usize = 4;
+
+/// Sends `requests` to `read_state` and returns the responses in request order, all read from
+/// one best chain.
+///
+/// An address RPC reads transparent addresses and post-quantum (PQ) keys with separate
+/// requests. A block committed between the two requests could count a coin that moves from one
+/// kind to the other twice, or not at all. This function therefore reads the best chain tip
+/// before and after the requests, and retries if the tip changed. It sends a single request
+/// without reading the tip.
+///
+/// # Errors
+///
+/// Returns the first state error, or a [`server::error::LegacyCode::Misc`] error if the best
+/// chain tip changes during every attempt.
+async fn read_at_one_tip<ReadState>(
+    read_state: &ReadState,
+    requests: Vec<ReadRequest>,
+) -> Result<Vec<ReadResponse>>
+where
+    ReadState: ReadStateService,
+{
+    if requests.len() <= 1 {
+        return read_in_order(read_state, requests).await;
+    }
+
+    for _ in 0..ONE_TIP_ATTEMPTS {
+        let tip_before = read_best_chain_tip(read_state).await?;
+        let responses = read_in_order(read_state, requests.clone()).await?;
+
+        if read_best_chain_tip(read_state).await? == tip_before {
+            return Ok(responses);
+        }
+    }
+
+    Err(ErrorObject::owned(
+        server::error::LegacyCode::Misc.into(),
+        "the best chain tip changed during every attempt to read the address indexes; retry",
+        None::<()>,
+    ))
+}
+
+/// Sends `requests` to `read_state` one after another, and returns the responses in request
+/// order.
+async fn read_in_order<ReadState>(
+    read_state: &ReadState,
+    requests: Vec<ReadRequest>,
+) -> Result<Vec<ReadResponse>>
+where
+    ReadState: ReadStateService,
+{
+    let mut responses = Vec::with_capacity(requests.len());
+    for request in requests {
+        responses.push(read_state.clone().oneshot(request).await.map_misc_error()?);
+    }
+
+    Ok(responses)
+}
+
+/// Returns the height and hash of the best chain tip in `read_state`, or `None` if the state
+/// has no blocks.
+async fn read_best_chain_tip<ReadState>(
+    read_state: &ReadState,
+) -> Result<Option<(Height, block::Hash)>>
+where
+    ReadState: ReadStateService,
+{
+    match read_state
+        .clone()
+        .oneshot(ReadRequest::Tip)
+        .await
+        .map_misc_error()?
+    {
+        ReadResponse::Tip(tip) => Ok(tip),
+        response => unreachable!("unmatched response to a Tip request: {response:?}"),
+    }
 }
 
 /// Response to a `getinfo` RPC request.
@@ -3964,8 +4386,8 @@ pub struct EndOfService {
     estimated_time: i64,
 }
 
-/// Type alias for the array of `GetBlockchainInfoBalance` objects
-pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 6];
+/// Issued pool entries in RPC wire order.
+pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 7];
 
 /// Response to a `getblockchaininfo` RPC request.
 ///
@@ -4024,6 +4446,16 @@ pub struct GetBlockchainInfoResponse {
     #[serde(rename = "valuePools")]
     value_pools: BlockchainValuePoolBalances,
 
+    /// The Network Sustainability Mechanism (NSM) value balance (NU7). It is not part of the
+    /// chain supply, so it is not in `valuePools`. It is `monitored` from the block before NU7
+    /// activation. It is absent in responses from nodes that don't report it.
+    #[serde(
+        rename = "nsmValueBalance",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    nsm_value_balance: Option<GetBlockchainInfoBalance>,
+
     /// Status of network upgrades
     upgrades: IndexMap<ConsensusBranchIdHex, NetworkUpgradeInfo>,
 
@@ -4041,6 +4473,12 @@ impl Default for GetBlockchainInfoResponse {
             estimated_height: Height(1),
             chain_supply: GetBlockchainInfoBalance::chain_supply(Default::default()),
             value_pools: GetBlockchainInfoBalance::zero_pools(),
+            nsm_value_balance: Some(GetBlockchainInfoBalance::nsm(
+                &Network::Mainnet,
+                Height(1),
+                Amount::zero(),
+                None,
+            )),
             upgrades: IndexMap::new(),
             consensus: TipConsensusBranch {
                 chain_tip: ConsensusBranchIdHex(ConsensusBranchId::default()),
@@ -4069,6 +4507,7 @@ impl GetBlockchainInfoResponse {
         estimated_height: Height,
         chain_supply: GetBlockchainInfoBalance,
         value_pools: BlockchainValuePoolBalances,
+        nsm_value_balance: Option<GetBlockchainInfoBalance>,
         upgrades: IndexMap<ConsensusBranchIdHex, NetworkUpgradeInfo>,
         consensus: TipConsensusBranch,
         headers: Height,
@@ -4086,6 +4525,7 @@ impl GetBlockchainInfoResponse {
             estimated_height,
             chain_supply,
             value_pools,
+            nsm_value_balance,
             upgrades,
             consensus,
             headers,
@@ -4141,52 +4581,123 @@ pub(crate) const MAX_REQUEST_ADDRESSES: usize = 10_000;
 /// rejecting the query; clients narrow the height range or page instead.
 pub(crate) const MAX_ADDRESS_QUERY_RESULTS: usize = 100_000;
 
+/// The addresses of an address RPC request, by kind.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ValidAddresses {
+    /// The transparent addresses.
+    pub transparent: HashSet<Address>,
+
+    /// The post-quantum (PQ) locks that the lookup strings name.
+    ///
+    /// The set leaves out the lock of a lookup string whose scheme consensus rules do not
+    /// define, because no coin has that lock.
+    pub pq: HashSet<transparent::PqLock>,
+}
+
 /// A collection of validatable addresses
 pub trait ValidateAddresses {
-    /// Given a list of addresses as strings:
-    /// - check if provided list have all valid transparent addresses.
-    /// - return valid addresses as a set of `Address`.
-    fn valid_addresses(&self) -> Result<HashSet<Address>> {
-        if self.addresses().len() > MAX_REQUEST_ADDRESSES {
-            return Err(format!(
-                "too many addresses: the limit is {MAX_REQUEST_ADDRESSES}"
-            ))
-            .map_error(server::error::LegacyCode::InvalidParameter);
+    /// Parses the addresses of the request: transparent addresses, and lookup strings for
+    /// `network`.
+    ///
+    /// A lookup string is a ZIP 316 Revision 2 `tu` Unified Address whose only receiver is a
+    /// post-quantum (PQ) receiver. [`transparent::pq_address`] defines it.
+    ///
+    /// # Errors
+    ///
+    /// - [`server::error::LegacyCode::InvalidParameter`] if the request has more than
+    ///   [`MAX_REQUEST_ADDRESSES`] addresses of both kinds together.
+    /// - [`server::error::LegacyCode::InvalidAddressOrKey`] if an address is invalid, is a TEX
+    ///   address, or is a lookup string for another network.
+    fn valid_addresses(&self, network: NetworkKind) -> Result<ValidAddresses> {
+        check_request_address_count(self.addresses())?;
+
+        let mut valid = ValidAddresses::default();
+        for address in self.addresses() {
+            if pq_address::has_lookup_prefix(address) {
+                // A lock that consensus rules do not define holds no coins, so the request
+                // skips it.
+                valid.pq.extend(lookup_string_lock(address, network)?);
+            } else {
+                valid
+                    .transparent
+                    .insert(index_transparent_address(address)?);
+            }
         }
 
-        // Reference for the legacy error code:
-        // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/misc.cpp#L783-L784>
-        let valid_addresses: HashSet<Address> = self
-            .addresses()
-            .iter()
-            .map(|address| {
-                let address: Address = address
-                    .parse()
-                    .map_error(server::error::LegacyCode::InvalidAddressOrKey)?;
-
-                // Reject TEX addresses, which parse but can never match an index entry.
-                //
-                // Transparent outputs are only ever classified as P2PKH or P2SH by
-                // `Output::address()`, since the output script has no TEX discriminator, and the
-                // index keys on the `Address` variant as well as the hash. So a TEX address would
-                // silently return an empty result rather than the balance of the P2PKH address it
-                // was derived from. zcashd's address index never sees TEX addresses at all, so an
-                // error is also the compatible behaviour here.
-                if matches!(address, Address::Tex { .. }) {
-                    return Err("TEX addresses are not supported by the address index, \
-                         use the transparent P2PKH address they were derived from")
-                    .map_error(server::error::LegacyCode::InvalidAddressOrKey);
-                }
-
-                Ok(address)
-            })
-            .collect::<Result<_>>()?;
-
-        Ok(valid_addresses)
+        Ok(valid)
     }
 
     /// Returns string-encoded Zcash addresses in the type implementing this trait.
     fn addresses(&self) -> &[String];
+}
+
+/// Returns `true` if an address RPC reads the transparent address index for `request`: when
+/// the request names a transparent address, or names no address.
+///
+/// An empty request then reads the state as it did before lookup strings existed. A request
+/// that names only lookup strings whose schemes consensus rules do not define reads nothing,
+/// because no coin has those locks.
+fn reads_transparent_index(
+    request: &impl ValidateAddresses,
+    transparent: &HashSet<Address>,
+) -> bool {
+    !transparent.is_empty() || request.addresses().is_empty()
+}
+
+/// Returns an error if a request has more than [`MAX_REQUEST_ADDRESSES`] addresses.
+fn check_request_address_count(addresses: &[String]) -> Result<()> {
+    if addresses.len() > MAX_REQUEST_ADDRESSES {
+        return Err(format!(
+            "too many addresses: the limit is {MAX_REQUEST_ADDRESSES}"
+        ))
+        .map_error(server::error::LegacyCode::InvalidParameter);
+    }
+
+    Ok(())
+}
+
+/// Parses `address` as a transparent address that the address index can match.
+///
+/// # Errors
+///
+/// Returns [`server::error::LegacyCode::InvalidAddressOrKey`] if `address` is not a
+/// transparent address, or is a TEX address.
+fn index_transparent_address(address: &str) -> Result<Address> {
+    // Reference for the legacy error code:
+    // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/misc.cpp#L783-L784>
+    let address: Address = address
+        .parse()
+        .map_error(server::error::LegacyCode::InvalidAddressOrKey)?;
+
+    // Reject TEX addresses, which parse but can never match an index entry.
+    //
+    // Transparent outputs are only ever classified as P2PKH or P2SH by
+    // `Output::address()`, since the output script has no TEX discriminator, and the
+    // index keys on the `Address` variant as well as the hash. So a TEX address would
+    // silently return an empty result rather than the balance of the P2PKH address it
+    // was derived from. zcashd's address index never sees TEX addresses at all, so an
+    // error is also the compatible behaviour here.
+    if matches!(address, Address::Tex { .. }) {
+        return Err("TEX addresses are not supported by the address index, \
+             use the transparent P2PKH address they were derived from")
+        .map_error(server::error::LegacyCode::InvalidAddressOrKey);
+    }
+
+    Ok(address)
+}
+
+/// Returns the post-quantum (PQ) lock that the lookup string `address` names on `network`, or
+/// `None` if consensus rules do not define its scheme.
+///
+/// # Errors
+///
+/// Returns [`server::error::LegacyCode::InvalidAddressOrKey`] if `address` is not a lookup
+/// string for `network`.
+fn lookup_string_lock(address: &str, network: NetworkKind) -> Result<Option<transparent::PqLock>> {
+    pq_address::parse(address, network)
+        .map(|lookup| lookup.lock())
+        .map_err(|error| format!("invalid lookup string: {error}"))
+        .map_error(server::error::LegacyCode::InvalidAddressOrKey)
 }
 
 impl ValidateAddresses for GetAddressBalanceRequest {
@@ -4206,9 +4717,14 @@ impl GetAddressBalanceRequest {
         note = "Use `AddressStrings::new` instead. Validity will be checked by the server."
     )]
     pub fn new_valid(addresses: Vec<String>) -> Result<GetAddressBalanceRequest> {
-        let req = Self { addresses };
-        req.valid_addresses()?;
-        Ok(req)
+        // This constructor has no network to parse lookup strings for, so it accepts only
+        // transparent addresses.
+        check_request_address_count(&addresses)?;
+        for address in &addresses {
+            index_transparent_address(address)?;
+        }
+
+        Ok(Self { addresses })
     }
 }
 
@@ -4471,7 +4987,7 @@ impl SendRawTransactionResponse {
 #[serde(untagged)]
 pub enum GetBlockResponse {
     /// The request block, hex-encoded.
-    Raw(#[serde(with = "hex")] SerializedBlock),
+    Raw(#[serde(with = "hex_data")] SerializedBlock),
     /// The block object.
     Object(Box<BlockObject>),
 }
@@ -4500,6 +5016,7 @@ impl Default for GetBlockResponse {
             difficulty: None,
             chain_supply: None,
             value_pools: None,
+            nsm_value_balance: None,
             previous_block_hash: None,
             next_block_hash: None,
             solution: None,
@@ -4614,6 +5131,21 @@ pub struct BlockObject {
     #[serde(rename = "valuePools")]
     #[serde(skip_serializing_if = "Option::is_none")]
     value_pools: Option<BlockchainValuePoolBalances>,
+
+    /// The Network Sustainability Mechanism (NSM) value balance (NU7) after this block, and the
+    /// block's change to it. It is not part of the chain supply, so it is not in `valuePools`.
+    /// It is `monitored` from the block before NU7 activation.
+    ///
+    /// At the block before NU7 activation, the balance and change are `INITIAL_NSM_VALUE_BALANCE`
+    /// as [ZIP 237] defines it, not fees burned in that block.
+    ///
+    /// [ZIP 237]: https://zips.z.cash/zip-0237
+    #[serde(
+        rename = "nsmValueBalance",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    nsm_value_balance: Option<GetBlockchainInfoBalance>,
 
     /// Information about the note commitment trees.
     #[getter(copy)]
@@ -4833,7 +5365,7 @@ impl Default for GetBlockHashResponse {
 #[serde(untagged)]
 pub enum GetRawTransactionResponse {
     /// The raw transaction, encoded as hex bytes.
-    Raw(#[serde(with = "hex")] SerializedTransaction),
+    Raw(#[serde(with = "hex_data")] SerializedTransaction),
     /// The transaction object.
     Object(Box<TransactionObject>),
 }
@@ -4868,13 +5400,44 @@ pub struct GetAddressUtxosResponseObject {
     height: block::Height,
 }
 
+/// The address of a UTXO returned by the `getaddressutxos` RPC request.
+///
+/// It serializes as a string, so the `address` field of a UTXO keeps its JSON type.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum UtxoAddress {
+    /// The transparent address of a legacy output, base58check encoded.
+    Transparent(transparent::Address),
+
+    /// The canonical lookup string of the lock of a post-quantum (PQ) output.
+    ///
+    /// [`transparent::pq_address`] defines lookup strings.
+    Pq(String),
+}
+
+impl From<transparent::Address> for UtxoAddress {
+    fn from(address: transparent::Address) -> Self {
+        Self::Transparent(address)
+    }
+}
+
+impl fmt::Display for UtxoAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transparent(address) => fmt::Display::fmt(address, f),
+            Self::Pq(lookup_string) => f.write_str(lookup_string),
+        }
+    }
+}
+
 /// A UTXO returned by the `getaddressutxos` RPC request.
 ///
 /// See the notes for the [`Rpc::get_address_utxos` method].
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
 pub struct Utxo {
-    /// The transparent address, base58check encoded
-    address: transparent::Address,
+    /// The transparent address, base58check encoded, or the canonical lookup string of a
+    /// post-quantum (PQ) output's lock
+    address: UtxoAddress,
 
     /// The output txid, in big-endian order, hex-encoded
     #[serde(with = "hex")]
@@ -4886,7 +5449,8 @@ pub struct Utxo {
     #[getter(copy)]
     output_index: OutputIndex,
 
-    /// The transparent output script, hex encoded
+    /// The transparent output script, hex encoded. A post-quantum (PQ) output has no script,
+    /// so its script is empty.
     #[serde(with = "hex")]
     script: transparent::Script,
 
@@ -4906,10 +5470,8 @@ pub use self::Utxo as GetAddressUtxos;
 impl Default for Utxo {
     fn default() -> Self {
         Self {
-            address: transparent::Address::from_pub_key_hash(
-                zebra_chain::parameters::NetworkKind::default(),
-                [0u8; 20],
-            ),
+            address: transparent::Address::from_pub_key_hash(NetworkKind::default(), [0u8; 20])
+                .into(),
             txid: transaction::Hash::from([0; 32]),
             output_index: OutputIndex::from_u64(0),
             script: transparent::Script::new(&[0u8; 10]),
@@ -4931,7 +5493,7 @@ impl Utxo {
         height: Height,
     ) -> Self {
         Utxo {
-            address,
+            address: address.into(),
             txid,
             output_index,
             script,
@@ -4944,7 +5506,7 @@ impl Utxo {
     pub fn into_parts(
         &self,
     ) -> (
-        transparent::Address,
+        UtxoAddress,
         transaction::Hash,
         OutputIndex,
         transparent::Script,
@@ -4952,7 +5514,7 @@ impl Utxo {
         Height,
     ) {
         (
-            self.address,
+            self.address.clone(),
             self.txid,
             self.output_index,
             self.script.clone(),
@@ -5127,6 +5689,41 @@ impl IronwoodTrees {
     fn is_empty(&self) -> bool {
         self.size == 0
     }
+}
+
+/// Returns the `nsmValueBalance` entry for the block at `height`, converting the state's stored
+/// balance and change to [ZIP 237]'s. They differ only at NU7 - 1 and NU7: ZIP 237 sets the balance
+/// at NU7 - 1, but the state credits it in the NU7 block ([`nsm_value_balance_before`]).
+///
+/// [ZIP 237]: https://zips.z.cash/zip-0237
+//
+// TODO: credit the seed at NU7 - 1 in the state and remove this conversion (#12556)
+pub(crate) fn nsm_value_balance_entry(
+    network: &Network,
+    height: Height,
+    stored_balance: Amount<NonNegative>,
+    stored_change: Option<Amount<NegativeAllowed>>,
+) -> GetBlockchainInfoBalance {
+    // The part of `NSMValueBalance(height)` that the state credits in the next block instead.
+    let unstored_seed = |height: Height| match height.next() {
+        Ok(next) => nsm_value_balance_before(next, network, Amount::zero()),
+        Err(_) => Amount::zero(),
+    };
+
+    let balance = (stored_balance + unstored_seed(height))
+        .expect("the state stores a zero NSM value balance before NU7 activation");
+    // The balance before the genesis block is zero.
+    let parent_unstored_seed = height
+        .previous()
+        .map_or_else(|_| Amount::zero(), unstored_seed);
+
+    // A reorg between the state reads can put the change out of range; omit it then.
+    let change = stored_change.and_then(|stored_change| {
+        let change = (stored_change + unstored_seed(height).constrain().ok()?).ok()?;
+        (change - parent_unstored_seed.constrain().ok()?).ok()
+    });
+
+    GetBlockchainInfoBalance::nsm(network, height, balance, change)
 }
 
 /// Runs `read` against the address book on a blocking thread, so waiting on its
@@ -5307,8 +5904,7 @@ pub mod arrayhex {
     where
         S: Serializer,
     {
-        let hex_string = hex::encode(data);
-        serializer.serialize_str(&hex_string)
+        serializer.serialize_str(&super::hex_data::encode(data))
     }
 
     #[allow(missing_docs)]

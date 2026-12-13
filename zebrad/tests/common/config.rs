@@ -82,9 +82,7 @@ pub fn default_test_config(net: &Network) -> ZebradConfig {
 
 /// Configures `config` to connect to the default DNS seeders for its network.
 ///
-/// Only use this in tests that sync from or connect to live network peers. Concurrent live tests
-/// compete for the same peers from one IP address, so they run in the `serial-live-mainnet`
-/// nextest group.
+/// Only use this in tests that sync from or connect to live network peers.
 pub fn use_live_peers(config: &mut ZebradConfig) {
     let defaults = zebra_network::Config::default();
     config.network.initial_mainnet_peers = defaults.initial_mainnet_peers;

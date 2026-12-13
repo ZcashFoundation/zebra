@@ -54,10 +54,13 @@ jobs:
           sudo sed -i 's|http://ports.ubuntu.com/ubuntu-ports|https://ports.ubuntu.com/ubuntu-ports|g' /etc/apt/sources.list
           .github/scripts/apt-install.sh clang libclang-dev cmake protobuf-compiler
 
-      # Toolchain version comes from rust-toolchain.toml.
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      # Toolchain version comes from rust-toolchain.toml. Release builds don't
+      # restore caches written by other runs (see workflows README).
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
-          cache-on-failure: true
+          cache: false
+          # Lint jobs enforce warnings before release; a warning must not block publishing binaries.
+          build-warnings: warn
 
       - name: Build and package zebrad
         run: |

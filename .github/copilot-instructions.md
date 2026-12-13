@@ -9,10 +9,10 @@ If the diff or PR description is incomplete, ask questions before making strong 
 Before reviewing code quality, verify:
 
 - [ ] PR links to a pre-discussed issue that a Zebra team member acknowledged
-- [ ] PR description says what changes and why
-- [ ] Behavior changes have test evidence in the PR description or the diff
-- [ ] If AI tools were used, disclosure is present in the PR description
-- [ ] Merge Danger matches the diff: database format changes, publishing, deployments, and deleted infrastructure are one-way doors, and consensus, peer protocol, crate API, configuration, RPC, and metrics changes are two-way only until the next release
+- [ ] PR description explains why the change is needed and what changes in plain, readable English across all sections (even when an issue is linked — avoid internal file, symbol, test-name, or cloud-resource jargon and dense slash-packed lists), matches the current head diff, removes template HTML comments, and keeps prose under 400 words outside code blocks and Markdown tables (prefer helpful visuals, diagrams, and tables unless excessive)
+- [ ] Behavior and performance changes include observed `Evidence` from the head commit in plain outcomes (not CI commands or speculative claims like "should pass"); if central evidence is missing, the PR should remain a Draft unless marked ready solely to trigger a Draft-skipped hosted check (such as Docker PR tests) before requesting review; do not ask for `Evidence` that only repeats the diff, the `Summary`, or CI results (a routine dependency update or docs change needs none)
+- [ ] AI disclosure is present (or states no AI tools were used), with no `Generated with` footers or AI `Co-Authored-By` trailers
+- [ ] `Merge Danger` matches the diff and target branch (or target trunk when stacked) in plain English: `**Door:**` is bare lowercase `two-way` or `one-way` evaluated at merge time (database format upgrades on stage or next disks, publishes, and deleted or renamed infrastructure are `one-way`; live `main` scripts/docs or non-obvious rollouts are noted; breaking `!`, new `pub` crate APIs, public RPC/config/protocol changes, or release-triggered production deploys include `**After release:**` naming the release boundary)
 
 If these are missing, note it in the review.
 
@@ -47,10 +47,12 @@ If the PR touches a Tower `Service` implementation:
 
 - Prefer `thiserror` with `#[from]` / `#[source]`
 - `expect()` messages must explain **why** the invariant holds:
+
   ```rust
   .expect("block hash exists because we just inserted it")  // good
   .expect("failed to get block")                            // bad
   ```
+
 - Don't turn invariant violations into misleading `None`/defaults
 
 ### Numeric Safety
@@ -107,16 +109,9 @@ When the PR adds abstraction, flags, generics, or refactors:
 - **`zebra-state`**: Read/write separation, long-lived locks, timeouts, database migrations
 - **`zebra-network`**: All inputs are attacker-controlled; check bounds, rate limits, protocol compatibility
 - **`zebra-rpc`**: zcashd compatibility (response shapes, errors, timeouts), user-facing behavior
-- **`zebra-script`**: FFI memory safety, lifetime/ownership across boundaries
+- **`zebra-script`**: zcashd script compatibility, sighash computation, sigop counting
 
-## Output Format
+## Review findings
 
-Categorize findings by severity:
-
-- **BLOCKER**: Must fix (bugs, security, correctness, consensus safety)
-- **IMPORTANT**: Should fix (maintainability, likely future bugs)
-- **SUGGESTION**: Optional improvement
-- **NITPICK**: Minor style/clarity (keep brief)
-- **QUESTION**: Clarification needed
-
-For each finding, include the file path and an actionable suggestion explaining the "why".
+- Flag a concrete issue the diff introduces or extends. Identify the affected line, explain the consequence, and suggest a targeted correction.
+- Raise each issue once. Skip style-only feedback and duplicate reports from automated checks.

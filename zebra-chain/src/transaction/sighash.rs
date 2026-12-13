@@ -83,20 +83,30 @@ pub struct SigHasher {
 impl SigHasher {
     /// Create a new SigHasher for the given transaction.
     ///
-    /// # Panics
+    /// `all_previous_outputs` holds the output that each transparent input spends, in input
+    /// order. `pq_spent_outputs` holds the outpoint and post-quantum (PQ) coin that each PQ input
+    /// spends, in PQ input order. Every V7 signature hash, of a transparent input, a PQ input or
+    /// a shielded signature, commits to the PQ coins ([ZIP 248]). Returns an error if an outpoint
+    /// isn't the one its PQ input names, so a coin can't sign for another input.
     ///
-    /// - If `trans` can't be converted to its `librustzcash` equivalent. This could happen, for
-    ///   example, if `trans` contains the `nConsensusBranchId` field, and `nu` doesn't match it.
-    ///   More details in [`PrecomputedTxData::new`].
-    /// - If `nu` doesn't contain a consensus branch id convertible to its `librustzcash`
-    ///   equivalent.
+    /// Returns an error if `nu` doesn't match the transaction's consensus branch ID or has none,
+    /// or if a V5 or later transaction isn't given one previous output for each transparent input
+    /// and one PQ coin for each PQ input.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#s-4b-pq_spent_outputs_digest
     pub fn new(
         trans: &Transaction,
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
     ) -> Result<Self, Error> {
         Ok(SigHasher {
-            precomputed_tx_data: PrecomputedTxData::new(trans, nu, all_previous_outputs)?,
+            precomputed_tx_data: PrecomputedTxData::new(
+                trans,
+                nu,
+                all_previous_outputs,
+                pq_spent_outputs,
+            )?,
         })
     }
 
@@ -109,9 +119,18 @@ impl SigHasher {
     /// respective script code being validated, or None if it's a shielded
     /// input.
     ///
+    /// The sighash of a transparent input of a V7 transaction does not depend on `hash_type`
+    /// or on the script code ([ZIP 248]), so the caller must check that the signature has the
+    /// `SIGHASH_ALL` hash type.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    ///
     /// # Panics
     ///
     /// - if the input index is out of bounds for self.inputs()
+    /// - if `input_index_script_code` is `None` and the transaction is V7: each shielded
+    ///   signature of a V7 transaction has its own sighash, see
+    ///   `SigHasher::v7_sapling_sighashes` and its Orchard and Ironwood equivalents
     pub fn sighash(
         &self,
         hash_type: HashType,
@@ -161,5 +180,48 @@ impl SigHasher {
         &self,
     ) -> Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>> {
         self.precomputed_tx_data.sapling_bundle()
+    }
+
+    /// Returns the sighash of post-quantum (PQ) input `index` of a V7 transaction ([ZIP 248]).
+    ///
+    /// It is the message that each Bonsai signature of the input signs, with the context
+    /// `ZcashT`, which is the same on every network ([ZIP 273]).
+    ///
+    /// Returns `None` if the transaction is not V7 or has no PQ input `index`.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    /// [ZIP 273]: https://zips.z.cash/zip-0273#signed-message
+    pub fn v7_pq_input_sighash(&self, index: usize) -> Option<SigHash> {
+        self.precomputed_tx_data.v7_pq_input_sighash(index)
+    }
+
+    /// Returns the sighash of each Sapling spend of a V7 transaction, in the order of the
+    /// spends, and the sighash of its Sapling binding signature ([ZIP 248]).
+    ///
+    /// Returns `None` if the transaction is not V7 or has no Sapling bundle.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    pub fn v7_sapling_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
+        self.precomputed_tx_data.v7_sapling_sighashes()
+    }
+
+    /// Returns the sighash of each Orchard action of a V7 transaction, in the order of the
+    /// actions, and the sighash of its Orchard binding signature ([ZIP 248]).
+    ///
+    /// Returns `None` if the transaction is not V7 or has no Orchard bundle.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    pub fn v7_orchard_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
+        self.precomputed_tx_data.v7_orchard_sighashes()
+    }
+
+    /// Returns the sighash of each Ironwood action of a V7 transaction, in the order of the
+    /// actions, and the sighash of its Ironwood binding signature ([ZIP 248]).
+    ///
+    /// Returns `None` if the transaction is not V7 or has no Ironwood bundle.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    pub fn v7_ironwood_sighashes(&self) -> Option<(Vec<SigHash>, SigHash)> {
+        self.precomputed_tx_data.v7_ironwood_sighashes()
     }
 }

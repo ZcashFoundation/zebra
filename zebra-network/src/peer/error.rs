@@ -90,6 +90,10 @@ pub enum PeerError {
     #[error("block adverts require the dedicated advertiser")]
     AdvertRequiresDedicatedService,
 
+    /// An inbound-only request was submitted to an outbound peer service.
+    #[error("request is only valid for inbound serving")]
+    InboundOnlyRequest,
+
     /// A queued advert lost authorization before its local write started.
     #[error("peer authorization was revoked before advert delivery")]
     AdvertAuthorizationRevoked,
@@ -104,7 +108,6 @@ pub enum PeerError {
     ServiceShutdown,
 
     /// We requested data, but the peer replied with a `notfound` message.
-    /// (Or it didn't respond before the request finished.)
     ///
     /// This error happens when the peer doesn't have any of the requested data,
     /// so that the original request can be retried.
@@ -161,6 +164,7 @@ impl PeerError {
             PeerError::Overloaded => "Overloaded".into(),
             PeerError::NoReadyPeers => "NoReadyPeers".into(),
             PeerError::AdvertRequiresDedicatedService => "AdvertRequiresDedicatedService".into(),
+            PeerError::InboundOnlyRequest => "InboundOnlyRequest".into(),
             PeerError::AdvertAuthorizationRevoked => "AdvertAuthorizationRevoked".into(),
             PeerError::InboundTimeout => "InboundTimeout".into(),
             PeerError::ServiceShutdown => "ServiceShutdown".into(),

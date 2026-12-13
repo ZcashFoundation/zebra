@@ -5,6 +5,88 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [23.0.0] - 2026-12-11
+
+### Breaking Changes
+
+- Updated `zcash_primitives` to 0.32.0-pre.1 and `zcash_transparent` to 0.13.0-pre.1, whose `builder::Error` types convert to `error::TransactionError`, and `zcash_protocol` to 0.12.0-pre.1, whose types appear in `halo2::Item::new`.
+
+## [22.0.0] - 2026-12-10
+
+### Breaking Changes
+
+- Updated `zcash_primitives` to 0.32.0-pre.0 and `zcash_transparent` to 0.13.0-pre.0, whose `builder::Error` types convert to `error::TransactionError`, and `orchard` to 0.17.0-pre.0 and `zcash_protocol` to 0.12.0-pre.0, whose types appear in `halo2::Item::new`.
+- Added the `V7ConsensusRule`, `SpentValueDeltaMismatch` and `V7NsmAddsValue` variants to `error::TransactionError`, which is not `#[non_exhaustive]`, so exhaustive matches on it need arms for them.
+- Added `transaction::check::sapling_value_balance_non_negative()` and `transaction::check::coinbase_sapling_outputs_empty()`, with the `TransactionError::NegativeSaplingValueBalance` and `TransactionError::CoinbaseHasSaplingOutputs` variants, for the draft [ZIP 219](https://zips.z.cash/zip-0219) rules that close the Sapling pool to new value from NU8.
+- The block and mempool transaction verifiers accept V7 transactions with post-quantum (PQ) transparent inputs and outputs from NU8 ([ZIP 248](https://zips.z.cash/zip-0248)). They run one script check for each PQ input, and count its signature checks as sigops. A legacy input spends only a legacy coin and a PQ input only a PQ coin, with the errors `TransactionError::LegacyInputSpendsPqCoin` and `TransactionError::PqInputSpendsLegacyCoin`. The V7 transaction rules of `zcash_primitives` cover PQ inputs and outputs, and the transparent value pool delta must equal the value of the legacy and PQ coins spent, less the legacy and PQ outputs. The mempool takes the coin of a PQ input only from the best chain, with the error `TransactionError::PqInputNotInBestChain`, whose misbehavior score is 0. `script::Request` has a `kind` field, a `script::InputKind`.
+
+### Added
+
+- Added `transaction::check::transparent_delta_matches_spent_coins` for the [ZIP 248](https://zips.z.cash/zip-0248) rule that the transparent value pool delta of a V7 transaction is the total value of the coins its legacy and post-quantum inputs spend, minus the total value of its legacy and post-quantum outputs. Transactions of earlier versions always pass.
+- Added `transaction::check::MAX_STANDARD_PQ_SCRIPTSIG_SIZE` (166,912 bytes) and `transaction::check::mempool_standard_pq_inputs`, which the mempool transaction verifier applies to post-quantum (PQ) inputs before it verifies any signature, and which returns their signature checks. A PQ input that does not reveal the body of its coin fails with `TransactionError::Script`, whose misbehavior score is 100, and a PQ input script above the limit fails with `TransactionError::NonStandardInputs`, whose score is 0.
+
+### Changed
+
+- The block and mempool transaction verifiers verify V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)), and accept the valid ones from NU8. V7 is a valid version from NU8, the rules that `zcash_primitives` checks must hold, and the stated transparent value pool delta must be the spent values minus the outputs. Each transparent input, Sapling spend, Orchard action and Ironwood action, and each binding signature, is verified against its own ZIP 248 signature hash. A transparent signature must have the `SIGHASH_ALL` hash type. Sapling, Orchard and Ironwood proofs are verified like those of a V6 transaction. From NU8, the semantic block verifier accepts a block whose coinbase transaction is a V7 transaction with a coinbase bundle, which has no transparent input: `transaction::check::has_inputs_and_outputs` counts the coinbase bundle as an input, and the coinbase rules of the earlier versions apply to it. Its coinbase bundle must state the block's subsidy and the lockbox deposits of the block's funding streams, and its fee entry must be the total fees of the block's other transactions. `coinbase_is_first` rejects a block that has a coinbase bundle in a later transaction with `TransactionError::CoinbaseAfterFirst`, and a block whose V7 coinbase transaction states a height above `Height::MAX` with `BlockError::MissingHeight`. A coinbase transaction of an earlier version stays valid from NU8. The mempool transaction verifier rejects a V7 coinbase transaction with `TransactionError::CoinbaseInMempool`, like every coinbase transaction. From NU8, a V7 transaction can remove value from circulation with a [ZIP 233](https://zips.z.cash/zip-0233) amount, which counts as an output in `transaction::check::has_inputs_and_outputs`. A V7 transaction whose ZIP 233 value pool delta is positive, which would add value, is rejected with `TransactionError::V7NsmAddsValue`, which penalizes the peer that sent it.
+- Raised the MSRV to 1.91.
+
+## [21.0.0] - 2026-12-07
+
+### Changed
+
+- Updated the following local packages: zebra-script, zebra-state, zebra-node-services, zebra-chain
+
+## [20.0.0] - 2026-12-01
+
+### Breaking Changes
+
+- Changed the block verifier from `router::init` to trust the `mempool` service passed to `router::init` for consensus. It asks the service for a block's transactions with `mempool::Request::VerifiedTransactionsForBlock`, skips the transaction verifier for the ones it reuses, checks only the rules that depend on the block for them, and adds their miner fees and signature operation counts from the response to the block's totals. A custom mempool service must answer with no transactions, or, when the block's parent is its last seen tip, only with the `VerifiedUnminedTx`s that the mempool transaction verifier from `router::init` returned, unmodified apart from the `time` and `height` that the mempool sets, with the tip height that each one was verified at as `height`. A later fee change, such as a fee delta for prioritisation, must be kept in a separate field, not in `miner_fee`.
+- Removed `impl From<libzcash_script::Error> for TransactionError`, because transparent scripts are now verified with the Rust `zcash_script` interpreter.
+
+### Added
+
+- Exported the `coinbase_is_first`, `difficulty_is_valid`, `difficulty_threshold_is_valid`, `equihash_solution_is_valid` and `merkle_root_validity` block checks from the crate root.
+- Added `metrics::describe()`, which describes every metric the crate records, with its unit and a one-line description, `metrics::LABELS`, which lists the label keys of each labelled metric, and `metrics::register_failure_counters()`, which registers the signature and proof failure counters in `metrics::FAILURE_COUNTERS` at zero.
+- Added the `zebra.consensus.block.phase.duration_seconds` histogram, which the block verifier records for its block checks, transaction verification, and state commit phases, with a `phase` label. Block proposals are not recorded.
+
+### Changed
+
+- Flush proof and signature batches after 5 ms of idle input while preserving the 100 ms maximum batch latency ([#11673](https://github.com/ZcashFoundation/zebra/pull/11673)).
+- Precompute Orchard tree hash tables during verifier initialization; the existing background startup handle covers checkpoint verification and table construction ([#11846](https://github.com/ZcashFoundation/zebra/pull/11846)).
+- The semantic block verifier keeps the validation results of block proposals, and commits a solved proposal after checking its proof of work and time, without verifying its transactions again.
+- Successful transparent script verifications are cached for the same transaction, spent outputs and network upgrade, without skipping other block checks. The cache uses `parking_lot 0.12` and reports under `zebra.consensus.cache.*` with the `transparent_script` verifier label ([#11939](https://github.com/ZcashFoundation/zebra/pull/11939)).
+- The semantic block verifier sends `zebra_state::Request::MiningCandidate` to its state service for a block once its proof of work, Merkle root, time, coinbase position and subsidy are checked, while its transactions are still being verified. It ignores an error response, but a custom or mock state service has to answer the request.
+- The block verifier accepts the validation result that `zebra_state::Response::ValidBlockProposal` now carries.
+- The block verifier no longer asks the state whether a block with the header of a validated proposal is known: the state rejects a duplicate block when it commits it.
+- Raised the minimum versions of `halo2_proofs` to 0.4.2, `groth16` to 0.2.2 and `bls12_381` to 0.9.2, which the Orchard, Sapling and Sprout proof verifiers use.
+
+### Security
+
+- The Halo2 and Sapling verifiers run at most one single-item verification per Rayon thread after a batch fails, and a Sapling bundle that fails its checks no longer has its proofs validated on the Rayon pool ([GHSA-64rh-c68m-hq57](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-64rh-c68m-hq57)).
+
+## [19.0.0] - 2026-11-16
+
+### Breaking Changes
+
+- Builds against the `zebra-chain` value-balance methods that take `HashMap<OutPoint, U: AsRef<Utxo>>`; `zebra-chain` types appear in the public API, so upgrade both together.
+- New `TransactionError::NonStandardSigops` variant: exhaustive matches on `TransactionError` need to handle it.
+
+### Added
+
+- Added `error::TransactionError::NonStandardSigops { sigops }` and `transaction::check::MAX_STANDARD_TX_SIGOPS`.
+- Added `block::check::body_matches_header()`, and `is_body_header_mismatch()` on `VerifyBlockError`, `VerifyCheckpointError` and `RouterError`.
+
+### Changed
+
+- Remove unused dependencies and restrict test-only dependencies to development builds.
+
+### Security
+
+- `MempoolTxVerifier` now checks nullifiers and anchors against the best chain tip before it queues proof and signature verification, so a transaction rejected by that check no longer reaches the batch verifiers, and an error that doesn't score can no longer return while an invalid proof from the same transaction is still being verified ([GHSA-2wx4-g5cf-32pf](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-2wx4-g5cf-32pf)).
+- Check that a block's header commits to its coinbase height before the checkpoint and semantic verifiers use that height, so a body with a rewritten height is rejected as not matching its header, instead of being dropped as already verified or finished, or checked or queued at another height ([GHSA-g9rc-89v4-hhvf](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9rc-89v4-hhvf), [GHSA-hvw5-x88g-2q8w](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-hvw5-x88g-2q8w)).
+- The mempool transaction verifier rejects transactions with more than `MAX_STANDARD_TX_SIGOPS` legacy and P2SH signature operations before script verification, instead of verifying every signature first ([GHSA-423j-2vj4-j5x4](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-423j-2vj4-j5x4)). Thanks to @janneh2000 for reporting the issue.
+- Limit blocks queued for checkpoint verification to about 4 GB of estimated block memory, and limit the blocks kept alive by queued, committing, cancelled, or failed requests to four per configured checkpoint gap or 2,000 blocks, whichever is greater. Both limits count estimated block sizes, not the process's measured memory. When the queue is full, the verifier keeps the blocks linked to the next checkpoint and returns `VerifyCheckpointError::QueuedLimit`, which doesn't score the peer, for the requests it drops or rejects ([GHSA-8qxv-5f2c-452c](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-8qxv-5f2c-452c)).
+
 ## [18.0.0] - 2026-10-22
 
 ### Breaking Changes

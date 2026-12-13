@@ -1,11 +1,13 @@
 //! Network protocol version boundary tests.
 
+use zebra_chain::parameters::test_networks;
+
 use super::*;
 
 #[test]
 fn version_metric_labels_only_include_known_versions() {
     let mut known = std::collections::BTreeSet::from([CURRENT_NETWORK_PROTOCOL_VERSION]);
-    for network in Network::iter().chain([Network::new_regtest(Default::default())]) {
+    for network in test_networks::all_kinds() {
         for upgrade in NetworkUpgrade::iter() {
             #[cfg(zcash_unstable = "zfuture")]
             if upgrade == ZFuture {
@@ -46,14 +48,11 @@ fn version_extremes_testnet() {
 
 #[test]
 fn nu7_peer_versions_support_public_and_configured_activation() {
-    use zebra_chain::parameters::testnet::{ConfiguredActivationHeights, RegtestParameters};
+    use zebra_chain::parameters::{test_networks, testnet::ConfiguredActivationHeights};
 
     let activation_height = block::Height(10);
-    let regtest = Network::new_regtest(RegtestParameters {
-        activation_heights: ConfiguredActivationHeights {
-            nu7: Some(activation_height.0),
-            ..Default::default()
-        },
+    let regtest = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(activation_height.0),
         ..Default::default()
     });
 
@@ -96,6 +95,34 @@ fn nu7_peer_versions_support_public_and_configured_activation() {
     );
 }
 
+/// ZIP 280's NU8 minimum versions apply from the public Testnet activation height.
+#[test]
+fn nu8_peer_versions_follow_zip_280() {
+    let testnet = Network::new_default_testnet();
+
+    assert_eq!(
+        Version::min_specified_for_upgrade(&Mainnet, Nu8),
+        Version(170_210)
+    );
+    assert_eq!(
+        Version::min_specified_for_upgrade(&testnet, Nu8),
+        Version(170_200)
+    );
+    assert_eq!(CURRENT_NETWORK_PROTOCOL_VERSION, Version(170_200));
+
+    let activation = Nu8
+        .activation_height(&testnet)
+        .expect("public Testnet schedules NU8");
+    assert_eq!(
+        Version::min_remote_for_height(&testnet, activation.previous().unwrap()),
+        Version(170_180),
+    );
+    assert_eq!(
+        Version::min_remote_for_height(&testnet, activation),
+        Version(170_200),
+    );
+}
+
 /// Test the min_specified_for_upgrade and min_specified_for_height functions for `network` with
 /// extreme values.
 fn version_extremes(network: &Network) {
@@ -131,7 +158,10 @@ fn version_consistent(network: &Network) {
 
     let highest_network_upgrade = NetworkUpgrade::current(network, block::Height::MAX);
     assert!(
-        matches!(highest_network_upgrade, Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7),
+        matches!(
+            highest_network_upgrade,
+            Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8
+        ),
         "expected coverage of all network upgrades: \
         add the new network upgrade to the list in this test"
     );
@@ -149,6 +179,7 @@ fn version_consistent(network: &Network) {
         Nu6_2,
         Nu6_3,
         Nu7,
+        Nu8,
     ] {
         let height = network_upgrade.activation_height(network);
         if let Some(height) = height {
@@ -158,4 +189,12 @@ fn version_consistent(network: &Network) {
             );
         }
     }
+}
+
+#[test]
+fn only_unpruned_node_network_serves_full_history() {
+    assert!(PeerServices::NODE_NETWORK.serves_full_history());
+    assert!(!(PeerServices::NODE_NETWORK | PeerServices::NODE_PRUNED).serves_full_history());
+    assert!(!PeerServices::NODE_PRUNED.serves_full_history());
+    assert!(!PeerServices::empty().serves_full_history());
 }

@@ -12,7 +12,7 @@
 # repository's .dockerignore, so the whole checkout is copied to /src.
 
 # Keep in sync with rust-toolchain.toml and RUST_VERSION in docker/Dockerfile.
-FROM rust:1.91.0-trixie
+FROM rust:1.100.0-trixie
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -64,10 +64,11 @@ RUN cargo build --locked --workspace --lib --bins \
     && cargo nextest run --locked --workspace --no-run
 
 # Run the fast, network-free part of the suite so the log shows the image works,
-# without letting a failure abort the build. zebrad's integration tests and the
-# zebra-network tests that dial live peers are left out: they need the Internet.
+# without letting a failure abort the build. The zebra-network tests that dial
+# live peers are left out: they need the Internet. zebrad runs only its CLI,
+# config, and end-of-support tests.
 RUN timeout 900 cargo nextest run --locked --workspace --no-fail-fast \
-      -E 'package(zebra-chain) | package(zebra-script) | package(zebra-consensus) | package(zebra-state) | test(/^unit::/)' \
+      -E 'package(zebra-chain) | package(zebra-script) | package(zebra-consensus) | package(zebra-state) | test(/^integration::(cli|config|end_of_support)::/)' \
     || echo "WARNING: cargo nextest reported failures"
 
 # Best effort: the libFuzzer harnesses in zebra-fuzz/fuzz are a separate cargo

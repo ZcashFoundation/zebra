@@ -13,6 +13,10 @@ use zebra_test::prelude::*;
 
 use crate::{p2sh_sigop_count, Sigops};
 
+mod interpreter;
+mod pq;
+mod v7;
+
 lazy_static::lazy_static! {
     pub static ref SCRIPT_PUBKEY: Vec<u8> = <Vec<u8>>::from_hex("76a914f47cac1e6fec195c055994e8064ffccce0044dd788ac")
         .unwrap();
@@ -29,7 +33,7 @@ fn verify_valid_script(nu: NetworkUpgrade, tx: &[u8], amount: u64, pubkey: &[u8]
     let input_index = 0;
 
     let previous_output = Arc::new(vec![output]);
-    let verifier = super::CachedFfiTransaction::new(transaction, previous_output, nu)
+    let verifier = super::CachedFfiTransaction::new_legacy(transaction, previous_output, nu)
         .expect("network upgrade should be valid for tx");
     verifier.is_valid(input_index)?;
 
@@ -54,7 +58,7 @@ fn count_legacy_sigops() -> Result<()> {
 
     let tx = SCRIPT_TX.zcash_deserialize_into::<Arc<zebra_chain::transaction::Transaction>>()?;
 
-    assert_eq!(tx.sigops()?, 1);
+    assert_eq!(tx.sigops(), 1);
 
     Ok(())
 }
@@ -72,7 +76,7 @@ fn fail_invalid_script() -> Result<()> {
         lock_script: transparent::Script::new(&SCRIPT_PUBKEY.clone()[..]),
     };
     let input_index = 0;
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         transaction,
         Arc::new(vec![output]),
         NetworkUpgrade::Blossom,
@@ -98,7 +102,7 @@ fn reuse_script_verifier_pass_pass() -> Result<()> {
         lock_script: transparent::Script::new(&SCRIPT_PUBKEY.clone()),
     };
 
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         transaction,
         Arc::new(vec![output]),
         NetworkUpgrade::Blossom,
@@ -126,7 +130,7 @@ fn reuse_script_verifier_pass_fail() -> Result<()> {
     let transaction =
         SCRIPT_TX.zcash_deserialize_into::<Arc<zebra_chain::transaction::Transaction>>()?;
 
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         transaction,
         Arc::new(vec![output]),
         NetworkUpgrade::Blossom,
@@ -156,7 +160,7 @@ fn reuse_script_verifier_fail_pass() -> Result<()> {
     let transaction =
         SCRIPT_TX.zcash_deserialize_into::<Arc<zebra_chain::transaction::Transaction>>()?;
 
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         transaction,
         Arc::new(vec![output]),
         NetworkUpgrade::Blossom,
@@ -186,7 +190,7 @@ fn reuse_script_verifier_fail_fail() -> Result<()> {
     let transaction =
         SCRIPT_TX.zcash_deserialize_into::<Arc<zebra_chain::transaction::Transaction>>()?;
 
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         transaction,
         Arc::new(vec![output]),
         NetworkUpgrade::Blossom,
@@ -219,7 +223,7 @@ fn p2sh() -> Result<()> {
     let previous_output =
         Output::zcash_deserialize(&hex::decode(serialized_output).unwrap().to_vec()[..]).unwrap();
 
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         Arc::new(tx),
         Arc::new(vec![previous_output]),
         NetworkUpgrade::Nu5,
@@ -295,8 +299,13 @@ fn build_and_verify_v5_p2pkh(
 
     // Compute the sighash for the canonical hash type
     let all_previous_outputs = Arc::new(vec![previous_output.clone()]);
-    let sighasher = SigHasher::new(&placeholder_tx, NetworkUpgrade::Nu5, all_previous_outputs)
-        .expect("sighasher creation should succeed");
+    let sighasher = SigHasher::new(
+        &placeholder_tx,
+        NetworkUpgrade::Nu5,
+        all_previous_outputs,
+        Arc::new(Vec::new()),
+    )
+    .expect("sighasher creation should succeed");
     let sighash = sighasher.sighash(canonical_hash_type, Some((0, lock_script_bytes.clone())));
 
     // Sign the sighash with the private key
@@ -334,7 +343,7 @@ fn build_and_verify_v5_p2pkh(
         block::Height(0),
     );
 
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         Arc::new(final_tx),
         Arc::new(vec![previous_output]),
         NetworkUpgrade::Nu5,
@@ -430,9 +439,8 @@ fn sighash_divergence_v5_p2pkh_malformed_0x84_wrong_canonical_type_rejected() {
 
 /// Build a V5 transaction with two transparent inputs and one transparent output,
 /// sign the input at `signed_input_index` with SIGHASH_SINGLE (or
-/// SIGHASH_SINGLE|ANYONECANPAY when `anyone_can_pay` is set) using whatever
-/// digest Zebra computes for that input, and run that input through the script
-/// verifier.
+/// SIGHASH_SINGLE|ANYONECANPAY when `anyone_can_pay` is set), and run that input
+/// through the script verifier.
 ///
 /// This reproduces the ZIP-244 §S.2a "no corresponding output" scenario from
 /// GHSA-cwfq-rfcr-8hmp: the transaction has fewer transparent outputs than
@@ -514,10 +522,18 @@ fn build_and_verify_v5_p2pkh_single_with_missing_output(
         &placeholder_tx,
         NetworkUpgrade::Nu5,
         all_previous_outputs.clone(),
+        Arc::new(Vec::new()),
     )
     .expect("sighasher creation should succeed");
+    // There is no digest for an input without a corresponding output: Zebra panics if the script
+    // verifier asks for one.
+    let signed_hash_type = if signed_input_index < placeholder_tx.outputs().len() {
+        canonical_hash_type
+    } else {
+        HashType::ALL
+    };
     let sighash = sighasher.sighash(
-        canonical_hash_type,
+        signed_hash_type,
         Some((signed_input_index, lock_script_bytes.clone())),
     );
 
@@ -538,7 +554,7 @@ fn build_and_verify_v5_p2pkh_single_with_missing_output(
 
     let final_tx = make_tx(unlock_scripts);
 
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         Arc::new(final_tx),
         all_previous_outputs,
         NetworkUpgrade::Nu5,
@@ -646,6 +662,7 @@ fn build_and_verify_v4_p2pkh(sig_hash_type_byte: u8) -> std::result::Result<(), 
         &placeholder_tx,
         NetworkUpgrade::Canopy,
         all_previous_outputs,
+        Arc::new(Vec::new()),
     )
     .expect("sighasher creation should succeed");
 
@@ -682,7 +699,7 @@ fn build_and_verify_v4_p2pkh(sig_hash_type_byte: u8) -> std::result::Result<(), 
         block::Height(0),
     );
 
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         Arc::new(final_tx),
         Arc::new(vec![previous_output]),
         NetworkUpgrade::Canopy,
@@ -741,8 +758,13 @@ fn sighash_divergence_v4_raw_canonical_matches_typed() {
         block::Height(0),
     );
 
-    let sighasher = SigHasher::new(&tx, NetworkUpgrade::Canopy, Arc::new(vec![previous_output]))
-        .expect("sighasher creation should succeed");
+    let sighasher = SigHasher::new(
+        &tx,
+        NetworkUpgrade::Canopy,
+        Arc::new(vec![previous_output]),
+        Arc::new(Vec::new()),
+    )
+    .expect("sighasher creation should succeed");
 
     let script_code = lock_script.as_raw_bytes().to_vec();
 
@@ -889,7 +911,7 @@ fn count_coinbase_legacy_sigops_includes_coinbase_script() -> Result<()> {
     // Before the fix, Zebra's `Sigops` impl skipped the coinbase input and returned 0 for a
     // coinbase with no OP_CHECKSIG in its outputs. After the fix, every OP_CHECKSIG in the coinbase
     // `scriptSig` must be counted.
-    let sigops = tx.sigops().expect("sigop count is finite");
+    let sigops = tx.sigops();
     assert_eq!(
         sigops, 80,
         "coinbase scriptSig OP_CHECKSIG bytes must be counted against \
@@ -971,7 +993,7 @@ fn p2sh_sigop_count_counts_redeem_script() -> Result<()> {
 
     // The `CachedFfiTransaction::p2sh_sigops()` method must delegate to the same counter, so the
     // block-verifier path yields the same count.
-    let cached = super::CachedFfiTransaction::new(
+    let cached = super::CachedFfiTransaction::new_legacy(
         Arc::new(tx),
         Arc::new(vec![spent_output]),
         NetworkUpgrade::Nu5,
@@ -1053,7 +1075,7 @@ fn p2sh_sigop_count_matches_zcashd_when_redeem_script_contains_disabled_opcode()
     );
 
     // Same expectation through the block-verifier entry point.
-    let cached = super::CachedFfiTransaction::new(
+    let cached = super::CachedFfiTransaction::new_legacy(
         Arc::new(tx),
         Arc::new(vec![spent_output]),
         NetworkUpgrade::Nu5,
@@ -1231,8 +1253,8 @@ fn block_sigop_total_includes_coinbase_and_p2sh() -> Result<()> {
     const N_P2SH_TXS: u32 = 1334;
     let spent_outputs = std::slice::from_ref(&p2sh_spent_output);
 
-    let coinbase_legacy = coinbase_tx.sigops().expect("sigop count is finite");
-    let p2sh_legacy = p2sh_tx_template.sigops().expect("sigop count is finite");
+    let coinbase_legacy = coinbase_tx.sigops();
+    let p2sh_legacy = p2sh_tx_template.sigops();
     let p2sh_per_tx = p2sh_sigop_count(&p2sh_tx_template, spent_outputs);
     assert_eq!(coinbase_legacy, 80, "coinbase legacy sigops (Surface A)");
     assert_eq!(p2sh_per_tx, 15, "per-tx P2SH sigops (Surface B)");
@@ -1277,9 +1299,12 @@ fn is_valid_rejects_mismatched_previous_outputs_length() {
     };
     let mismatched_outputs = Arc::new(vec![output.clone(), output]);
 
-    let verifier =
-        super::CachedFfiTransaction::new(transaction, mismatched_outputs, NetworkUpgrade::Blossom)
-            .expect("constructor accepts mismatched-length outputs");
+    let verifier = super::CachedFfiTransaction::new_legacy(
+        transaction,
+        mismatched_outputs,
+        NetworkUpgrade::Blossom,
+    )
+    .expect("constructor accepts mismatched-length outputs");
 
     let err = verifier
         .is_valid(0)
@@ -1302,9 +1327,12 @@ fn is_valid_rejects_out_of_range_input_index() {
     };
     let previous_outputs = Arc::new(vec![output]);
 
-    let verifier =
-        super::CachedFfiTransaction::new(transaction, previous_outputs, NetworkUpgrade::Blossom)
-            .expect("matched-length construction succeeds");
+    let verifier = super::CachedFfiTransaction::new_legacy(
+        transaction,
+        previous_outputs,
+        NetworkUpgrade::Blossom,
+    )
+    .expect("matched-length construction succeeds");
 
     // SCRIPT_TX has one input at index 0; index 1 is out of range.
     let err = verifier
@@ -1342,18 +1370,10 @@ fn is_valid_rejects_out_of_range_input_index() {
 ///    SIGHASH_ALL digest from step 1 — accepting a spend that `zcashd`
 ///    rejects and splitting Zebra nodes from `zcashd` nodes.
 ///
-/// With the defense-in-depth fix in `zebra-script::calculate_sighash`, the
-/// callback now returns a per-call CSPRNG-derived sighash when the hash
-/// type would have been rejected, so the second signature fails to verify
-/// and `is_valid` returns an error — matching `zcashd`.
-///
-/// The bypass requires release-grade C++ optimizations in `libzcash_script`
-/// (so the stack buffer is not zero-initialized and the prior digest
-/// lingers between callbacks). The workspace `Cargo.toml` forces
-/// `[profile.dev.package.libzcash_script]` to `opt-level = 3` in all
-/// profiles so that `cargo test` exercises the vulnerable code path and
-/// this regression test catches any re-introduction of the bug in both
-/// dev and release builds.
+/// Zebra now uses the Rust `zcash_script` interpreter, where a `None` sighash
+/// fails only that signature check, so the second signature fails to verify and
+/// `is_valid` returns an error, matching `zcashd`. This test keeps that spend
+/// rejected.
 #[test]
 fn stale_sighash_buffer_v5_two_checksig_rejected() {
     use secp256k1::{Message, SecretKey};
@@ -1403,8 +1423,13 @@ fn stale_sighash_buffer_v5_two_checksig_rejected() {
     );
 
     let all_previous_outputs = Arc::new(vec![previous_output.clone()]);
-    let sighasher = SigHasher::new(&placeholder_tx, NetworkUpgrade::Nu5, all_previous_outputs)
-        .expect("sighasher creation should succeed");
+    let sighasher = SigHasher::new(
+        &placeholder_tx,
+        NetworkUpgrade::Nu5,
+        all_previous_outputs,
+        Arc::new(Vec::new()),
+    )
+    .expect("sighasher creation should succeed");
 
     // Canonical SIGHASH_ALL digest — this is the digest the attacker needs
     // the stale C++ buffer to still hold when the second CHECKSIG runs.
@@ -1445,7 +1470,7 @@ fn stale_sighash_buffer_v5_two_checksig_rejected() {
         block::Height(0),
     );
 
-    let verifier = super::CachedFfiTransaction::new(
+    let verifier = super::CachedFfiTransaction::new_legacy(
         Arc::new(final_tx),
         Arc::new(vec![previous_output]),
         NetworkUpgrade::Nu5,

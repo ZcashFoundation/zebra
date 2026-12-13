@@ -23,14 +23,14 @@ use zebra_chain::{
 
 use crate::{error::TransactionError, BoxError};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tower::Service;
 use tower_batch_control::{Batch, BatchControl, RequestWeight};
 use tower_fallback::Fallback;
 
 use super::{
     cache::{CacheKey, Cached, CachedItem, ShieldedPool, CACHE_CAPACITY},
-    spawn_fifo,
+    spawn_fifo, FALLBACK_PERMITS,
 };
 
 #[cfg(test)]
@@ -126,7 +126,11 @@ pub struct Item {
     // shares the bundle instead of deep-copying its actions and multi-KB proof. `add_bundle` only
     // needs `&Bundle`.
     bundle: Arc<orchard::bundle::Bundle<orchard::bundle::Authorized, ZatBalance>>,
+    // If `action_sighashes` is set, this is the sighash of the binding signature only.
     sighash: SigHash,
+    // The sighash of each action's spend authorization signature, in action order, or `None` if
+    // every signature uses `sighash`. Shared for the same reason as the bundle.
+    action_sighashes: Option<Arc<[[u8; 32]]>>,
     cache_key: Option<CacheKey>,
 }
 
@@ -149,6 +153,7 @@ impl Item {
         Self {
             bundle: Arc::new(bundle),
             sighash,
+            action_sighashes: None,
             cache_key: None,
         }
     }
@@ -167,11 +172,42 @@ impl Item {
         Self {
             bundle: Arc::new(bundle),
             sighash,
+            action_sighashes: None,
             cache_key: Some(CacheKey::new(
                 UnminedTxId::Witnessed(wtx_id),
                 sighash.0,
                 pool,
             )),
+        }
+    }
+
+    /// Creates a new [`Item`] from a bundle whose signatures each have their own sighash, as in
+    /// a v7 transaction ([ZIP 248]).
+    ///
+    /// `action_sighashes` holds one sighash per action, in action order. An item with any other
+    /// number of them fails verification.
+    ///
+    /// The item is only cached if `wtx_id` is given. It must then identify the transaction
+    /// containing `bundle`, and the sighashes must be the ones that transaction has in its
+    /// verification context, because the cache only keys on `binding_sighash` — see this type's
+    /// [`CachedItem`] implementation.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+    pub(crate) fn new_with_sighashes(
+        bundle: orchard::bundle::Bundle<orchard::bundle::Authorized, ZatBalance>,
+        action_sighashes: &[SigHash],
+        binding_sighash: SigHash,
+        wtx_id: Option<WtxId>,
+    ) -> Self {
+        let pool = ShieldedPool::from(bundle.bundle_version().value_pool());
+
+        Self {
+            bundle: Arc::new(bundle),
+            sighash: binding_sighash,
+            action_sighashes: Some(action_sighashes.iter().map(|sighash| sighash.0).collect()),
+            cache_key: wtx_id.map(|wtx_id| {
+                CacheKey::new(UnminedTxId::Witnessed(wtx_id), binding_sighash.0, pool)
+            }),
         }
     }
 
@@ -183,7 +219,8 @@ impl Item {
     pub fn verify_single(self, vk: &ItemVerifyingKey) -> bool {
         let mut batch = BatchValidator::new(vk);
         // `add_bundle` rejects a bundle whose cross-address restriction is not supported by this
-        // era's verifying key; such an item is invalid under this key.
+        // era's verifying key; such an item is invalid under this key. So is an item whose number
+        // of per-action sighashes is not its number of actions.
         if batch.queue(self).is_err() {
             return false;
         }
@@ -201,6 +238,11 @@ impl CachedItem for Item {
     /// on purpose: each Orchard circuit era has its own cache, so an entry is only read back
     /// under the key it was written against (see [`orchard_v5_verifier_for`]).
     ///
+    /// An item with per-action sighashes is keyed on its binding sighash alone. Every ZIP 248
+    /// sighash of one bundle hashes the same transaction digest, the same digests of the spent
+    /// transparent outputs and the same bundle type. The action sighashes only add the position
+    /// of their action, so the binding sighash changes whenever any of them does.
+    ///
     /// The txid alone is insufficient because it excludes authorizing data under ZIP 244
     /// (CVE-2026-34377). The pool is also required because both bundles in a v6 transaction share
     /// the same [`WtxId`].
@@ -217,10 +259,18 @@ impl QueueBatchVerify for BatchValidator<'_> {
     fn queue(
         &mut self,
         Item {
-            bundle, sighash, ..
+            bundle,
+            sighash,
+            action_sighashes,
+            ..
         }: Item,
     ) -> Result<(), orchard::bundle::BatchError> {
-        self.add_bundle(bundle.as_ref(), sighash.0)
+        match action_sighashes {
+            None => self.add_bundle(bundle.as_ref(), sighash.0),
+            Some(action_sighashes) => {
+                self.add_bundle_with_sighashes(bundle.as_ref(), &action_sighashes, sighash.0)
+            }
+        }
     }
 }
 
@@ -275,7 +325,7 @@ impl Service<Item> for OrchardFallback {
     }
 
     fn call(&mut self, item: Item) -> Self::Future {
-        Verifier::verify_single_spawning(item, self.vk).boxed()
+        Verifier::verify_single_spawning(item, self.vk, FALLBACK_PERMITS.clone()).boxed()
     }
 }
 
@@ -295,6 +345,7 @@ fn batch_verifier(vk: &'static ItemVerifyingKey) -> VerifierService {
             HALO2_MAX_BATCH_SIZE,
             None,
             super::MAX_BATCH_LATENCY,
+            super::MAX_BATCH_IDLE,
         ),
         OrchardFallback { vk },
     )
@@ -417,7 +468,7 @@ fn orchard_v5_verifiers_for(
         // restriction applies "regardless of transaction version ... so that it cannot be bypassed
         // by using a version 5 transaction". Verifying these under the NU6.2 fixed key would both
         // reject honest proofs (different key) and fail to enforce the restriction.
-        Nu6_3 | Nu7 => (&VERIFIER_NU6_3_ONWARD, &CACHED_VERIFIER_NU6_3_ONWARD),
+        Nu6_3 | Nu7 | Nu8 => (&VERIFIER_NU6_3_ONWARD, &CACHED_VERIFIER_NU6_3_ONWARD),
 
         // `ZFuture` only exists under the `zcash_unstable = "zfuture"` cfg. It is a post-NU6.3
         // upgrade, so it inherits the NU6.3 circuit and is bound to the NU6.3-onward key here on
@@ -535,12 +586,25 @@ impl Verifier {
     }
 
     /// Verify a single item against `vk` using a thread pool, and return the result.
+    ///
+    /// The verification waits for one of `permits`, which is [`FALLBACK_PERMITS`] outside tests.
     async fn verify_single_spawning(
         item: Item,
         vk: &'static ItemVerifyingKey,
+        permits: Arc<Semaphore>,
     ) -> Result<(), BoxError> {
+        // Security: see `FALLBACK_PERMITS`.
+        let permit = permits.acquire_owned().await?;
+
         // Correctness: Do CPU-intensive work on a dedicated thread, to avoid blocking other futures.
-        if spawn_fifo(move || item.verify_single(vk)).await? {
+        // The job holds the permit, because dropping this future doesn't cancel the job.
+        let is_valid = spawn_fifo(move || {
+            let _permit = permit;
+            item.verify_single(vk)
+        })
+        .await?;
+
+        if is_valid {
             Ok(())
         } else {
             Err(TransactionError::Halo2VerificationFailed.into())

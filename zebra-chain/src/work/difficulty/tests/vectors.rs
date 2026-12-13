@@ -2,7 +2,10 @@ use color_eyre::eyre::eyre;
 use color_eyre::eyre::Report;
 
 use crate::serialization::ZcashDeserialize;
-use crate::{block::Block, parameters::NetworkUpgrade};
+use crate::{
+    block::Block,
+    parameters::{test_networks, NetworkUpgrade},
+};
 
 use super::super::*;
 
@@ -263,7 +266,7 @@ fn compact_bitcoin_test_vectors() {
 /// Test blocks using CompactDifficulty.
 #[test]
 fn block_difficulty() -> Result<(), Report> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         block_difficulty_for_network(network)?;
     }
 
@@ -350,7 +353,7 @@ fn block_difficulty_for_network(network: Network) -> Result<(), Report> {
 /// Test that the genesis block threshold is PowLimit
 #[test]
 fn genesis_block_difficulty() -> Result<(), Report> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         genesis_block_difficulty_for_network(network)?;
     }
 

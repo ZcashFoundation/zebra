@@ -22,12 +22,15 @@ extern crate tracing;
 pub mod config;
 // Most constants are exported by default
 pub mod constants;
+pub mod metrics;
 
 // Allow use in external tests
 #[cfg(any(test, feature = "proptest-impl"))]
 pub mod arbitrary;
 
 mod error;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub mod mock;
 mod request;
 mod response;
 mod service;
@@ -41,7 +44,8 @@ pub use config::{
 };
 pub use constants::{
     state_database_format_version_in_code, MAX_BLOCK_REORG_HEIGHT, MAX_NON_FINALIZED_CHAIN_FORKS,
-    MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS,
+    MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS, MAX_NON_FINALIZED_INDEX_ENTRIES,
+    MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS,
 };
 pub use error::{
     AwaitUtxoError, BlockReadError, BoxError, CloneError, CommitBlockError,
@@ -57,8 +61,8 @@ pub use request::{
 pub use request::Spend;
 
 pub use response::{
-    AnyTx, GetBlockTemplateChainInfo, KnownBlock, MinedTx, NonFinalizedBlocksListener,
-    ReadResponse, Response,
+    AnyTx, GetBlockTemplateChainInfo, KnownBlock, MinedTx, MiningCandidateChanges,
+    MiningCandidateGuard, NonFinalizedBlocksListener, ReadResponse, Response,
 };
 pub use service::{
     chain_tip::{ChainTipBlock, ChainTipChange, ChainTipSender, LatestChainTip, TipAction},
@@ -66,6 +70,7 @@ pub use service::{
     finalized_state::FinalizedState,
     init, init_read_only,
     non_finalized_state::NonFinalizedState,
+    read::{AddressUtxos, PqKeyUtxos},
     spawn_init_read_only,
     watch_receiver::WatchReceiver,
     OutputLocation, ReadState, State, TransactionIndex, TransactionLocation,

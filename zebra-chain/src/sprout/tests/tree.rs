@@ -8,7 +8,7 @@ use hex::FromHex;
 
 use crate::{
     block::Block,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{test_networks, Network, NetworkUpgrade},
     serialization::ZcashDeserializeInto,
     sprout::{commitment::NoteCommitment, tests::test_vectors, tree},
 };
@@ -79,7 +79,7 @@ fn incremental_roots() {
 
 #[test]
 fn incremental_roots_with_blocks() -> Result<()> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         incremental_roots_with_blocks_for_network(network)?;
     }
     Ok(())

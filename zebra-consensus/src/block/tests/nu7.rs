@@ -110,6 +110,9 @@ async fn verify(
     let state = service_fn(|request| async move {
         Ok::<_, BoxError>(match request {
             zebra_state::Request::KnownBlock(_) => zebra_state::Response::KnownBlock(None),
+            zebra_state::Request::MiningCandidate(_) => {
+                zebra_state::Response::MiningCandidate(None)
+            }
             zebra_state::Request::AwaitUtxo(requested) => {
                 assert_eq!(requested, outpoint());
                 zebra_state::Response::Utxo(
@@ -255,7 +258,7 @@ fn nu7_semantic_block_ironwood_proof_and_signatures() {
                             .unwrap(),
                     );
                     let sighash = provisional
-                        .sighasher(nu, Arc::new(vec![output(10_000)]))
+                        .sighasher(nu, Arc::new(vec![output(10_000)]), Arc::new(Vec::new()))
                         .unwrap()
                         .sighash(HashType::ALL, None);
                     ironwood_transaction(
@@ -287,12 +290,20 @@ fn nu7_semantic_block_ironwood_proof_and_signatures() {
         }
 
         let bundle = activation_tx
-            .sighasher(NetworkUpgrade::Nu7, Arc::new(vec![output(10_000)]))
+            .sighasher(
+                NetworkUpgrade::Nu7,
+                Arc::new(vec![output(10_000)]),
+                Arc::new(Vec::new()),
+            )
             .unwrap()
             .ironwood_bundle()
             .unwrap();
         let stale_bundle = before_tx
-            .sighasher(NetworkUpgrade::Nu6_3, Arc::new(vec![output(10_000)]))
+            .sighasher(
+                NetworkUpgrade::Nu6_3,
+                Arc::new(vec![output(10_000)]),
+                Arc::new(Vec::new()),
+            )
             .unwrap()
             .ironwood_bundle()
             .unwrap();

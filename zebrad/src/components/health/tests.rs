@@ -5,12 +5,19 @@ use std::{
     time::Duration,
 };
 
+use chrono::TimeDelta;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
-use zebra_chain::{chain_sync_status::mock::MockSyncStatus, parameters::Network};
+use zebra_chain::{
+    block::Height,
+    chain_sync_status::mock::MockSyncStatus,
+    parameters::{Network, NetworkUpgrade},
+};
 use zebra_network::{address_book_peers::MockAddressBookPeers, PeerSocketAddr};
+
+use crate::components::sync::progress::{tests::fork_block, TipGrowth};
 
 // Build a config tailored for tests: enable the listener and enforce readiness
 // checks on all networks.
@@ -45,10 +52,11 @@ async fn http_get(addr: SocketAddr, path: &str) -> Option<(u16, String)> {
         "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         path
     );
+    // A dropped connection can fail the write.
     timeout(Duration::from_secs(2), stream.write_all(request.as_bytes()))
         .await
         .expect("write timeout")
-        .expect("write ok");
+        .ok()?;
 
     let mut buf = Vec::new();
     timeout(Duration::from_secs(2), stream.read_to_end(&mut buf))
@@ -65,6 +73,32 @@ async fn http_get(addr: SocketAddr, path: &str) -> Option<(u16, String)> {
         .unwrap_or(0);
 
     Some((status, text))
+}
+
+// Start a server whose endpoints both return 200, for tests of connection handling.
+async fn start_server() -> (JoinHandle<()>, SocketAddr) {
+    start_server_with_tip(ChainTipMetrics::new(Instant::now(), Some(0))).await
+}
+
+// Start a Mainnet server close to the network tip that reports `chain_tip_metrics`.
+async fn start_server_with_tip(chain_tip_metrics: ChainTipMetrics) -> (JoinHandle<()>, SocketAddr) {
+    let cfg = config_for(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let mut sync_status = MockSyncStatus::default();
+    sync_status.set_is_close_to_tip(true);
+
+    let (chain_tip_metrics_sender, chain_tip_metrics_receiver) = ChainTipMetrics::channel();
+    let _ = chain_tip_metrics_sender.send(chain_tip_metrics);
+
+    let (task, addr) = init(
+        cfg,
+        Network::Mainnet,
+        chain_tip_metrics_receiver,
+        sync_status,
+        peers_with_count(1),
+    )
+    .await;
+
+    (task, addr.expect("server bound addr"))
 }
 
 #[tokio::test]
@@ -173,6 +207,77 @@ async fn not_ready_when_tip_is_too_old() {
     task.abort();
 }
 
+// Returns the metrics after observing Mainnet `tips` after NU7 (25-second spacing), on one chain.
+// Each tip is (blocks above NU7, seconds since mined, seconds since seen).
+fn chain_tip_metrics_after(tips: &[(u32, u32, u32)]) -> ChainTipMetrics {
+    let now = Utc::now();
+    let instant_now = Instant::now();
+    let utc_ago = |seconds: u32| now - TimeDelta::seconds(seconds.into());
+    let instant_ago = |seconds: u32| {
+        instant_now
+            .checked_sub(Duration::from_secs(seconds.into()))
+            .expect("a few minutes ago is within the range of the monotonic clock")
+    };
+
+    let nu7 = NetworkUpgrade::Nu7
+        .activation_height(&Network::Mainnet)
+        .expect("NU7 has a Mainnet activation height");
+    let first_seen = tips.first().expect("tips are not empty").2;
+    let mut tip_growth = TipGrowth::new(
+        utc_ago(first_seen),
+        instant_ago(first_seen),
+        Config::default().ready_max_tip_age,
+    );
+
+    let mut chain_tip_metrics = None;
+    for &(blocks, mined, seen) in tips {
+        chain_tip_metrics = Some(tip_growth.observe(
+            &Network::Mainnet,
+            &fork_block(Height(nu7.0 + blocks), 0, utc_ago(mined)),
+            utc_ago(seen),
+            instant_ago(seen),
+        ));
+    }
+
+    chain_tip_metrics.expect("tips are not empty")
+}
+
+#[tokio::test]
+async fn ready_at_the_tip_while_waiting_for_a_slow_block() {
+    // Waiting 280 seconds for the next block. Measured now, the tip would look 11 blocks behind.
+    let (task, addr) =
+        start_server_with_tip(chain_tip_metrics_after(&[(0, 281, 280), (0, 281, 0)])).await;
+
+    let (status, body) = http_get(addr, "/ready").await.unwrap();
+    assert_eq!(status, 200, "body: {body}");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn ready_at_the_tip_after_a_late_block() {
+    // The next block arrives 4 minutes after its header time, but after the node got its parent.
+    let (task, addr) =
+        start_server_with_tip(chain_tip_metrics_after(&[(0, 241, 240), (1, 238, 0)])).await;
+
+    let (status, body) = http_get(addr, "/ready").await.unwrap();
+    assert_eq!(status, 200, "body: {body}");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn not_ready_after_restarting_with_an_old_tip() {
+    // After a restart, the tip was mined an hour ago.
+    let (task, addr) = start_server_with_tip(chain_tip_metrics_after(&[(0, 3600, 0)])).await;
+
+    let (status, body) = http_get(addr, "/ready").await.unwrap();
+    assert_eq!(status, 503, "body: {body}");
+    assert!(body.contains("lag=144 blocks"), "body: {body}");
+
+    task.abort();
+}
+
 #[test]
 fn rate_limiting_drops_bursts() {
     let start = Instant::now();
@@ -205,4 +310,100 @@ fn rate_limiting_drops_bursts() {
             window_start + RECENT_REQUEST_INTERVAL + Duration::from_nanos(1)
         ));
     }
+}
+
+#[tokio::test]
+async fn connection_serves_one_request() {
+    // Two pipelined requests on a kept-alive connection get one response, so a client can't send
+    // requests that the request limit doesn't count.
+    let (task, addr) = start_server().await;
+
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect ok");
+    stream
+        .write_all(
+            "GET /healthy HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                .repeat(2)
+                .as_bytes(),
+        )
+        .await
+        .expect("write ok");
+
+    let mut buf = Vec::new();
+    timeout(Duration::from_secs(2), stream.read_to_end(&mut buf))
+        .await
+        .expect("the server closes the connection after one response")
+        .expect("read ok");
+
+    let text = String::from_utf8_lossy(&buf);
+    assert_eq!(
+        text.matches("HTTP/1.1 200 OK").count(),
+        1,
+        "responses: {text}"
+    );
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn idle_connection_is_closed() {
+    // A client that never sends a request can't hold a connection open.
+    let (task, addr) = start_server().await;
+
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect ok");
+
+    let mut buf = [0; 1];
+    let read = timeout(HEADER_READ_TIMEOUT * 2, stream.read(&mut buf))
+        .await
+        .expect("the server closes idle connections");
+    assert!(matches!(read, Ok(0) | Err(_)), "unexpected read: {read:?}");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn connections_past_the_limit_are_dropped() {
+    let (task, addr) = start_server().await;
+
+    // Idle connections hold every slot until they close or time out.
+    let mut idle = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        idle.push(
+            tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect ok"),
+        );
+    }
+
+    // The server accepts connections in order, so it drops this one without serving it. Writing
+    // and reading can fail once it does.
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect ok");
+    let _ = stream
+        .write_all(b"GET /healthy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut buf = Vec::new();
+    let _ = timeout(Duration::from_secs(2), stream.read_to_end(&mut buf))
+        .await
+        .expect("the server closes connections past the limit");
+    assert!(
+        !String::from_utf8_lossy(&buf).contains("HTTP/1.1"),
+        "a connection past the limit was served"
+    );
+
+    // Closing the idle connections frees their slots.
+    drop(idle);
+    timeout(Duration::from_secs(2), async {
+        while !matches!(http_get(addr, "/healthy").await, Some((200, _))) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closed connections free their slots");
+
+    task.abort();
 }

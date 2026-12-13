@@ -34,9 +34,9 @@ use zebrad::components::mempool::downloads::MAX_INBOUND_CONCURRENCY;
 use crate::common::{
     cached_state::future_blocks,
     config::read_listen_addr_from_logs,
-    launch::{can_spawn_zebrad_for_test_type, spawn_zebrad_for_rpc_with_opts},
+    launch::spawn_zebrad_for_rpc_with_opts,
     lightwalletd::{
-        can_spawn_lightwalletd_for_rpc, spawn_lightwalletd_for_rpc,
+        spawn_lightwalletd_for_rpc,
         sync::wait_for_zebrad_and_lightwalletd_sync,
         wallet_grpc::{
             self, compact_tx_streamer_client::CompactTxStreamerClient, connect_to_lightwalletd,
@@ -44,7 +44,7 @@ use crate::common::{
         },
     },
     regtest::MiningRpcMethods,
-    test_type::TestType::*,
+    test_type::TestType::{self, *},
 };
 
 /// The maximum number of transactions we want to send in the test.
@@ -69,21 +69,7 @@ pub async fn run() -> Result<()> {
     let test_name = "send_transaction_test";
     let network = Mainnet;
 
-    // Skip the test unless the user specifically asked for it
-    if !can_spawn_zebrad_for_test_type(test_name, test_type, true) {
-        return Ok(());
-    }
-
-    if test_type.launches_lightwalletd() && !can_spawn_lightwalletd_for_rpc(test_name, test_type) {
-        tracing::info!("skipping test due to missing lightwalletd network or cached state");
-        return Ok(());
-    }
-
-    let zebrad_state_path = test_type.zebrad_state_path(test_name);
-    let zebrad_state_path = match zebrad_state_path {
-        Some(zebrad_state_path) => zebrad_state_path,
-        None => return Ok(()),
-    };
+    let zebrad_state_path = TestType::zebrad_state_path(test_name, &network)?;
 
     tracing::info!(
         ?network,
@@ -111,24 +97,17 @@ pub async fn run() -> Result<()> {
     // We run these gRPC tests without a network connection.
     let use_internet_connection = false;
 
-    // Start zebrad with no peers, we want to send transactions without blocks coming in. If `wallet_grpc_test`
-    // runs before this test (as it does in `lightwalletd_test_suite`), then we are the most up to date with tip we can.
-    //
+    // Start zebrad without peers so incoming blocks cannot confirm the test transactions.
     // Disable the non-finalized state backup so the node loads at the finalized tip: the
     // transactions taken from blocks above it are not already in the chain when we send them.
     let use_non_finalized_backup = false;
-    let mut zebrad = if let Some(zebrad) = spawn_zebrad_for_rpc_with_opts(
+    let mut zebrad = spawn_zebrad_for_rpc_with_opts(
         network.clone(),
         test_name,
         test_type,
         use_internet_connection,
         use_non_finalized_backup,
-    )? {
-        zebrad
-    } else {
-        // Skip the test, we don't have the required cached state
-        return Ok(());
-    };
+    )?;
 
     tracing::info!(
         ?test_type,
@@ -143,8 +122,7 @@ pub async fn run() -> Result<()> {
     );
 
     let (lightwalletd, lightwalletd_rpc_port) =
-        spawn_lightwalletd_for_rpc(network, test_name, test_type, zebra_rpc_address)?
-            .expect("already checked cached state and network requirements");
+        spawn_lightwalletd_for_rpc(network, test_name, test_type, zebra_rpc_address)?;
 
     tracing::info!(
         ?lightwalletd_rpc_port,

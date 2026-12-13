@@ -6,24 +6,28 @@ use zebra_chain::{
     value_balance::ValueBalance,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Update metrics before committing a block.
 ///
 /// The metrics are updated after contextually validating a block,
 /// but before writing its batch to the state.
 pub(crate) fn block_precommit_metrics(block: &Block, hash: block::Hash, height: block::Height) {
     let transaction_count = block.transactions.len();
+    // Legacy and post-quantum inputs spend previous outputs. Coinbase inputs don't.
     let transparent_prevout_count = block
         .transactions
         .iter()
-        .flat_map(|t| t.inputs().into_iter())
-        .count()
-        // Each block has a single coinbase input which is not a previous output.
-        - 1;
+        // The input of a coinbase transaction is not a previous output, and a V7 coinbase
+        // transaction has no input, so only inputs with an outpoint are counted.
+        .flat_map(|t| t.spent_outpoints())
+        .count();
     let transparent_newout_count = block
         .transactions
         .iter()
-        .flat_map(|t| t.outputs().into_iter())
-        .count();
+        .map(|t| t.outputs().len() + t.pq_outputs().len())
+        .sum::<usize>();
 
     let sprout_nullifier_count = block.sprout_nullifiers().count();
     let sapling_nullifier_count = block.sapling_nullifiers().count();
@@ -76,7 +80,8 @@ pub(crate) fn block_precommit_metrics(block: &Block, hash: block::Hash, height: 
 ///
 /// The values are in zatoshis (1 ZEC = 100,000,000 zatoshis).
 pub(crate) fn value_pool_metrics(value_pool: &ValueBalance<NonNegative>) {
-    // Individual pool balances (zatoshis)
+    // Pool balances and their validated total are bounded by MAX_MONEY (< 2^53 zatoshis),
+    // so f64 gauges represent them exactly.
     metrics::gauge!("state.finalized.value_pool.transparent")
         .set(u64::from(value_pool.transparent_amount()) as f64);
     metrics::gauge!("state.finalized.value_pool.sprout")
@@ -89,13 +94,11 @@ pub(crate) fn value_pool_metrics(value_pool: &ValueBalance<NonNegative>) {
         .set(u64::from(value_pool.ironwood_amount()) as f64);
     metrics::gauge!("state.finalized.value_pool.deferred")
         .set(u64::from(value_pool.deferred_amount()) as f64);
+    metrics::gauge!("state.finalized.value_pool.fdldf")
+        .set(u64::from(value_pool.fdldf_amount()) as f64);
 
-    // Total chain supply (sum of all pools)
-    let total_supply = u64::from(value_pool.transparent_amount())
-        + u64::from(value_pool.sprout_amount())
-        + u64::from(value_pool.sapling_amount())
-        + u64::from(value_pool.orchard_amount())
-        + u64::from(value_pool.ironwood_amount())
-        + u64::from(value_pool.deferred_amount());
-    metrics::gauge!("state.finalized.chain_supply.total").set(total_supply as f64);
+    let total_supply = value_pool
+        .total()
+        .expect("the finalized pool update already validated the total issued supply");
+    metrics::gauge!("state.finalized.chain_supply.total").set(u64::from(total_supply) as f64);
 }

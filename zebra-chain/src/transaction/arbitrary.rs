@@ -51,12 +51,13 @@ pub const MAX_ARBITRARY_ITEMS: usize = 4;
 
 // TODO: if needed, fixup transaction outputs
 //       (currently 0..=9 outputs, consensus rules require 1..)
+// V1 and V2 always get an output, so blocks of them pass the block transaction size check.
 impl Transaction {
     /// Generate a proptest strategy for V1 Transactions
     pub fn v1_strategy(ledger_state: LedgerState) -> BoxedStrategy<Self> {
         (
             transparent::Input::vec_strategy(&ledger_state, MAX_ARBITRARY_ITEMS),
-            vec(any::<transparent::Output>(), 0..MAX_ARBITRARY_ITEMS),
+            vec(any::<transparent::Output>(), 1..MAX_ARBITRARY_ITEMS),
             any::<LockTime>(),
         )
             .prop_map(|(inputs, outputs, lock_time)| {
@@ -72,7 +73,7 @@ impl Transaction {
     pub fn v2_strategy(ledger_state: LedgerState) -> BoxedStrategy<Self> {
         (
             transparent::Input::vec_strategy(&ledger_state, MAX_ARBITRARY_ITEMS),
-            vec(any::<transparent::Output>(), 0..MAX_ARBITRARY_ITEMS),
+            vec(any::<transparent::Output>(), 1..MAX_ARBITRARY_ITEMS),
             any::<LockTime>(),
         )
             .prop_map(|(inputs, outputs, lock_time)| {
@@ -856,7 +857,7 @@ impl Arbitrary for Transaction {
             ]
             .boxed(),
             // ZIP 2003 removes V4 from NU7 onward.
-            NetworkUpgrade::Nu7 => prop_oneof![
+            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => prop_oneof![
                 Self::v5_strategy(ledger_state.clone()),
                 Self::v6_strategy(ledger_state)
             ]
@@ -978,11 +979,11 @@ pub fn transaction_to_fake_v5(
             let lock_time_u32 =
                 compat::lock_time_to_u32(&trans.lock_time().unwrap_or(LockTime::unlocked()));
 
-            let transparent_bundle = Some(zcash_transparent::bundle::Bundle {
+            let transparent_bundle = Some(zcash_transparent::bundle::Bundle::from_legacy_parts(
                 vin,
                 vout,
-                authorization: zcash_transparent::bundle::Authorized,
-            });
+                zcash_transparent::bundle::Authorized,
+            ));
 
             // For V4, carry over the sapling bundle (already in zcash_primitives format)
             let sapling_bundle = trans.0.sapling_bundle().cloned();
@@ -996,7 +997,8 @@ pub fn transaction_to_fake_v5(
                 None,
                 sapling_bundle,
                 None,
-            );
+            )
+            .expect("not a v7 transaction");
 
             Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
         }

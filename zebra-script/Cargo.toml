@@ -1,8 +1,8 @@
 [package]
 name = "zebra-script"
-version = "14.0.0"
+version = "19.0.0"
 authors.workspace = true
-description = "Zebra script verification wrapping zcashd's zcash_script library"
+description = "Zebra transparent script verification with the Rust zcash_script interpreter"
 license.workspace = true
 repository.workspace = true
 edition.workspace = true
@@ -13,23 +13,15 @@ homepage.workspace = true
 # crates.io is limited to 5 keywords and categories
 keywords.workspace = true
 # Must be one of <https://crates.io/category_slugs>
-categories = ["api-bindings", "cryptography::cryptocurrencies"]
-
-[features]
-default = []
-# Enable a C++/Rust comparison interpreter that runs both the original C++
-# implementation and the Rust implementation, and logs a warning if they don't
-# match.
-comparison-interpreter = []
+categories = ["cryptography::cryptocurrencies"]
 
 [dependencies]
-libzcash_script = { workspace = true }
 zcash_script = { workspace = true }
 zcash_primitives = { workspace = true }
 zcash_transparent = { workspace = true }
-zebra-chain = { path = "../zebra-chain", version = "15.0.0" }
+zebra-chain = { path = "../zebra-chain", version = "19.0.0" }
+zpq-blake2-160 = { workspace = true }
 
-rand = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
@@ -38,10 +30,14 @@ lazy_static = { workspace = true }
 ripemd = { workspace = true }
 secp256k1 = { workspace = true }
 sha2 = { workspace = true }
+# The V7 tests build transactions with `zcash_primitives`, which takes these types.
+zcash_protocol = { workspace = true }
+# The PQ tests also check a spend with the PQ verifier of `zcash_transparent`.
+zcash_transparent = { workspace = true, features = ["pq-verification"] }
 zebra-test = { path = "../zebra-test" }
 
 # The tests build transactions with `Transaction::test_v*`, which are gated behind this feature.
-zebra-chain = { path = "../zebra-chain", version = "15.0.0", features = ["proptest-impl"] }
+zebra-chain = { path = "../zebra-chain", version = "19.0.0", features = ["proptest-impl"] }
 
 [lints]
 workspace = true

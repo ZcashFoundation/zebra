@@ -34,7 +34,7 @@ pub const STATE_DATABASE_KIND: &str = "state";
 ///
 /// Instead of using this constant directly, use [`constants::state_database_format_version_in_code()`]
 /// or [`config::database_format_version_on_disk()`] to get the full semantic format version.
-const DATABASE_FORMAT_VERSION: u64 = 29;
+const DATABASE_FORMAT_VERSION: u64 = 30;
 
 /// The database format minor version, incremented each time the on-disk database format has a
 /// significant data format change.
@@ -45,6 +45,16 @@ const DATABASE_FORMAT_VERSION: u64 = 29;
 /// - breaking changes with compatibility code in all supported Zebra versions.
 ///
 /// Version history:
+/// - 30.0.0: reuse v29 caches without rewriting historical value pools or block info.
+///   New records support the Future Dev and Legal Defense Fund Lockbox. Keep a separate
+///   v29 backup for rollback because startup moves the network directory to v30.
+///   Post-quantum (PQ) transparent coins share this version. A PQ coin's `utxo_by_out_loc` row is
+///   its value with the top bit set, then its format, scheme and commitment. Legacy rows keep
+///   their bytes, because a legacy value is at most `MAX_MONEY` and never sets that bit. A v29
+///   reader panics on a PQ row, so it must not open a v30 database.
+///   The PQ key index adds the `balance_by_pq_key` column family, and PQ key rows in the
+///   address location column families. A reused v29 database has no PQ coins, so its PQ key
+///   index starts empty.
 /// - 29.0.0: the NU7 Network Sustainability Mechanism pool widens new `ValueBalance` writes from
 ///   48 to 56 bytes and `BlockInfo` writes from 52 to 60 bytes. Legacy records remain readable with
 ///   a zero NSM balance. The registered upgrade reuses compatible v28 state by moving its network
@@ -109,8 +119,39 @@ pub const MAX_NON_FINALIZED_CHAIN_FORKS: usize = 10;
 /// The maximum number of non-finalized chain forks Zebra will track on test networks.
 ///
 /// Minimum-difficulty blocks can create many equal-work sibling forks at once (#11133). A fork of
-/// coinbase-only blocks copies about 2.7 MB of indexes, so 100 of them use about 270 MB.
+/// coinbase-only blocks copies about 2.7 MB of indexes, so 100 of them use about 270 MB. Forks
+/// over busy blocks are much larger, so Zebra also limits the index entries of all chains, to
+/// [`MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS`] on test networks.
 pub const MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS: usize = 100;
+
+/// The minimum number of blocks Zebra keeps in the best non-finalized chain when the index entry
+/// limit makes it finalize blocks before the chain reaches [`MAX_BLOCK_REORG_HEIGHT`].
+///
+/// zcashd does not reorganize more than 99 blocks.
+pub(crate) const MIN_NON_FINALIZED_BLOCKS_OVER_INDEX_LIMIT: u32 = 100;
+
+/// The maximum total number of index entries in all non-finalized chains on test networks.
+///
+/// Test networks have a lower limit than Mainnet, because they keep ten times as many forks.
+///
+/// Chains index their blocks, transactions, transparent outputs and spends, and nullifiers, at
+/// about 1 KB per entry, and count the blocks they share with other chains once. When the total
+/// passes this limit, Zebra drops the chain with the lowest work, but keeps the best chain and the
+/// most recently inserted chain.
+///
+/// If the best and newest chains alone pass the limit, Zebra also finalizes blocks early, but keeps
+/// at least 100 blocks.
+pub const MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS: usize = 2_000_000;
+
+/// The maximum total number of index entries in all non-finalized chains on Mainnet.
+///
+/// Zebra counts entries, drops chains, and finalizes blocks early as it does for
+/// [`MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS`].
+///
+/// A block filled with the smallest transparent outputs has about 62,000 entries, so this is
+/// the size of [`MIN_NON_FINALIZED_BLOCKS_OVER_INDEX_LIMIT`] of the densest blocks, which use about
+/// 5 GB. A lower limit would not save memory, because Zebra keeps that many blocks anyway.
+pub const MAX_NON_FINALIZED_INDEX_ENTRIES: usize = 6_200_000;
 
 /// The maximum number of block hashes allowed in `getblocks` responses in the Zcash network protocol.
 pub const MAX_FIND_BLOCK_HASHES_RESULTS: u32 = 500;

@@ -576,15 +576,21 @@ fn legacy_public_testnet_overrides_require_migration() {
     .unwrap();
     assert!(public.network.is_default_testnet());
 
-    let mut without_nu7 = public.clone();
-    let mut activation_heights: testnet::ConfiguredActivationHeights =
-        public.network.activation_list().into();
-    activation_heights.nu7 = None;
-    without_nu7.network = testnet::Parameters::build()
-        .with_activation_heights(activation_heights)
-        .unwrap()
-        .to_network()
-        .unwrap();
+    let mut pre_nu8: testnet::ConfiguredActivationHeights = public.network.activation_list().into();
+    pre_nu8.nu8 = None;
+    let with_activation_heights = |activation_heights| Config {
+        network: testnet::Parameters::build()
+            .with_activation_heights(activation_heights)
+            .unwrap()
+            .to_network()
+            .unwrap(),
+        ..public.clone()
+    };
+    let without_nu7 = with_activation_heights(testnet::ConfiguredActivationHeights {
+        nu7: None,
+        ..pre_nu8
+    });
+    let without_nu8 = with_activation_heights(pre_nu8);
 
     let mut legacy_funding = public.clone();
     let mut streams: Vec<ConfiguredFundingStreams> = public
@@ -605,7 +611,7 @@ fn legacy_public_testnet_overrides_require_migration() {
         .to_network()
         .unwrap();
 
-    for legacy in [without_nu7, legacy_funding] {
+    for legacy in [without_nu7, without_nu8, legacy_funding] {
         let mut serialized: toml::Value =
             toml::from_str(&toml::to_string(&legacy).unwrap()).unwrap();
         assert!(serialized.clone().try_into::<Config>().is_err());
@@ -840,4 +846,54 @@ async fn failing_dns_returns_cached_peers() {
     .expect("initial peers are returned without retrying DNS when there are cached peers");
 
     assert_eq!(peers, cached_peers);
+}
+
+#[test]
+fn initial_peer_metric_labels_only_name_default_seeders() {
+    use super::super::seed_metric_label;
+
+    assert_eq!(
+        seed_metric_label("dnsseed.z.cash:8233"),
+        "dnsseed.z.cash:8233"
+    );
+    assert_eq!(
+        seed_metric_label("testnet.seeder.zfnd.org:18233"),
+        "testnet.seeder.zfnd.org:18233"
+    );
+    assert_eq!(seed_metric_label("seed.example.internal:18233"), "custom");
+    assert_eq!(seed_metric_label("100.64.0.1:18233"), "custom");
+
+    // Near misses of a default seeder are custom entries too.
+    for near_miss in [
+        "DNSSEED.Z.CASH:8233",
+        "dnsseed.z.cash.:8233",
+        "dnsseed.z.cash:18233",
+        "dnsseed.z.cash:8233x",
+    ] {
+        assert_eq!(seed_metric_label(near_miss), "custom", "{near_miss}");
+    }
+}
+
+/// Compact block relay is negotiated with the option name and service bit that Zebra
+/// 7.2.0-beta.1 and the draft Compact Block Relay ZIP use, and it is off by default.
+///
+/// Zebra rejects unknown configuration fields, and peers ignore service bits they don't know, so
+/// another name or bit would stop this node negotiating compact relay with those nodes.
+#[test]
+fn compact_block_relay_uses_the_zip_service_bit_and_option_name() {
+    let _init_guard = zebra_test::init();
+
+    assert_eq!(
+        crate::protocol::external::types::PeerServices::NODE_COMPACT_BLOCKS.bits(),
+        1 << 16,
+    );
+
+    assert!(!Config::default().compact_block_relay);
+
+    let config: Config =
+        toml::from_str("compact_block_relay = true").expect("the option has this name");
+    assert!(config.compact_block_relay);
+
+    toml::from_str::<Config>("experimental_early_block_relay = true")
+        .expect_err("the experimental option name is not accepted");
 }

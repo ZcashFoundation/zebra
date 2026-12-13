@@ -11,14 +11,17 @@ see the [CI/CD Architecture documentation](https://github.com/ZcashFoundation/ze
 
 ## Integration Tests
 
-On every PR change, Zebra runs [these Docker tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/zfnd-ci-integration-tests-gcp.yml):
+On PRs labeled `run-stateful-tests` and on `main` pushes, Zebra runs [these end-to-end tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/tests-e2e.yml):
 
 - Zebra update syncs from a cached state Google Cloud tip image
 - lightwalletd full syncs from a cached state Google Cloud tip image
 - lightwalletd update syncs from a cached state Google Cloud tip image
-- lightwalletd integration with Zebra JSON-RPC and Light Wallet gRPC calls
+- lightwalletd sends transactions through Zebra JSON-RPC
 
 When a PR is merged to the `main` branch, we also run a Zebra full sync test from genesis.
+
+Every PR also runs the lightwalletd Light Wallet gRPC test on a generated Regtest state, in the Tests workflow.
+
 Some of our builds and tests are repeated on the `main` branch, due to:
 
 - GitHub's cache sharing rules,
@@ -29,6 +32,9 @@ Currently, each Zebra and lightwalletd full and update sync will update cached s
 which are shared by all tests. Tests prefer the latest image generated from the same commit.
 But if a state from the same commit is not available, tests will use the latest image from
 any branch and commit, as long as the state version is the same.
+
+If no image exists for the current state version, tests use the newest image from the previous
+state version, when zebrad can upgrade it in place.
 
 Zebra also does [a smaller set of tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/tests-unit.yml) on tier 2 platforms using GitHub actions runners.
 
@@ -155,7 +161,7 @@ To add a new gated job to an existing required check, add it to the producing wo
 2. Build the workflow with a `changes` job that reads the filter, gated workers, and an aggregator job whose ID matches the workflow basename.
 3. Ask `#devops` to add the aggregator job ID to the GitHub ruleset.
 
-Adding a new Zebra crate automatically extends the `build` matrix in [test-crates.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/test-crates.yml); no manual step is required.
+Adding a new Zebra crate automatically extends the `cargo hack --workspace` checks in [test-crates.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/test-crates.yml); no manual step is required.
 
 #### Admin: Changing the Ruleset
 

@@ -7,6 +7,7 @@
 	compat-zcashd-status \
 	compat-status-sync \
 	compat-test-regtest \
+	compat-test-smoke \
 	compat-test-soak \
 	compat-test-mainnet \
 	compat-test-testnet
@@ -165,6 +166,7 @@ compat-status-sync:
 # If unset, the embedded zcashd download in the zebrad binary is used.
 # Override with: make compat-test-regtest TEST_ZCASHD_PATH=/path/to/zcashd
 TEST_ZCASHD_PATH ?=
+ZCASHD_COMPAT_CARGO_PROFILE ?= ci-test
 TEST_ZCASHD_COMPAT_REORG_ITERATIONS ?= 500
 
 # External-mode test addresses and credentials.
@@ -181,19 +183,23 @@ TEST_ZCASHD_RPC_PASSWORD ?=
 #
 # Prerequisites: a zcashd binary (set TEST_ZCASHD_PATH) or let the
 #   embedded download provide one.
-# When to use: CI smoke-testing and developer local verification after code changes.
+# When to use: weekly/manual CI runs and developer local verification after code changes.
 compat-test-regtest:
-	TEST_ZCASHD_COMPAT=1 \
 	TEST_ZCASHD_PATH="$(TEST_ZCASHD_PATH)" \
-	cargo nextest run --profile zcashd-compat-integration --run-ignored=only
+	cargo nextest run --profile zcashd-compat-integration --cargo-profile "$(ZCASHD_COMPAT_CARGO_PROFILE)" --locked -p zebrad --test zebrad-tests --run-ignored=only
+
+# Run the fast zcashd-compat PR smoke subset (startup, chain agreement, wallet,
+# and depth-1 reorg) against a fresh regtest environment.
+compat-test-smoke:
+	TEST_ZCASHD_PATH="$(TEST_ZCASHD_PATH)" \
+	cargo nextest run --profile zcashd-compat-smoke --cargo-profile "$(ZCASHD_COMPAT_CARGO_PROFILE)" --locked -p zebrad --test zebrad-tests --run-ignored=only
 
 # Run a long zcashd-compat reorg churn soak against a fresh regtest environment.
 # Override TEST_ZCASHD_COMPAT_REORG_ITERATIONS for shorter local smoke runs.
 compat-test-soak:
-	TEST_ZCASHD_COMPAT=1 \
 	TEST_ZCASHD_PATH="$(TEST_ZCASHD_PATH)" \
 	TEST_ZCASHD_COMPAT_REORG_ITERATIONS="$(TEST_ZCASHD_COMPAT_REORG_ITERATIONS)" \
-	cargo nextest run --profile zcashd-compat-soak --run-ignored=only
+	cargo nextest run --profile zcashd-compat-soak -p zebrad --test zebrad-tests --run-ignored=only
 
 # Run the read-only zcashd-compat test suite against a live mainnet deployment.
 # Requires a fully-synced zebrad and zcashd already running on this host.
@@ -206,7 +212,6 @@ compat-test-soak:
 #   - TEST_ZCASHD_COOKIE_FILE or TEST_ZCASHD_RPC_USER/PASSWORD set
 # When to use: validating a live mainnet deployment after an upgrade.
 compat-test-mainnet:
-	TEST_ZCASHD_COMPAT=1 \
 	TEST_ZCASHD_COMPAT_NETWORK=Mainnet \
 	TEST_ZEBRAD_RPC_ADDR="$(TEST_ZEBRAD_RPC_ADDR)" \
 	TEST_ZCASHD_RPC_ADDR="$(TEST_ZCASHD_RPC_ADDR)" \
@@ -222,7 +227,6 @@ compat-test-mainnet:
 # Prerequisites: same as compat-test-mainnet, but with testnet instances.
 # When to use: validating a testnet deployment before promoting changes to mainnet.
 compat-test-testnet:
-	TEST_ZCASHD_COMPAT=1 \
 	TEST_ZCASHD_COMPAT_NETWORK=Testnet \
 	TEST_ZEBRAD_RPC_ADDR="$(TEST_ZEBRAD_RPC_ADDR)" \
 	TEST_ZCASHD_RPC_ADDR="$(TEST_ZCASHD_RPC_ADDR)" \

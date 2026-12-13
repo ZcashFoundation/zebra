@@ -83,6 +83,11 @@ pub enum AddressBookRequest {
     /// The returned count is a snapshot: candidates can become ready or be
     /// attempted by other tasks immediately afterwards.
     ReadyPeerCount,
+
+    /// Choose the next reconnection candidate, preferring any eligible address in
+    /// the given set ahead of other candidates, and mark it as
+    /// [`AttemptPending`](crate::PeerAddrState::AttemptPending) atomically.
+    NextReconnectPeerWithPriority(Arc<std::collections::HashSet<crate::PeerSocketAddr>>),
 }
 
 /// A response from the address book updater task.
@@ -252,6 +257,23 @@ impl AddressBookHandler {
                     .count();
 
                 AddressBookResponse::ReadyPeerCount(ready_peer_count)
+            }
+
+            AddressBookRequest::NextReconnectPeerWithPriority(priority_addrs) => {
+                let instant_now = Instant::now();
+                let chrono_now = Utc::now();
+                let next_peer = address_book
+                    .reconnection_peers(instant_now, chrono_now)
+                    .find(|peer| priority_addrs.contains(&peer.addr))
+                    .or_else(|| {
+                        address_book
+                            .reconnection_peers(instant_now, chrono_now)
+                            .next()
+                    })
+                    .map(|next_peer| MetaAddr::new_reconnect(next_peer.addr));
+                let next_peer = next_peer.and_then(|change| address_book.update(change));
+
+                AddressBookResponse::NextReconnectPeer(next_peer)
             }
         }
     }

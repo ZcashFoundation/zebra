@@ -55,8 +55,20 @@ expression: info
       "chainValue": 0.0,
       "chainValueZat": 0,
       "monitored": false
+    },
+    {
+      "id": "fdldf",
+      "chainValue": 0.0,
+      "chainValueZat": 0,
+      "monitored": false
     }
   ],
+  "nsmValueBalance": {
+    "id": "nsm",
+    "chainValue": 0.0,
+    "chainValueZat": 0,
+    "monitored": false
+  },
   "upgrades": {
     "5ba81b19": {
       "name": "Overwinter",
@@ -111,6 +123,11 @@ expression: info
     "77190ad9": {
       "name": "NU7",
       "activationheight": 4465026,
+      "status": "pending"
+    },
+    "42e13092": {
+      "name": "NU8",
+      "activationheight": 4726000,
       "status": "pending"
     }
   },

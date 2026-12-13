@@ -138,6 +138,11 @@ pub enum CommitBlockError {
     #[error("block commit task exited. Is Zebra shutting down?")]
     #[non_exhaustive]
     WriteTaskExited,
+
+    /// The queue of blocks waiting for their parent blocks was full, so the state dropped this
+    /// block. It might be valid.
+    #[error("block was dropped from the full queue of blocks waiting for their parent blocks")]
+    OrphanQueueFull,
 }
 
 impl CommitBlockError {
@@ -157,7 +162,9 @@ impl CommitBlockError {
     pub fn is_auth_commitment_mismatch(&self) -> bool {
         match self {
             CommitBlockError::ValidateContextError(err) => err.is_auth_commitment_mismatch(),
-            CommitBlockError::Duplicate { .. } | CommitBlockError::WriteTaskExited => false,
+            CommitBlockError::Duplicate { .. }
+            | CommitBlockError::WriteTaskExited
+            | CommitBlockError::OrphanQueueFull => false,
         }
     }
 
@@ -170,18 +177,22 @@ impl CommitBlockError {
             CommitBlockError::ValidateContextError(err) => {
                 err.is_descendant_of_auth_commitment_mismatch()
             }
-            CommitBlockError::Duplicate { .. } | CommitBlockError::WriteTaskExited => false,
+            CommitBlockError::Duplicate { .. }
+            | CommitBlockError::WriteTaskExited
+            | CommitBlockError::OrphanQueueFull => false,
         }
     }
 
     /// Returns a suggested misbehaviour score increment for a certain error.
     ///
     /// Consensus-invalid subsidies and authorizing-data commitments score 100.
-    /// Duplicate requests, shutdowns, and rejected-ancestor descendants score 0.
+    /// Duplicate requests, shutdowns, full queues, and rejected-ancestor descendants score 0.
     pub fn misbehavior_score(&self) -> u32 {
         match self {
             CommitBlockError::ValidateContextError(err) => err.misbehavior_score(),
-            CommitBlockError::Duplicate { .. } | CommitBlockError::WriteTaskExited => 0,
+            CommitBlockError::Duplicate { .. }
+            | CommitBlockError::WriteTaskExited
+            | CommitBlockError::OrphanQueueFull => 0,
         }
     }
 }
@@ -352,6 +363,13 @@ pub enum ValidateContextError {
         parent_height: block::Height,
     },
 
+    #[error("block height {candidate_height:?} is not one greater than its finalized parent block's height {parent_height:?}")]
+    #[non_exhaustive]
+    NonSequentialFinalizedChild {
+        candidate_height: block::Height,
+        parent_height: block::Height,
+    },
+
     #[error("block time {candidate_time:?} is less than or equal to the median-time-past for the block {median_time_past:?}")]
     #[non_exhaustive]
     TimeTooEarly {
@@ -390,6 +408,22 @@ pub enum ValidateContextError {
     #[error("out-of-order transparent spend: {outpoint:?} is created by a later transaction in the same block")]
     #[non_exhaustive]
     EarlyTransparentSpend { outpoint: transparent::OutPoint },
+
+    /// A legacy transparent input spends a post-quantum coin, or a post-quantum input spends a
+    /// legacy coin.
+    #[error(
+        "transparent spend of the wrong coin kind: a {} input spends {outpoint:?}, \
+         which is not a {} coin",
+        if *pq_input { "post-quantum" } else { "legacy" },
+        if *pq_input { "post-quantum" } else { "legacy" },
+    )]
+    #[non_exhaustive]
+    TransparentSpendKindMismatch {
+        /// The spent outpoint.
+        outpoint: transparent::OutPoint,
+        /// `true` if a post-quantum input spends the coin, and `false` if a legacy input does.
+        pq_input: bool,
+    },
 
     #[error(
         "unshielded transparent coinbase spend: {outpoint:?} \
@@ -650,6 +684,12 @@ impl ValidateContextError {
             // A wrong block subsidy, funding stream, or miner fee payment is invalid given only
             // the block and its parent, so the peer that sent it is misbehaving.
             ValidateContextError::InvalidSubsidy { .. } => 100,
+            // The parent's height is known, so the block is invalid on its own.
+            ValidateContextError::NonSequentialFinalizedChild { .. } => 100,
+            // The txid of the transaction that created a coin commits to its legacy output count
+            // and its post-quantum outputs, so no chain can change the kind of the coin at an
+            // outpoint. A spend of the wrong kind is invalid on every chain.
+            ValidateContextError::TransparentSpendKindMismatch { .. } => 100,
             _other => 0,
         }
     }

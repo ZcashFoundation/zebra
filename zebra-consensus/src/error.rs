@@ -14,12 +14,18 @@ use zcash_protocol::value::BalanceError;
 use zebra_chain::{
     amount, block, ironwood, orchard,
     parameters::subsidy::SubsidyError,
-    sapling, sprout,
+    sapling,
+    shielded_pool::ShieldedPool,
+    sprout,
     transparent::{self, MIN_TRANSPARENT_COINBASE_MATURITY},
 };
 use zebra_state::ValidateContextError;
 
-use crate::{block::MAX_BLOCK_SIGOPS, transaction::check::MAX_STANDARD_SCRIPTSIG_SIZE, BoxError};
+use crate::{
+    block::MAX_BLOCK_SIGOPS,
+    transaction::check::{MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIGOPS},
+    BoxError,
+};
 
 #[cfg(any(test, feature = "proptest-impl"))]
 use proptest_derive::Arbitrary;
@@ -58,6 +64,9 @@ pub enum TransactionError {
 
     #[error("coinbase transaction MUST have an empty Orchard component (no Orchard actions) from NU6.3 onward")]
     CoinbaseHasOrchardActions,
+
+    #[error("coinbase transaction MUST NOT have any Sapling outputs from NU8 onward")]
+    CoinbaseHasSaplingOutputs,
 
     #[error("Orchard transaction MUST NOT have the EnableCrossAddress flag set")]
     OrchardHasEnableCrossAddress,
@@ -182,6 +191,9 @@ pub enum TransactionError {
     #[error("the Orchard value balance must be non-negative from NU6.3 onward")]
     NegativeOrchardValueBalance,
 
+    #[error("the Sapling value balance must be non-negative from NU8 onward")]
+    NegativeSaplingValueBalance,
+
     #[error("could not calculate the transaction fee")]
     IncorrectFee,
 
@@ -276,6 +288,54 @@ pub enum TransactionError {
     #[error("mempool transaction has non-standard transparent inputs")]
     NonStandardInputs,
 
+    /// A mempool transaction exceeds the total legacy and P2SH sigop standardness limit.
+    #[error(
+        "mempool transaction has {sigops} signature operations, \
+         above the {MAX_STANDARD_TX_SIGOPS} standardness limit"
+    )]
+    NonStandardSigops {
+        /// The transaction's total number of legacy and P2SH signature operations.
+        sigops: u32,
+    },
+
+    /// A legacy transparent input spends a post-quantum (PQ) coin.
+    ///
+    /// A legacy input spends only a legacy coin, and a PQ input spends only a PQ coin. The txid
+    /// of the transaction that created a coin fixes the coin's kind, so the mismatch never
+    /// depends on the chain tip.
+    #[error("legacy transparent input {input_index} spends a post-quantum coin")]
+    LegacyInputSpendsPqCoin {
+        /// The index of the input among the legacy inputs.
+        input_index: usize,
+    },
+
+    /// A post-quantum (PQ) transparent input spends a legacy coin.
+    ///
+    /// See [`TransactionError::LegacyInputSpendsPqCoin`].
+    #[error("post-quantum transparent input {pq_input_index} spends a legacy coin")]
+    PqInputSpendsLegacyCoin {
+        /// The index of the input among the PQ inputs.
+        pq_input_index: usize,
+    },
+
+    /// A post-quantum (PQ) transparent input of a mempool transaction doesn't spend an unspent
+    /// coin in the best chain.
+    ///
+    /// Relay policy: the mempool doesn't let a PQ input spend an unmined coin, so it never looks
+    /// for the coin in the mempool. Blocks have no such rule. This is stricter than the relay
+    /// policy of [ZIP 273], which says nodes SHOULD accept such a spend under the rules for
+    /// unmined legacy spends.
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273
+    #[error(
+        "post-quantum transparent input {pq_input_index} doesn't spend an unspent coin in the \
+         best chain"
+    )]
+    PqInputNotInBestChain {
+        /// The index of the input among the PQ inputs.
+        pq_input_index: usize,
+    },
+
     #[error("transaction uses an incorrect consensus branch id")]
     WrongConsensusBranchId,
 
@@ -299,6 +359,33 @@ pub enum TransactionError {
 
     #[error("Ironwood proof has a non-canonical size")]
     IronwoodProofSize,
+
+    /// A V7 transaction breaks one of the ZIP 248 rules that `zcash_primitives` checks.
+    /// Holds that library's message.
+    #[error("V7 transaction breaks a ZIP 248 consensus rule: {0}")]
+    V7ConsensusRule(String),
+
+    #[error(
+        "V7 transaction's transparent value pool delta MUST be the total value of its \
+         transparent inputs minus the total value of its transparent outputs"
+    )]
+    SpentValueDeltaMismatch,
+
+    /// A V7 transaction's ZIP 233 NSM value pool delta is positive, which would mint value.
+    #[error("V7 transaction's ZIP 233 NSM value pool delta MUST NOT add value")]
+    V7NsmAddsValue,
+
+    /// A transaction has a component in a shielded pool that is frozen at its height.
+    ///
+    /// Nodes that haven't adopted the freeze still relay such transactions and blocks, so this
+    /// error doesn't make a peer misbehave.
+    #[error("transaction has {pool} components, but the {pool} pool is frozen from height {}", freeze_height.0)]
+    FrozenShieldedPool {
+        /// The frozen pool that the transaction has a component in.
+        pool: ShieldedPool,
+        /// The first height at which the pool is frozen.
+        freeze_height: block::Height,
+    },
 
     #[error("unexpected error")]
     Other(String),
@@ -325,12 +412,6 @@ impl From<zcash_primitives::transaction::builder::Error<Infallible>> for Transac
 impl From<BalanceError> for TransactionError {
     fn from(err: BalanceError) -> Self {
         TransactionError::Balance(err.to_string())
-    }
-}
-
-impl From<libzcash_script::Error> for TransactionError {
-    fn from(err: libzcash_script::Error) -> Self {
-        TransactionError::Script(zebra_script::Error::from(err))
     }
 }
 
@@ -418,6 +499,7 @@ impl TransactionError {
             | CoinbaseHasEnableSpendsOrchard
             | CoinbaseHasEnableSpendsIronwood
             | CoinbaseHasOrchardActions
+            | CoinbaseHasSaplingOutputs
             | OrchardHasEnableCrossAddress
             | CoinbaseOutputsNotDecryptable
             | CoinbaseInMempool
@@ -443,12 +525,26 @@ impl TransactionError {
             | BothVPubsNonZero
             | DisabledAddToSproutPool
             | NegativeOrchardValueBalance
+            | NegativeSaplingValueBalance
             | NotEnoughOrchardFlags
             | NotEnoughIronwoodFlags
             | WrongConsensusBranchId
             | MissingConsensusBranchId
             | LockedUntilAfterBlockHeight(_)
-            | LockedUntilAfterBlockTime(_) => 100,
+            | LockedUntilAfterBlockTime(_)
+            | V7ConsensusRule(_)
+            | V7NsmAddsValue
+            | SpentValueDeltaMismatch
+            | LegacyInputSpendsPqCoin { .. }
+            | PqInputSpendsLegacyCoin { .. } => 100,
+
+            // Whether the coin is in the best chain depends on the tip, so a peer whose tip
+            // is ahead can honestly relay the transaction.
+            PqInputNotInBestChain { .. } => 0,
+
+            // Nodes that haven't adopted a shielded pool freeze relay transactions and blocks
+            // that break it honestly, so a peer that sends one isn't misbehaving.
+            FrozenShieldedPool { .. } => 0,
 
             // Standardness (policy) rejections must not be punished: non-standard
             // transactions are consensus-valid, and zcashd relays a reject message

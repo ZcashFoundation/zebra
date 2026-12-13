@@ -61,3 +61,41 @@ fn verification_errors_have_high_misbehavior_score() {
         assert_eq!(error.mempool_misbehavior_score(), 100, "{error:?}");
     }
 }
+
+/// A V7 transaction that breaks a ZIP 248 rule, has a positive ZIP 233 NSM delta, or states a
+/// transparent delta which its spent outputs don't match, is invalid for every node, so the peer
+/// that sent it is banned. So is a block whose V7 coinbase transaction states a subsidy, lockbox
+/// deposits or fees that are not the block's.
+#[test]
+fn v7_errors_have_their_misbehavior_scores() {
+    use zebra_chain::parameters::subsidy::SubsidyError;
+
+    for (error, score) in [
+        (TransactionError::V7ConsensusRule(String::new()), 100),
+        (TransactionError::V7NsmAddsValue, 100),
+        (TransactionError::SpentValueDeltaMismatch, 100),
+        (SubsidyError::CoinbaseSubsidyMismatch.into(), 100),
+        (SubsidyError::CoinbaseLockboxDepositsMismatch.into(), 100),
+        (SubsidyError::CoinbaseFeesMismatch.into(), 100),
+    ] {
+        assert_eq!(error.mempool_misbehavior_score(), score, "{error:?}");
+    }
+}
+
+/// A transaction that breaks a rule for post-quantum (PQ) spends that holds on every chain earns a
+/// ban-worthy mempool misbehaviour score. Whether the coin of a PQ input is in the best chain
+/// depends on the tip, so a peer can relay that transaction honestly.
+#[test]
+fn pq_spend_errors_have_their_misbehavior_scores() {
+    for error in [
+        TransactionError::LegacyInputSpendsPqCoin { input_index: 0 },
+        TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 },
+    ] {
+        assert_eq!(error.mempool_misbehavior_score(), 100, "{error:?}");
+    }
+
+    assert_eq!(
+        TransactionError::PqInputNotInBestChain { pq_input_index: 0 }.mempool_misbehavior_score(),
+        0
+    );
+}

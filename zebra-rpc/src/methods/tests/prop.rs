@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use tower::buffer::Buffer;
 
 use zebra_chain::{
-    amount::{Amount, NonNegative},
+    amount::{Amount, NonNegative, MAX_MONEY},
     block::{self, Block, Height},
     chain_sync_status::MockSyncStatus,
     chain_tip::{mock::MockChainTip, ChainTip, NoChainTip},
@@ -364,6 +364,21 @@ proptest! {
 
             check_err_code(rpc_rsp, ErrorCode::ServerError(-5))?;
 
+            // And the unknown TXID with verbosity 0, which reads the stored bytes.
+            let mempool_query = mempool
+                .expect_request(mempool::Request::TransactionsByMinedId([unknown_txid].into()))
+                .map_ok(|r| r.respond(mempool::Response::Transactions(vec![])));
+
+            let state_query = state
+                .expect_request(zebra_state::ReadRequest::AnyChainRawTransaction(unknown_txid))
+                .map_ok(|r| r.respond(zebra_state::ReadResponse::RawTransaction(None)));
+
+            let rpc_query = rpc.get_raw_transaction(unknown_txid.encode_hex(), Some(0), None);
+
+            let (rpc_rsp, _, _) = tokio::join!(rpc_query, mempool_query, state_query);
+
+            check_err_code(rpc_rsp, ErrorCode::ServerError(-5))?;
+
             // The queue task should continue without errors or panics
             prop_assert!(mempool_tx_queue.now_or_never().is_none());
 
@@ -439,6 +454,8 @@ proptest! {
     fn get_blockchain_info_response_with_an_arbitrary_chain_tip(
         network in any::<Network>(),
         block in any::<Block>(),
+        orchard_zat in 0..=MAX_MONEY,
+        nsm_zat in 0..=MAX_MONEY,
     ) {
         let (runtime, _init_guard) = zebra_test::init_async();
         let _guard = runtime.enter();
@@ -452,6 +469,10 @@ proptest! {
         let block_height = block.coinbase_height().unwrap();
         let block_hash = block.hash();
         let expected_size_on_disk = 1_000;
+        let orchard = Amount::<NonNegative>::try_from(orchard_zat).expect("the strategy keeps it in range");
+        let nsm = Amount::<NonNegative>::try_from(nsm_zat).expect("the strategy keeps it in range");
+        let mut value_balance = ValueBalance::from_orchard_amount(orchard);
+        value_balance.set_nsm_amount(nsm);
 
         // check no requests were made during this test
         runtime.block_on(async move {
@@ -472,7 +493,7 @@ proptest! {
                         .respond(zebra_state::ReadResponse::TipPoolValues {
                             tip_height: block_height,
                             tip_hash: block_hash,
-                            value_balance: ValueBalance::default(),
+                            value_balance,
                         });
 
                     state
@@ -502,6 +523,14 @@ proptest! {
                     prop_assert_eq!(info.best_block_hash, block_hash);
                     prop_assert_eq!(info.size_on_disk, expected_size_on_disk);
                     prop_assert!(info.estimated_height < Height::MAX);
+
+                    // The NSM value balance is reported on its own, and is not part of the supply.
+                    prop_assert_eq!(
+                        info.nsm_value_balance,
+                        Some(GetBlockchainInfoBalance::nsm(&network, block_height, nsm, None))
+                    );
+                    prop_assert_eq!(info.chain_supply.chain_value_zat(), orchard);
+                    prop_assert!(info.value_pools.iter().all(|pool| pool.id() != "nsm"));
 
                     prop_assert_eq!(
                         info.consensus.chain_tip.0,
@@ -598,6 +627,8 @@ proptest! {
             prop_assert_eq!(response.chain, network.bip70_network_name());
             prop_assert_eq!(response.blocks, Height::MIN);
             prop_assert_eq!(response.value_pools, GetBlockchainInfoBalance::value_pools(ValueBalance::zero(), None));
+            // The fallback tip has no balances, so the NSM value balance is not known.
+            prop_assert_eq!(response.nsm_value_balance, None);
 
             let genesis_branch_id = NetworkUpgrade::current(&network, Height::MIN).branch_id().unwrap_or(ConsensusBranchId::RPC_MISSING_ID);
             let next_height = (Height::MIN + 1).expect("genesis height plus one is next height and valid");
@@ -928,6 +959,97 @@ fn check_err_code<T>(
     Ok(())
 }
 
+/// `getblockchaininfo` lists a configured NU8 activation and switches the next block's branch ID
+/// to NU8 at its activation height.
+#[test]
+fn get_blockchain_info_reports_configured_nu8() {
+    use zebra_chain::parameters::{test_networks, testnet::ConfiguredActivationHeights};
+
+    let (runtime, _init_guard) = zebra_test::init_async();
+    let _guard = runtime.enter();
+
+    let nu8_height = Height(10);
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(5),
+        nu8: Some(nu8_height.0),
+        ..Default::default()
+    });
+    let tip_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let genesis_hash = network.genesis_hash();
+
+    let (mut mempool, mut state, rpc, _mempool_tx_queue) =
+        mock_services(network.clone(), NoChainTip);
+
+    // CORRECTNESS: Nothing in this test depends on real time, so we can speed it up.
+    tokio::time::pause();
+
+    runtime.block_on(async move {
+        let response_fut = rpc.get_blockchain_info();
+        let mock_state_handler = {
+            let mut state = state.clone();
+            async move {
+                state
+                    .expect_request(zebra_state::ReadRequest::UsageInfo)
+                    .await
+                    .expect("getblockchaininfo should request usage info")
+                    .respond(zebra_state::ReadResponse::UsageInfo(0));
+
+                state
+                    .expect_request(zebra_state::ReadRequest::TipPoolValues)
+                    .await
+                    .expect("getblockchaininfo should request the tip pool values")
+                    .respond(zebra_state::ReadResponse::TipPoolValues {
+                        tip_height,
+                        tip_hash: genesis_hash,
+                        value_balance: ValueBalance::zero(),
+                    });
+
+                state
+                    .expect_request(zebra_state::ReadRequest::ChainInfo)
+                    .await
+                    .expect("getblockchaininfo should request the chain info")
+                    .respond(zebra_state::ReadResponse::ChainInfo(
+                        GetBlockTemplateChainInfo {
+                            tip_hash: genesis_hash,
+                            tip_height,
+                            chain_history_root: HistoryTree::default().hash(),
+                            expected_difficulty: Default::default(),
+                            cur_time: DateTime32::now(),
+                            min_time: DateTime32::now(),
+                            max_time: DateTime32::now(),
+                            chain_value_pools: Default::default(),
+                        },
+                    ));
+            }
+        };
+
+        let (response, _) = tokio::join!(response_fut, mock_state_handler);
+        let response = serde_json::to_value(response.expect("getblockchaininfo succeeds"))
+            .expect("getblockchaininfo responses serialize");
+
+        assert_eq!(
+            response["upgrades"]["42e13092"],
+            serde_json::json!({
+                "name": "NU8",
+                "activationheight": nu8_height.0,
+                "status": "pending",
+            }),
+        );
+        assert_eq!(response["upgrades"]["77190ad9"]["status"], "active");
+        assert_eq!(response["consensus"]["chaintip"], "77190ad9");
+        assert_eq!(response["consensus"]["nextblock"], "42e13092");
+
+        mempool
+            .expect_no_requests()
+            .await
+            .expect("getblockchaininfo does not use the mempool");
+        state
+            .expect_no_requests()
+            .await
+            .expect("getblockchaininfo makes no other state requests");
+    });
+}
+
 /// Creates mocked:
 ///
 /// 1. mempool service,
@@ -935,7 +1057,7 @@ fn check_err_code<T>(
 /// 3. rpc service,
 ///
 /// and a handle to the mempool tx queue.
-fn mock_services<Tip>(
+pub(super) fn mock_services<Tip>(
     network: Network,
     chain_tip: Tip,
 ) -> (

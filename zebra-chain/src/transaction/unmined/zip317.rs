@@ -9,8 +9,10 @@ use thiserror::Error;
 use crate::{
     amount::{Amount, NonNegative},
     block::MAX_BLOCK_BYTES,
-    serialization::ZcashSerialize,
-    transaction::{Transaction, UnminedTx},
+    parameters::NetworkUpgrade,
+    serialization::{CompactSize64, ZcashSerialize},
+    transaction::{Transaction, TxVersion, UnminedTx},
+    transparent,
 };
 
 #[cfg(test)]
@@ -19,16 +21,30 @@ mod tests;
 /// The marginal fee for the ZIP-317 fee calculation, in zatoshis per logical action.
 //
 // TODO: allow Amount<NonNegative> in constants
-pub const MARGINAL_FEE: u64 = 1_000;
+pub const MARGINAL_FEE: u64 = 400;
 
 /// The number of grace logical actions allowed by the ZIP-317 fee calculation.
 const GRACE_ACTIONS: u32 = 2;
 
-/// The standard size of p2pkh inputs for the ZIP-317 fee calculation, in bytes.
+/// The standard size of P2PKH inputs for the ZIP-317 fee calculation before Revision 3 (NU8),
+/// in bytes.
 const P2PKH_STANDARD_INPUT_SIZE: usize = 150;
+
+/// The standard size of P2PKH inputs for the ZIP-317 fee calculation from Revision 3 (NU8),
+/// in bytes.
+const NU8_P2PKH_STANDARD_INPUT_SIZE: usize = 160;
 
 /// The standard size of p2pkh outputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
+
+/// The wire size of the `TransparentSighashInfo` field in each V7 `TransparentInputAuth` entry
+/// for sighash variant 0 (`compactSize(1) || [0x00]`), in bytes.
+const V7_SIGHASH_INFO_SIZE: usize = 2;
+
+/// The size of a post-quantum (PQ) input without its length-prefixed input script, for the
+/// ZIP-317 fee calculation, in bytes: a 36-byte outpoint, a 4-byte sequence number, and the
+/// 2-byte `TransparentSighashInfo` of its V7 authorization.
+const PQ_INPUT_SIZE_WITHOUT_SCRIPT: usize = 36 + 4 + V7_SIGHASH_INFO_SIZE;
 
 /// The weight ratio cap for ZIP-317 block production.
 /// `weight_ratio_cap` in ZIP-317.
@@ -62,8 +78,11 @@ pub const MIN_MEMPOOL_TX_FEE_RATE: usize = 100;
 /// Based on `LEGACY_DEFAULT_FEE` in `zcashd`:
 /// <https://github.com/zcash/zcash/blob/9e856cfc5b81aa2607a16a23ff5584ea10014de6/src/amount.h#L35-L36>
 ///
+/// Lowered to the minimum conventional fee, two grace actions at [`MARGINAL_FEE`], so that this
+/// size-based minimum never rejects a transaction that pays its conventional fee.
+///
 /// This is a `usize` to simplify transaction size-based calculation code.
-pub const MEMPOOL_TX_FEE_REQUIREMENT_CAP: usize = 1000;
+pub const MEMPOOL_TX_FEE_REQUIREMENT_CAP: usize = 800;
 
 /// Returns the conventional fee for `transaction`, as defined by [ZIP-317].
 ///
@@ -98,7 +117,7 @@ pub fn unpaid_actions(transaction: &UnminedTx, miner_fee: Amount<NonNegative>) -
 
     // max(0, conventional_actions - marginal_fee_weight_ratio)
     //
-    // Subtracting MAX_MONEY/1000 from a u32 can't go above i64::MAX.
+    // Subtracting MAX_MONEY/400 from a u32 can't go above i64::MAX.
     let unpaid_actions = i64::from(conventional_actions) - marginal_fee_weight_ratio;
 
     unpaid_actions.try_into().unwrap_or_default()
@@ -137,17 +156,37 @@ pub fn conventional_fee_weight_ratio(
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
+    // For V7 transactions (ZIP 248), each legacy transparent input contributes the size of its
+    // `TransparentInputEffecting` plus its `TransparentInputAuth`, which includes the 2-byte
+    // `TransparentSighashInfo` field alongside the length-prefixed `scriptSig`.
+    let v7_legacy_sighash_info_size = if transaction.tx_version() == TxVersion::V7 {
+        V7_SIGHASH_INFO_SIZE
+    } else {
+        0
+    };
+
+    // Post-quantum (PQ) inputs and outputs count as transparent inputs and outputs, at their
+    // encoded sizes. There is no discount for the bytes of their signatures.
     let tx_in_total_size: usize = transaction
         .inputs()
         .iter()
-        .map(|input| input.zcash_serialized_size())
+        .map(|input| input.zcash_serialized_size() + v7_legacy_sighash_info_size)
+        .chain(transaction.pq_unlock_scripts().map(|script| {
+            let script_len = u64::try_from(script.len()).expect("script lengths fit in u64");
+            PQ_INPUT_SIZE_WITHOUT_SCRIPT
+                + CompactSize64::from(script_len).zcash_serialized_size()
+                + script.len()
+        }))
         .sum();
 
+    let pq_output_size =
+        usize::try_from(transparent::PqOutput::SERIALIZED_SIZE).expect("42 bytes fit in usize");
     let tx_out_total_size: usize = transaction
         .outputs()
         .iter()
         .map(|output| output.zcash_serialized_size())
-        .sum();
+        .sum::<usize>()
+        + transaction.pq_output_count() * pq_output_size;
 
     let n_join_split = transaction.joinsplit_count();
     let n_spends_sapling = transaction.sapling_spends_count();
@@ -157,7 +196,20 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
     // the same way. This is zero for pre-v6 transactions.
     let n_actions_ironwood = transaction.ironwood_actions().count();
 
-    let tx_in_logical_actions = tx_in_total_size.div_ceil(P2PKH_STANDARD_INPUT_SIZE);
+    // ZIP 317 Revision 3 raises `p2pkh_standard_input_size` from 150 to 160 bytes from NU8
+    // activation for transactions of every version. From NU7 onward, every valid transaction is
+    // V5 or later and embeds the consensus branch ID of its target block's network upgrade.
+    let p2pkh_standard_input_size = if transaction.tx_version() == TxVersion::V7
+        || transaction
+            .network_upgrade()
+            .is_some_and(|nu| nu >= NetworkUpgrade::Nu8)
+    {
+        NU8_P2PKH_STANDARD_INPUT_SIZE
+    } else {
+        P2PKH_STANDARD_INPUT_SIZE
+    };
+
+    let tx_in_logical_actions = tx_in_total_size.div_ceil(p2pkh_standard_input_size);
     let tx_out_logical_actions = tx_out_total_size.div_ceil(P2PKH_STANDARD_OUTPUT_SIZE);
 
     let logical_actions = max(tx_in_logical_actions, tx_out_logical_actions)
@@ -198,7 +250,7 @@ pub fn mempool_checks(
     //
     // In Zebra, we use a similar minimum fee rate to `zcashd` v5.5.0 and later.
     // Transactions must pay a fee of at least 100 zatoshis per 1000 bytes of serialized size,
-    // with a maximum fee of 1000 zatoshis.
+    // with a maximum fee of 800 zatoshis.
     //
     // <https://github.com/zcash/zcash/blob/9e856cfc5b81aa2607a16a23ff5584ea10014de6/src/amount.cpp#L24-L37>
     //

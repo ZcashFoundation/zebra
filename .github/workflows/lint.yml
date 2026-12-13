@@ -52,7 +52,7 @@ jobs:
           filters: .github/path-filters.yml
 
   clippy:
-    name: clippy stable 1.97.0 / ${{ matrix.type }}
+    name: clippy stable 1.100.0 / ${{ matrix.type }}
     needs: changes
     if: needs.changes.outputs.lint == 'true'
     permissions:
@@ -76,10 +76,10 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           components: clippy
-          toolchain: 1.97.0
+          toolchain: 1.100.0
           # Both matrix legs build the same workspace, so they share one cache.
           cache-shared-key: clippy
           cache-on-failure: true
@@ -106,7 +106,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           cache-on-failure: true
           # Only main writes caches, see the clippy job above.
@@ -134,9 +134,11 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           toolchain: 1.91.0 # MSRV
+          # Cargo before 1.97 ignores the action's `build-warnings`, so deny warnings with RUSTFLAGS.
+          rustflags: -D warnings
           cache-on-failure: true
           # Only main writes caches, see the clippy job above.
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -156,9 +158,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
-          toolchain: 1.91.0
+          toolchain: 1.100.0
           components: rustfmt
           # `cargo fmt` builds nothing, so a cache here only consumes quota.
           cache: false
@@ -175,9 +177,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
-          toolchain: 1.97.0
+          toolchain: 1.100.0
           # `cargo tree` builds nothing, so a cache here only consumes quota.
           cache: false
       - name: Ensure no arbitrary or proptest dependency on default build
@@ -195,9 +197,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
-          toolchain: 1.97.0
+          toolchain: 1.100.0
           cache-on-failure: true
           # Only main writes caches, see the clippy job above.
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -283,9 +285,15 @@ jobs:
             -print0 | xargs -0 -r shellcheck --color=always
       - name: Test release changelog validator
         run: .github/scripts/test-validate-release-changelogs.sh
+      - name: Test release version planner
+        run: .github/scripts/test-plan-release-versions.sh
+      - name: Test release readiness check
+        run: .github/scripts/test-check-release-readiness.sh
       # Builds a throwaway cargo workspace, so it needs the runner image's cargo.
       - name: Test PR changelog validator
         run: .github/scripts/test-validate-pr-changelogs.sh
+      - name: Test checkpoint artifact merging
+        run: .github/scripts/test-merge-checkpoint-artifact.sh
       # No `args`, so this only installs changie and puts it on PATH, which is
       # what the test needs. Pinned to the version release.yml batches with.
       - uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
@@ -293,6 +301,9 @@ jobs:
           version: v1.25.2
       - name: Test release changelog batching
         run: .github/scripts/test-batch-release-changelogs.sh
+      # Builds a throwaway cargo workspace, so it also needs the runner image's cargo.
+      - name: Test release plan application
+        run: .github/scripts/test-apply-release-plan.sh
 
   lint:
     runs-on: ubuntu-26.04

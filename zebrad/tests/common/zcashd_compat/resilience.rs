@@ -17,9 +17,7 @@ use super::{launch::send_signal, setup_zcashd_compat};
 /// Only runs in managed (regtest) mode; skipped on external networks where we
 /// do not own the zebrad process.
 pub async fn zebrad_abrupt_kill() -> Result<()> {
-    let Some(mut setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let mut setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -58,9 +56,7 @@ pub async fn zebrad_abrupt_kill() -> Result<()> {
 /// Only runs in managed (regtest) mode.
 #[cfg(unix)]
 pub async fn zebrad_graceful_shutdown_stops_zcashd() -> Result<()> {
-    let Some(mut setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let mut setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();
@@ -114,9 +110,7 @@ pub async fn zebrad_graceful_shutdown_stops_zcashd() -> Result<()> {
 ///
 /// Only runs in managed (regtest) mode.
 pub async fn zcashd_restarts_after_exit() -> Result<()> {
-    let Some(setup) = setup_zcashd_compat().await? else {
-        return Ok(());
-    };
+    let setup = setup_zcashd_compat().await?;
 
     if !setup.can_mutate() {
         return setup.teardown();

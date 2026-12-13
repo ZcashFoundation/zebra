@@ -126,9 +126,10 @@ proptest! {
         );
     }
 
-    /// Checks that early NU6.3 branch IDs retain their score before the grace window.
+    /// Checks that NU6.3 branch IDs have no peer score before the grace window, since a peer whose
+    /// tip is ahead of ours can honestly relay them.
     #[test]
-    fn nu6_3_branch_id_keeps_score_before_grace(
+    fn nu6_3_branch_id_has_no_score_before_grace(
         activation_height in 200u32..1_000_000,
         height_offset in -100i64..-40,
     ) {
@@ -154,7 +155,7 @@ proptest! {
                 height,
                 &network,
             ),
-            100,
+            0,
         );
     }
 
@@ -191,15 +192,15 @@ proptest! {
     }
 
 
-    /// Checks that other mismatched branch IDs retain their normal peer score.
+    /// Checks that other mismatched branch IDs of earlier upgrades retain their normal peer score.
+    /// Later upgrades have no height here, so their branch IDs have no score.
     #[test]
     fn other_branch_ids_keep_mempool_score(
         activation_height in 100u32..1_000_000,
         height_offset in -1i64..41,
         transaction_upgrade in any::<NetworkUpgrade>(),
     ) {
-        prop_assume!(transaction_upgrade != NetworkUpgrade::Nu6_2);
-        prop_assume!(transaction_upgrade != NetworkUpgrade::Nu6_3);
+        prop_assume!(transaction_upgrade < NetworkUpgrade::Nu6_2);
 
         let network = Parameters::build()
             .with_slow_start_interval(block::Height::MIN)
@@ -440,7 +441,7 @@ fn setup(
         ChainTipSender::new(None, network);
 
     let (misbehavior_tx, _misbehavior_rx) = tokio::sync::mpsc::channel(1);
-    let (mempool, mempool_transaction_subscriber) = Mempool::new(
+    let (mut mempool, mempool_transaction_subscriber, _transaction_verified) = Mempool::new(
         network,
         &Config {
             tx_cost_limit: 160_000_000,
@@ -454,6 +455,7 @@ fn setup(
         chain_tip_change,
         misbehavior_tx,
     );
+    mempool.skip_tip_age_check();
 
     let mut transaction_receiver = mempool_transaction_subscriber.subscribe();
     tokio::spawn(async move { while transaction_receiver.recv().await.is_ok() {} });
@@ -556,33 +558,32 @@ proptest! {
         prop_assert_eq!(branch_id_score(NetworkUpgrade::Nu6_3, height, &network), 100);
     }
 
-    /// Checks that NU7 branch IDs have no peer score for 50 minutes of 75-second blocks before
-    /// activation, and keep it earlier.
+    /// Checks that NU7 branch IDs have no peer score at any height below NU7 activation, inside
+    /// or outside the grace window.
     #[test]
-    fn nu7_branch_id_has_no_score_only_within_grace_before_activation(
-        activation_height in 200u32..1_000_000,
-        height_offset in -100i64..0,
+    fn nu7_branch_id_has_no_score_before_activation(
+        activation_height in 200_000u32..1_000_000,
+        height_offset in -100_000i64..0,
     ) {
         let network = configured_testnet(ConfiguredActivationHeights {
-            nu6_3: Some(activation_height - 101),
+            nu6_3: Some(activation_height - 100_001),
             nu7: Some(activation_height),
             ..Default::default()
         });
         let height = height_at_offset(activation_height, height_offset);
-        let expected_score = if height_offset >= -40 { 0 } else { 100 };
 
-        prop_assert_eq!(branch_id_score(NetworkUpgrade::Nu7, height, &network), expected_score);
+        prop_assert_eq!(branch_id_score(NetworkUpgrade::Nu7, height, &network), 0);
     }
 
-    /// Checks that non-adjacent branch IDs retain their normal peer score around NU7 activation.
+    /// Checks that earlier non-adjacent branch IDs retain their normal peer score around NU7
+    /// activation. Later upgrades have no height here, so their branch IDs have no score.
     #[test]
     fn non_adjacent_branch_ids_keep_mempool_score_at_nu7(
         activation_height in 100u32..1_000_000,
         height_offset in -1i64..121,
         transaction_upgrade in any::<NetworkUpgrade>(),
     ) {
-        prop_assume!(transaction_upgrade != NetworkUpgrade::Nu6_3);
-        prop_assume!(transaction_upgrade != NetworkUpgrade::Nu7);
+        prop_assume!(transaction_upgrade < NetworkUpgrade::Nu6_3);
 
         let network = configured_testnet(ConfiguredActivationHeights {
             nu6_3: Some(activation_height - 41),

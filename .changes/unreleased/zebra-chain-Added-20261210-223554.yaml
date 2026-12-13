@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: Added `shielded_pool::ShieldedPool`, `Transaction::uses_shielded_pool`, and `parameters::ShieldedPoolFreezes` with `ShieldedPoolFreeze` and `FreezeHeightSource`, which hold the heights from which shielded pools are frozen under the draft ZIP "Emergency Freeze of Shielded Pools".
+time: 2026-12-10T22:35:54.113043128Z

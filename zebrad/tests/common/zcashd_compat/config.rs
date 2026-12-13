@@ -2,7 +2,7 @@
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{eyre, Result};
 use zebra_chain::parameters::{testnet::ConfiguredActivationHeights, Network, NetworkKind};
 use zebra_rpc::config::mining::MinerAddressType;
 use zebrad::{
@@ -86,9 +86,16 @@ pub fn build_zcashd_compat_config(
     // Use an explicit zcashd path if provided, else embedded download.
     // An empty value counts as unset (the make targets always export the var).
     if let Some(path) = std::env::var_os(TEST_ZCASHD_PATH).filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        if !zebrad::components::zcashd_compat::is_command_resolvable(&path) {
+            return Err(eyre!(
+                "{TEST_ZCASHD_PATH} must resolve to an executable zcashd binary: {}",
+                path.display()
+            ));
+        }
         config.zcashd_compat.zcashd_source =
             zebrad::components::zcashd_compat::ConfigZcashdBinarySource::Path;
-        config.zcashd_compat.zcashd_path = Some(PathBuf::from(path));
+        config.zcashd_compat.zcashd_path = Some(path);
     }
 
     // Expose zcashd's own RPC on a known port with simple test credentials

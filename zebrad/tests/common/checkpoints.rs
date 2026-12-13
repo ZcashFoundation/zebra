@@ -57,10 +57,7 @@ pub async fn run(network: Network) -> Result<()> {
     let test_type = UpdateZebraCachedStateWithRpc;
     let test_name = "zebra_checkpoints_test";
 
-    // Skip the test unless the user supplied the correct cached state env vars
-    let Some(zebrad_state_path) = test_type.zebrad_state_path(test_name) else {
-        return Ok(());
-    };
+    let zebrad_state_path = TestType::zebrad_state_path(test_name, &network)?;
 
     tracing::info!(
         ?network,
@@ -70,13 +67,7 @@ pub async fn run(network: Network) -> Result<()> {
     );
 
     // Sync zebrad to the network chain tip
-    let mut zebrad =
-        if let Some(zebrad) = spawn_zebrad_for_rpc(network.clone(), test_name, test_type, true)? {
-            zebrad
-        } else {
-            // Skip the test, we don't have the required cached state
-            return Ok(());
-        };
+    let mut zebrad = spawn_zebrad_for_rpc(network.clone(), test_name, test_type, true)?;
 
     // Wait for the upgrade if needed.
     // Currently we only write an image for testnet, which is quick.

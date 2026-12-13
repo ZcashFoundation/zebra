@@ -16,23 +16,33 @@ use std::{
     ops::RangeInclusive,
 };
 
-use zebra_chain::{block::Height, transaction, transparent};
+use zebra_chain::{
+    block::{self, Height},
+    transaction, transparent,
+};
 
 use crate::{
     service::{
-        finalized_state::ZebraDb, non_finalized_state::Chain, read::FINALIZED_STATE_QUERY_RETRIES,
+        finalized_state::ZebraDb,
+        non_finalized_state::Chain,
+        read::{chain_extending_finalized_tip, FINALIZED_STATE_QUERY_RETRIES},
     },
     BoxError, TransactionLocation,
 };
 
+use super::IndexKeys;
+
 /// Returns the transaction IDs that sent or received funds from the supplied [`transparent::Address`]es,
 /// within `query_height_range`, in chain order, at most `max_entries` of them.
 ///
-/// If the addresses do not exist in the non-finalized `chain` or finalized `db`,
-/// or the `query_height_range` is totally outside both the `chain` and `db` range,
+/// Each attempt takes a new snapshot of the best non-finalized chain from `latest_chain`, so a
+/// retry sees the chain that replaced a fork finalization dropped.
+///
+/// If the addresses do not exist in the non-finalized chain or finalized `db`,
+/// or the `query_height_range` is totally outside both the chain and `db` range,
 /// returns an empty list.
 pub fn transparent_tx_ids<C>(
-    chain: Option<C>,
+    latest_chain: impl FnMut() -> Option<C>,
     db: &ZebraDb,
     addresses: HashSet<transparent::Address>,
     query_height_range: RangeInclusive<Height>,
@@ -41,22 +51,66 @@ pub fn transparent_tx_ids<C>(
 where
     C: AsRef<Chain>,
 {
+    best_chain_tx_ids(
+        latest_chain,
+        db,
+        &addresses,
+        query_height_range,
+        max_entries,
+    )
+}
+
+/// Returns the IDs of the transactions that send to or spend from `keys` in the finalized `db`
+/// and the best non-finalized chain, within `query_height_range`, in chain order, at most
+/// `max_entries` of them.
+///
+/// Each attempt takes a new snapshot of the best non-finalized chain from `latest_chain`, so a
+/// retry sees the chain that replaced a fork finalization dropped.
+///
+/// If the keys do not exist in the non-finalized chain or finalized `db`,
+/// or the `query_height_range` is totally outside both the chain and `db` range,
+/// returns an empty list.
+pub(crate) fn best_chain_tx_ids<C, K>(
+    mut latest_chain: impl FnMut() -> Option<C>,
+    db: &ZebraDb,
+    keys: &K,
+    query_height_range: RangeInclusive<Height>,
+    max_entries: Option<usize>,
+) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, BoxError>
+where
+    C: AsRef<Chain>,
+    K: IndexKeys,
+{
     let mut tx_id_error = None;
 
     // Retry the finalized tx ID query if it was interrupted by a finalizing block,
-    // and the non-finalized chain doesn't overlap the changed heights.
+    // and the non-finalized chain doesn't overlap the changed heights, or if finalization
+    // dropped the fork of the attempt's chain snapshot.
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
-        let (finalized_tx_ids, finalized_tip_range) =
-            finalized_transparent_tx_ids(db, &addresses, query_height_range.clone(), max_entries);
+        // Take the snapshot before reading the finalized state, so the finalized tip the read
+        // sees is at or above the snapshot's.
+        let chain = latest_chain();
+
+        let (finalized_tx_ids, finalized_tip_range, finalized_tip) =
+            finalized_transparent_tx_ids(db, keys, query_height_range.clone(), max_entries);
+
+        let chain = match chain_extending_finalized_tip(chain, finalized_tip) {
+            Ok(chain) => chain,
+            Err(error) => {
+                tx_id_error = Some(Err(error));
+                continue;
+            }
+        };
 
         // Apply the non-finalized tx ID changes.
         let chain_tx_id_changes = chain_transparent_tx_id_changes(
             chain.as_ref(),
-            &addresses,
+            keys,
             finalized_tip_range,
             query_height_range.clone(),
+            max_entries,
         );
 
         // If the tx IDs are valid, return them, otherwise, retry or return an error.
@@ -75,20 +129,21 @@ where
     tx_id_error.expect("unexpected missing error: attempts should set error or return")
 }
 
-/// Returns the [`transaction::Hash`]es for `addresses` in the finalized chain `query_height_range`,
-/// and the finalized tip heights the transaction IDs were queried at.
+/// Returns the [`transaction::Hash`]es for `keys` in the finalized chain `query_height_range`,
+/// the finalized tip heights the transaction IDs were queried at, and the last finalized tip.
 ///
-/// If the addresses do not exist in the finalized `db`, returns an empty list.
+/// If the keys do not exist in the finalized `db`, returns an empty list.
 //
 // TODO: turn the return type into a struct?
-fn finalized_transparent_tx_ids(
+fn finalized_transparent_tx_ids<K: IndexKeys>(
     db: &ZebraDb,
-    addresses: &HashSet<transparent::Address>,
+    keys: &K,
     query_height_range: RangeInclusive<Height>,
     limit: Option<usize>,
 ) -> (
     BTreeMap<TransactionLocation, transaction::Hash>,
     Option<RangeInclusive<Height>>,
+    Option<(Height, block::Hash)>,
 ) {
     // # Correctness
     //
@@ -97,12 +152,11 @@ fn finalized_transparent_tx_ids(
     // Check if the finalized state changed while we were querying it
     let start_finalized_tip = db.finalized_tip_height();
 
-    let finalized_tx_ids =
-        db.partial_finalized_transparent_tx_ids(addresses, query_height_range, limit);
+    let finalized_tx_ids = keys.finalized_tx_ids(db, query_height_range, limit);
 
-    let end_finalized_tip = db.finalized_tip_height();
+    let end_finalized_tip = db.tip();
 
-    let finalized_tip_range = if let (Some(start_finalized_tip), Some(end_finalized_tip)) =
+    let finalized_tip_range = if let (Some(start_finalized_tip), Some((end_finalized_tip, _))) =
         (start_finalized_tip, end_finalized_tip)
     {
         Some(start_finalized_tip..=end_finalized_tip)
@@ -111,25 +165,28 @@ fn finalized_transparent_tx_ids(
         None
     };
 
-    (finalized_tx_ids, finalized_tip_range)
+    (finalized_tx_ids, finalized_tip_range, end_finalized_tip)
 }
 
-/// Returns the extra transaction IDs for `addresses` in the non-finalized chain `query_height_range`,
+/// Returns the extra transaction IDs for `keys` in the non-finalized chain `query_height_range`,
 /// matching or overlapping the transaction IDs for the `finalized_tip_range`,
+/// at most `max_entries` of them, the first in chain order.
 ///
-/// If the addresses do not exist in the non-finalized `chain`, returns an empty list.
+/// If the keys do not exist in the non-finalized `chain`, returns an empty list.
 //
 // TODO: turn the return type into a struct?
-fn chain_transparent_tx_id_changes<C>(
+fn chain_transparent_tx_id_changes<C, K>(
     chain: Option<C>,
-    addresses: &HashSet<transparent::Address>,
+    keys: &K,
     finalized_tip_range: Option<RangeInclusive<Height>>,
     query_height_range: RangeInclusive<Height>,
+    max_entries: Option<usize>,
 ) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, BoxError>
 where
     C: AsRef<Chain>,
+    K: IndexKeys,
 {
-    let address_count = addresses.len();
+    let key_count = keys.key_count();
 
     let finalized_tip_range = match finalized_tip_range {
         Some(finalized_tip_range) => finalized_tip_range,
@@ -141,8 +198,8 @@ where
 
             debug!(
                 ?finalized_tip_range,
-                ?address_count,
-                "chain address tx ID query: state is empty, no tx IDs available",
+                ?key_count,
+                "chain tx ID query: state is empty, no tx IDs available",
             );
 
             return Ok(Default::default());
@@ -151,10 +208,10 @@ where
 
     // # Correctness
     //
-    // We can compensate for addresses with mismatching blocks,
+    // We can compensate for keys with mismatching blocks,
     // by adding the overlapping non-finalized transaction IDs.
     //
-    // If there is only one address, mismatches aren't possible,
+    // If there is only one key, mismatches aren't possible,
     // because tx IDs are added to the finalized state in chain order (and never removed),
     // and they are queried in chain order.
 
@@ -174,13 +231,13 @@ where
     };
 
     if chain.is_none() {
-        if address_count <= 1 || finalized_tip_status.is_ok() {
+        if key_count <= 1 || finalized_tip_status.is_ok() {
             debug!(
                 ?finalized_tip_status,
                 ?required_min_non_finalized_root,
                 ?finalized_tip_range,
-                ?address_count,
-                "chain address tx ID query: \
+                ?key_count,
+                "chain tx ID query: \
                  finalized chain is consistent, and non-finalized chain is empty",
             );
 
@@ -192,8 +249,8 @@ where
                 ?finalized_tip_status,
                 ?required_min_non_finalized_root,
                 ?finalized_tip_range,
-                ?address_count,
-                "chain address tx ID query: \
+                ?key_count,
+                "chain tx ID query: \
                  finalized tip query was inconsistent, but non-finalized chain is empty",
             );
 
@@ -224,8 +281,8 @@ where
                     ?non_finalized_tip,
                     ?finalized_tip_status,
                     ?finalized_tip_range,
-                    ?address_count,
-                    "chain address tx ID query: \
+                    ?key_count,
+                    "chain tx ID query: \
                      non-finalized blocks have all been finalized, no new UTXO changes",
                 );
 
@@ -236,41 +293,41 @@ where
         Err(ref required_non_finalized_overlap) => {
             // We can't compensate for inconsistent database queries,
             // because the non-finalized chain is below the inconsistent query range.
-            if address_count > 1 && *required_non_finalized_overlap.end() > non_finalized_tip.0 {
+            if key_count > 1 && *required_non_finalized_overlap.end() > non_finalized_tip.0 {
                 debug!(
                     ?non_finalized_root,
                     ?non_finalized_tip,
                     ?finalized_tip_status,
                     ?finalized_tip_range,
-                    ?address_count,
-                    "chain address tx ID query: \
+                    ?key_count,
+                    "chain tx ID query: \
                      finalized tip query was inconsistent, \
                      some inconsistent blocks are missing from the non-finalized chain, \
-                     and the query has multiple addresses",
+                     and the query has multiple keys",
                 );
 
                 return Err("unable to get tx IDs: \
                             state was committing a block, \
                             that is missing from the non-finalized chain, \
-                            and the query has multiple addresses"
+                            and the query has multiple keys"
                     .into());
             }
 
             // Correctness: some finalized UTXOs might have duplicate creates or spends,
             // but we've just checked they can be corrected by applying the non-finalized UTXO changes.
             assert!(
-                address_count <= 1
+                key_count <= 1
                     || required_non_finalized_overlap
                         .clone()
                         .all(|height| chain.blocks.contains_key(&Height(height))),
                 "tx ID query inconsistency: \
                  chain must contain required overlap blocks \
-                 or query must only have one address",
+                 or query must only have one key",
             );
         }
     }
 
-    Ok(chain.partial_transparent_tx_ids(addresses, query_height_range))
+    Ok(keys.chain_tx_ids(chain, query_height_range, max_entries))
 }
 
 /// Returns the combined finalized and non-finalized transaction IDs, truncated to `max_entries`.
@@ -279,7 +336,7 @@ fn apply_tx_id_changes(
     chain_tx_ids: BTreeMap<TransactionLocation, transaction::Hash>,
     max_entries: Option<usize>,
 ) -> BTreeMap<TransactionLocation, transaction::Hash> {
-    // Correctness: compensate for inconsistent tx IDs finalized blocks across multiple addresses,
+    // Correctness: compensate for inconsistent tx IDs finalized blocks across multiple keys,
     // by combining them with overlapping non-finalized block tx IDs.
     let tx_ids: BTreeMap<_, _> = finalized_tx_ids.into_iter().chain(chain_tx_ids).collect();
 

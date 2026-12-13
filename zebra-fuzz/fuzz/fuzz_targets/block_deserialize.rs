@@ -138,8 +138,8 @@ fuzz_target!(|data: &[u8]| {
     // ────────────────────────────────────────────────────────────────────
     // I-4 — `coinbase_height()` returns `None` or a height in valid range.
     //
-    // Coinbase height is parsed from the first input of the first
-    // transaction (a coinbase input carries a height). It may be `None`
+    // Coinbase height is parsed from the first transaction (its coinbase
+    // input, or its coinbase bundle in V7). It may be `None`
     // (no coinbase in tx 0). When present it must be in `[MIN, MAX]`.
     // The range is enforced by `Height::new`/serialize callers, but we
     // guard against any parser path producing an out-of-range value.

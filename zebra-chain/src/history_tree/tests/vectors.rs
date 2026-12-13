@@ -6,7 +6,7 @@ use crate::{
         Commitment::{self, ChainHistoryActivationReserved},
     },
     history_tree::NonEmptyHistoryTree,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{test_networks, Network, NetworkUpgrade},
     primitives::zcash_history::BlockCommitmentTreeRoots,
     sapling,
     serialization::ZcashDeserializeInto,
@@ -23,7 +23,7 @@ use eyre::Result;
 /// higher level API.
 #[test]
 fn push_and_prune() -> Result<()> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         push_and_prune_for_network_upgrade(network.clone(), NetworkUpgrade::Heartwood)?;
         push_and_prune_for_network_upgrade(network, NetworkUpgrade::Canopy)?;
     }
@@ -120,7 +120,7 @@ fn push_and_prune_for_network_upgrade(
 fn upgrade() -> Result<()> {
     // The history tree only exists Hearwood-onward, and the only upgrade for which
     // we have vectors since then is Canopy. Therefore, only test the Heartwood->Canopy upgrade.
-    for network in Network::iter() {
+    for network in test_networks::public() {
         upgrade_for_network_upgrade(network, NetworkUpgrade::Canopy)?;
     }
     Ok(())

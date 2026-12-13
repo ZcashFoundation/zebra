@@ -292,11 +292,19 @@ pub struct VerifiedUnminedTx {
     /// `MAX_STANDARD_TX_SIGOPS`.
     pub legacy_sigop_count: u32,
 
-    /// The number of P2SH redeem-script signature operations in this transaction.
+    /// The number of P2SH redeem-script signature operations in this transaction, plus the
+    /// signature checks of its post-quantum (PQ) inputs.
     ///
-    /// This mirrors zcashd's `GetP2SHSigOpCount()`. It must be added to `legacy_sigop_count` for
-    /// the block-level `MAX_BLOCK_SIGOPS` check and for `getblocktemplate` sigop budgeting,
-    /// matching zcashd's consensus behavior.
+    /// This mirrors zcashd's `GetP2SHSigOpCount()`, and adds each PQ input's check count once. It
+    /// must be added to `legacy_sigop_count` for the block-level `MAX_BLOCK_SIGOPS` check and for
+    /// `getblocktemplate` sigop budgeting, matching zcashd's consensus behavior.
+    ///
+    /// # Consensus
+    ///
+    /// The block verifier sums [`Self::block_sigop_count`] for a transaction that it takes from
+    /// the mempool, and the transaction verifier's count for every other transaction. Both counts
+    /// must include the PQ checks, or nodes with different mempools would count different totals
+    /// for the same block.
     pub p2sh_sigop_count: u32,
 
     /// The number of conventional actions for `transaction`, as defined by [ZIP-317].
@@ -328,6 +336,16 @@ pub struct VerifiedUnminedTx {
 
     /// The tip height when the transaction was added to the mempool, or None if
     /// it has not reached the mempool yet.
+    ///
+    /// # Correctness
+    ///
+    /// The block verifier in `zebra-consensus` reuses the mempool's verification of this
+    /// transaction in blocks in the same verification rules epoch as `height + 1`, the height the
+    /// mempool verified it for: the same network upgrade, on the same side of the activation of
+    /// the soft fork that temporarily disables Orchard actions. So a mempool must only set this to
+    /// the tip height it verified the transaction on. Otherwise the block verifier can accept a
+    /// version 4 transaction whose signatures commit to another network upgrade's consensus branch
+    /// ID.
     pub height: Option<Height>,
 
     /// The spent outputs for this transaction's transparent inputs.
@@ -386,7 +404,7 @@ impl VerifiedUnminedTx {
     }
 
     /// The total number of transparent signature operations for block-level accounting: legacy +
-    /// P2SH.
+    /// P2SH + PQ checks.
     ///
     /// This is the value that must be used for the consensus `MAX_BLOCK_SIGOPS` limit and for
     /// `getblocktemplate` sigop budgeting.

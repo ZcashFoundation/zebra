@@ -41,9 +41,7 @@ fn sync_one_checkpoint_mainnet() -> Result<()> {
 /// The first checkpoint contains a single genesis block.
 ///
 /// Downloads the genesis block from a local peer, so the test doesn't depend on live peers.
-// TODO: disabled because testnet is not currently reliable
-// #[test]
-#[allow(dead_code)]
+#[test]
 fn sync_one_checkpoint_testnet() -> Result<()> {
     let _init_guard = zebra_test::init();
 
@@ -73,8 +71,10 @@ fn restart_stop_at_height() -> Result<()> {
     let _init_guard = zebra_test::init();
 
     restart_stop_at_height_for_network(Network::Mainnet, TINY_CHECKPOINT_TEST_HEIGHT)?;
-    // TODO: disabled because testnet is not currently reliable
-    // restart_stop_at_height_for_network(Network::Testnet, TINY_CHECKPOINT_TEST_HEIGHT)?;
+    restart_stop_at_height_for_network(
+        Network::new_default_testnet(),
+        TINY_CHECKPOINT_TEST_HEIGHT,
+    )?;
 
     Ok(())
 }

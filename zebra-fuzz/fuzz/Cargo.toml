@@ -9,6 +9,9 @@ rust-version.workspace = true
 [package.metadata]
 cargo-fuzz = true
 
+# Harnesses keep the default lints, not the workspace's.
+[lints]
+
 # The dependency set is the union of the crates imported by the fuzz targets.
 # Inherit shared dependencies so API changes cannot leave the harnesses pinned
 # to a different version from the node crates.
@@ -41,9 +44,6 @@ sapling-crypto = { workspace = true }
 chrono = { workspace = true }
 # equihash_fuzz multi-param oracle
 equihash = { workspace = true }
-# script_flag_matrix_fuzz: below-zebra-script FFI flag matrix
-libzcash_script = { workspace = true }
-zcash_script = { workspace = true, features = ["signature-validation"] }
 hex = { workspace = true }
 # p2p_*/addr_message_fuzz: wire Codec Decoder/Encoder traits + BytesMut buffer
 bytes = { workspace = true }
@@ -71,12 +71,6 @@ test = false
 doc = false
 
 [[bin]]
-name = "script_flag_matrix_fuzz"
-path = "fuzz_targets/script_flag_matrix_fuzz.rs"
-test = false
-doc = false
-
-[[bin]]
 name = "address_fuzz"
 path = "fuzz_targets/address_fuzz.rs"
 test = false
@@ -98,6 +92,12 @@ doc = false
 [[bin]]
 name = "block_deserialize"
 path = "fuzz_targets/block_deserialize.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "block_parallel_decode"
+path = "fuzz_targets/block_parallel_decode.rs"
 test = false
 doc = false
 

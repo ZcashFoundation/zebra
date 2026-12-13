@@ -13,19 +13,32 @@ use super::storage::{
     SameEffectsTipRejectionError,
 };
 
+/// Returns when the mempool stops rejecting a transaction with an exact tip rejection.
+fn exact_tip_rejection_end(error: &ExactTipRejectionError) -> &'static str {
+    match error {
+        ExactTipRejectionError::FailedStandard(
+            NonStandardTransactionError::RejectedShieldedPool(_),
+        ) => "this node restarts",
+        _ => "the next chain tip block",
+    }
+}
+
 /// Mempool errors.
 #[derive(Error, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Arbitrary))]
 pub enum MempoolError {
     /// Transaction rejected based on its authorizing data (scripts, proofs,
-    /// signatures). The rejection is valid for the current chain tip.
+    /// signatures). The rejection is valid for the current chain tip, except for a
+    /// transaction refused for its shielded pool, which stays rejected.
     ///
     /// See [`ExactTipRejectionError`] for more details.
     ///
     /// Note that the mempool caches this error. See [`super::storage::Storage`]
     /// for more details.
     #[error(
-        "the transaction will be rejected from the mempool until the next chain tip block: {0}"
+        "the transaction will be rejected from the mempool until {}: {}",
+        exact_tip_rejection_end(.0),
+        .0
     )]
     StorageExactTip(#[from] ExactTipRejectionError),
 

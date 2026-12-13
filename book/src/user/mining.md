@@ -9,6 +9,7 @@ Contents:
   - [Miner address](#miner-address)
   - [Extra coinbase data](#extra-coinbase-data)
   - [Miner memo](#miner-memo)
+  - [Rejected shielded pools](#rejected-shielded-pools)
   - [RPC section](#rpc-section)
 - [Running zebra](#running-zebra)
 - [Testing the setup](#testing-the-setup)
@@ -45,8 +46,8 @@ Tweak the following options in order to prepare for mining.
 A miner address is required. Zebra accepts:
 
 - a transparent `p2pkh` or `p2sh` address,
-- a Sapling shielded address, or
-- a Unified Address.
+- a Unified Address, or
+- a Sapling shielded address, on a network with no NU8 activation height (see [Sapling payouts](#sapling-payouts)).
 
 ```toml
 [mining]
@@ -55,13 +56,23 @@ miner_address = 't3dvVE3SQEi7kqNzwrfNePxZ1d4hUyztBA1'
 
 The above address is the ZF Mainnet funding stream address. It is used here purely as an example.
 
-If `miner_address` is a Unified Address with more than one receiver, Zebra sends the block reward (and the [miner memo](#miner-memo), if set) to a single receiver, preferring Orchard, then Sapling, then transparent — whichever is the first of those present in the address.
+If `miner_address` is a Unified Address with more than one receiver, Zebra sends the block reward (and the [miner memo](#miner-memo), if set) to a single receiver, preferring Orchard, then Sapling, then transparent — whichever is the first of those present in the address. From NU8, Zebra skips the Sapling receiver.
+
+For a shielded payout, use a Unified Address with an Orchard receiver: from NU6.3, Zebra pays an Orchard receiver into the Ironwood pool. Otherwise, use a transparent address, or a Unified Address with a transparent receiver.
+
+#### Sapling payouts
+
+[#sapling-payouts]: #sapling-payouts
+
+The draft [ZIP 219](https://zips.z.cash/zip-0219), [Disabling Sapling Pool Deposits](https://github.com/zcash/zips/blob/main/zips/draft-valargroup-sapling-disable-deposits.md), closes the Sapling pool to new value from NU8: from then on, coinbase transactions can't have Sapling outputs, and no transaction can move value into the Sapling pool.
+
+Once the configured network has an NU8 activation height, Zebra refuses to start when `miner_address` has only a Sapling receiver, because it couldn't pay that address from NU8. Before NU8, a Sapling address and the Sapling receiver of a Unified Address are still paid. On Regtest, `generatetoaddress` returns an error that names ZIP 219 for such an address from the NU8 height.
 
 ### Extra coinbase data
 
 [#extra-coinbase-data]: #extra-coinbase-data
 
-Zebra prepends a `🦓` marker to the coinbase input of every block it builds. Setting `extra_coinbase_data` adds your own tag (such as a pool name) after it, separated by `": "`:
+Zebra prepends a `🦓` marker to the coinbase data of every block it builds. Setting `extra_coinbase_data` adds your own tag (such as a pool name) after it, separated by `": "`:
 
 ```toml
 [mining]
@@ -71,11 +82,11 @@ extra_coinbase_data = "/MyPoolName/"
 
 How it's used:
 
-- Inserted into the coinbase input script, after the block height, `🦓` marker, and `": "` separator.
+- Inserted into the coinbase input script, after the block height, `🦓` marker, and `": "` separator. From NU8, the coinbase is a v7 transaction ([ZIP 248](https://zips.z.cash/zip-0248)) without an input, and its coinbase bundle has the marker, separator, and your data instead.
 - Limited to 86 bytes. If exceeded, Zebra refuses to start.
 - Optional. If unset, the block still carries the `🦓` marker, just no extra data.
 
-You can confirm the marker is applied by calling `getblocktemplate` and checking the `coinbasetxn.data` field (see [Testing the setup](#testing-the-setup)): after the height bytes you'll see the `🦓` marker (`f0 9f a6 93`), then — if `extra_coinbase_data` is set — the `": "` separator (`3a 20`) and your text.
+You can confirm the marker is applied by calling `getblocktemplate` and checking the `coinbasetxn.data` field (see [Testing the setup](#testing-the-setup)): after the height bytes (and, from NU8, the block subsidy and the lockbox deposits) you'll see the `🦓` marker (`f0 9f a6 93`), then — if `extra_coinbase_data` is set — the `": "` separator (`3a 20`) and your text.
 
 ### Miner memo
 
@@ -90,7 +101,15 @@ miner_memo = "Mined by MyPoolName"
 ```
 
 - Like `extra_coinbase_data`, the value is always encoded as raw UTF-8 bytes (no hex-decoding), and is limited to 512 bytes.
-- It only takes effect if the block reward is actually paid to a shielded receiver. That means `miner_address` must be a Sapling address, or a Unified Address whose preferred receiver (per the [miner address](#miner-address) rules above) is Orchard or Sapling. If `miner_address` resolves to a transparent receiver, `miner_memo` is configured but silently has no effect, since there is no shielded output to attach it to.
+- It only takes effect if the block reward is actually paid to a shielded receiver. That means `miner_address` must be a Unified Address whose preferred receiver (per the [miner address](#miner-address) rules above) is Orchard or, before NU8, Sapling, or a Sapling address before NU8. If `miner_address` resolves to a transparent receiver, `miner_memo` is configured but silently has no effect, since there is no shielded output to attach it to.
+
+### Rejected shielded pools
+
+[#rejected-shielded-pools]: #rejected-shielded-pools
+
+`reject_shielded_pools` in the `[mempool]` section lists the shielded pools (`"sapling"`, `"orchard"`, `"ironwood"`) whose transactions this node refuses to accept into its mempool, relay, or mine. A transaction is refused when it has a part in a listed pool. The list is empty by default. `ZEBRA_MEMPOOL__REJECT_SHIELDED_POOLS=sapling,orchard` sets it from the environment, where an empty value is an error. `zebrad start --reject-shielded-pool sapling,orchard` adds pools to the list from the command line, and the flag can be repeated.
+
+This is node policy, not a consensus rule: blocks that contain these transactions stay valid, and Zebra accepts them. It works only on the nodes that set it: a miner without it still mines these transactions, so the effect on the network depends on how many miners and relaying nodes list the pool. The coinbase transaction of the node's block templates skips each `miner_address` receiver that it would pay into a listed pool, as does `generatetoaddress` for the address it is given, and Zebra refuses to start when that leaves no receiver to pay. An Orchard receiver is paid into the Ironwood pool from NU6.3, and into the Orchard pool before it. Zebra judges the address at startup by the pool its network pays that receiver into once all its network upgrades are active, so on a test network that has not reached its NU6.3 height yet, `getblocktemplate` can still return an error that names the rejected pools. While the shielded pools are listed, the node does not relay spends of its own transparent coinbase rewards, because a transparent coinbase output can only be spent into a shielded pool.
 
 ### RPC section
 
@@ -219,6 +238,31 @@ If you can see something similar to the following then you are good to go.
 ```
 
 </details>
+
+## How Zebra keeps mining work current
+
+[#how-zebra-keeps-mining-work-current]: #how-zebra-keeps-mining-work-current
+
+Zebra keeps a block template ready, so `getblocktemplate` answers without building one. It
+replaces that template when the chain tip changes, and when the mempool verifies a new transaction,
+at most once a second.
+
+When a block arrives from a peer, Zebra builds a coinbase-only template on top of it as soon as its
+proof of work, difficulty and header commitments are checked, while its transactions are still
+being verified. Zebra serves that template as soon as the block is committed, so miners get work on
+the new block without waiting for a template build, and never work on a block that Zebra hasn't
+fully verified. If the block turns out to be invalid, miners keep working on the previous tip.
+
+Zebra validates each template as a block proposal in the background. When a miner submits that
+template with only a nonce and an Equihash solution added, Zebra checks the proof of work and
+commits the block without validating it again. A template with a changed coinbase transaction or
+time is verified when it is submitted.
+
+When Zebra verifies a block or a block proposal on its mempool's chain tip, it reuses the mempool's
+verification of the block's transactions that are in the mempool. For those transactions, it only
+checks the rules that depend on the block, such as expiry heights and lock times, and the state
+still checks their spends. Zebra verifies the block's other transactions, and only skips the
+proofs, signatures and transparent scripts that it has already verified for the same transaction.
 
 ## Run a mining pool
 

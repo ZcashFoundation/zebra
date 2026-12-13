@@ -1,0 +1,290 @@
+//! Fast deterministic tests for the `indexer` spend-index feature and its disk format upgrades.
+
+use std::sync::Arc;
+
+use zebra_chain::{block::Block, parameters::Network, serialization::ZcashDeserializeInto};
+
+use crate::{service::finalized_state::FinalizedState, CheckpointVerifiedBlock, Config};
+
+fn new_mainnet_state_with_genesis() -> (FinalizedState, Arc<Block>) {
+    let network = Network::Mainnet;
+    let genesis: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .expect("mainnet genesis block deserializes");
+    let mut state = FinalizedState::new(&Config::ephemeral(), &network)
+        .expect("opening an ephemeral finalized state should succeed");
+    state
+        .commit_finalized_direct(
+            CheckpointVerifiedBlock::from(genesis.clone()).into(),
+            None,
+            "indexer test genesis",
+        )
+        .expect("committing mainnet genesis should succeed");
+
+    (state, genesis)
+}
+
+#[cfg(feature = "indexer")]
+mod with_indexer {
+    use std::{collections::HashMap, sync::Arc};
+
+    use zebra_chain::{
+        amount::{Amount, DeferredPoolBalanceChange, NonNegative},
+        block::{Block, Height},
+        parallel::tree::NoteCommitmentTrees,
+        parameters::{Network, NetworkKind},
+        transaction::{self, LockTime, Transaction},
+        transparent::{self, Address, Input, OutPoint, Output, Script},
+        value_balance::ValueBalance,
+    };
+
+    use super::new_mainnet_state_with_genesis;
+    use crate::{
+        arbitrary::Prepare,
+        service::{
+            finalized_state::disk_format::upgrade::track_tx_locs_by_spends,
+            non_finalized_state::Chain, read,
+        },
+        CheckpointVerifiedBlock, ContextuallyVerifiedBlock,
+    };
+
+    struct SyntheticSpendBlock {
+        block: Arc<Block>,
+        spent_outpoint: OutPoint,
+        unspent_outpoint: OutPoint,
+        spending_tx_hash: transaction::Hash,
+        spent_utxos: HashMap<OutPoint, transparent::OrderedUtxo>,
+    }
+
+    fn build_spending_block(height: Height, parent: &Block) -> SyntheticSpendBlock {
+        let address = Address::from_script_hash(NetworkKind::Mainnet, [0x24; 20]);
+        let coinbase_value =
+            Amount::<NonNegative>::try_from(100).expect("100 zatoshis fits in Amount");
+        let spent_output = Output::new(coinbase_value, address.script());
+
+        let coinbase = Arc::new(Transaction::test_v1(
+            vec![Input::Coinbase {
+                height,
+                data: vec![0],
+                sequence: u32::MAX,
+            }],
+            vec![spent_output.clone()],
+            LockTime::unlocked(),
+        ));
+        let spent_outpoint = OutPoint {
+            hash: coinbase.hash(),
+            index: 0,
+        };
+
+        let unspent_value =
+            Amount::<NonNegative>::try_from(90).expect("90 zatoshis fits in Amount");
+        let spending_tx = Arc::new(Transaction::test_v1(
+            vec![Input::PrevOut {
+                outpoint: spent_outpoint,
+                unlock_script: Script::new(&[]),
+                sequence: u32::MAX,
+            }],
+            vec![Output::new(unspent_value, address.script())],
+            LockTime::unlocked(),
+        ));
+        let spending_tx_hash = spending_tx.hash();
+        let unspent_outpoint = OutPoint {
+            hash: spending_tx_hash,
+            index: 0,
+        };
+
+        let mut header = *parent.header;
+        header.previous_block_hash = parent.hash();
+
+        let block = Arc::new(Block {
+            header: Arc::new(header),
+            transactions: vec![coinbase, spending_tx],
+        });
+
+        let spent_utxos = HashMap::from([(
+            spent_outpoint,
+            transparent::OrderedUtxo::new(spent_output, height, 0),
+        )]);
+
+        SyntheticSpendBlock {
+            block,
+            spent_outpoint,
+            unspent_outpoint,
+            spending_tx_hash,
+            spent_utxos,
+        }
+    }
+
+    #[test]
+    fn finalized_spend_index_tracks_and_resolves_spending_tx_id() {
+        let _init_guard = zebra_test::init();
+
+        let (mut state, genesis) = new_mainnet_state_with_genesis();
+        let synth = build_spending_block(Height(1), &genesis);
+
+        state
+            .commit_finalized_direct(
+                CheckpointVerifiedBlock::from(synth.block).into(),
+                None,
+                "indexer test spending block",
+            )
+            .expect("committing spending block should succeed");
+
+        assert_eq!(
+            state
+                .db
+                .spending_transaction_hash(&synth.spent_outpoint.into()),
+            Some(synth.spending_tx_hash)
+        );
+        assert_eq!(
+            read::spending_transaction_hash::<Arc<Chain>>(
+                None,
+                &state.db,
+                synth.spent_outpoint.into(),
+            ),
+            Some(synth.spending_tx_hash)
+        );
+        assert_eq!(
+            state
+                .db
+                .spending_transaction_hash(&synth.unspent_outpoint.into()),
+            None
+        );
+    }
+
+    #[test]
+    fn track_tx_locs_by_spends_backfills_missing_finalized_indexes() {
+        let _init_guard = zebra_test::init();
+
+        let (mut state, genesis) = new_mainnet_state_with_genesis();
+        let synth = build_spending_block(Height(1), &genesis);
+
+        state
+            .commit_finalized_direct(
+                CheckpointVerifiedBlock::from(synth.block).into(),
+                None,
+                "indexer backfill test block",
+            )
+            .expect("committing spending block should succeed");
+
+        let spent_output_loc = state
+            .db
+            .output_location(&synth.spent_outpoint)
+            .expect("spent outpoint should have an output location");
+
+        state
+            .db
+            .tx_loc_by_spent_output_loc_cf()
+            .new_batch_for_writing()
+            .zs_delete(&spent_output_loc)
+            .write_batch()
+            .expect("deleting spend index entry should succeed");
+
+        assert_eq!(
+            state
+                .db
+                .spending_transaction_hash(&synth.spent_outpoint.into()),
+            None
+        );
+
+        let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
+        track_tx_locs_by_spends::run(Height(1), &state.db, &cancel_rx)
+            .expect("backfill upgrade should succeed");
+
+        assert_eq!(
+            state
+                .db
+                .spending_transaction_hash(&synth.spent_outpoint.into()),
+            Some(synth.spending_tx_hash)
+        );
+
+        // Running the backfill again should be idempotent.
+        track_tx_locs_by_spends::run(Height(1), &state.db, &cancel_rx)
+            .expect("second backfill upgrade should succeed");
+
+        assert_eq!(
+            state
+                .db
+                .spending_transaction_hash(&synth.spent_outpoint.into()),
+            Some(synth.spending_tx_hash)
+        );
+    }
+
+    #[test]
+    fn non_finalized_chain_resolves_spending_tx_id() {
+        let _init_guard = zebra_test::init();
+
+        let (state, genesis) = new_mainnet_state_with_genesis();
+        let synth = build_spending_block(Height(1), &genesis);
+
+        let (contextual, _fees) = ContextuallyVerifiedBlock::with_block_spent_utxos_and_fees(
+            synth.block.prepare(),
+            synth.spent_utxos,
+            DeferredPoolBalanceChange::zero(),
+            &Network::Mainnet,
+            ValueBalance::zero(),
+        )
+        .expect("synthetic block should pass contextual verification");
+
+        let chain = Arc::new(
+            Chain::new(
+                &Network::Mainnet,
+                Height(0),
+                NoteCommitmentTrees::default(),
+                Default::default(),
+                ValueBalance::fake_populated_pool(),
+            )
+            .push(contextual)
+            .expect("pushing synthetic block onto non-finalized chain should succeed"),
+        );
+
+        assert_eq!(
+            read::spending_transaction_hash(
+                Some(chain.clone()),
+                &state.db,
+                synth.spent_outpoint.into(),
+            ),
+            Some(synth.spending_tx_hash)
+        );
+        assert_eq!(
+            read::spending_transaction_hash(Some(chain), &state.db, synth.unspent_outpoint.into(),),
+            None
+        );
+    }
+}
+
+#[cfg(not(feature = "indexer"))]
+mod without_indexer {
+    use zebra_chain::block::Height;
+
+    use super::new_mainnet_state_with_genesis;
+    use crate::{
+        service::finalized_state::disk_format::upgrade::drop_tx_locs_by_spends, OutputLocation,
+        TransactionLocation,
+    };
+
+    #[test]
+    fn drop_tx_locs_by_spends_clears_outpoint_spend_indexes() {
+        let _init_guard = zebra_test::init();
+
+        let (state, _genesis) = new_mainnet_state_with_genesis();
+        let sentinel_out_loc = OutputLocation::from_usize(Height(0), 0, 0);
+        let sentinel_tx_loc = TransactionLocation::from_usize(Height(1), 1);
+
+        state
+            .db
+            .tx_loc_by_spent_output_loc_cf()
+            .new_batch_for_writing()
+            .zs_insert(&sentinel_out_loc, &sentinel_tx_loc)
+            .write_batch()
+            .expect("inserting sentinel spend index entry should succeed");
+
+        assert!(!state.db.tx_loc_by_spent_output_loc_cf().zs_is_empty());
+
+        let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
+        drop_tx_locs_by_spends::run(Height(0), &state.db, &cancel_rx)
+            .expect("drop_tx_locs_by_spends should succeed");
+
+        assert!(state.db.tx_loc_by_spent_output_loc_cf().zs_is_empty());
+    }
+}

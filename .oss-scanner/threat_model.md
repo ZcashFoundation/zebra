@@ -36,7 +36,7 @@ Zebra's job is to agree with the Zcash protocol, and with every other correct no
 5. **RPC and gRPC servers.** `zebra-rpc/src/server/`, `methods/`, the mining RPCs, `sendrawtransaction`, `lightwalletd/`, and `indexer/`.
 6. **Everything else in production code:** `zebrad` startup and shutdown, `tower-batch-control`, `tower-fallback`, metrics, tracing, the health endpoint, and the `zcashd` sidecar supervisor (`zebrad/src/components/zcashd_compat/`).
 
-**Dependencies.** The Zcash Foundation maintains `libzcash_script` (the C++ transparent script interpreter from `zcashd`, which `zebra-script` calls over FFI) and `zcash_script` (its Rust script types and parser) in <https://github.com/ZcashFoundation/zcash_script>, and also maintains `ed25519-zebra` and `reddsa`. A flaw in one of them that an attacker can reach through Zebra is in scope: show the path from Zebra and name the crate the fix belongs in. The cryptography and protocol crates from `librustzcash` and `zcash/halo2` (`zcash_primitives`, `zcash_protocol`, `zcash_transparent`, `sapling-crypto`, `orchard`, `halo2_proofs`, `equihash`, `zcash_history`, `incrementalmerkletree`) have their own security process at <https://github.com/zcash/.github/blob/main/SECURITY.md>. A flaw wholly inside one of them belongs there; report it here only when Zebra's use of it makes it reachable or Zebra misuses its API, and show how. `tokio`, `tower`, `hyper`, `jsonrpsee`, `tonic`, `rocksdb`, `serde`, `secp256k1`, and the RustCrypto crates likewise have their own processes.
+**Dependencies.** The Zcash Foundation maintains `zcash_script` (the Rust transparent script interpreter that `zebra-script` uses) in <https://github.com/ZcashFoundation/zcash_script>, and also maintains `ed25519-zebra` and `reddsa`. A flaw in one of them that an attacker can reach through Zebra is in scope: show the path from Zebra and name the crate the fix belongs in. The cryptography and protocol crates from `librustzcash` and `zcash/halo2` (`zcash_primitives`, `zcash_protocol`, `zcash_transparent`, `sapling-crypto`, `orchard`, `halo2_proofs`, `equihash`, `zcash_history`, `incrementalmerkletree`) have their own security process at <https://github.com/zcash/.github/blob/main/SECURITY.md>. A flaw wholly inside one of them belongs there; report it here only when Zebra's use of it makes it reachable or Zebra misuses its API, and show how. `tokio`, `tower`, `hyper`, `jsonrpsee`, `tonic`, `rocksdb`, `serde`, `secp256k1`, and the RustCrypto crates likewise have their own processes.
 
 **Out of scope:**
 
@@ -55,11 +55,11 @@ The image is a checkout of `main` in `/src`, built with the pinned Rust toolchai
 
 **Tests**
 
-- `cargo nextest run --workspace` runs the unit and integration tiers with the repository's `.config/nextest.toml`, whose default filter excludes the `stateful::` and `e2e::` tiers of `zebrad/tests/main.rs`. Those need a cached chain state or days of syncing.
-- Offline, the tests that dial live Mainnet or Testnet peers fail: `zebrad`'s `integration::sync::*` and `integration::network::*`, and the `zebra-network` tests that contact DNS seeders. Everything in `zebra-chain`, `zebra-script`, `zebra-consensus`, and `zebra-state`, and `zebrad`'s `unit::` tier, passes without a network.
+- `cargo nextest run --workspace` runs the unit and integration tiers with the repository's `.config/nextest.toml`, whose default filter excludes the `live::` and `e2e::` tiers of `zebrad/tests/main.rs`. Those need public peers, a cached chain state, or days of syncing.
+- Offline, the `zebra-network` tests that contact DNS seeders fail. `zebrad`'s `integration::` tests use only localhost, and the scanner image runs the subset below. Everything in `zebra-chain`, `zebra-script`, `zebra-consensus`, and `zebra-state`, and `zebrad`'s `integration::cli`, `integration::config`, and `integration::end_of_support` tests, pass without a network.
 - `SKIP_IPV6_TESTS=1` is set, because the sandbox has no IPv6.
 - Property tests use `proptest`; `PROPTEST_CASES=<n>` changes the case count. Test vectors (real Mainnet and Testnet blocks and transactions) are in `zebra-test/src/vectors/`.
-- Keep `--workspace` when selecting tests and filter by expression (`-E 'package(zebra-chain)'`, `-E 'test(=unit::...)'`). Narrowing with `-p` resolves features differently and triggers a rebuild.
+- Keep `--workspace` when selecting tests and filter by expression (`-E 'package(zebra-chain)'`, `-E 'test(=integration::config::...)'`). Narrowing with `-p` resolves features differently and triggers a rebuild.
 
 **A node to attack**
 
@@ -93,7 +93,7 @@ Zebra builds with `panic = "abort"` in both the dev and release profiles, so any
 - **Critical** (matches SECURITY.md's definition)
   - Consensus divergence: Zebra accepts a block or transaction that the Zcash protocol rejects, or rejects one it accepts, in a way another node or `zcashd` would decide differently. This includes accepting an invalid block into the non-finalized state, even if it is never finalized. Any path to a chain split.
   - Loss or counterfeiting of funds: wrong value balance or pool accounting, a transaction spending more than it has, a double spend accepted, a wrong block subsidy or funding stream, or a bypassed nullifier or anchor check.
-  - Remote code execution or memory corruption, in Rust `unsafe` code or across the `libzcash_script` FFI boundary.
+  - Remote code execution or memory corruption, in Rust `unsafe` code or across an FFI boundary.
   - Persistent corruption of the state database from any input, network or RPC, so that the node cannot recover without a resync.
   - A remote peer halting the node permanently, for example a crash loop on restart because the triggering data is persisted and replayed.
 - **High**
@@ -124,7 +124,7 @@ A bug with no security consequence (a wrong metric, a misleading log line, a sta
 - Name the attacker position and any configuration or feature that differs from the default.
 - Propose a minimal patch against `main` with a regression test, following `CLAUDE.md`: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, and no unrelated refactoring.
 - Report one root cause once. If the same flaw is reachable from the P2P port and from an RPC, that is one finding listing both paths.
-- If the root cause is in `libzcash_script`, `zcash_script`, `ed25519-zebra`, or `reddsa`, say so and write the patch against that repository. If it is in a `librustzcash` crate, say so; the Zcash Foundation will coordinate with its maintainers under the disclosure agreements in SECURITY.md.
+- If the root cause is in `zcash_script`, `ed25519-zebra`, or `reddsa`, say so and write the patch against that repository. If it is in a `librustzcash` crate, say so; the Zcash Foundation will coordinate with its maintainers under the disclosure agreements in SECURITY.md.
 
 ## Anything to leave alone
 

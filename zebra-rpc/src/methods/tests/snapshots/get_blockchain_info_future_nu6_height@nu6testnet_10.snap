@@ -55,8 +55,20 @@ expression: info
       "chainValue": 0.0,
       "chainValueZat": 0,
       "monitored": false
+    },
+    {
+      "id": "fdldf",
+      "chainValue": 0.0,
+      "chainValueZat": 0,
+      "monitored": false
     }
   ],
+  "nsmValueBalance": {
+    "id": "nsm",
+    "chainValue": 0.0,
+    "chainValueZat": 0,
+    "monitored": false
+  },
   "upgrades": {
     "5ba81b19": {
       "name": "Overwinter",

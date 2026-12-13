@@ -29,6 +29,19 @@ use crate::{block::ShieldedActionCounts, error::*};
 /// > transaction as the first transaction in the block.
 ///
 /// <https://zips.z.cash/protocol/protocol.pdf#coinbasetransactions>
+///
+/// A V7 transaction is a coinbase transaction if it has a coinbase bundle, whatever its inputs
+/// are:
+///
+/// > A v7 transaction is a coinbase transaction if and only if its `mEffectBundles` map contains
+/// > an entry with `bundleType = CoinbaseBundleId`.
+///
+/// <https://zips.z.cash/zip-0248#coinbase-identification-and-metadata>
+///
+/// > Exactly one transaction in a block MUST be a coinbase transaction, and it MUST be the first
+/// > transaction in the block.
+///
+/// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
 pub fn coinbase_is_first(block: &Block) -> Result<Arc<transaction::Transaction>, BlockError> {
     // # Consensus
     //
@@ -52,9 +65,19 @@ pub fn coinbase_is_first(block: &Block) -> Result<Arc<transaction::Transaction>,
     if !first.is_coinbase() {
         Err(TransactionError::CoinbasePosition)?;
     }
+    // The coinbase bundle of a V7 coinbase transaction can state a height above the largest one
+    // that Zebra supports. Such a block has no height, and callers use the height of a block
+    // that passes this check.
+    if first.coinbase_height().is_none() {
+        Err(BlockError::MissingHeight(block.hash()))?;
+    }
     // > A transparent input in a non-coinbase transaction MUST NOT have a null prevout
     //
     // <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
+    //
+    // This also rejects a later V7 coinbase, which has no null prevout. No fee is checked for a
+    // coinbase, and the subsidy checks only look at the first transaction, so a second one would
+    // create value.
     if !rest.all(|tx| tx.is_valid_non_coinbase()) {
         Err(TransactionError::CoinbaseAfterFirst)?;
     }
@@ -232,11 +255,6 @@ pub fn merkle_root_validity(
     block: &Block,
     transaction_hashes: &[transaction::Hash],
 ) -> Result<(), BlockError> {
-    // TODO: deduplicate zebra-chain and zebra-consensus errors (#2908)
-    block
-        .check_transaction_network_upgrade_consistency(network)
-        .map_err(|_| BlockError::WrongTransactionConsensusBranchId)?;
-
     let merkle_root = transaction_hashes.iter().cloned().collect();
 
     if block.header.merkle_root != merkle_root {
@@ -268,7 +286,107 @@ pub fn merkle_root_validity(
         return Err(BlockError::DuplicateTransaction);
     }
 
+    // # Security
+    //
+    // The block's network upgrade comes from its coinbase height, which a peer can rewrite. Check
+    // that the transactions are the ones the header commits to first, so a body that doesn't match
+    // its header is reported as a mismatch, whatever height it claims.
+    //
+    // TODO: deduplicate zebra-chain and zebra-consensus errors (#2908)
+    block
+        .check_transaction_network_upgrade_consistency(network)
+        .map_err(|_| BlockError::WrongTransactionConsensusBranchId)?;
+
     Ok(())
+}
+
+/// Returns `Ok(())` if `block`'s header commits to `height`, the height that its coinbase
+/// transaction states.
+///
+/// The block hash commits to the header, and the header commits to the transaction IDs through
+/// its Merkle root, so callers must also check [`merkle_root_validity()`] before trusting `height`.
+///
+/// Before V5, the coinbase input script that holds the height is part of the transaction ID. In
+/// V5 and V6 it is authorizing data, which the transaction ID doesn't commit to ([ZIP 244]), so a
+/// peer can rewrite the height without changing the block hash. But a V5 or later transaction ID
+/// commits to the expiry height, which must equal the block height in every valid coinbase that
+/// can have that version:
+///
+/// > [NU5 onward] The nExpiryHeight field of a coinbase transaction MUST be equal to its block
+/// > height.
+///
+/// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
+///
+/// A V7 coinbase transaction states its height in its coinbase bundle, which is effecting data,
+/// so its transaction ID commits to it ([ZIP 248]). It needs no rule of its own here: it is also
+/// checked for an expiry height equal to `height`, which every valid V7 coinbase has.
+///
+/// # Security
+///
+/// This checks every V5 or later coinbase, whatever `height` is. The consensus check in
+/// [`crate::transaction::check::coinbase_expiry_height()`] decides whether the rule applies from
+/// the block height, so it can't check that height. A rewritten NU5 coinbase that claims a pre-NU5
+/// height would skip it, and only be rejected later for its consensus branch ID, an error that
+/// doesn't show the body was forged.
+///
+/// [ZIP 244]: https://zips.z.cash/zip-0244
+/// [ZIP 248]: https://zips.z.cash/zip-0248#coinbase-bundle
+pub fn coinbase_height_is_committed(block: &Block, height: Height) -> Result<(), BlockError> {
+    let coinbase = block
+        .transactions
+        .first()
+        .ok_or(BlockError::NoTransactions)?;
+
+    if coinbase.version() < 5 {
+        return Ok(());
+    }
+
+    let expiry_height = coinbase.expiry_height();
+    if expiry_height != Some(height) {
+        return Err(TransactionError::CoinbaseExpiryBlockHeight {
+            expiry_height,
+            block_height: height,
+            transaction_hash: coinbase.hash(),
+        }
+        .into());
+    }
+
+    Ok(())
+}
+
+/// Returns `Ok(())` if `block`'s header commits to its transaction IDs, and to the height that
+/// its coinbase transaction states, if it has one.
+///
+/// A peer that serves a requested block hash can send any body with the header. This shows
+/// whether the body's coinbase height is the block's real height, without any state, so it works
+/// for a block whose parent isn't known. It catches every change to a transaction ID, and a
+/// rewritten height in a V5 or later coinbase. It doesn't check that the block is valid, or catch
+/// other changes to V5 authorizing data, or duplicated transactions, which keep the coinbase.
+///
+/// It hashes the transaction IDs into a Merkle root. The IDs are computed when the block is
+/// deserialized, so this costs much less than deserializing the block. But the block verifiers
+/// compute the same root, so only call it before using a block's height without verifying the
+/// block.
+pub fn body_matches_header(block: &Block) -> Result<(), BlockError> {
+    // A peer can send a body without transactions, which has no Merkle root, so no header can
+    // commit to it.
+    if block.transactions.is_empty() {
+        return Err(BlockError::NoTransactions);
+    }
+
+    let merkle_root = block.transactions.iter().map(|tx| tx.hash()).collect();
+
+    if block.header.merkle_root != merkle_root {
+        return Err(BlockError::BadMerkleRoot {
+            actual: merkle_root,
+            expected: block.header.merkle_root,
+        });
+    }
+
+    match block.coinbase_height() {
+        Some(height) => coinbase_height_is_committed(block, height),
+        None => Ok(()),
+    }
 }
 
 /// Checks the [ZIP 218] per-pool and global shielded action limits for `block`.

@@ -1,6 +1,5 @@
 //! Conversions between Zebra and `zcash_primitives` transaction types.
 
-#[cfg(any(test, feature = "proptest-impl"))]
 use zcash_protocol::value::Zatoshis;
 
 use zcash_primitives::transaction::{self as zp_tx};
@@ -99,7 +98,7 @@ pub fn input_to_txin(
 // ── Transparent Output ───────────────────────────────────────────────
 
 /// Convert a librustzcash `TxOut` into a Zebra `transparent::Output`.
-pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut) -> transparent::Output {
+pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut<Zatoshis>) -> transparent::Output {
     let value_u64: u64 = txout.value().into();
     transparent::Output {
         value: Amount::try_from(value_u64 as i64)
@@ -110,7 +109,7 @@ pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut) -> transparent:
 
 /// Convert a Zebra `transparent::Output` into a librustzcash `TxOut`.
 #[cfg(any(test, feature = "proptest-impl"))]
-pub fn output_to_txout(output: &transparent::Output) -> zcash_transparent::bundle::TxOut {
+pub fn output_to_txout(output: &transparent::Output) -> zcash_transparent::bundle::TxOut<Zatoshis> {
     let zatoshis = Zatoshis::from_nonnegative_i64(output.value.into())
         .expect("Zebra Amount<NonNegative> is always a valid Zatoshis");
     zcash_transparent::bundle::TxOut::new(
@@ -263,7 +262,8 @@ pub fn sprout_joinsplit_key_proof_and_ciphertexts(
 // ── Rebuilding transaction data ──────────────────────────────────────
 
 /// The transparent bundle of an authorized transaction.
-type TransparentBundle = zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized>;
+pub(crate) type TransparentBundle =
+    zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized, Zatoshis>;
 
 /// The Sapling bundle of an authorized transaction.
 type SaplingBundle =
@@ -314,8 +314,8 @@ pub(crate) fn transaction_data_from_parts(
         )
     } else {
         debug_assert!(
-            ironwood_bundle.is_none(),
-            "only v6 transactions can carry an Ironwood bundle",
+            version != zp_tx::TxVersion::V7 && ironwood_bundle.is_none(),
+            "only v6 and v7 transactions have an Ironwood bundle, and these parts can't make a v7",
         );
 
         zp_tx::TransactionData::from_parts(
@@ -328,5 +328,51 @@ pub(crate) fn transaction_data_from_parts(
             sapling_bundle,
             orchard_bundle,
         )
+        .expect("only v7 needs explicit value pool accounting")
     }
+}
+
+/// Rebuilds `data` with a different branch ID, expiry height, transparent bundle and Orchard
+/// bundle, keeping its other parts.
+///
+/// Unlike [`transaction_data_from_parts`], this also rebuilds a v7 transaction: it keeps the
+/// stated value pool deltas, the coinbase bundle and the retained bundles. The deltas are kept
+/// as stated, so a new transparent or Orchard bundle can leave them unbalanced.
+#[cfg(any(test, feature = "proptest-impl"))]
+pub(crate) fn rebuild_transaction_data(
+    data: &zp_tx::TransactionData<zp_tx::Authorized>,
+    branch_id: zcash_protocol::consensus::BranchId,
+    expiry_height: zcash_protocol::consensus::BlockHeight,
+    transparent_bundle: Option<TransparentBundle>,
+    orchard_bundle: Option<OrchardBundle>,
+) -> zp_tx::TransactionData<zp_tx::Authorized> {
+    if data.version() == zp_tx::TxVersion::V7 {
+        return zp_tx::TransactionData::from_parts_with_value_pool_deltas(
+            data.version(),
+            branch_id,
+            data.lock_time(),
+            expiry_height,
+            data.value_pool_deltas().clone(),
+            transparent_bundle,
+            data.sprout_bundle().cloned(),
+            data.sapling_bundle().cloned(),
+            orchard_bundle,
+            data.ironwood_bundle().cloned(),
+            data.coinbase_bundle().cloned(),
+            data.uninterpreted_bundles().clone(),
+        )
+        .expect("the parts of a valid v7 transaction stay consistent when a bundle is replaced");
+    }
+
+    transaction_data_from_parts(
+        data.version(),
+        branch_id,
+        data.lock_time(),
+        expiry_height,
+        transparent_bundle,
+        data.sprout_bundle().cloned(),
+        data.sapling_bundle().cloned(),
+        orchard_bundle,
+        data.ironwood_bundle().cloned(),
+    )
 }

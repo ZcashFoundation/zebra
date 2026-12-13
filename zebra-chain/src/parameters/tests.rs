@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 
+use zcash_protocol::consensus::BranchId;
+
 use crate::block;
 
 use super::*;
@@ -180,7 +182,6 @@ fn nu7_branch_id_and_transaction_formats() {
         serialization::{ZcashDeserializeInto, ZcashSerialize},
         transaction::{HashType, Transaction},
     };
-    use zcash_protocol::consensus::BranchId;
 
     let branch_id = Nu7.branch_id().expect("NU7 has an assigned branch ID");
     assert_eq!(u32::from(branch_id), 0x7719_0ad9);
@@ -226,23 +227,108 @@ fn nu7_branch_id_and_transaction_formats() {
         assert_eq!(transaction.hash().0, expected_digest);
         assert_eq!(
             transaction
-                .sighash(Nu7, HashType::ALL, Arc::new(Vec::new()), None)
+                .sighash(
+                    Nu7,
+                    HashType::ALL,
+                    Arc::new(Vec::new()),
+                    Arc::new(Vec::new()),
+                    None
+                )
                 .unwrap()
                 .0,
             expected_digest,
         );
         assert!(matches!(
-            transaction.sighash(Nu6_3, HashType::ALL, Arc::new(Vec::new()), None),
+            transaction.sighash(
+                Nu6_3,
+                HashType::ALL,
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+                None
+            ),
             Err(crate::Error::InvalidConsensusBranchId)
         ));
     }
+}
+
+/// NU8 has its own branch ID and activates on Regtest at the configured height.
+#[test]
+fn nu8_branch_id_and_configured_activation() {
+    use chrono::Duration;
+
+    use super::testnet::ConfiguredActivationHeights;
+
+    let _init_guard = zebra_test::init();
+
+    let branch_id = Nu8.branch_id().expect("NU8 has an assigned branch ID");
+    assert_eq!(u32::from(branch_id), 0x42e1_3092);
+    assert_eq!(NetworkUpgrade::try_from(0x42e1_3092).unwrap(), Nu8);
+    assert_eq!(Nu7.next_upgrade(), Some(Nu8));
+    assert_eq!(BranchId::try_from(branch_id).unwrap(), BranchId::Nu8);
+    assert_eq!(
+        NetworkUpgrade::from(zcash_protocol::consensus::NetworkUpgrade::Nu8),
+        Nu8
+    );
+
+    let activation_heights: ConfiguredActivationHeights =
+        serde_json::from_str(r#"{ "NU7": 10, "NU8": 20 }"#).unwrap();
+    assert_eq!(activation_heights.nu8, Some(20));
+
+    let without_nu8 = test_networks::with_activations(ConfiguredActivationHeights {
+        nu8: None,
+        ..activation_heights
+    });
+    assert_eq!(Nu8.activation_height(&without_nu8), None);
+
+    let regtest = test_networks::with_activations(activation_heights);
+    let nu8_height = block::Height(20);
+    assert_eq!(Nu8.activation_height(&regtest), Some(nu8_height));
+    assert_eq!(NetworkUpgrade::current(&regtest, nu8_height), Nu8);
+    assert_eq!(
+        NetworkUpgrade::current(&regtest, nu8_height.previous().unwrap()),
+        Nu7
+    );
+    assert_eq!(
+        ConsensusBranchId::current(&regtest, nu8_height),
+        Some(branch_id)
+    );
+    assert_eq!(
+        ConfiguredActivationHeights::from(regtest.activation_list()).nu8,
+        Some(20)
+    );
+
+    assert_eq!(Nu8.target_spacing(), Duration::seconds(25));
+    assert_eq!(Nu8.averaging_window(), Nu7.averaging_window());
+}
+
+/// Public Testnet switches consensus and transaction signing to NU8 at its agreed height.
+#[test]
+fn public_testnet_nu8_activation() -> Result<(), color_eyre::Report> {
+    let _test_guard = zebra_test::init();
+    let activation = block::Height(4_726_000);
+
+    for network in [
+        Network::new_default_testnet(),
+        testnet::Parameters::build().to_network()?,
+    ] {
+        assert_eq!(Nu8.activation_height(&network), Some(activation));
+
+        for (height, upgrade, branch) in [
+            (activation.previous()?, Nu7, BranchId::Nu7),
+            (activation, Nu8, BranchId::Nu8),
+        ] {
+            assert_eq!(NetworkUpgrade::current(&network, height), upgrade);
+            assert_eq!(BranchId::for_height(&network, height.0.into()), branch);
+        }
+    }
+
+    Ok(())
 }
 
 /// Public Testnet changes consensus and SDK transaction signing together at ZIP 259's height.
 #[test]
 fn public_testnet_nu7_activation() -> Result<(), color_eyre::Report> {
     use chrono::Duration;
-    use zcash_protocol::consensus::BranchId;
 
     use crate::{
         amount::Amount,
@@ -433,6 +519,8 @@ const NETWORK_UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     Nu6_3,
     #[cfg(any(test, feature = "zebra-test"))]
     Nu7,
+    #[cfg(any(test, feature = "zebra-test"))]
+    Nu8,
 ];
 
 #[test]
@@ -448,7 +536,9 @@ fn full_activation_list_contains_all_upgrades() {
     let network = Network::Mainnet;
     let full_list = network.full_activation_list();
 
-    assert_eq!(full_list.len(), NetworkUpgrade::iter().count());
+    // NU8 is unscheduled on Mainnet (no activation height committed), so it is absent from the
+    // full activation list even though it is always present in the iter.
+    assert_eq!(full_list.len(), NetworkUpgrade::iter().count() - 1);
 }
 
 /// Minimum difficulty keeps its historical start gate and strict timestamp boundary through NU7.
@@ -569,5 +659,88 @@ fn duration_between_heights_matches_per_block_sum() {
             block::Height(before_nu7.0 + 3 * 1152)
         ),
         Duration::days(2)
+    );
+}
+
+/// No release builds in a shielded pool freeze height until the freeze has been enforced.
+#[test]
+fn no_shielded_pool_freeze_height_is_built_in() {
+    let _init_guard = zebra_test::init();
+
+    for network in [
+        Mainnet,
+        Network::new_default_testnet(),
+        Network::new_regtest(Default::default()),
+    ] {
+        assert_eq!(
+            ShieldedPoolFreezes::builtin(&network),
+            ShieldedPoolFreezes::default(),
+            "{network}",
+        );
+    }
+}
+
+/// A pool is frozen from its freeze height, and its freeze applies only to transactions that use
+/// it.
+#[test]
+fn shielded_pool_freeze_applies_from_its_height() {
+    use crate::{shielded_pool::ShieldedPool::*, transaction::Transaction};
+
+    let _init_guard = zebra_test::init();
+
+    let freeze_height = block::Height(100);
+    let below = block::Height(99);
+    let above = block::Height(101);
+    let freezes = ShieldedPoolFreezes::default().with_configured_height(Sapling, freeze_height);
+    let freeze = ShieldedPoolFreeze {
+        height: freeze_height,
+        source: FreezeHeightSource::Configured,
+    };
+
+    assert_eq!(freezes.get(Sapling), Some(freeze));
+    assert_eq!(freezes.get(Orchard), None);
+    assert!(!freezes.is_frozen(Sapling, below));
+    assert!(freezes.is_frozen(Sapling, freeze_height));
+    assert!(freezes.is_frozen(Sapling, above));
+    assert!(!freezes.is_frozen(Orchard, above));
+
+    assert!(!freezes.is_freeze_height(below));
+    assert!(freezes.is_freeze_height(freeze_height));
+    assert!(!freezes.is_freeze_height(above));
+    assert_eq!(freezes.heights().collect::<Vec<_>>(), [freeze_height]);
+    assert_eq!(ShieldedPoolFreezes::default().heights().count(), 0);
+
+    let find = |kind: &dyn Fn(&Transaction) -> bool| {
+        crate::transaction::arbitrary::transactions_from_blocks(Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .find(|tx| kind(tx))
+            .expect("the Mainnet block test vectors have a transaction of each kind")
+    };
+    let sapling = find(&|tx| tx.uses_shielded_pool(Sapling));
+    let orchard = find(&|tx| tx.uses_shielded_pool(Orchard) && !tx.uses_shielded_pool(Sapling));
+
+    assert_eq!(freezes.frozen_pool_used_by(&sapling, below), None);
+    assert_eq!(
+        freezes.frozen_pool_used_by(&sapling, freeze_height),
+        Some((Sapling, freeze))
+    );
+    assert_eq!(
+        freezes.frozen_pool_used_by(&sapling, above),
+        Some((Sapling, freeze))
+    );
+    assert_eq!(freezes.frozen_pool_used_by(&orchard, above), None);
+
+    // A transaction that uses two frozen pools is reported in the first of them.
+    let both = find(&|tx| tx.uses_shielded_pool(Orchard) && tx.uses_shielded_pool(Sapling));
+    let all_frozen = freezes.with_configured_height(Orchard, below);
+    assert_eq!(
+        all_frozen.frozen_pool_used_by(&both, freeze_height),
+        Some((Sapling, freeze))
+    );
+    assert_eq!(
+        all_frozen
+            .frozen_pool_used_by(&both, below)
+            .map(|(pool, _)| pool),
+        Some(Orchard)
     );
 }

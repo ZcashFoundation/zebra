@@ -183,7 +183,8 @@ pub const FIND_BUSY_SERVING_PEER_WAIT_TIMEOUT: Duration = Duration::from_millis(
 pub const DEFAULT_CRAWL_NEW_PEER_INTERVAL: Duration = Duration::from_secs(61);
 
 /// The minimum time between re-adds of the initial peers, while the peer crawler has
-/// no outbound connections and no candidates ready to dial.
+/// no outbound connections or handshakes and no candidates ready to dial, or has had
+/// no established outbound connections for at least this interval.
 ///
 /// Each re-add resolves the DNS seeders and reloads the disk cache, and lets failed
 /// initial peers be attempted again after [`MIN_PEER_RECONNECTION_DELAY`].
@@ -321,6 +322,18 @@ pub const PEER_GET_ADDR_TIMEOUT: Duration = Duration::from_secs(8);
 /// With a fanout of 3, we were dropping a lot of responses, because the overall crawl timed out.
 pub const GET_ADDR_FANOUT: usize = 1;
 
+/// The maximum number of distinct block hashes retained from a peer's `getdata` request.
+///
+/// The inbound service uses the same limit when serving blocks. Additional block hashes are
+/// ignored before allocating and cloning the internal request.
+///
+/// This is the same as `zcashd`'s request limit:
+/// <https://github.com/zcash/zcash/blob/829dd94f9d253bb705f9e194f13cb8ca8e545e1e/src/main.h#L108>
+///
+/// (Zebra's outbound request limit is one block in transit per peer, because it fans out block
+/// requests to many peers instead of just a few peers.)
+pub const GETDATA_MAX_BLOCK_COUNT: usize = 16;
+
 /// The maximum number of addresses allowed in an `addr` or `addrv2` message.
 ///
 /// `addr`:
@@ -389,9 +402,9 @@ pub const TIMESTAMP_TRUNCATION_SECONDS: u32 = 30 * 60;
 /// The current protocol version typically changes before Mainnet and Testnet
 /// network upgrades.
 ///
-/// Advertise NU7 support on Mainnet and Testnet.
-/// See [ZIP 204](https://zips.z.cash/zip-0204#assigning-protocol-versions-to-network-upgrades).
-pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_190);
+/// Advertise the Testnet NU8 version until Mainnet has a scheduled NU8 height.
+/// See [ZIP 280](https://zips.z.cash/zip-0280#nu8-network-constants).
+pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_200);
 
 /// The default RTT estimate for peer responses.
 ///
@@ -440,7 +453,8 @@ pub const MAX_PEER_MISBEHAVIOR_SCORE: u32 = 100;
 /// The interval between flushes of batched peer misbehaviour updates into the address book.
 ///
 /// Misbehaviour updates are batched so peers can't keep the address book mutex locked by
-/// repeatedly sending invalid blocks or transactions.
+/// repeatedly sending invalid blocks or transactions. An update that bans a peer is sent right
+/// away, at most once per peer address and interval.
 #[cfg(not(test))]
 pub const MISBEHAVIOR_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -450,6 +464,12 @@ pub const MISBEHAVIOR_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 /// turn into a ban don't have to wait for a production flush cycle.
 #[cfg(test)]
 pub const MISBEHAVIOR_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long to suppress an outbound target after a nonce-reuse handshake failure.
+///
+/// A shared NAT or load balancer can route a later connection to a different node,
+/// and a peer can echo an observed nonce, so suppression must not be permanent.
+pub const SELF_CONNECTION_SUPPRESSION_DURATION: Duration = Duration::from_secs(3 * 60 * 60);
 
 /// The maximum number of banned IP addresses to be stored in-memory at any time.
 pub const MAX_BANNED_IPS: usize = 20_000;
