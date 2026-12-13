@@ -290,12 +290,14 @@ pub mod indexer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
-        /// Notifies listeners of mempool changes
+        /// Streams changes since subscription. There is no initial snapshot or replay.
         ///
-        /// If the subscriber falls behind the server's mempool change queue and misses
-        /// updates, the stream ends with `ABORTED`. The missed changes are not
-        /// replayed, so the client must resubscribe and rebuild its view of the
-        /// mempool from a fresh snapshot.
+        /// If the subscriber falls behind and misses updates, the stream ends with
+        /// `ABORTED`. On startup or reconnect, subscribe first and buffer changes
+        /// while fetching a fresh snapshot with JSON-RPC `getrawmempool` from the
+        /// same node. Apply buffered changes in order. Refresh the snapshot on tip
+        /// changes because a chain reset can clear the mempool without reporting
+        /// individual removals.
         ///
         /// If the server stops publishing mempool changes, for example during
         /// shutdown, the stream ends with `UNAVAILABLE`. If the client does not accept
@@ -422,12 +424,14 @@ pub mod indexer_server {
             >
             + std::marker::Send
             + 'static;
-        /// Notifies listeners of mempool changes
+        /// Streams changes since subscription. There is no initial snapshot or replay.
         ///
-        /// If the subscriber falls behind the server's mempool change queue and misses
-        /// updates, the stream ends with `ABORTED`. The missed changes are not
-        /// replayed, so the client must resubscribe and rebuild its view of the
-        /// mempool from a fresh snapshot.
+        /// If the subscriber falls behind and misses updates, the stream ends with
+        /// `ABORTED`. On startup or reconnect, subscribe first and buffer changes
+        /// while fetching a fresh snapshot with JSON-RPC `getrawmempool` from the
+        /// same node. Apply buffered changes in order. Refresh the snapshot on tip
+        /// changes because a chain reset can clear the mempool without reporting
+        /// individual removals.
         ///
         /// If the server stops publishing mempool changes, for example during
         /// shutdown, the stream ends with `UNAVAILABLE`. If the client does not accept

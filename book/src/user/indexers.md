@@ -67,6 +67,34 @@ transit.
   an isolated private network interface, and never expose it to untrusted
   networks.
 
+## Recover a live mempool view
+
+`MempoolChange` has no initial snapshot or replay. If your indexer falls
+behind and misses updates, Zebra sends the messages already queued for it
+and ends the stream with `ABORTED`. A stalled client can receive
+`DEADLINE_EXCEEDED`, and a publisher shutdown can produce `UNAVAILABLE`.
+
+On startup or whenever the stream ends, stop serving the old view and rebuild
+from the same Zebra node. Wait for its mempool to activate. During initial
+sync, the default `getrawmempool` call can return an empty list before the
+mempool is active.
+
+1. Subscribe to `ChainTipChange` and `MempoolChange`. Start buffering mempool
+   changes in a bounded queue.
+2. Read the best block hash with JSON-RPC `getbestblockhash` before and after
+   fetching the current transaction IDs with `getrawmempool`.
+3. Build a replacement set from those IDs. Apply buffered changes in order,
+   inserting `ADDED` IDs and removing `MINED` and `INVALIDATED` IDs. Ignore
+   duplicate insertions and removals of absent IDs.
+4. If the tip changed, either stream ended, or the queue lost updates,
+   discard the partial view and retry with backoff. Otherwise, publish the
+   replacement and keep applying changes.
+
+Refresh on tip changes. A chain reset can clear the mempool and recheck
+transactions without reporting each removal. The snapshot and stream have
+no shared sequence number, so reconcile periodically even at a stable tip.
+A transaction that entered and left during a gap may never appear.
+
 ## Concurrency and open file limits
 
 ### Indexer gRPC streams
