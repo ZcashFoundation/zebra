@@ -37,8 +37,9 @@ const PROGRESS_INTERVAL: u32 = 100_000;
     "the finalized block {hash} at height {} has a component in the {pool} pool, which is frozen \
      from height {} by a {} freeze height. This node followed a chain that the freeze rejects. \
      Resynchronize it from below height {}: delete the state cache directory, or copy the blocks \
-     below it to a new state with `zebrad copy-state --max-source-height {}`. If the network \
-     didn't enforce the freeze, see the freeze announcement for a replacement height",
+     below it to a new state with `zebrad copy-state --max-source-height {} --target-config-path \
+     <new-config>`, where `<new-config>` sets a different `state.cache_dir`. If the network didn't \
+     enforce the freeze, see the freeze announcement for a replacement height",
     height.0,
     freeze.height.0,
     freeze.source,

@@ -152,8 +152,11 @@ fn finalized_blocks_in_a_frozen_pool_are_refused() {
 
     let error = check(11, 0).expect_err("block 12 is in the frozen pool");
     assert_eq!(error, sapling_error(&state, 12, 11));
+    // Without a target config, `copy-state` copies into an ephemeral state that it deletes.
     assert!(
-        error.to_string().contains("--max-source-height 11"),
+        error
+            .to_string()
+            .contains("--max-source-height 11 --target-config-path <new-config>"),
         "{error}"
     );
     assert!(!record_path(&state).exists());
