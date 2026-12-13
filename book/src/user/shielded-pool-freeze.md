@@ -20,7 +20,7 @@ When a freeze announcement assigns a height, set it in the `[consensus]` section
 sapling = 4_000_000
 ```
 
-Zebra releases after 8.0.0-rc.0 have this setting. Earlier releases refuse to start with it in their config.
+Zebra releases after 8.0.0-rc.1 have this setting. Earlier releases refuse to start with it in their config.
 
 The keys are `sapling`, `orchard`, and `ironwood`, and each one is optional. `ZEBRA_CONSENSUS__SHIELDED_POOL_FREEZE_HEIGHTS__SAPLING=4000000` sets a height from the environment. The heights apply to the configured network, including Regtest and custom testnets.
 
