@@ -2,9 +2,8 @@
 
 use std::{
     collections::HashSet,
-    fmt,
     io::{self, ErrorKind},
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -39,11 +38,14 @@ use crate::{
 };
 
 mod cache_dir;
+mod initial_peers;
 
 #[cfg(test)]
 mod tests;
 
 pub use cache_dir::CacheDir;
+
+use initial_peers::{deserialize_peer_list, validate_initial_peers};
 
 /// The number of times Zebra will retry each initial peer's DNS resolution,
 /// before checking if any other initial peers have returned addresses.
@@ -732,55 +734,6 @@ impl Default for DConfig {
     }
 }
 
-/// Deserializes a peer list from a sequence, or from a comma-separated string,
-/// because environment variables cannot express a TOML array.
-///
-/// Peer addresses never contain commas. Entries are trimmed and empty ones
-/// dropped, so padding and trailing commas are harmless.
-fn deserialize_peer_list<'de, D>(deserializer: D) -> Result<IndexSet<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct PeerListVisitor;
-
-    impl<'de> de::Visitor<'de> for PeerListVisitor {
-        type Value = IndexSet<String>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a list of peer addresses, or a comma-separated string of them")
-        }
-
-        fn visit_str<E>(self, peers: &str) -> Result<Self::Value, E>
-        where
-            E: de::Error,
-        {
-            Ok(peers
-                .split(',')
-                .map(str::trim)
-                .filter(|peer| !peer.is_empty())
-                .map(String::from)
-                .collect())
-        }
-
-        fn visit_seq<A>(self, peers: A) -> Result<Self::Value, A::Error>
-        where
-            A: de::SeqAccess<'de>,
-        {
-            let peers: Vec<String> =
-                Vec::deserialize(de::value::SeqAccessDeserializer::new(peers))?;
-
-            Ok(peers
-                .iter()
-                .map(|peer| peer.trim())
-                .filter(|peer| !peer.is_empty())
-                .map(String::from)
-                .collect())
-        }
-    }
-
-    deserializer.deserialize_any(PeerListVisitor)
-}
-
 impl From<Arc<testnet::Parameters>> for DTestnetParameters {
     fn from(params: Arc<testnet::Parameters>) -> Self {
         Self {
@@ -924,22 +877,8 @@ impl<'de> Deserialize<'de> for Config {
             }
         };
 
-        // Only check the peers that `initial_peer_hostnames()` resolves, so the
-        // unused list and public seeds on Regtest still load as they did before.
-        let (field_name, peers) = match &network {
-            Network::Mainnet => ("initial_mainnet_peers", &initial_mainnet_peers),
-            Network::Testnet(_) => ("initial_testnet_peers", &initial_testnet_peers),
-        };
-        if let Some(peer) = peers
-            .iter()
-            .filter(|peer| !(network.is_regtest() && is_default_initial_peer(peer)))
-            .find(|peer| !is_valid_peer_addr(peer))
-        {
-            return Err(de::Error::custom(format!(
-                "invalid peer {peer:?} in {field_name}; Hint: peers must be an IPv4 address, \
-                 IPv6 address (with brackets), or DNS name, followed by a port"
-            )));
-        }
+        validate_initial_peers(&network, &initial_mainnet_peers, &initial_testnet_peers)
+            .map_err(de::Error::custom)?;
 
         let listen_addr = match listen_addr.parse::<SocketAddr>().or_else(|_| format!("{listen_addr}:{}", network.default_port()).parse()) {
             Ok(socket) => Ok(socket),
@@ -995,24 +934,6 @@ impl<'de> Deserialize<'de> for Config {
             max_connections_per_ip,
         })
     }
-}
-
-/// Returns true if `peer` has the `host:port` shape that peer resolution accepts.
-///
-/// This doesn't resolve DNS names, so a well-formed name can still fail to resolve.
-fn is_valid_peer_addr(peer: &str) -> bool {
-    // The resolver splits at the last `:`, so it accepts an unbracketed IPv6
-    // address followed by a port, which older configs use. A portless IPv6
-    // address leaves a host that isn't a complete address, so it's rejected.
-    peer.parse::<SocketAddr>().is_ok()
-        || peer.rsplit_once(':').is_some_and(|(host, port)| {
-            let is_dns_name = !host.is_empty()
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
-
-            (is_dns_name || host.parse::<Ipv6Addr>().is_ok()) && port.parse::<u16>().is_ok()
-        })
 }
 
 /// Returns true for a public DNS seed hostname, regardless of case, trailing dot, or port.
