@@ -280,13 +280,29 @@ impl TransactionTemplate<NegativeOrZero> {
             )))?;
         }
 
-        // Name the rejected pools when they are what leaves the miner address without a receiver.
+        // Name the rejected pools when they are what leaves the miner address without a receiver,
+        // and the frozen pools too when it takes both.
         if is_payable(&frozen_pools) && !is_payable(&excluded_pools) {
-            let pools = miner_params.rejected_pools.iter().map(ToString::to_string);
+            let join = |pools: &[ShieldedPool]| {
+                pools
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let (frozen, hint) = if is_payable(&miner_params.rejected_pools) {
+                (
+                    format!("the frozen shielded pools ({}) and ", join(&frozen_pools)),
+                    ". Use a unified address with a transparent receiver, or a receiver in a pool \
+                     that isn't frozen or rejected",
+                )
+            } else {
+                (String::new(), "")
+            };
             Err(TransactionError::CoinbaseConstruction(format!(
-                "the miner address has no receiver outside the rejected shielded pools ({}) at \
-                 height {}",
-                pools.collect::<Vec<_>>().join(", "),
+                "the miner address has no receiver outside {frozen}the rejected shielded pools \
+                 ({}) at height {}{hint}",
+                join(&miner_params.rejected_pools),
                 height.0,
             )))?;
         }

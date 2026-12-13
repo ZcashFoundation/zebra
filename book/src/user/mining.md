@@ -72,7 +72,7 @@ Once the configured network has an NU8 activation height, Zebra refuses to start
 
 [#shielded-pool-freezes]: #shielded-pool-freezes
 
-From the freeze height of a [shielded pool freeze](shielded-pool-freeze.md), coinbase transactions can't pay into the frozen pool. The coinbase transaction of a block template skips each `miner_address` receiver in a pool that is frozen at its height, like a receiver in a [rejected pool][#rejected-shielded-pools]. When the frozen pools leave no receiver to pay, `getblocktemplate` returns an error that names them, and Zebra logs a warning at startup with the first height where that happens. A Unified Address with a transparent receiver can always be paid.
+From the freeze height of a [shielded pool freeze](shielded-pool-freeze.md), coinbase transactions can't pay into the frozen pool. The coinbase transaction of a block template skips each `miner_address` receiver in a pool that is frozen at its height, like a receiver in a [rejected pool][#rejected-shielded-pools]. When the frozen pools, alone or with the rejected pools, leave no receiver to pay, `getblocktemplate` returns an error that names them, and Zebra logs a warning at startup with the first height where that happens. A Unified Address with a transparent receiver can always be paid.
 
 ### Extra coinbase data
 

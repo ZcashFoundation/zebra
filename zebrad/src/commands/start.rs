@@ -228,8 +228,8 @@ fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkE
 }
 
 /// Logs a warning if a shielded pool freeze leaves `mining.miner_address` without a receiver
-/// that a block template can pay from the freeze height, because the frozen pools have all its
-/// shielded receivers.
+/// that a block template can pay from the freeze height, because the frozen pools, alone or with
+/// the pools in `mempool.reject_shielded_pools`, have all its shielded receivers.
 ///
 /// From that height, `getblocktemplate` returns an error instead of a template.
 fn warn_if_frozen_pools_leave_miner_address_without_receiver(
@@ -240,21 +240,40 @@ fn warn_if_frozen_pools_leave_miner_address_without_receiver(
     let Ok(miner_params) = MinerParams::new(network, config.mining.clone()) else {
         return;
     };
+    let rejected_pools = &config.mempool.reject_shielded_pools;
 
-    if let Some((height, pools)) = miner_params
-        .first_height_frozen_pools_leave_without_receiver(network, shielded_pool_freezes)
+    if let Some((height, pools, is_rejection_needed)) = miner_params
+        .first_height_frozen_pools_leave_without_receiver(
+            network,
+            shielded_pool_freezes,
+            rejected_pools,
+        )
     {
-        warn!(
-            height = ?height,
-            "the frozen shielded pools ({}) leave mining.miner_address without a receiver that a \
-             block template can pay from height {}, so getblocktemplate will fail from that \
-             height. Use a unified address with a transparent receiver, or a receiver in a pool \
-             that isn't frozen",
+        let join = |pools: &[ShieldedPool]| {
             pools
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
-                .join(", "),
+                .join(", ")
+        };
+        let (with_rejected, or_rejected) = if is_rejection_needed {
+            (
+                format!(
+                    ", with the pools in mempool.reject_shielded_pools ({}),",
+                    join(rejected_pools)
+                ),
+                " or rejected",
+            )
+        } else {
+            (String::new(), "")
+        };
+        warn!(
+            height = ?height,
+            "the frozen shielded pools ({}){with_rejected} leave mining.miner_address without a \
+             receiver that a block template can pay from height {}, so getblocktemplate will fail \
+             from that height. Use a unified address with a transparent receiver, or a receiver in \
+             a pool that isn't frozen{or_rejected}",
+            join(&pools),
             height.0,
         );
     }

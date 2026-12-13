@@ -604,17 +604,21 @@ impl MinerParams {
         self.can_be_paid_outside(pools, orchard_pool, sapling_pool)
     }
 
-    /// Returns the lowest height from which `freezes` leave a coinbase transaction on `net` without
-    /// a receiver of the miner address to pay, with the pools frozen there, or `None` if they never
-    /// do.
+    /// Returns the lowest height from which `freezes`, alone or with the `rejected_pools`, leave a
+    /// coinbase transaction on `net` without a receiver of the miner address to pay, or `None` if
+    /// they never do.
     ///
-    /// This only counts heights where the address has a receiver that a coinbase transaction could
-    /// pay without the freezes, like the `getblocktemplate` error for frozen pools.
+    /// A coinbase transaction pays into neither the frozen pools nor the rejected pools. This only
+    /// counts heights where the address has a receiver outside the rejected pools alone, so the
+    /// freezes are always part of the reason. Along with the height, it returns the pools frozen
+    /// there, and whether the `rejected_pools` are part of the reason too, because the frozen pools
+    /// alone leave a receiver.
     pub fn first_height_frozen_pools_leave_without_receiver(
         &self,
         net: &Network,
         freezes: &ShieldedPoolFreezes,
-    ) -> Option<(block::Height, Vec<ShieldedPool>)> {
+        rejected_pools: &[ShieldedPool],
+    ) -> Option<(block::Height, Vec<ShieldedPool>, bool)> {
         let first_freeze_height = freezes.heights().min()?;
 
         // The receivers that a coinbase transaction can pay change only at freeze heights and at
@@ -629,13 +633,18 @@ impl MinerParams {
 
         heights.into_iter().find_map(|height| {
             let frozen_pools = freezes.frozen_pools(height);
+            let excluded_pools: Vec<ShieldedPool> =
+                frozen_pools.iter().chain(rejected_pools).copied().collect();
             let orchard_pool = orchard_receiver_pool(net, height);
             let sapling_pool = sapling_receiver_pool(net, height);
             let is_payable = |pools: &[ShieldedPool]| {
                 self.can_be_paid_outside(pools, orchard_pool, sapling_pool)
             };
 
-            (is_payable(&[]) && !is_payable(&frozen_pools)).then_some((height, frozen_pools))
+            (is_payable(rejected_pools) && !is_payable(&excluded_pools)).then(|| {
+                let is_rejection_needed = is_payable(&frozen_pools);
+                (height, frozen_pools, is_rejection_needed)
+            })
         })
     }
 
