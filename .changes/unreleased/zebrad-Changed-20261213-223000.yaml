@@ -1,4 +1,4 @@
 project: zebrad
 kind: Changed
-body: 'This release stops around 17 December 2026, 01:20 UTC, after Mainnet block 3,684,728, the same block as 7.0.0 and 7.2.0 and about 30 hours after 8.0.0-rc.1. It logs an end of support warning for the last day, from about 16 December (after block 3,681,272). Upgrade to the next release before it stops.'
+body: 'Moved the end of support to Mainnet block 3,684,728, around 17 December 2026, 01:20 UTC, the same block as 7.0.0 and 7.2.0 and about 30 hours after 8.0.0-rc.1. This release logs an end of support warning for the last day, from about 16 December (after block 3,681,272). It does not activate NU8 on Mainnet, so the following release is required before NU8 activates: upgrade to it before this release stops.'
 time: 2026-12-13T22:30:00.000000000Z
