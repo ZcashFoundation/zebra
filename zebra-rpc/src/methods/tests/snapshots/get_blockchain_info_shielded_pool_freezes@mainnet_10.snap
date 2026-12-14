@@ -49,6 +49,11 @@ expression: info
       "name": "NU6.3",
       "status": "pending"
     },
+    "42e13092": {
+      "activationheight": 3685000,
+      "name": "NU8",
+      "status": "pending"
+    },
     "4dec4df0": {
       "activationheight": 3146400,
       "name": "NU6.1",

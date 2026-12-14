@@ -124,6 +124,11 @@ expression: info
       "name": "NU7",
       "activationheight": 3543405,
       "status": "pending"
+    },
+    "42e13092": {
+      "name": "NU8",
+      "activationheight": 3685000,
+      "status": "pending"
     }
   },
   "consensus": {
