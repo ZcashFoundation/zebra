@@ -576,6 +576,112 @@ fn insert_error(tx: VerifiedUnminedTx) -> Option<MempoolError> {
         .err()
 }
 
+/// The mempool stores a transaction of up to 320,000 bytes, and rejects one byte more, whether or
+/// not the transaction carries post-quantum transparent inputs ([ZIP 273]).
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273#relay-policy
+#[test]
+fn mempool_limit_transaction_size() {
+    let _init_guard = zebra_test::init();
+
+    assert_eq!(policy::MAX_STANDARD_TX_SIZE, 320_000);
+
+    // Two PQ inputs whose scripts are each within the 166,912-byte per-input limit, sized so the
+    // whole serialized transaction is 320,000 vs 320,001 bytes.
+    let second_outpoint = OutPoint {
+        hash: transaction::Hash([0x34; 32]),
+        index: 0,
+    };
+    let pq_tx_of_size = |target_size: usize| -> VerifiedUnminedTx {
+        let first_len = 160_000;
+        let probe_second_len = 159_000;
+        let build = |second_len: usize| -> UnminedTx {
+            Arc::new(Transaction::test_v7(
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    transparent::PqInput {
+                        outpoint: PQ_OUTPOINT,
+                        sequence: u32::MAX,
+                        unlock_script: transparent::Script::new(&vec![0; first_len]),
+                    },
+                    transparent::PqInput {
+                        outpoint: second_outpoint,
+                        sequence: u32::MAX,
+                        unlock_script: transparent::Script::new(&vec![0; second_len]),
+                    },
+                ],
+                vec![transparent::PqOutput::new(
+                    Amount::try_from(10_000).expect("a valid amount"),
+                    bonsai_lock(0),
+                )],
+                LockTime::unlocked(),
+                Height(100),
+            ))
+            .into()
+        };
+        let probe = build(probe_second_len);
+        let second_len = probe_second_len + target_size - probe.size;
+        assert!(second_len <= policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE);
+        let unmined = build(second_len);
+        assert_eq!(unmined.size, target_size);
+        let fee = unmined.conventional_fee;
+        VerifiedUnminedTx::new(unmined, fee, 0, 2, Arc::new(Vec::new()))
+            .expect("the transaction pays its ZIP 317 fee")
+    };
+
+    let at_limit = pq_tx_of_size(policy::MAX_STANDARD_TX_SIZE);
+    let oversized = pq_tx_of_size(policy::MAX_STANDARD_TX_SIZE + 1);
+    assert_eq!(
+        check_standard_transaction_size(&at_limit.transaction),
+        Ok(())
+    );
+    assert_eq!(
+        check_standard_transaction_size(&oversized.transaction),
+        Err(NonStandardTransactionError::TransactionTooLarge),
+    );
+    assert_eq!(insert_error(at_limit), None);
+    assert_eq!(
+        insert_error(oversized),
+        Some(MempoolError::NonStandardTransaction(
+            NonStandardTransactionError::TransactionTooLarge
+        )),
+    );
+
+    // ZIP 273 applies the 320,000-byte limit to all transactions, including legacy transactions
+    // with no PQ inputs. Each standard P2PKH output serializes to 34 bytes.
+    let v4_with_outputs = |output_count: usize| -> VerifiedUnminedTx {
+        let output = transparent::Output::new(
+            Amount::try_from(10_000).expect("a valid amount"),
+            p2pkh_lock_script(&[0x11; 20]),
+        );
+        let unmined: UnminedTx = Arc::new(Transaction::test_v4(
+            Vec::new(),
+            vec![output; output_count],
+            LockTime::unlocked(),
+            Height(100),
+        ))
+        .into();
+        let fee = unmined.conventional_fee;
+        // Use 0 sigops so the 320,000-byte transaction size rule is tested independently of the
+        // 4,000-sigop limit.
+        VerifiedUnminedTx::new(unmined, fee, 0, 0, Arc::new(Vec::new()))
+            .expect("the transaction pays its ZIP 317 fee")
+    };
+    let legacy_under = v4_with_outputs(policy::MAX_STANDARD_TX_SIZE / 34 - 2);
+    assert!(legacy_under.transaction.size <= policy::MAX_STANDARD_TX_SIZE);
+    assert_eq!(insert_error(legacy_under), None);
+
+    let legacy_over = v4_with_outputs(policy::MAX_STANDARD_TX_SIZE / 34 + 1);
+    assert!(legacy_over.transaction.size > policy::MAX_STANDARD_TX_SIZE);
+    assert_eq!(
+        insert_error(legacy_over),
+        Some(MempoolError::NonStandardTransaction(
+            NonStandardTransactionError::TransactionTooLarge
+        )),
+    );
+}
+
 /// The mempool stores a PQ input script of up to 166,912 bytes, and rejects one byte more.
 /// The legacy scriptSig limit of 1,650 bytes doesn't apply to PQ inputs.
 #[test]

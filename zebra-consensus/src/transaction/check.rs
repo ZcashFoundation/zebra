@@ -823,6 +823,12 @@ pub const MAX_STANDARD_TX_SIGOPS: u32 = 4000;
 /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L92-L99>
 pub const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1650;
 
+/// The maximum serialized size in bytes of a standard mempool transaction.
+///
+/// Applies to all mempool transactions, including those without post-quantum inputs:
+/// <https://zips.z.cash/zip-0273#relay-policy>
+pub const MAX_STANDARD_TX_SIZE: usize = 320_000;
+
 /// The maximum size in bytes of the input script of a standard post-quantum (PQ) input: 163 KiB.
 ///
 /// Twenty signature pushes and the largest pushed body take 166,303 bytes. Rounding up to the
