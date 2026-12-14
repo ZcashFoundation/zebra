@@ -108,7 +108,7 @@ fn nu8_peer_versions_follow_zip_280() {
         Version::min_specified_for_upgrade(&testnet, Nu8),
         Version(170_200)
     );
-    assert_eq!(CURRENT_NETWORK_PROTOCOL_VERSION, Version(170_200));
+    assert_eq!(CURRENT_NETWORK_PROTOCOL_VERSION, Version(170_210));
 
     let activation = Nu8
         .activation_height(&testnet)
