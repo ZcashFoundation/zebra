@@ -5,7 +5,7 @@ use derive_new::new;
 use jsonrpsee::core::RpcResult;
 use zcash_address::{
     unified::{self, Encoding},
-    ToAddress, ZcashAddress,
+    ParseError, ToAddress, ZcashAddress,
 };
 use zebra_chain::{
     parameters::{Network, NetworkKind},
@@ -48,24 +48,34 @@ impl ValidateAddressResponse {
 ///
 /// The longest valid Base58Check address is a Sprout address, at 95 characters. Sapling and TEX
 /// addresses are shorter, so only a Unified Address can be longer than this.
-pub(crate) const MAX_NON_UNIFIED_ADDRESS_STRING_LEN: usize = 128;
+pub const MAX_NON_UNIFIED_ADDRESS_STRING_LEN: usize = 128;
 
 /// Parses an address string from an untrusted source, in time linear in its length.
 ///
-/// Returns the same result as [`ZcashAddress::from_str`](std::str::FromStr::from_str), which
+/// Returns the same address as [`ZcashAddress::from_str`](std::str::FromStr::from_str), which
 /// ignores leading and trailing whitespace, but never attempts to Base58-decode a long string:
 /// Base58 decoding takes quadratic time in the length of the string, and the checksum is only
 /// verified after the whole string is decoded.
-pub(crate) fn parse_zcash_address(raw_address: &str) -> Option<ZcashAddress> {
+///
+/// # Errors
+///
+/// Returns the same error as `ZcashAddress::from_str` for a string of at most
+/// [`MAX_NON_UNIFIED_ADDRESS_STRING_LEN`] bytes after trimming. A longer string that is not a
+/// Unified Address is [`ParseError::NotZcash`].
+pub fn parse_zcash_address(raw_address: &str) -> Result<ZcashAddress, ParseError> {
     let address = raw_address.trim();
 
     if address.len() <= MAX_NON_UNIFIED_ADDRESS_STRING_LEN {
-        return address.parse().ok();
+        return address.parse();
     }
 
-    let (network, _revision, address) = unified::Address::decode(address).ok()?;
-
-    Some(ZcashAddress::from_unified(network, address))
+    match unified::Address::decode(address) {
+        Ok((network, _revision, address)) => Ok(ZcashAddress::from_unified(network, address)),
+        Err(unified::ParseError::NotUnified | unified::ParseError::UnknownPrefix(_)) => {
+            Err(ParseError::NotZcash)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Checks if a zcash transparent address of type P2PKH, P2SH or TEX is valid.
@@ -74,7 +84,7 @@ pub fn validate_address(
     network: Network,
     raw_address: String,
 ) -> RpcResult<ValidateAddressResponse> {
-    let Some(address) = parse_zcash_address(&raw_address) else {
+    let Ok(address) = parse_zcash_address(&raw_address) else {
         return Ok(ValidateAddressResponse::invalid());
     };
 
@@ -150,7 +160,7 @@ mod tests {
             4 * 1024 * 1024,
         ] {
             for address in ["9".repeat(len), padded(&"9".repeat(len))] {
-                assert_eq!(parse_zcash_address(&address), None);
+                assert_eq!(parse_zcash_address(&address), Err(ParseError::NotZcash));
 
                 assert_eq!(
                     validate_address(Network::Mainnet, address.clone()),
@@ -180,8 +190,8 @@ mod tests {
                 .parse::<ZcashAddress>()
                 .expect("test vector is a valid address");
 
-            assert_eq!(parse_zcash_address(address), Some(expected.clone()));
-            assert_eq!(parse_zcash_address(&padded(address)), Some(expected));
+            assert_eq!(parse_zcash_address(address), Ok(expected.clone()));
+            assert_eq!(parse_zcash_address(&padded(address)), Ok(expected));
         }
 
         for address in [P2PKH.to_string(), padded(P2PKH)] {
