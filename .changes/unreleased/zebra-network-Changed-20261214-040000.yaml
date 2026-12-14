@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Changed
+body: Raised the advertised peer protocol version from `170200` to `170210` so peers can negotiate the Mainnet NU8 minimum.
+time: 2026-12-14T04:00:00.000000000Z
