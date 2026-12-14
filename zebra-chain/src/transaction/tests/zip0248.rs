@@ -388,6 +388,58 @@ fn v7_has_no_shared_sighash() {
     ));
 }
 
+/// ZIP 248 defines V7 transparent signature digests only for `SIGHASH_ALL`, so `Transaction::sighash`
+/// rejects any other `HashType` instead of silently returning the `SIGHASH_ALL` digest.
+#[test]
+fn v7_transparent_sighash_requires_sighash_all() {
+    let _init_guard = zebra_test::init();
+
+    let vector = &tx::TEST_VECTORS[0];
+    assert_eq!(vector.scenario, "transparent_1in_1out");
+    let tx: Transaction = vector.tx.zcash_deserialize_into().expect("valid vector");
+    let prev_outputs = Arc::new(vec![transparent::Output {
+        value: vector.amounts[0].try_into().expect("valid amount"),
+        lock_script: transparent::Script::new(vector.script_pubkeys[0]),
+    }]);
+    let pq_spent = Arc::new(Vec::new());
+    let script_code = vector.script_pubkeys[0].to_vec();
+
+    let all_digest = tx
+        .sighash(
+            NetworkUpgrade::Nu8,
+            HashType::ALL,
+            prev_outputs.clone(),
+            pq_spent.clone(),
+            Some((0, script_code.clone())),
+        )
+        .expect("SIGHASH_ALL is supported on V7 transparent inputs");
+    assert_eq!(all_digest.0, vector.transparent_sighashes[0]);
+
+    for hash_type in [
+        HashType::NONE,
+        HashType::SINGLE,
+        HashType::ANYONECANPAY,
+        HashType::ALL_ANYONECANPAY,
+        HashType::NONE_ANYONECANPAY,
+        HashType::SINGLE_ANYONECANPAY,
+    ] {
+        let result = tx.sighash(
+            NetworkUpgrade::Nu8,
+            hash_type,
+            prev_outputs.clone(),
+            pq_spent.clone(),
+            Some((0, script_code.clone())),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(Error::Conversion(ref msg)) if msg == "V7 transparent inputs only support SIGHASH_ALL"
+            ),
+            "expected Err for {hash_type:?}, got {result:?}"
+        );
+    }
+}
+
 /// Every truncation of a V7 transaction is an end of file error.
 #[test]
 fn truncated_v7_is_an_eof_error() {
