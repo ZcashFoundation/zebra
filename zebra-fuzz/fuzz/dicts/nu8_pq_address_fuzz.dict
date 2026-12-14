@@ -1,0 +1,9 @@
+# libFuzzer dictionary for ZIP 273 post-quantum lookup strings (ZIP 316 Revision 2 "tu" addresses)
+hrp_mainnet="tu1"
+hrp_testnet="tutest1"
+hrp_regtest="turegtest1"
+hrp_mainnet_upper="TU1"
+hrp_testnet_upper="TUTEST1"
+hrp_regtest_upper="TUREGTEST1"
+hrp_r0_mainnet="u1"
+hrp_r0_testnet="utest1"
