@@ -126,6 +126,10 @@ mod tests {
         "zs1z7rejlpsa98s2rrrfkwmaxu53e4ue0ulcrw0h4x5g8jl04tak0d3mm47vdtahatqrlkngh9slya";
     const UNIFIED: &str = "u1c4ndwzy9hx70zjdtq4qt4x3c7zm0fnh85g9thsc8sunjcpk905w898pdvw82gdpj2p0mggs9tm23u6mzwk3xn4q25fq4czglssz5l6rlj268wfamxn7z4pvmgxwfl55xf0ua2u03afw66579fplkh8mvx2tp6t8er3zvvvtvf8e43mjv7n32st3zpvamfpvmxdrnzesakax8jrq3l3e";
 
+    /// A ZIP 316 Revision 2 Unified Address with a receiver of typecode 0x04, the transparent
+    /// receiver type of the draft Post-Quantum Transparent Protocol.
+    const UNIFIED_R2_PQ: &str = "tutest1zrphze6tmkl60jytvaj5cp088kzlz6t698ey8m5ym9an9d03spemy6pjssejp8485mspu0d8wws84namazud8edmhe55z25hcauuhc4uy5hqew5t5kjq24a2xc5x7w9k93p85ddp0m5d3qxvuagm4td39yn4vgzh";
+
     /// Returns `address` with more surrounding whitespace than the Base58Check length bound.
     fn padded(address: &str) -> String {
         let padding = "\n".repeat(MAX_NON_UNIFIED_ADDRESS_STRING_LEN + 1);
@@ -169,7 +173,9 @@ mod tests {
         assert!(SPROUT.len() <= MAX_NON_UNIFIED_ADDRESS_STRING_LEN);
         assert!(UNIFIED.len() > MAX_NON_UNIFIED_ADDRESS_STRING_LEN);
 
-        for address in [P2PKH, TEX, SPROUT, SAPLING, UNIFIED] {
+        assert!(UNIFIED_R2_PQ.len() > MAX_NON_UNIFIED_ADDRESS_STRING_LEN);
+
+        for address in [P2PKH, TEX, SPROUT, SAPLING, UNIFIED, UNIFIED_R2_PQ] {
             let expected = address
                 .parse::<ZcashAddress>()
                 .expect("test vector is a valid address");
@@ -184,6 +190,28 @@ mod tests {
 
             assert!(response.is_valid);
             assert_eq!(response.address, Some(address));
+        }
+
+        // The bound does not change what the RPCs return for a Revision 2 address either.
+        for address in [UNIFIED_R2_PQ.to_string(), padded(UNIFIED_R2_PQ)] {
+            let expected = match address
+                .parse::<ZcashAddress>()
+                .expect("test vector is a valid address")
+                .convert::<primitives::Address>()
+            {
+                Ok(_) => ZValidateAddressResponse {
+                    is_valid: true,
+                    address: Some(address.clone()),
+                    address_type: Some(ZValidateAddressType::Unified),
+                    is_mine: Some(false),
+                },
+                Err(_) => ZValidateAddressResponse::invalid(),
+            };
+
+            assert_eq!(
+                z_validate_address(Network::new_default_testnet(), address),
+                Ok(expected)
+            );
         }
 
         for (address, address_type) in [
