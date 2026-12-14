@@ -746,7 +746,7 @@ async fn the_mempool_limits_whole_transaction_size_to_320_000_bytes() {
 #[tokio::test]
 async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     use crate::transaction::{tests::PQ_OFFLOAD_THREADS, BlockRequest, BlockTxVerifier};
-    use std::{future::Future, sync::Mutex, thread::ThreadId};
+    use std::{future::Future, sync::mpsc, thread::ThreadId};
     use tower::Service;
     use zebra_chain::{
         serialization::{DateTime32, ZcashSerialize},
@@ -755,12 +755,10 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     };
 
     async fn record_offloads<F: Future>(future: F) -> (F::Output, Vec<(ThreadId, Option<usize>)>) {
-        let recorded = Arc::new(Mutex::new(Vec::new()));
-        let output = PQ_OFFLOAD_THREADS.scope(recorded.clone(), future).await;
-        let threads = recorded
-            .lock()
-            .expect("test thread recorder mutex is not poisoned")
-            .clone();
+        let (sender, receiver) = mpsc::channel();
+        let output = PQ_OFFLOAD_THREADS.scope(sender, future).await;
+        // Each job sends before it returns its result, so every record is already in the channel.
+        let threads = receiver.try_iter().collect();
         (output, threads)
     }
 
