@@ -165,6 +165,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "nu8_freeze_and_rules_fuzz"
+path = "fuzz_targets/nu8_freeze_and_rules_fuzz.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "ironwood_value_balance_codec_fuzz"
 path = "fuzz_targets/ironwood_value_balance_codec_fuzz.rs"
 test = false

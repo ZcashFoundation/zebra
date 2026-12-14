@@ -18,7 +18,7 @@ target; see [Running locally](#running-locally).
 zebra-fuzz/
 └── fuzz/                    # cargo-fuzz crate, a member of Zebra's workspace
     ├── Cargo.toml
-    ├── fuzz_targets/        # 18 targets, one file each
+    ├── fuzz_targets/        # 19 targets, one file each
     ├── dicts/               # libFuzzer dictionaries, named <target>.dict
     ├── src/                 # oracles shared by targets, with unit tests
     ├── seed_gen.rs          # helper binary, not a fuzz target
@@ -47,14 +47,15 @@ time and the debug information available in crash stack traces.
 
 ## The `fuzzing` feature
 
-Six of the targets need two modules that are private in normal builds. Rather
+Seven of the targets need three modules that are private in normal builds. Rather
 than making them public unconditionally, `zebra-network` and `zebra-consensus`
-each declare a `fuzzing` feature that changes only the visibility of one module:
+each declare a `fuzzing` feature that changes only the visibility of modules:
 
 | Crate | Module | Used by |
 | --- | --- | --- |
 | `zebra-network` | `protocol` | `p2p_message_parse`, `p2p_deep_fuzz`, `addr_message_fuzz` |
 | `zebra-consensus` | `block` | `equihash_fuzz`, `block_deserialize`, `block_deep_fuzz` |
+| `zebra-consensus` | `transaction::epoch` | `nu8_freeze_and_rules_fuzz` |
 
 The feature is **off by default** on the node crates and activates no
 dependencies. Building the fuzz package enables it, including in a whole
@@ -88,6 +89,7 @@ semver guarantee.
 | `v6_transaction_fuzz` | NU6.3 v6 transaction wire decode ↔ encode round-trip |
 | `v6_transaction_semantic_fuzz` | The parsed v6 transaction driven through accessors and consensus structure checks |
 | `v7_transaction_fuzz` | ZIP 248 (V7): Zebra's V7 framer against `zcash_primitives`' parser, parse-time checks against the V7 consensus rules, round-trip canonicality, and the `SigHasher` position mapping. Digests come from `zcash_primitives` itself, so this target can't detect a disagreement with another ZIP 248 implementation |
+| `nu8_freeze_and_rules_fuzz` | Shielded pool freezes (#12826): with fuzzed freeze heights, nothing that the block verifier's mempool reuse skips may change inside a `VerificationRulesEpoch`; a freeze rejects transactions that use its pool; ZIP 219 is inactive before NU8; the V7 transparent delta check; ZIP 317 fee consistency |
 | `ironwood_value_balance_codec_fuzz` | `ValueBalance` on-disk state record codec, which grew a 48-byte form under NU6.3 |
 
 Only panics, aborts, and broken invariants are bugs. Parser errors on malformed
@@ -199,7 +201,7 @@ cargo check --locked -p zebra-fuzz-targets --all-targets
    silently ships nothing if it does not match. This is why the transaction
    token dictionary appears four times under four target names rather than once
    under a shared name.
-3. Prefer public APIs. The `fuzzing` feature exists only for the two modules
+3. Prefer public APIs. The `fuzzing` feature exists only for the modules
    listed above; widening it is a change to Zebra's API surface and should be
    discussed first.
 

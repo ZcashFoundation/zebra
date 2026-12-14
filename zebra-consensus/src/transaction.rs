@@ -43,7 +43,12 @@ use zebra_state as zs;
 use crate::{error::TransactionError, primitives, script, BoxError};
 
 pub mod check;
+// Fuzzing switch: expose `epoch::VerificationRulesEpoch` to the shielded pool freeze fuzz
+// harness. Private in normal builds; public only under `fuzzing`.
+#[cfg(not(feature = "fuzzing"))]
 mod epoch;
+#[cfg(feature = "fuzzing")]
+pub mod epoch;
 #[cfg(test)]
 pub(crate) mod tests;
 
