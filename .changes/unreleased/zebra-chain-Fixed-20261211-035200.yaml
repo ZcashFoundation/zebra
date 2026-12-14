@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Fixed
+body: 'Fixed configured Testnets that inherit the post-NU6.1 funding stream height range continuing to pay `MajorGrants` after an NU8 activation before the stream expires; `ParametersBuilder` now redirects that share to `FutureDevAndLegalDefenseFund` from NU8 per [ZIP 1018](https://zips.z.cash/zip-1018) while leaving public Testnet and explicit custom height ranges unchanged.'
+time: 2026-12-11T03:52:00.000000000Z

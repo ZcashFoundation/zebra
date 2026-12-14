@@ -115,15 +115,15 @@ impl zcash_address::TryFromAddress for Address {
                 unified::Receiver::P2sh(data) => {
                     transparent = Some(transparent::Address::from_script_hash(network, data));
                 }
-                // A post-quantum (PQ) receiver is valid in a Unified Address ([ZIP 273]), but
-                // this type has no field for it, so it is skipped. A PQ-only address converts
-                // to a Unified Address without receivers that this type can name.
+                // Post-quantum (PQ) receivers ([ZIP 273]) and unrecognized receiver typecodes
+                // ([ZIP 316]) are valid in a Unified Address, and consumers must ignore receiver
+                // typecodes they do not recognize. This type has no field for them, so they are
+                // skipped; an address with only PQ or unrecognized receivers converts to a Unified
+                // Address without receivers that this type can name.
                 //
                 // [ZIP 273]: https://zips.z.cash/zip-0273
-                unified::Receiver::PqP2sh(_) => {}
-                unified::Receiver::Unknown { .. } => {
-                    return Err(BoxError::from("Unsupported receiver in a Unified Address.").into());
-                }
+                // [ZIP 316]: https://zips.z.cash/zip-0316
+                unified::Receiver::PqP2sh(_) | unified::Receiver::Unknown { .. } => {}
             }
         }
 
@@ -255,6 +255,59 @@ mod tests {
                 .expect("the address parses")
                 .convert::<Address>()
                 .expect("the address converts");
+
+            let Address::Unified {
+                orchard,
+                sapling,
+                transparent,
+                ..
+            } = address
+            else {
+                panic!("a Unified Address converts to Address::Unified: {encoded}");
+            };
+            assert_eq!(orchard.is_some(), has_orchard, "{encoded}");
+            assert!(sapling.is_none(), "{encoded}");
+            assert!(transparent.is_none(), "{encoded}");
+        }
+    }
+
+    /// ZIP 316 and ZIP 273 require consumers to ignore unrecognized receiver typecodes in a
+    /// Unified Address, whether paired with known receivers or with only post-quantum receivers.
+    #[test]
+    fn a_unified_address_with_an_unknown_receiver_converts() {
+        use crate::parameters::NetworkKind;
+
+        let _init_guard = zebra_test::init();
+
+        let (_, _, orchard_ua) =
+            unified::Address::decode(ORCHARD_UA).expect("the test vector is a Unified Address");
+        let orchard = orchard_ua
+            .items()
+            .into_iter()
+            .find(|item| matches!(item, Receiver::Orchard(_)))
+            .expect("the test vector has an Orchard receiver");
+        let pq = Receiver::PqP2sh(PqP2shReceiver::from_parts(PqScheme::BONSAI, [7; 32]));
+        let unknown = Receiver::Unknown {
+            typecode: 0x05,
+            data: vec![0xab; 32],
+        };
+
+        for (items, has_orchard) in [
+            (vec![orchard, pq.clone(), unknown.clone()], true),
+            (vec![pq, unknown.clone()], false),
+            (vec![unknown], false),
+        ] {
+            let encoded = encode(items);
+            let address = encoded
+                .parse::<ZcashAddress>()
+                .expect("the address parses")
+                .convert::<Address>()
+                .expect("unrecognized receivers must be ignored per ZIP 316");
+
+            assert_eq!(address.network(), NetworkKind::Mainnet);
+            assert!(!address.is_script_hash());
+            assert!(!address.is_transparent());
+            assert_eq!(address.payment_address(), None);
 
             let Address::Unified {
                 orchard,
