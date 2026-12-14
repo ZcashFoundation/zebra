@@ -633,7 +633,7 @@ impl Default for ParametersBuilder {
                 super::TESTNET_TEMPORARY_ORCHARD_DISABLING_SOFT_FORK_HEIGHT,
             ),
         };
-        builder.update_funding_stream_end_height();
+        builder.update_inherited_funding_streams();
         builder
     }
 }
@@ -779,7 +779,7 @@ impl ParametersBuilder {
         // Height(0) must be reserved for the `NetworkUpgrade::Genesis`.
         self.activation_heights.split_off(&Height(1));
         self.activation_heights.extend(activation_heights);
-        self.update_funding_stream_end_height();
+        self.update_inherited_funding_streams();
 
         Ok(self)
     }
@@ -798,10 +798,18 @@ impl ParametersBuilder {
     /// of the extra streams requires a default value.
     pub fn with_funding_streams(mut self, funding_streams: Vec<ConfiguredFundingStreams>) -> Self {
         let nu7 = self.nu7_activation_height();
+        let nu8 = self.nu8_activation_height();
+        let funding_streams_len = funding_streams.len();
+        let mut fdldf_split_streams = None;
+
         self.funding_streams = funding_streams
             .into_iter()
             .enumerate()
             .map(|(idx, streams)| {
+                let is_inherited_post_nu6_1_range = funding_streams_len
+                    == testnet::FUNDING_STREAMS.len()
+                    && idx + 1 == testnet::FUNDING_STREAMS.len()
+                    && streams.height_range.is_none();
                 let mut default_streams = testnet::FUNDING_STREAMS.get(idx).cloned();
                 if idx + 1 == testnet::FUNDING_STREAMS.len() {
                     if let Some(streams) = &mut default_streams {
@@ -811,9 +819,17 @@ impl ParametersBuilder {
                         ));
                     }
                 }
-                streams.convert_with_default(default_streams)
+                let converted = streams.convert_with_default(default_streams);
+                if is_inherited_post_nu6_1_range {
+                    let (grants, fdldf) = converted.with_fdldf_split(nu8);
+                    fdldf_split_streams = fdldf;
+                    grants
+                } else {
+                    converted
+                }
             })
             .collect();
+        self.funding_streams.extend(fdldf_split_streams);
         self.should_lock_funding_stream_address_period = true;
         self
     }
@@ -1057,27 +1073,49 @@ impl ParametersBuilder {
         Ok(())
     }
 
-    /// Returns NU7's activation height without constructing or cloning a network.
+    /// Returns `target`'s activation height without constructing or cloning a network.
     ///
     /// Like [`NetworkUpgrade::activation_height`], this is the height of the first configured
-    /// upgrade from NU7 onward: a later upgrade activates NU7 implicitly when NU7 is omitted or
-    /// shares its height, because the activation list keeps one upgrade per height.
-    fn nu7_activation_height(&self) -> Option<Height> {
+    /// upgrade from `target` onward: a later upgrade activates `target` implicitly when `target`
+    /// is omitted or shares its height, because the activation list keeps one upgrade per height.
+    fn activation_height(&self, target: NetworkUpgrade) -> Option<Height> {
         self.activation_heights
             .iter()
-            .find_map(|(&height, &upgrade)| (upgrade >= NetworkUpgrade::Nu7).then_some(height))
+            .find_map(|(&height, &upgrade)| (upgrade >= target).then_some(height))
     }
 
-    /// Keeps inherited ranges normalized before compatibility checks and serialization.
+    fn nu7_activation_height(&self) -> Option<Height> {
+        self.activation_height(NetworkUpgrade::Nu7)
+    }
+
+    fn nu8_activation_height(&self) -> Option<Height> {
+        self.activation_height(NetworkUpgrade::Nu8)
+    }
+
+    /// Keeps inherited ranges normalized for NU7 ([ZIP 214]) and NU8 ([ZIP 1018]) before
+    /// compatibility checks and serialization.
     /// Called only before explicit funding streams lock the activation schedule.
-    fn update_funding_stream_end_height(&mut self) {
+    ///
+    /// [ZIP 214]: https://zips.z.cash/zip-0214
+    /// [ZIP 1018]: https://zips.z.cash/zip-1018
+    fn update_inherited_funding_streams(&mut self) {
+        if self.funding_streams.is_empty() {
+            return;
+        }
+
         let nu7 = self.nu7_activation_height();
-        if let Some(streams) = self.funding_streams.last_mut() {
-            streams.set_end_height(nu7_funding_stream_end_height(
+        let nu8 = self.nu8_activation_height();
+        let mut funding_streams = testnet::FUNDING_STREAMS.clone();
+        if let Some(mut post_nu6_1) = funding_streams.pop() {
+            post_nu6_1.set_end_height(nu7_funding_stream_end_height(
                 testnet::POST_NU6_1_FUNDING_STREAM_END_HEIGHT,
                 nu7,
             ));
+            let (grants, fdldf) = post_nu6_1.with_fdldf_split(nu8);
+            funding_streams.push(grants);
+            funding_streams.extend(fdldf);
         }
+        self.funding_streams = funding_streams;
     }
 
     /// Converts the builder to a [`Parameters`] struct

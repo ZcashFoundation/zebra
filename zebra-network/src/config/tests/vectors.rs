@@ -764,3 +764,42 @@ fn compact_block_relay_uses_the_zip_service_bit_and_option_name() {
     toml::from_str::<Config>("experimental_early_block_relay = true")
         .expect_err("the experimental option name is not accepted");
 }
+
+#[test]
+fn configured_testnet_nu8_fdldf_split_survives_config_roundtrip() {
+    let _init_guard = zebra_test::init();
+
+    let mut activation_heights: testnet::ConfiguredActivationHeights =
+        Network::new_default_testnet().activation_list().into();
+    activation_heights.nu8 = Some(4_470_000);
+
+    let config = Config {
+        network: testnet::Parameters::build()
+            .with_network_magic(Magic([0x4e, 0x55, 0x38, 0x01]))
+            .expect("valid magic")
+            .with_activation_heights(activation_heights)
+            .expect("valid activation heights")
+            .to_network()
+            .expect("valid configured Testnet"),
+        initial_testnet_peers: [].into(),
+        ..Config::default()
+    };
+
+    assert_eq!(config.network.all_funding_streams().len(), 4);
+    assert!(config
+        .network
+        .funding_streams(Height(4_469_999))
+        .expect("pre-NU8 stream active")
+        .recipient(FundingStreamReceiver::MajorGrants)
+        .is_some());
+    assert!(config
+        .network
+        .funding_streams(Height(4_470_000))
+        .expect("NU8 stream active")
+        .recipient(FundingStreamReceiver::FutureDevAndLegalDefenseFund)
+        .is_some());
+
+    let serialized = toml::to_string(&config).expect("config serializes");
+    let deserialized: Config = toml::from_str(&serialized).expect("config deserializes");
+    assert_eq!(config, deserialized);
+}
