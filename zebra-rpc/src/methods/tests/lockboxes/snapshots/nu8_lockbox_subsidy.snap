@@ -3,6 +3,7 @@ source: zebra-rpc/src/methods/tests/lockboxes/vectors.rs
 expression: response
 ---
 {
+  "fundingstreams": [],
   "lockboxstreams": [
     {
       "recipient": "Lockbox NU6",
