@@ -26,6 +26,7 @@ expression: get_block_subsidy
       "address": "t2Gvxv2uNM7hbbACjNox4H6DjByoKZ2Fa3P"
     }
   ],
+  "lockboxstreams": [],
   "miner": 2.5,
   "founders": 0.0,
   "fundingstreamstotal": 0.625,
