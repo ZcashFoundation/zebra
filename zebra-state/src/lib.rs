@@ -50,7 +50,7 @@ pub use constants::{
 pub use error::{
     AwaitUtxoError, BlockReadError, BoxError, CloneError, CommitBlockError,
     CommitCheckpointVerifiedError, CommitSemanticallyVerifiedError, DuplicateNullifierError,
-    StateInitError, ValidateContextError,
+    PreciousError, StateInitError, ValidateContextError,
 };
 pub use request::{
     AwaitUtxoRequest, CheckpointVerifiedBlock, CommitSemanticallyVerifiedBlockRequest,
