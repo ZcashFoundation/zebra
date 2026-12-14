@@ -595,7 +595,7 @@ proptest! {
 
         let input_sizes: Vec<InputSize> = inputs
             .iter()
-            .map(|input| InputSize::Known(input.zcash_serialized_size()))
+            .map(|input| InputSize::Legacy(input.zcash_serialized_size()))
             .collect();
         let output_sizes: Vec<usize> = outputs
             .iter()
