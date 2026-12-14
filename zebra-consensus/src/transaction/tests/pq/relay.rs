@@ -24,7 +24,7 @@ use zebra_state as zs;
 use super::{
     amount, body_with_checks, exceeds_check_budget, lock_to, network, output, pq_coin, pq_funding,
     signed_spend_with_body, standard_pq_spend, state, verify_block, verify_in_mempool, Spend, KEY,
-    LEGACY_OUTPOINT, NU8, OP_CHECKPQSIG, OP_DROP, OP_TRUE,
+    NU8, OP_CHECKPQSIG, OP_DROP, OP_TRUE,
 };
 use crate::{
     error::TransactionError,
@@ -207,12 +207,13 @@ async fn the_nu8_boundary_resets_the_mempool_and_gates_pq_spends_across_a_reorg(
     }
 }
 
-/// A mempool PQ input spends only a coin in the best chain, not the PQ output of a transaction in
-/// the mempool. The verifier finds the coin of the legacy input in the best chain, fails the PQ
-/// input with `PqInputNotInBestChain`, and never asks the mempool for the PQ coin. An honest peer
-/// whose tip is ahead can send such a spend, so its misbehavior score is 0.
+/// A mempool PQ input can spend the PQ output of an unmined transaction in the mempool per
+/// ZIP 273. The verifier queries `AwaitOutput` for the missing PQ coin, verifies the PQ input
+/// against the returned `CreatedOutput::Pq`, and reports the outpoint in `spent_mempool_outpoints`.
+/// If the mempool reports a legacy output at that outpoint, the verifier rejects the transaction
+/// with `PqInputSpendsLegacyCoin` (score 100).
 #[tokio::test]
-async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
+async fn a_mempool_pq_input_spends_an_unmined_pq_coin() {
     let _init_guard = zebra_test::init();
 
     // The funding transaction has no legacy outputs, so its PQ output is output 0.
@@ -222,21 +223,53 @@ async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
         hash: funding.hash(),
         index: 0,
     };
-    let mut spend = Spend::unsigned();
+    let mut spend = standard_pq_spend();
     spend.parts.pq_inputs[0].outpoint = unmined_pq_coin;
     spend.sign();
-    let best_chain = HashMap::from([(LEGACY_OUTPOINT, spend.coins()[&LEGACY_OUTPOINT].clone())]);
+    let best_chain = HashMap::new();
+    let pq_output = spend.pq_coins[0];
 
-    // The mempool sends each outpoint it is asked for.
+    // 1. Unmined PQ output resolves via AwaitOutput and verifies.
     let (asked, asked_outpoints) = std::sync::mpsc::channel();
-    let mempool = {
-        service_fn(move |request: mempool::Request| {
-            if let mempool::Request::AwaitOutput(outpoint) = request {
+    let mempool = service_fn(move |request: mempool::Request| {
+        let response = match request {
+            mempool::Request::AwaitOutput(outpoint) => {
                 asked.send(outpoint).expect("the test holds the receiver");
+                mempool::Response::UnspentOutput(zebra_chain::transparent::CreatedOutput::Pq(
+                    pq_output,
+                ))
             }
-            async move { Ok::<_, BoxError>(mempool::Response::UnspentOutput(output(1, &[OP_TRUE]))) }
+            _ => mempool::Response::CheckedForVerifiedTransactions,
+        };
+        async move { Ok::<_, BoxError>(response) }
+    });
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    assert!(sender.send(mempool).is_ok());
+
+    let response = MempoolTxVerifier::new(&network(), state(best_chain.clone()), receiver)
+        .oneshot(MempoolRequest {
+            transaction: Arc::new(spend.transaction()).into(),
+            height: NU8,
         })
-    };
+        .await
+        .expect("a mempool PQ input may spend an unmined PQ coin");
+
+    assert_eq!(
+        asked_outpoints.try_iter().collect::<Vec<_>>(),
+        vec![unmined_pq_coin]
+    );
+    assert_eq!(response.spent_mempool_outpoints, vec![unmined_pq_coin]);
+
+    // 2. Unmined legacy output at that outpoint is rejected as a cross-kind spend with score 100.
+    let mempool = service_fn(move |request: mempool::Request| {
+        let response = match request {
+            mempool::Request::AwaitOutput(_) => mempool::Response::UnspentOutput(
+                zebra_chain::transparent::CreatedOutput::Legacy(output(100_000, &[OP_TRUE])),
+            ),
+            _ => mempool::Response::CheckedForVerifiedTransactions,
+        };
+        async move { Ok::<_, BoxError>(response) }
+    });
     let (sender, receiver) = tokio::sync::oneshot::channel();
     assert!(sender.send(mempool).is_ok());
 
@@ -246,14 +279,12 @@ async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
             height: NU8,
         })
         .await
-        .expect_err("the PQ coin isn't in the best chain");
-
+        .expect_err("PQ input spending an unmined legacy output must fail");
     assert_eq!(
         error,
-        TransactionError::PqInputNotInBestChain { pq_input_index: 0 }
+        TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 }
     );
-    assert_eq!(error.mempool_misbehavior_score(), 0);
-    assert_eq!(asked_outpoints.try_iter().collect::<Vec<_>>(), Vec::new());
+    assert_eq!(error.mempool_misbehavior_score(), 100);
 }
 
 /// A single-key PQ input counts one signature check, verifies, and is standard. An input that
@@ -403,7 +434,8 @@ async fn the_mempool_bounds_a_pq_input_script_before_verifying_it() {
 /// - 21 checks fail both with a script error;
 /// - PQ outputs of 0, 56 and 57 zatoshis pass both here, and `zebrad`'s mempool rejects the
 ///   first two as dust;
-/// - a PQ input that spends a coin outside the best chain fails the mempool.
+/// - a PQ input that spends a coin missing from both the best chain and the mempool fails with
+///   `TransparentInputNotFound` (score 0).
 #[tokio::test]
 async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
     let _init_guard = zebra_test::init();
@@ -490,7 +522,11 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
         )
         .await
         .map(|_| ()),
-        Err(TransactionError::PqInputNotInBestChain { pq_input_index: 0 }),
+        Err(TransactionError::TransparentInputNotFound),
+    );
+    assert_eq!(
+        TransactionError::TransparentInputNotFound.mempool_misbehavior_score(),
+        0,
     );
 }
 
