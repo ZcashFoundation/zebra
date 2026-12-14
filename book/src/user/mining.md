@@ -66,6 +66,8 @@ For a shielded payout, use a Unified Address with an Orchard receiver: from NU6.
 
 The draft [ZIP 219](https://zips.z.cash/zip-0219), [Disabling Sapling Pool Deposits](https://github.com/zcash/zips/blob/main/zips/draft-valargroup-sapling-disable-deposits.md), closes the Sapling pool to new value from NU8: from then on, coinbase transactions can't have Sapling outputs, and no transaction can move value into the Sapling pool.
 
+Mainnet activates NU8 at block 3,685,000. If your Mainnet miner address has only a Sapling receiver, configure a transparent or Orchard receiver before restarting with this release.
+
 Once the configured network has an NU8 activation height, Zebra refuses to start when `miner_address` has only a Sapling receiver, because it couldn't pay that address from NU8. Before NU8, a Sapling address and the Sapling receiver of a Unified Address are still paid. On Regtest, `generatetoaddress` returns an error that names ZIP 219 for such an address from the NU8 height.
 
 #### Post-quantum payouts
