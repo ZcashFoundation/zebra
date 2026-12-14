@@ -86,6 +86,7 @@ pub use request::{FinalizedBlock, Treestate};
 
 pub use service::{
     finalized_state::{DiskWriteBatch, FromDisk, IntoDisk, WriteDisk, ZebraDb},
+    shielded_pool_freeze::FrozenShieldedPoolBlockError,
     ReadStateService,
 };
 

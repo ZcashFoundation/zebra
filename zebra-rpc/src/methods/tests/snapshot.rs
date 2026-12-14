@@ -300,6 +300,31 @@ async fn test_rpc_response_data_for_network(network: &Network) {
         .expect("We should have a GetBlockChainInfo struct");
     snapshot_rpc_getblockchaininfo("", get_blockchain_info, &settings);
 
+    // `getblockchaininfo` with shielded pool freezes, which no network has built in yet
+    if network.is_mainnet() {
+        use zebra_chain::{
+            parameters::ShieldedPoolFreezes,
+            shielded_pool::ShieldedPool::{Ironwood, Sapling},
+        };
+
+        let freezes = ShieldedPoolFreezes::default()
+            .with_configured_height(Sapling, Height(3_500_000))
+            .with_configured_height(Ironwood, Height(3_600_000));
+        let get_blockchain_info = rpc
+            .clone()
+            .with_shielded_pool_freezes(freezes)
+            .get_blockchain_info()
+            .await
+            .expect("We should have a GetBlockChainInfo struct");
+        // The snapshot serializer doesn't support enum map keys, but the RPC server's
+        // `serde_json` does. The key order of a JSON value depends on `serde_json` features, so
+        // sort the keys.
+        let mut get_blockchain_info =
+            serde_json::to_value(get_blockchain_info).expect("the response serializes to JSON");
+        get_blockchain_info.sort_all_objects();
+        snapshot_rpc_getblockchaininfo("_shielded_pool_freezes", get_blockchain_info, &settings);
+    }
+
     // get the first transaction of the first block which is not the genesis
     let first_block_first_tx = &blocks[1].transactions[0];
 
@@ -740,7 +765,7 @@ fn snapshot_rpc_getinfo(
 /// Snapshot `getblockchaininfo` response, using `cargo insta` and JSON serialization.
 fn snapshot_rpc_getblockchaininfo(
     variant_suffix: &str,
-    info: GetBlockchainInfoResponse,
+    info: impl serde::Serialize,
     settings: &insta::Settings,
 ) {
     settings.bind(|| {

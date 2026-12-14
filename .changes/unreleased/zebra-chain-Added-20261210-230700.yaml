@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: Added `parameters::ShieldedPoolFreezeHeights`, `parameters::ShieldedPoolFreezeError`, and `ShieldedPoolFreezes::new`, which checks configured shielded pool freeze heights against the heights built into the release and its last checkpoint. Added `Transaction::with_sapling_bundle` for tests, and `Display` for `FreezeHeightSource`.
+time: 2026-12-10T23:07:00.739786023Z

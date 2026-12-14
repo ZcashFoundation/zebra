@@ -189,10 +189,12 @@ static STATE_VERIFY_TRANSCRIPT_GENESIS: Lazy<
 async fn verify_checkpoint_test() -> Result<(), Report> {
     verify_checkpoint(Config {
         checkpoint_sync: true,
+        ..Config::default()
     })
     .await?;
     verify_checkpoint(Config {
         checkpoint_sync: false,
+        ..Config::default()
     })
     .await?;
 
@@ -317,4 +319,90 @@ async fn verify_fail_add_block_checkpoint() -> Result<(), Report> {
     transcript.check(state_service.clone()).await.unwrap();
 
     Ok(())
+}
+
+/// A shielded pool freeze height in the config reaches the mempool transaction verifier that the
+/// router returns.
+#[tokio::test]
+async fn router_applies_configured_shielded_pool_freeze_heights() {
+    use ::orchard::{bundle::Flags, ValuePool};
+    use zebra_chain::{
+        parameters::ShieldedPoolFreezeHeights,
+        parameters::{test_networks, testnet::ConfiguredActivationHeights, NetworkUpgrade},
+        shielded_pool::ShieldedPool::Ironwood,
+        transaction::arbitrary::{fake_orchard_bundle, fake_v6_transaction},
+    };
+
+    use crate::{error::TransactionError, transaction::MempoolRequest};
+
+    let _init_guard = zebra_test::init();
+
+    // A Regtest network with NU6.3 active from height 5. Its only checkpoint is its genesis
+    // block, so the freeze height can be low.
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu6_3: Some(5),
+        ..Default::default()
+    });
+    let version = zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
+        zcash_protocol::consensus::BranchId::Nu6_3,
+        ValuePool::Ironwood,
+    )
+    .expect("the Ironwood pool is defined at NU6.3");
+    let bundle = fake_orchard_bundle(
+        Flags::ENABLED,
+        zcash_protocol::value::ZatBalance::zero(),
+        2,
+        1,
+        version,
+    );
+    let ironwood_spend = Arc::new(fake_v6_transaction(
+        NetworkUpgrade::Nu6_3,
+        None,
+        Some(bundle),
+    ));
+    let freeze_height = Height(10);
+
+    let verify = |config: Config| {
+        let network = network.clone();
+        let ironwood_spend = ironwood_spend.clone();
+        async move {
+            let state = zs::init_test(&network).await;
+            let (_router, mempool_verifier, _handles, _max_checkpoint_height) =
+                init_test(config, &network, state).await;
+            mempool_verifier
+                .oneshot(MempoolRequest {
+                    transaction: ironwood_spend.into(),
+                    height: freeze_height,
+                })
+                .await
+                .map(|_response| ())
+                .map_err(|error| {
+                    *error
+                        .downcast::<TransactionError>()
+                        .expect("the mempool verifier returns transaction errors")
+                })
+        }
+    };
+
+    let frozen = Config {
+        shielded_pool_freeze_heights: ShieldedPoolFreezeHeights {
+            ironwood: Some(freeze_height),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    assert_eq!(
+        verify(frozen).await,
+        Err(TransactionError::FrozenShieldedPool {
+            pool: Ironwood,
+            freeze_height,
+        })
+    );
+
+    // Without the config, the transaction fails a later check.
+    let result = verify(Config::default()).await;
+    assert!(
+        !matches!(result, Err(TransactionError::FrozenShieldedPool { .. })),
+        "{result:?}"
+    );
 }

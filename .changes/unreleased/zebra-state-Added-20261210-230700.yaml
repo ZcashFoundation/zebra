@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: Added `ReadStateService::check_stored_chain_shielded_pool_freezes`, which checks that the finalized blocks follow the shielded pool freezes, and records the check next to the database. `init` doesn't restore a non-finalized block in a frozen pool from the non-finalized state backup.
+time: 2026-12-10T23:07:00.743743756Z
