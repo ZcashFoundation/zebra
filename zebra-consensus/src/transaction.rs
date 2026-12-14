@@ -1086,10 +1086,8 @@ where
     primitives::spawn_fifo(move || {
         #[cfg(test)]
         if let Some(threads) = recorded_threads {
-            threads
-                .lock()
-                .expect("test thread recorder mutex is not poisoned")
-                .push((std::thread::current().id(), rayon::current_thread_index()));
+            // The test that records threads might have stopped listening.
+            let _ = threads.send((std::thread::current().id(), rayon::current_thread_index()));
         }
         f()
     })

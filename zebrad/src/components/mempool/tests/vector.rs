@@ -94,13 +94,18 @@ async fn nu6_2_orchard_deposit_at_nu6_3_has_no_mempool_score() {
         >,
     >();
     let verifier = tx::MempoolTxVerifier::new(&network, state.clone(), mempool_rx);
-    let error = verifier
-        .oneshot(tx::MempoolRequest {
+    // The verifier rejects the deposit in its quick checks, long before the 60-second wait for a
+    // missing output.
+    let error = timeout(
+        Duration::from_secs(10),
+        verifier.oneshot(tx::MempoolRequest {
             transaction: Arc::new(deposit_tx.clone()).into(),
             height: nu6_3_height,
-        })
-        .await
-        .expect_err("NU6.2 Orchard deposit must be rejected at NU6.3");
+        }),
+    )
+    .await
+    .expect("the mempool verifier rejects the deposit without waiting")
+    .expect_err("NU6.2 Orchard deposit must be rejected at NU6.3");
     state.expect_no_requests().await;
 
     assert_eq!(
@@ -4494,7 +4499,19 @@ async fn mempool_chains_unmined_pq_spends_and_rejects_cross_kind_unmined_spends(
     // Cross-kind spends of unmined outputs must fail immediately (< 5s, far below the 60s
     // AwaitOutput timeout) and penalize the sending peer with score 100.
     let source: std::net::SocketAddr = "203.0.113.9:8233".parse().unwrap();
-    for bad_tx in [legacy_spends_unmined_pq, pq_spends_unmined_legacy] {
+
+    // Neither transaction is signed, so a failed script check would score 100 as well. The
+    // rejection that the mempool keeps has to be the cross-kind error.
+    for (bad_tx, kind_error) in [
+        (
+            legacy_spends_unmined_pq,
+            TransactionError::LegacyInputSpendsPqCoin { input_index: 0 },
+        ),
+        (
+            pq_spends_unmined_legacy,
+            TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 },
+        ),
+    ] {
         let bad_id = bad_tx.id;
         let mut peer_svc = mempool_service.clone();
         peer_svc
@@ -4514,6 +4531,25 @@ async fn mempool_chains_unmined_pq_spends_and_rejects_cross_kind_unmined_spends(
         assert_eq!(
             report.score, 100,
             "cross-kind spend {bad_id:?} must score 100"
+        );
+
+        let Response::Queued(mut queued) = peer_svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::Queue(vec![bad_id.into()]))
+            .await
+            .unwrap()
+        else {
+            unreachable!("Queue responds with Queued");
+        };
+        assert_eq!(
+            queued
+                .pop()
+                .expect("one result for one transaction ID")
+                .unbox_mempool_error(),
+            MempoolError::StorageExactTip(ExactTipRejectionError::FailedVerification(kind_error)),
+            "cross-kind spend {bad_id:?} must be rejected for its coin kind"
         );
     }
 
