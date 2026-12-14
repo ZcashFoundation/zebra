@@ -785,6 +785,7 @@ pub trait Rpc {
     /// # Notes
     ///
     /// If `height` is not supplied, uses the tip height.
+    /// `fundingstreams` is always an array, empty when no stream pays an address.
     /// An active FDLDF stream follows Deferred in `lockboxstreams` when both are present.
     /// Each has a per-block value in ZEC and zatoshis, contributes to `lockboxtotal`, and omits
     /// `address`.
