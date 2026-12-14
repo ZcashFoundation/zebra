@@ -818,6 +818,88 @@ impl Transaction {
             .unwrap_or_else(Amount::zero)
     }
 
+    /// Returns the miner fee paid by this transaction, or `Ok(None)` if this is a coinbase
+    /// transaction.
+    ///
+    /// For a V7 transaction ([ZIP 248], [ZIP 2002]), reads the explicit `FEE` entry from its
+    /// value pool deltas without recomputing bundle balances or looking up `utxos` (callers
+    /// validating untrusted V7 transactions must still verify that the transparent delta matches
+    /// the spent coins). An omitted V7 `FEE` entry means a zero fee, and a positive V7 `FEE`
+    /// delta on a non-coinbase transaction returns
+    /// [`ValueBalanceError::Total`](crate::value_balance::ValueBalanceError::Total).
+    ///
+    /// For earlier transaction versions, derives the fee from [`Self::value_balance`] and
+    /// [`ValueBalance::remaining_transaction_value`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if this is a pre-V7 non-coinbase transaction and `utxos` omits the UTXO of a
+    /// transparent input.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules
+    /// [ZIP 2002]: https://zips.z.cash/zip-2002
+    pub fn miner_fee<U: AsRef<transparent::Utxo>>(
+        &self,
+        utxos: &std::collections::HashMap<transparent::OutPoint, U>,
+    ) -> Result<Option<Amount<NonNegative>>, crate::value_balance::ValueBalanceError> {
+        if self.is_coinbase() {
+            return Ok(None);
+        }
+
+        if self.tx_version() == TxVersion::V7 {
+            return self.v7_non_coinbase_miner_fee().map(Some);
+        }
+
+        let value_balance = self.value_balance(utxos)?;
+        self.miner_fee_with_value_balance(&value_balance)
+    }
+
+    /// Like [`Self::miner_fee`], reusing an already-computed `value_balance` for pre-V7
+    /// transactions so single-pass block accounting does not walk `utxos` twice.
+    pub(crate) fn miner_fee_with_value_balance(
+        &self,
+        value_balance: &ValueBalance<NegativeAllowed>,
+    ) -> Result<Option<Amount<NonNegative>>, crate::value_balance::ValueBalanceError> {
+        if self.is_coinbase() {
+            return Ok(None);
+        }
+
+        if self.tx_version() == TxVersion::V7 {
+            return self.v7_non_coinbase_miner_fee().map(Some);
+        }
+
+        value_balance
+            .remaining_transaction_value()
+            .map(Some)
+            .map_err(crate::value_balance::ValueBalanceError::Total)
+    }
+
+    /// Returns the explicit miner fee of a non-coinbase V7 transaction ([ZIP 248], [ZIP 2002]).
+    ///
+    /// A non-coinbase V7 transaction encodes its fee in `mValuePoolDeltas` under
+    /// [`BundleType::FEE`](zp_tx::zip248::BundleType::FEE) as a non-positive delta (`-fee`),
+    /// omitting the entry when the fee is zero. A positive `FEE` delta is invalid for a
+    /// non-coinbase transaction and fails the [`NonNegative`] constraint with
+    /// [`ValueBalanceError::Total`](crate::value_balance::ValueBalanceError::Total).
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules
+    /// [ZIP 2002]: https://zips.z.cash/zip-2002
+    fn v7_non_coinbase_miner_fee(
+        &self,
+    ) -> Result<Amount<NonNegative>, crate::value_balance::ValueBalanceError> {
+        let fee_delta = self
+            .0
+            .value_pool_deltas()
+            .value_delta(zp_tx::zip248::BundleType::FEE)
+            .unwrap_or(ZatBalance::zero());
+
+        // `ZatBalance` is bounded to `[-MAX_MONEY, MAX_MONEY]`, so negating its `i64` value
+        // cannot overflow and stays within `[-MAX_MONEY, MAX_MONEY]`.
+        let fee = -i64::from(fee_delta);
+
+        Amount::<NonNegative>::try_from(fee).map_err(crate::value_balance::ValueBalanceError::Total)
+    }
+
     /// Returns `true` if the Orchard bundle's Halo2 proof has the canonical size for its
     /// action count, or if there is no Orchard bundle.
     ///
