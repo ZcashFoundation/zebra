@@ -96,11 +96,7 @@ use zebra_state::{
 use crate::{
     client::Treestate,
     config,
-    methods::types::{
-        validate_address::{parse_zcash_address, validate_address},
-        z_validate_address::z_validate_address,
-        zec::Zec,
-    },
+    methods::types::zec::Zec,
     queue::Queue,
     server::{
         self,
@@ -142,6 +138,11 @@ use types::{
     unified_address::ZListUnifiedReceiversResponse,
     validate_address::ValidateAddressResponse,
     z_validate_address::ZValidateAddressResponse,
+};
+
+pub use types::{
+    validate_address::{parse_zcash_address, validate_address, MAX_NON_UNIFIED_ADDRESS_STRING_LEN},
+    z_validate_address::z_validate_address,
 };
 
 include!(concat!(env!("OUT_DIR"), "/rpc_openrpc.rs"));
@@ -3637,6 +3638,7 @@ where
         use zebra_chain::{parameters::NetworkKind, primitives};
 
         let address = parse_zcash_address(&address)
+            .ok()
             .and_then(|address| address.convert::<primitives::Address>().ok())
             // zcashd decodes against the active chain params, so a wrong-network address is
             // just "invalid". Testnet and Regtest share an encoding; only Mainnet differs.
@@ -3982,9 +3984,8 @@ where
 
         // Build miner parameters that pay the coinbase to the requested address,
         // reusing the same coinbase-data and marker handling as configured mining.
-        let miner_address = address
-            .parse()
-            .map_error(server::error::LegacyCode::default())?;
+        let miner_address =
+            parse_zcash_address(&address).map_error(server::error::LegacyCode::default())?;
         let miner_params = MinerParams::new(
             &self.network,
             crate::config::mining::Config {

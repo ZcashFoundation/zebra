@@ -84,7 +84,7 @@ pub fn z_validate_address(
     network: Network,
     raw_address: String,
 ) -> RpcResult<ZValidateAddressResponse> {
-    let Some(address) = parse_zcash_address(&raw_address) else {
+    let Ok(address) = parse_zcash_address(&raw_address) else {
         return Ok(ZValidateAddressResponse::invalid());
     };
 

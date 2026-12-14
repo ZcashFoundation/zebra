@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Added
+body: 'Added `methods::parse_zcash_address`, which parses an address string from an untrusted source in linear time, and its length bound `methods::MAX_NON_UNIFIED_ADDRESS_STRING_LEN`. Exported the `methods::validate_address` and `methods::z_validate_address` functions.'
+time: 2026-12-14T18:04:00.000000000Z
