@@ -32,10 +32,11 @@ impl PqSigningKey {
     /// `bonsai::SigningKey::from_seed`, so the same seed gives the same key in both.
     pub fn from_seed(seed: &[u8; Self::SEED_BYTES]) -> Self {
         let (secret, public_seed) = seed.split_at(2 * zpq_blake2_160::params::N);
+        let mut secret = secret.try_into().expect("the seed starts with the secret");
 
         Self(zpq_blake2_160::SigningKey::from_seed(
             zpq_blake2_160::KeyMode::Regular,
-            secret.try_into().expect("the seed starts with the secret"),
+            &mut secret,
             public_seed
                 .try_into()
                 .expect("the seed ends with the public seed"),
