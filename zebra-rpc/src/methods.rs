@@ -97,7 +97,9 @@ use crate::{
     client::Treestate,
     config,
     methods::types::{
-        validate_address::validate_address, z_validate_address::z_validate_address, zec::Zec,
+        validate_address::{parse_zcash_address, validate_address},
+        z_validate_address::z_validate_address,
+        zec::Zec,
     },
     queue::Queue,
     server::{
@@ -3615,9 +3617,7 @@ where
         use zcash_address::{ToAddress, ZcashAddress};
         use zebra_chain::{parameters::NetworkKind, primitives};
 
-        let address = address
-            .parse::<ZcashAddress>()
-            .ok()
+        let address = parse_zcash_address(&address)
             .and_then(|address| address.convert::<primitives::Address>().ok())
             // zcashd decodes against the active chain params, so a wrong-network address is
             // just "invalid". Testnet and Regtest share an encoding; only Mainnet differs.

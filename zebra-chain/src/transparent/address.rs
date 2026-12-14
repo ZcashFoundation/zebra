@@ -137,10 +137,23 @@ impl fmt::Display for Address {
     }
 }
 
+/// The maximum length of a string that [`Address::from_str`](std::str::FromStr::from_str)
+/// attempts to decode, in bytes.
+///
+/// The longest valid encoding of a transparent address is a Regtest TEX address, at 49
+/// characters. P2PKH and P2SH addresses have 35 characters.
+const MAX_ADDRESS_STRING_LEN: usize = 64;
+
 impl std::str::FromStr for Address {
     type Err = SerializationError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Base58 decoding takes quadratic time in the length of the string, and the checksum is
+        // only verified after the whole string is decoded, so bound the work before decoding.
+        if s.len() > MAX_ADDRESS_STRING_LEN {
+            return Err(SerializationError::Parse("address string is too long"));
+        }
+
         // Try Base58Check (prefixes: t1, t3, tm, t2)
         if let Ok(data) = bs58::decode(s).with_check(None).into_vec() {
             return Address::zcash_deserialize(&data[..]);
@@ -460,6 +473,42 @@ mod tests {
                 "a TEX address must not produce an empty, anyone-can-spend script"
             );
             assert_eq!(tex.script(), p2pkh.script());
+        }
+    }
+
+    /// Over-long strings are rejected without Base58-decoding them, which takes quadratic time.
+    ///
+    /// Without the length bound, decoding the strings in this test takes minutes or hours.
+    #[test]
+    fn from_string_rejects_long_strings() {
+        let _init_guard = zebra_test::init();
+
+        for len in [MAX_ADDRESS_STRING_LEN + 1, 1_000, 4 * 1024 * 1024] {
+            "9".repeat(len)
+                .parse::<Address>()
+                .expect_err("an over-long string is not a valid address");
+        }
+
+        // The bound leaves room for every valid encoding.
+        for network_kind in [
+            NetworkKind::Mainnet,
+            NetworkKind::Testnet,
+            NetworkKind::Regtest,
+        ] {
+            for address in [
+                Address::from_pub_key_hash(network_kind, [0xff; 20]),
+                Address::from_script_hash(network_kind, [0xff; 20]),
+                Address::from_tex(network_kind, [0xff; 20]),
+            ] {
+                let encoded = ZcashAddress::from(address).encode();
+
+                assert!(encoded.len() <= MAX_ADDRESS_STRING_LEN);
+                // Regtest shares its Base58Check prefixes with Testnet, so only check that the
+                // string is accepted.
+                encoded
+                    .parse::<Address>()
+                    .expect("a valid address is within the length bound");
+            }
         }
     }
 
