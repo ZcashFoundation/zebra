@@ -1,5 +1,6 @@
 //! Fixed vectors for lockbox RPC responses.
 
+use serde_json::json;
 use zebra_chain::{
     block::{Hash, Height},
     block_info::BlockInfo,
@@ -149,7 +150,7 @@ async fn block_subsidy_reports_fdldf_at_the_handoff() {
                 (grants, deferred)
             }
             10 | 12 => {
-                assert!(json.get("fundingstreams").is_none());
+                assert_eq!(json["fundingstreams"], json!([]));
 
                 let lockbox_streams = response.lockbox_streams();
 
@@ -173,7 +174,7 @@ async fn block_subsidy_reports_fdldf_at_the_handoff() {
             }
             _ => {
                 assert!(json.get("lockboxstreams").is_none());
-                assert!(json.get("fundingstreams").is_none());
+                assert_eq!(json["fundingstreams"], json!([]));
 
                 (0, 0)
             }
