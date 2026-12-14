@@ -108,7 +108,6 @@ fn nu8_peer_versions_follow_zip_280() {
         Version::min_specified_for_upgrade(&testnet, Nu8),
         Version(170_200)
     );
-    assert_eq!(CURRENT_NETWORK_PROTOCOL_VERSION, Version(170_210));
 
     let activation = Nu8
         .activation_height(&testnet)
@@ -120,6 +119,23 @@ fn nu8_peer_versions_follow_zip_280() {
     assert_eq!(
         Version::min_remote_for_height(&testnet, activation),
         Version(170_200),
+    );
+}
+
+/// Mainnet peers can negotiate the required version on both sides of NU8.
+#[test]
+fn mainnet_nu8_peer_version() {
+    let _test_guard = zebra_test::init();
+    let activation = block::Height(3_685_000);
+
+    assert_eq!(CURRENT_NETWORK_PROTOCOL_VERSION, Version(170_210));
+    assert_eq!(
+        Version::min_remote_for_height(&Mainnet, activation.previous().unwrap()),
+        Version(170_190)
+    );
+    assert_eq!(
+        Version::min_remote_for_height(&Mainnet, activation),
+        Version(170_210)
     );
 }
 
