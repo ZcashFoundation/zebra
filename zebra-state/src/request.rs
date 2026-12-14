@@ -1201,9 +1201,9 @@ pub enum Request {
     /// Prefers the given block over equal-work chain tips in the non-finalized state.
     ///
     /// Finalized blocks, known non-tip blocks, invalidated blocks, and lower-work tips succeed
-    /// without changing state. The best tip stays the best tip. The latest call wins; the
-    /// preference lasts until the preferred tip is extended or invalidated, another call
-    /// replaces it, or the node restarts.
+    /// without changing state. A call on the best tip keeps it ahead of equal-work tips that are
+    /// committed later. The latest call wins; the preference lasts until the preferred tip is
+    /// extended or invalidated, another call replaces it, or the node restarts.
     ///
     /// Returns [`Response::Precious`] with the requested hash, or a
     /// [`PreciousError`](crate::error::PreciousError) if the block was not found or the request

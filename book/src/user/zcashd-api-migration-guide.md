@@ -317,10 +317,11 @@ or the sidecar.
 
 `preciousblock` prefers a non-finalized chain tip only over competing tips with
 equal cumulative work; higher-work chains always take precedence. The last call
-for competing equal-work tips wins. Preferences are not persisted and are lost
-on restart. Finalized blocks and known non-tip blocks succeed without changing
-the preference; an unknown hash returns `Block not found` with error code -5, as
-in `bitcoind`.
+for competing equal-work tips wins, and a call on the best tip keeps it ahead of
+equal-work tips that are committed later. Preferences are not persisted and are
+lost on restart. Finalized blocks and known non-tip blocks succeed without
+changing the preference; an unknown hash returns `Block not found` with error
+code -5, as in `bitcoind`.
 
 ## Notification transports
 

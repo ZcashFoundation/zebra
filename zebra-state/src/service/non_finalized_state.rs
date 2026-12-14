@@ -571,8 +571,8 @@ impl NonFinalizedState {
     /// Prefer this tip over other equal-work tips until it is extended or invalidated.
     ///
     /// Known non-tip blocks, invalidated blocks, and tips with less work than the best tip are
-    /// accepted unchanged. A call on the best tip keeps it, and only drops an earlier preference
-    /// for another tip. The latest call replaces the earlier preference, which is not persisted.
+    /// accepted unchanged. A call on the best tip keeps it ahead of equal-work tips that are
+    /// committed later. The latest call replaces the earlier preference, which is not persisted.
     pub fn precious_block(
         &mut self,
         block_hash: Hash,
@@ -594,26 +594,21 @@ impl NonFinalizedState {
         let best_chain = self
             .best_chain()
             .expect("the requested tip belongs to a non-empty chain set");
-        let is_best_tip = best_chain.non_finalized_tip_hash() == block_hash;
-        if !is_best_tip && chain.partial_cumulative_work < best_chain.partial_cumulative_work {
+        // At most one chain holds the preference, so a repeat of the latest call changes nothing.
+        if chain.is_precious || chain.partial_cumulative_work < best_chain.partial_cumulative_work {
             return Ok(block_hash);
         }
 
         // The last call wins, so drop the earlier preference: one left on another chain would
         // come back once this chain is extended and rolled back to an equal-work tip.
-        if let Some(mut superseded) = self
-            .find_chain(|chain| chain.is_precious && chain.non_finalized_tip_hash() != block_hash)
-        {
+        if let Some(mut superseded) = self.find_chain(|chain| chain.is_precious) {
             self.chain_set.remove(&superseded);
             Arc::make_mut(&mut superseded).is_precious = false;
             self.chain_set.insert(superseded);
         }
 
-        // The best tip already wins, so it doesn't need a preference of its own.
-        if is_best_tip {
-            return Ok(block_hash);
-        }
-
+        // Mark the best tip too: an equal-work tip that is committed or reconsidered later can
+        // have an earlier receipt time, and would win the tie against an unmarked best tip.
         self.chain_set.remove(&chain);
         Arc::make_mut(&mut chain).is_precious = true;
         self.chain_set.insert(chain);

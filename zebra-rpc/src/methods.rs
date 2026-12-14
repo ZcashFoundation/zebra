@@ -837,8 +837,9 @@ pub trait Rpc {
     /// Prefers a non-finalized chain tip over competing tips with equal cumulative work.
     ///
     /// Higher-work chains always take precedence. The last call for competing equal-work tips
-    /// wins, and the preference is lost on restart. Finalized blocks and known non-tip blocks
-    /// succeed without changing the preference.
+    /// wins, and the preference is lost on restart. A call on the best tip keeps it ahead of
+    /// equal-work tips that are committed later. Finalized blocks and known non-tip blocks succeed
+    /// without changing the preference.
     ///
     /// Returns null on success, or the "Block not found" error (code -5) if the block hash is
     /// unknown.

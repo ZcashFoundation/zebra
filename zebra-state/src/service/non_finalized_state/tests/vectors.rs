@@ -1814,23 +1814,15 @@ fn precious_test_forks() -> (NonFinalizedState, FinalizedState, [Arc<Block>; 3])
     (state, finalized_state, [root, first, second])
 }
 
-/// `preciousblock` switches between equal-work tips and the latest call wins. A call on the best
-/// tip changes nothing, and a snapshot taken before the calls keeps its best tip.
+/// `preciousblock` switches between equal-work tips and the latest call wins. A repeated call
+/// changes nothing, and a snapshot taken before the calls keeps its best tip.
 #[test]
 fn precious_block_switches_equal_work_tips() {
     let _init_guard = zebra_test::init();
     let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
     let snapshot = state.clone();
 
-    state
-        .precious_block(first.hash(), &finalized_state.db)
-        .unwrap();
-    assert!(
-        state.eq_internal_state(&snapshot),
-        "a call on the best tip must not change the state"
-    );
-
-    for tip in [&second, &first, &second] {
+    for tip in [&first, &second, &first, &second] {
         assert_eq!(
             state
                 .precious_block(tip.hash(), &finalized_state.db)
@@ -1958,10 +1950,50 @@ fn precious_block_on_best_tip_drops_earlier_preference() {
     state
         .precious_block(child.hash(), &finalized_state.db)
         .unwrap();
-    assert!(state.chain_iter().all(|chain| !chain.is_precious));
+    let precious_tips: Vec<_> = state
+        .chain_iter()
+        .filter(|chain| chain.is_precious)
+        .map(|chain| chain.non_finalized_tip_hash())
+        .collect();
+    assert_eq!(precious_tips, [child.hash()]);
 
     state.invalidate_block(child.hash()).unwrap();
     assert_eq!(state.best_tip().unwrap().1, first.hash());
+}
+
+/// A call on the best tip keeps it ahead of equal-work tips that were received earlier, but are
+/// committed or reconsidered after the call.
+#[test]
+fn precious_block_on_best_tip_beats_later_commits_and_reconsiders() {
+    let _init_guard = zebra_test::init();
+    let received_first = std::time::Instant::now();
+    let (mut state, finalized_state, [root, first, second]) = precious_test_forks();
+
+    let mut committed_late = root
+        .make_fake_child()
+        .set_work(10)
+        .set_block_commitment([3; 32])
+        .prepare();
+    committed_late.received_time = Some(received_first);
+    let mut late_commit = state.clone();
+    late_commit
+        .precious_block(first.hash(), &finalized_state.db)
+        .unwrap();
+    late_commit
+        .commit_block(committed_late, &finalized_state)
+        .unwrap();
+    assert_eq!(late_commit.best_tip().unwrap().1, first.hash());
+
+    state.invalidate_block(first.hash()).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, second.hash());
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    state
+        .reconsider_block(first.hash(), &finalized_state.db)
+        .unwrap();
+    assert_eq!(state.chain_count(), 2);
+    assert_eq!(state.best_tip().unwrap().1, second.hash());
 }
 
 /// A call on a known block that isn't a tip, or on a finalized block, changes nothing, and a
