@@ -179,8 +179,9 @@ proptest! {
             // run the mempool checker
             let send_task = tokio::spawn(Runner::check_mempool(mempool.clone(), transactions_hash_set.clone()));
 
-            // mempool checker will call the mempool looking for the transaction
-            let expected_request = Request::TransactionsById(transactions_hash_set.clone());
+            // mempool checker will call the mempool looking for the transaction by mined id
+            let expected_request =
+                Request::TransactionsByMinedId(HashSet::from([unmined_transaction.id.mined_id()]));
             let response = Response::Transactions(vec![]);
 
             mempool
@@ -210,8 +211,9 @@ proptest! {
             // check the mempool again
             let send_task = tokio::spawn(Runner::check_mempool(mempool.clone(), transactions_hash_set.clone()));
 
-            // mempool checker will call the mempool looking for the transaction
-            let expected_request = Request::TransactionsById(transactions_hash_set);
+            // mempool checker will call the mempool looking for the transaction by mined id
+            let expected_request =
+                Request::TransactionsByMinedId(HashSet::from([unmined_transaction.id.mined_id()]));
             let response = Response::Transactions(vec![unmined_transaction]);
 
             mempool

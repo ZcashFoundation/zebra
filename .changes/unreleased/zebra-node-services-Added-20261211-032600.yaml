@@ -1,0 +1,4 @@
+project: zebra-node-services
+kind: Added
+body: Added `mempool::NonRetryableError` to mark permanent mempool rejections in error source chains.
+time: 2026-12-11T03:26:00.000000000Z

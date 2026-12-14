@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: "Used `Transaction::miner_fee` in `TransactionObject::add_prevouts` so `getblock` verbosity 3 reads the explicit `FEE` entry for V7 transactions once all spent outputs are present."
+time: 2026-12-11T23:56:02.000000000Z

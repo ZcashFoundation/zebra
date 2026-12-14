@@ -145,16 +145,82 @@ fn v7_pq_transaction_object() {
     });
 }
 
-/// At `getblock` verbosity 3, a PQ input shows the PQ coin it spends, and the fee counts that
-/// coin, so a client that sums the `prevout` values gets the same fee.
+/// Builds a balanced V7 transaction from `inputs`, `outputs`, `pq_inputs`, and `pq_outputs`
+/// with explicit `transparent_delta`, `fee`, and `zip233_amount` value pool deltas.
+fn balanced_v7(
+    inputs: Vec<Input>,
+    outputs: Vec<Output>,
+    pq_inputs: Vec<PqInput>,
+    pq_outputs: Vec<PqOutput>,
+    transparent_delta: i64,
+    fee: i64,
+    zip233_amount: i64,
+) -> Arc<Transaction> {
+    use zcash_primitives::transaction::{
+        zip248::{BundleId, BundleType, BundleVariant, ValuePoolDeltas},
+        Authorized, TransactionData, TxVersion,
+    };
+    use zcash_protocol::value::ZatBalance;
+    use zebra_chain::serialization::ZcashDeserializeInto;
+
+    let unbalanced = v7(inputs, outputs, pq_inputs, pq_outputs);
+    let unbalanced: &TransactionData<Authorized> = &unbalanced;
+    let deltas = ValuePoolDeltas::from_entries(
+        [
+            (BundleType::TRANSPARENT, transparent_delta),
+            (BundleType::FEE, -fee),
+            (BundleType::ZIP233_NSM, -zip233_amount),
+        ]
+        .map(|(kind, value)| {
+            (
+                BundleId::new(kind, BundleVariant::DEFAULT),
+                ZatBalance::from_i64(value).expect("test delta within ZatBalance range"),
+            )
+        }),
+    )
+    .expect("distinct bundle types");
+    let data = TransactionData::from_parts_with_value_pool_deltas(
+        TxVersion::V7,
+        unbalanced.consensus_branch_id(),
+        unbalanced.lock_time(),
+        unbalanced.expiry_height(),
+        deltas,
+        unbalanced.transparent_bundle().cloned(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .expect("valid V7 parts");
+
+    let mut bytes = Vec::new();
+    data.freeze()
+        .expect("deltas sum to zero")
+        .write(&mut bytes)
+        .expect("serializable V7 transaction");
+    let tx: Arc<Transaction> = bytes
+        .zcash_deserialize_into()
+        .expect("balanced V7 transaction deserializes");
+    assert_eq!(tx.check_v7_consensus_rules(), Ok(()));
+    tx
+}
+
+/// At `getblock` verbosity 3, a PQ input shows the PQ coin it spends, and the fee comes from the
+/// V7 explicit fee entry (excluding any ZIP 233 burned amount) once every spent output is present.
 #[test]
 fn v7_pq_input_prevout_and_fee() {
     let _init_guard = zebra_test::init();
-    let tx = v7(
+    // 50,000 + 15,000 spent, less 40,000 + 20,000 created = 5,000 transparent delta and fee.
+    let tx = balanced_v7(
         vec![legacy_input()],
         vec![output(40_000)],
         vec![pq_input()],
         vec![pq_output(20_000, 0xaa)],
+        5_000,
+        5_000,
+        0,
     );
     let legacy_outpoint = legacy_input().outpoint().expect("a previous output");
     let spent_utxos = HashMap::from([
@@ -185,8 +251,37 @@ fn v7_pq_input_prevout_and_fee() {
         })
     );
     assert_eq!(json["vin"][0]["prevout"]["value"], 0.0005);
-    // 50,000 + 15,000 spent, less 40,000 + 20,000 created.
     assert_eq!(json["fee"], 0.00005);
+
+    // With a ZIP 233 removal (3,000 burned + 5,000 explicit fee from 8,000 transparent surplus),
+    // verbosity 3 reports the explicit fee (0.00005 ZEC) and still omits `fee` when any spent
+    // output is missing.
+    let burning_tx = balanced_v7(
+        vec![legacy_input()],
+        vec![output(37_000)],
+        vec![pq_input()],
+        vec![pq_output(20_000, 0xaa)],
+        8_000,
+        5_000,
+        3_000,
+    );
+    let mut with_burn = transaction_object(burning_tx.clone());
+    with_burn.add_prevouts(&burning_tx, &spent_utxos, &Network::Mainnet);
+    assert_eq!(
+        serde_json::to_value(with_burn).expect("serializes")["fee"],
+        0.00005
+    );
+
+    let mut missing_pq = transaction_object(burning_tx.clone());
+    missing_pq.add_prevouts(
+        &burning_tx,
+        &HashMap::from([(
+            legacy_outpoint,
+            transparent::Utxo::new(output(50_000), Height(10), false),
+        )]),
+        &Network::Mainnet,
+    );
+    assert_eq!(missing_pq.fee(), None);
 }
 
 /// A PQ-only transaction has an empty `vout`, and its first PQ output has `n` 0.

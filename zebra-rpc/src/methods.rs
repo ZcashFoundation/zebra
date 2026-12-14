@@ -98,7 +98,7 @@ use crate::{
     methods::types::{
         validate_address::validate_address, z_validate_address::z_validate_address, zec::Zec,
     },
-    queue::Queue,
+    queue::{self, Queue},
     server::{
         self,
         error::{MapError, OkOrError},
@@ -751,9 +751,9 @@ pub trait Rpc {
     ///
     /// - Addresses that don't decode, or are for another network, return error `-5`; addresses
     ///   that decode but aren't transparent P2PKH return error `-8`. This follows zcashd for the
-    ///   common cases, but not exactly: zcashd returns `-8` for Sprout addresses and for unified
-    ///   addresses with unknown receivers, where Zebra returns `-5`, because Zebra's
-    ///   `primitives::Address` can't represent them at all. Zallet differs from both.
+    ///   common cases, but not exactly: zcashd returns `-8` for Sprout addresses, where Zebra
+    ///   returns `-5`, because Zebra's `primitives::Address` can't represent them at all. Zallet
+    ///   differs from both.
     #[method(name = "z_converttex")]
     async fn z_convert_tex(&self, address: String) -> Result<String>;
 
@@ -1796,15 +1796,21 @@ where
 
         let transaction_hash = raw_transaction.hash();
 
-        // send transaction to the rpc queue, ignore any error.
         let raw_transaction = Arc::new(raw_transaction);
-        let unmined_transaction = UnminedTx::from(raw_transaction.clone());
-        let _ = queue_sender.send(unmined_transaction);
+        let unmined_transaction = UnminedTx::from(raw_transaction);
 
-        let transaction_parameter = mempool::Gossip::Tx(raw_transaction.into());
+        let transaction_parameter = mempool::Gossip::Tx(unmined_transaction.clone());
         let request = mempool::Request::Queue(vec![transaction_parameter]);
 
-        let response = mempool.oneshot(request).await.map_misc_error()?;
+        let response = match mempool.oneshot(request).await {
+            Ok(response) => response,
+            Err(err) => {
+                if queue::should_retry_submission(&unmined_transaction, Some(err.as_ref())) {
+                    let _ = queue_sender.send(unmined_transaction);
+                }
+                return Err(err).map_misc_error();
+            }
+        };
 
         let mut queue_results = match response {
             mempool::Response::Queued(results) => results,
@@ -1817,15 +1823,37 @@ where
             "mempool service returned more results than expected"
         );
 
-        let queue_result = queue_results
+        let queue_receiver = match queue_results
             .pop()
             .expect("there should be exactly one item in Vec")
-            .inspect_err(|err| tracing::debug!("sent transaction to mempool: {:?}", &err))
-            .map_misc_error()?
-            .await
-            .map_misc_error()?;
+        {
+            Ok(receiver) => receiver,
+            Err(err) => {
+                tracing::debug!("sent transaction to mempool: {:?}", &err);
+                if queue::should_retry_submission(&unmined_transaction, Some(err.as_ref())) {
+                    let _ = queue_sender.send(unmined_transaction);
+                }
+                return Err(err).map_misc_error();
+            }
+        };
+
+        let queue_result = match queue_receiver.await {
+            Ok(result) => result,
+            Err(err) => {
+                if queue::should_retry_submission(&unmined_transaction, None) {
+                    let _ = queue_sender.send(unmined_transaction);
+                }
+                return Err(err).map_misc_error();
+            }
+        };
 
         tracing::debug!("sent transaction to mempool: {:?}", &queue_result);
+
+        if let Err(ref err) = queue_result {
+            if queue::should_retry_submission(&unmined_transaction, Some(err.as_ref())) {
+                let _ = queue_sender.send(unmined_transaction);
+            }
+        }
 
         queue_result
             .map(|_| SendRawTransactionResponse(transaction_hash))

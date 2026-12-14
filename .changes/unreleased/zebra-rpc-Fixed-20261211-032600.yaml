@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Fixed
+body: Stopped keeping accepted or permanently rejected transactions in the `sendrawtransaction` retry queue across upcoming blocks, and fixed retry-queue deduplication and eviction for V5+ transactions sharing a `txid` across different witness variants.
+time: 2026-12-11T03:26:00.000000001Z

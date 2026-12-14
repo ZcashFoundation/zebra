@@ -1588,15 +1588,15 @@ impl TransactionObject {
             input.prevout = Some(Box::new(PqPrevout::from_utxo(&output, utxo)));
         }
 
-        // The fee needs every spent output to complete the value balance.
+        // Pre-V7 transactions derive their fee from every spent output; keep the same
+        // completeness gate across versions so `getblock` verbosity 3 only sets `fee`
+        // when every `prevout` is present.
         if tx
             .spent_outpoints()
             .all(|outpoint| spent_utxos.contains_key(&outpoint))
         {
-            if let Ok(value_balance) = tx.value_balance(spent_utxos) {
-                if let Ok(fee) = value_balance.remaining_transaction_value() {
-                    self.fee = Some(Zec::from(fee).lossy_zec());
-                }
+            if let Ok(Some(fee)) = tx.miner_fee(spent_utxos) {
+                self.fee = Some(Zec::from(fee).lossy_zec());
             }
         }
     }

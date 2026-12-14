@@ -57,7 +57,7 @@ use zebra_chain::{
 };
 use zebra_consensus::transaction as tx;
 use zebra_network::{self as zn, PeerSocketAddr};
-use zebra_node_services::mempool::Gossip;
+use zebra_node_services::mempool::{Gossip, NonRetryableError};
 use zebra_state::{self as zs, CloneError};
 
 use crate::components::{
@@ -129,22 +129,17 @@ pub const MAX_INBOUND_CONCURRENCY_PER_PEER: usize = 5;
 struct CancelDownloadAndVerify;
 
 /// Errors that can occur while downloading and verifying a transaction.
-#[derive(Error, Debug, Clone)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum TransactionDownloadVerifyError {
-    #[error("transaction is already in state")]
     InState,
 
-    #[error("error in state service: {0}")]
-    StateError(#[source] CloneError),
+    StateError(CloneError),
 
-    #[error("error downloading transaction: {0}")]
-    DownloadFailed(#[source] CloneError),
+    DownloadFailed(CloneError),
 
-    #[error("transaction download / verification was cancelled")]
     Cancelled,
 
-    #[error("transaction did not pass consensus validation: {error}")]
     Invalid {
         error: zebra_consensus::error::TransactionError,
         advertiser_addr: Option<PeerSocketAddr>,
@@ -154,8 +149,43 @@ pub enum TransactionDownloadVerifyError {
         verification_height: Height,
     },
 
-    #[error("transaction is non-standard: {0}")]
     NonStandard(NonStandardTransactionError),
+}
+
+impl std::fmt::Display for TransactionDownloadVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InState => f.write_str("transaction is already in state"),
+            Self::StateError(error) => write!(f, "error in state service: {error}"),
+            Self::DownloadFailed(error) => write!(f, "error downloading transaction: {error}"),
+            Self::Cancelled => f.write_str("transaction download / verification was cancelled"),
+            Self::Invalid { error, .. } => {
+                write!(f, "transaction did not pass consensus validation: {error}")
+            }
+            Self::NonStandard(error) => write!(f, "transaction is non-standard: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TransactionDownloadVerifyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InState | Self::NonStandard(_) => Some(&NonRetryableError),
+            Self::StateError(error) | Self::DownloadFailed(error) => Some(error),
+            Self::Cancelled => None,
+            Self::Invalid { error, .. } => Some(error),
+        }
+    }
+}
+
+/// Wraps a [`TransactionDownloadVerifyError`] with its [`UnminedTxId`] for RPC responder channels,
+/// preserving the typed [`Error::source`](std::error::Error::source) chain for retry filtering.
+#[derive(Error, Debug)]
+#[error("failed to validate tx: {tx_id}, error: {error}")]
+struct FailedToValidateTxError {
+    tx_id: UnminedTxId,
+    #[source]
+    error: TransactionDownloadVerifyError,
 }
 
 impl TransactionDownloadVerifyError {
@@ -615,10 +645,11 @@ where
                                 Err(boxed_err) => {
                                     let (tx_verifier_error, tx_id) = *boxed_err;
                                     if let Some(rsp_tx) = rsp_tx.take() {
-                                        let error_msg = format!(
-                                            "failed to validate tx: {tx_id}, error: {tx_verifier_error}"
-                                        );
-                                        let _ = rsp_tx.send(Err(error_msg.into()));
+                                        let error = FailedToValidateTxError {
+                                            tx_id,
+                                            error: tx_verifier_error.clone(),
+                                        };
+                                        let _ = rsp_tx.send(Err(error.into()));
                                     };
 
                                     Err(Box::new((tx_verifier_error, tx_id)))
