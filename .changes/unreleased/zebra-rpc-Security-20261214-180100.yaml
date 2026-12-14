@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Security
+body: 'Fixed a denial of service where one request with a very long address string took time quadratic in its length. It affected the lightwalletd gRPC address methods and the `validateaddress`, `z_validateaddress`, `z_converttex`, `getaddressbalance`, `getaddresstxids` and `getaddressutxos` RPCs, which now reject over-long strings without Base58-decoding them ([GHSA-7vxv-9632-vrcj](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-7vxv-9632-vrcj)).'
+time: 2026-12-14T18:01:00.000000000Z
