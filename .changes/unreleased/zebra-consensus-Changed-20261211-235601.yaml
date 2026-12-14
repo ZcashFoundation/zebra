@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Changed
+body: "Used `Transaction::miner_fee` in block and mempool transaction verification so V7 non-coinbase fees come from the explicit `FEE` value pool delta after UTXO delta validation."
+time: 2026-12-11T23:56:01.000000000Z

@@ -3972,3 +3972,183 @@ fn peer_set_waits_for_busy_failed_peer_as_last_resort() {
         );
     });
 }
+
+/// At `activation_height - 1`, pre-upgrade peers remain connected for the current tip, but
+/// transaction broadcasts and pushes must only target peers compatible with the next block's
+/// network upgrade.
+#[test]
+fn tx_broadcast_skips_pre_upgrade_peers_before_activation() {
+    use std::collections::HashSet;
+
+    use crate::Config;
+
+    let (runtime, _init_guard) = zebra_test::init_async();
+    let _guard = runtime.enter();
+
+    let testnet = Network::new_default_testnet();
+    let nu8_activation = NetworkUpgrade::Nu8
+        .activation_height(&testnet)
+        .expect("public Testnet schedules NU8");
+    let before_nu8 = nu8_activation
+        .previous()
+        .expect("NU8 activation is above genesis");
+
+    let pre_nu8_version = Version(170_180);
+    let nu8_version = Version(170_200);
+
+    let v7_tx = transaction::UnminedTx::from(std::sync::Arc::new(
+        transaction::Transaction::smallest_v7_coinbase(&testnet, nu8_activation)
+            .expect("smallest V7 coinbase is valid"),
+    ));
+    let advert_req = Request::AdvertiseTransactionIds(HashSet::from([v7_tx.id]), None);
+    let push_req = Request::PushTransaction(v7_tx, None);
+
+    runtime.block_on(async move {
+        // 1. Mixed peer set at tip = NU8 - 1: a pre-NU8 sidecar, a pre-NU8 ordinary peer, and one
+        //    NU8 peer. Both pre-NU8 peers stay connected, and only the NU8 peer receives V7 gossip.
+        let sidecar_ip = Ipv4Addr::new(127, 0, 0, 1);
+        let sidecar_addr: PeerSocketAddr = SocketAddr::new(IpAddr::V4(sidecar_ip), 1).into();
+        let old_peer_addr: PeerSocketAddr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 2).into();
+        let nu8_peer_addr: PeerSocketAddr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 3).into();
+
+        let (sidecar_client, mut sidecar_handle) = ClientTestHarness::build()
+            .with_version(pre_nu8_version)
+            .with_connected_addr(ConnectedAddr::new_inbound_direct(sidecar_addr))
+            .finish();
+        let (old_client, mut old_handle) = ClientTestHarness::build()
+            .with_version(pre_nu8_version)
+            .finish();
+        let (nu8_client, mut nu8_handle) = ClientTestHarness::build()
+            .with_version(nu8_version)
+            .finish();
+
+        let discovered_peers = stream::iter([
+            Ok::<_, BoxError>(Change::Insert(sidecar_addr, sidecar_client.into())),
+            Ok(Change::Insert(old_peer_addr, old_client.into())),
+            Ok(Change::Insert(nu8_peer_addr, nu8_client.into())),
+        ])
+        .chain(stream::pending());
+
+        let (minimum_peer_version, best_tip) = MinimumPeerVersion::with_mock_chain_tip(&testnet);
+        best_tip.send_best_tip_height(Some(before_nu8));
+
+        let config = Config {
+            network: testnet.clone(),
+            ..Config::default()
+        };
+        let (mut peer_set, _guard) = PeerSetBuilder::new()
+            .with_config(config.clone())
+            .with_block_gossip_peer_ips(vec![IpAddr::V4(sidecar_ip)])
+            .with_discover(discovered_peers)
+            .with_minimum_peer_version(minimum_peer_version)
+            .max_conns_per_ip(usize::MAX)
+            .build();
+
+        let advert_fut = peer_set
+            .ready()
+            .await
+            .expect("peer set is ready")
+            .call(advert_req.clone());
+
+        assert!(sidecar_handle.wants_connection_heartbeats());
+        assert!(old_handle.wants_connection_heartbeats());
+        assert!(nu8_handle.wants_connection_heartbeats());
+
+        assert_eq!(received_request(&mut sidecar_handle), None);
+        assert_eq!(received_request(&mut old_handle), None);
+        let received = nu8_handle
+            .try_to_receive_outbound_client_request()
+            .request()
+            .expect("NU8 peer must receive transaction advertisement");
+        assert_eq!(received.request, advert_req);
+        received.tx.send(Ok(Response::Nil)).unwrap();
+        assert_eq!(advert_fut.await.unwrap(), Response::Nil);
+
+        let push_fut = peer_set
+            .ready()
+            .await
+            .expect("peer set is ready")
+            .call(push_req.clone());
+
+        assert_eq!(received_request(&mut sidecar_handle), None);
+        assert_eq!(received_request(&mut old_handle), None);
+        let received = nu8_handle
+            .try_to_receive_outbound_client_request()
+            .request()
+            .expect("NU8 peer must receive pushed V7 transaction");
+        assert_eq!(received.request, push_req);
+        received.tx.send(Ok(Response::Nil)).unwrap();
+        assert_eq!(push_fut.await.unwrap(), Response::Nil);
+
+        // Even when the pre-NU8 sidecar was busy during `PushTransaction`, becoming ready must not
+        // deliver the queued V7 transaction to it.
+        let mut busy_sidecar_svc = peer_set.take_ready_service(&sidecar_addr).unwrap();
+        let _in_flight_1 = busy_sidecar_svc.call(Request::Peers);
+        busy_sidecar_svc.ready().await.unwrap();
+        let _in_flight_2 = busy_sidecar_svc.call(Request::Peers);
+        assert!(busy_sidecar_svc.ready().now_or_never().is_none());
+        peer_set.push_unready(sidecar_addr, busy_sidecar_svc);
+
+        let push_fut = peer_set
+            .ready()
+            .await
+            .expect("peer set is ready")
+            .call(push_req.clone());
+        let received = nu8_handle
+            .try_to_receive_outbound_client_request()
+            .request()
+            .expect("NU8 peer must receive pushed V7 transaction");
+        received.tx.send(Ok(Response::Nil)).unwrap();
+        assert_eq!(push_fut.await.unwrap(), Response::Nil);
+
+        assert_eq!(received_request(&mut sidecar_handle), Some(Request::Peers));
+        assert_eq!(received_request(&mut sidecar_handle), Some(Request::Peers));
+        peer_set.ready().await.expect("peer set is ready");
+        assert_eq!(received_request(&mut sidecar_handle), None);
+
+        // 2. Only pre-NU8 peers ready at tip = NU8 - 1: broadcasts succeed as a no-op without
+        //    panicking or forwarding next-upgrade transactions to incompatible peers.
+        let (only_old_client, mut only_old_handle) = ClientTestHarness::build()
+            .with_version(pre_nu8_version)
+            .finish();
+        let only_old_discovery = stream::iter([Ok::<_, BoxError>(Change::Insert(
+            old_peer_addr,
+            only_old_client.into(),
+        ))])
+        .chain(stream::pending());
+        let (minimum_peer_version, best_tip) = MinimumPeerVersion::with_mock_chain_tip(&testnet);
+        best_tip.send_best_tip_height(Some(before_nu8));
+
+        let (mut only_old_peer_set, _guard) = PeerSetBuilder::new()
+            .with_config(config)
+            .with_discover(only_old_discovery)
+            .with_minimum_peer_version(minimum_peer_version)
+            .build();
+
+        assert_eq!(
+            only_old_peer_set
+                .ready()
+                .await
+                .unwrap()
+                .call(advert_req)
+                .await
+                .unwrap(),
+            Response::Nil,
+        );
+        assert_eq!(received_request(&mut only_old_handle), None);
+
+        assert_eq!(
+            only_old_peer_set
+                .ready()
+                .await
+                .unwrap()
+                .call(push_req)
+                .await
+                .unwrap(),
+            Response::Nil,
+        );
+        assert_eq!(received_request(&mut only_old_handle), None);
+    });
+}

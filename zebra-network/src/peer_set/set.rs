@@ -145,7 +145,7 @@ use crate::{
         external::{connection_limit_key, InventoryHash},
         internal::{Request, Response},
     },
-    BanList, BoxError, Config, PeerError, PeerSocketAddr, SharedPeerError,
+    BanList, BoxError, Config, PeerError, PeerSocketAddr, SharedPeerError, Version,
 };
 
 #[cfg(any(test, feature = "proptest-impl"))]
@@ -1331,35 +1331,57 @@ where
         }
     }
 
-    /// Randomly chooses `max_peers` ready services, ignoring service load.
+    /// Randomly chooses a broadcast sample of ready services with at least `min_version`, ignoring
+    /// service load.
     ///
     /// The chosen peers are unique, but their order is not fully random.
-    fn select_random_ready_peers(&self, max_peers: usize) -> Vec<D::Key> {
+    fn select_random_ready_peers(&self, min_version: Version) -> Vec<D::Key> {
         use rand::seq::IteratorRandom;
 
-        self.ready_services
-            .keys()
-            .copied()
+        let eligible_peers: Vec<D::Key> = self
+            .ready_services
+            .iter()
+            .filter(|(_, service)| service.remote_version() >= min_version)
+            .map(|(key, _)| *key)
+            .collect();
+        let max_peers = super::broadcast_peer_count(&self.network, eligible_peers.len());
+
+        eligible_peers
+            .into_iter()
             .sample(&mut rand::rng(), max_peers)
     }
 
-    /// Randomly chooses ready peers for a sidecar broadcast, always including
-    /// configured zcashd compat sidecar peers.
-    fn select_sidecar_broadcast_peers(&self, max_peers: usize) -> Vec<D::Key> {
+    /// Randomly chooses ready peers with at least `min_version` for a sidecar broadcast, always
+    /// including compatible configured zcashd compat sidecar peers.
+    fn select_sidecar_broadcast_peers(&self, min_version: Version) -> Vec<D::Key> {
         use rand::seq::IteratorRandom;
+
+        let eligible_ready_count = self
+            .ready_services
+            .values()
+            .filter(|service| service.remote_version() >= min_version)
+            .count();
+        let max_peers = super::broadcast_peer_count(&self.network, eligible_ready_count);
 
         let mut selected_peers: Vec<_> = self
             .zcashd_compat_peer_keys
             .iter()
-            .filter(|key| self.ready_services.contains_key(*key))
+            .filter(|key| {
+                self.ready_services
+                    .get(*key)
+                    .is_some_and(|service| service.remote_version() >= min_version)
+            })
             .copied()
             .collect();
 
         selected_peers.extend(
             self.ready_services
-                .keys()
-                .filter(|key| !self.zcashd_compat_peer_keys.contains(key))
-                .copied()
+                .iter()
+                .filter(|(key, service)| {
+                    !self.zcashd_compat_peer_keys.contains(*key)
+                        && service.remote_version() >= min_version
+                })
+                .map(|(key, _)| *key)
                 .sample(&mut rand::rng(), max_peers),
         );
 
@@ -2093,27 +2115,6 @@ where
         }
     }
 
-    /// Routes the same request to up to `max_peers` ready peers, ignoring return values.
-    ///
-    /// `max_peers` must be at least one, and at most the number of ready peers.
-    fn route_multiple(
-        &mut self,
-        req: Request,
-        max_peers: usize,
-    ) -> <Self as tower::Service<Request>>::Future {
-        assert!(
-            max_peers > 0,
-            "requests must be routed to at least one peer"
-        );
-        assert!(
-            max_peers <= self.ready_services.len(),
-            "requests can only be routed to ready peers"
-        );
-
-        let selected_peers = self.select_random_ready_peers(max_peers);
-        self.send_multiple(req, selected_peers)
-    }
-
     /// Sends the same request to the provided ready peers, ignoring return values.
     ///
     /// # Security
@@ -2156,10 +2157,27 @@ where
         .boxed()
     }
 
-    /// Broadcasts the same request to lots of ready peers, ignoring return values.
+    /// Broadcasts the same request to a random sample of ready peers that support the next block's
+    /// network upgrade, ignoring return values.
     fn route_broadcast(&mut self, req: Request) -> <Self as tower::Service<Request>>::Future {
-        // Broadcasts ignore the response
-        self.route_multiple(req, self.number_of_peers_to_broadcast())
+        assert!(
+            !self.ready_services.is_empty(),
+            "requests must be routed to at least one peer"
+        );
+
+        let next_minimum = self.minimum_peer_version.next_block();
+        let selected_peers = self.select_random_ready_peers(next_minimum);
+        self.send_multiple(req, selected_peers)
+    }
+
+    /// Returns the minimum peer protocol version required to broadcast `req`.
+    fn broadcast_minimum_version(&self, req: &Request) -> Version {
+        match req {
+            Request::PushTransaction(transaction, _) => self
+                .minimum_peer_version
+                .for_transaction(&transaction.transaction),
+            _ => self.minimum_peer_version.next_block(),
+        }
     }
 
     /// Broadcasts a request to sampled peers and all configured sidecars.
@@ -2172,8 +2190,8 @@ where
     ) -> <Self as tower::Service<Request>>::Future {
         self.prune_disconnected_sidecar_keys();
 
-        let selected_peers =
-            self.select_sidecar_broadcast_peers(self.number_of_peers_to_broadcast());
+        let min_version = self.broadcast_minimum_version(&req);
+        let selected_peers = self.select_sidecar_broadcast_peers(min_version);
 
         // Preserve the latest pushed transaction for busy sidecars.
         let busy_sidecars: HashSet<D::Key> = self
@@ -2199,6 +2217,7 @@ where
         let bans = self.bans_receiver.borrow().clone();
         remaining_sidecars.retain(|key| !bans.is_banned(key.ip()));
 
+        let min_version = self.broadcast_minimum_version(&req);
         let ready_sidecars: Vec<D::Key> = remaining_sidecars
             .iter()
             .filter(|key| self.ready_services.contains_key(*key))
@@ -2206,6 +2225,14 @@ where
             .collect();
         for key in ready_sidecars {
             remaining_sidecars.remove(&key);
+
+            if self
+                .ready_services
+                .get(&key)
+                .is_some_and(|service| service.remote_version() < min_version)
+            {
+                continue;
+            }
 
             let mut svc = self
                 .take_ready_service(&key)
@@ -2233,6 +2260,7 @@ where
 
     /// Given a number of ready peers calculate to how many of them Zebra will
     /// actually send the request to. Return this number.
+    #[cfg(test)]
     pub(crate) fn number_of_peers_to_broadcast(&self) -> usize {
         super::broadcast_peer_count(&self.network, self.ready_services.len())
     }

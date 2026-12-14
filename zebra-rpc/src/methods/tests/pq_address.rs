@@ -908,3 +908,65 @@ async fn z_listunifiedreceivers_omits_pq_receivers() {
         ZListUnifiedReceiversResponse::new(None, None, None, None)
     );
 }
+
+/// `z_validateaddress` accepts a ZIP 273 / ZIP 316 Revision 2 Unified Address that combines a PQ
+/// receiver (or only unrecognized receivers) with an unknown receiver typecode, matching
+/// `z_listunifiedreceivers`, while `z_converttex` rejects it as a non-P2PKH address (`-8`).
+#[tokio::test(flavor = "multi_thread")]
+async fn z_validateaddress_accepts_unified_addresses_with_unknown_receivers() {
+    use zcash_address::unified::{
+        self, Encoding, PqP2shReceiver, PqScheme as UaPqScheme, Receiver, Revision,
+    };
+    use zcash_protocol::consensus::NetworkType;
+
+    use crate::client::ZValidateAddressType;
+
+    let _init_guard = zebra_test::init();
+
+    let read_state: MockReadState = MockService::build().for_unit_tests();
+    let rpc = rpc(&read_state, NoChainTip);
+
+    let pq = Receiver::PqP2sh(PqP2shReceiver::from_parts(UaPqScheme::BONSAI, [0xa; 32]));
+    let unknown = Receiver::Unknown {
+        typecode: 0x05,
+        data: vec![0xcd; 32],
+    };
+
+    for items in [vec![pq, unknown.clone()], vec![unknown]] {
+        let ua = unified::Address::try_from_items(
+            Revision::R2,
+            items.into_iter().map(unified::Uitem::Data).collect(),
+        )
+        .expect("valid R2 Unified Address")
+        .encode(&NetworkType::Main);
+
+        let listed = rpc
+            .z_list_unified_receivers(ua.clone())
+            .await
+            .expect("z_listunifiedreceivers accepts unknown receivers");
+        assert_eq!(
+            listed,
+            ZListUnifiedReceiversResponse::new(None, None, None, None)
+        );
+
+        let validated = rpc
+            .z_validate_address(ua.clone())
+            .await
+            .expect("z_validateaddress responds");
+        assert!(validated.is_valid(), "expected valid UA for {ua}");
+        assert_eq!(
+            validated.address_type(),
+            Some(ZValidateAddressType::Unified)
+        );
+
+        let tex_err = rpc
+            .z_convert_tex(ua.clone())
+            .await
+            .expect_err("Unified Address is not P2PKH");
+        assert_eq!(tex_err.code(), i32::from(LegacyCode::InvalidParameter));
+        assert_eq!(
+            tex_err.message(),
+            "Address is not a transparent p2pkh address"
+        );
+    }
+}

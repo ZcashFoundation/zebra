@@ -1,8 +1,12 @@
 //! Watches for chain tip height updates to determine the minimum supported peer protocol version.
 
-use std::fmt;
+use std::{cmp::max, fmt};
 
-use zebra_chain::{chain_tip::ChainTip, parameters::Network};
+use zebra_chain::{
+    chain_tip::ChainTip,
+    parameters::{Network, NetworkUpgrade},
+    transaction::{Transaction, TxVersion},
+};
 
 use crate::protocol::external::types::Version;
 
@@ -47,6 +51,44 @@ where
         self.current_minimum =
             Version::min_remote_for_height(&self.network, self.chain_tip.best_tip_height());
         self.current_minimum
+    }
+
+    /// Retrieve the minimum peer protocol version required for unmined transactions targeting the
+    /// next block after the current chain tip.
+    ///
+    /// At `activation_height - 1`, the mempool resets and verifies transactions against the next
+    /// block's network upgrade while [`Self::current`] still permits peers on the active upgrade.
+    pub fn next_block(&self) -> Version {
+        let next_height = self
+            .chain_tip
+            .best_tip_height()
+            .map(|height| height.next().unwrap_or(height));
+
+        Version::min_remote_for_height(&self.network, next_height)
+    }
+
+    /// Retrieve the minimum peer protocol version required to relay `transaction`.
+    ///
+    /// Combines [`Self::next_block`] with the minimum protocol version specified for the
+    /// transaction's wire format and consensus branch ID.
+    pub fn for_transaction(&self, transaction: &Transaction) -> Version {
+        let format_upgrade = match transaction.tx_version() {
+            TxVersion::V7 => Some(NetworkUpgrade::Nu8),
+            TxVersion::V6 => Some(NetworkUpgrade::Nu7),
+            TxVersion::V5 => Some(NetworkUpgrade::Nu5),
+            _ => None,
+        };
+        let tx_minimum = transaction
+            .network_upgrade()
+            .into_iter()
+            .chain(format_upgrade)
+            .map(|upgrade| Version::min_specified_for_upgrade(&self.network, upgrade))
+            .max();
+
+        match tx_minimum {
+            Some(tx_minimum) => max(self.next_block(), tx_minimum),
+            None => self.next_block(),
+        }
     }
 
     /// Returns a reference to the underlying chain tip.

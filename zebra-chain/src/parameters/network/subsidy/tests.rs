@@ -217,14 +217,17 @@ fn nu7_funding_periods_preserve_partial_periods_and_the_third_halving() -> Resul
         );
     }
     assert_eq!(height_for_halving(3, &network), Some(Height(5_028_000)));
-    for height in [4_476_000, 5_027_999] {
+    for (height, grants_or_fdldf) in [
+        (4_476_000, FundingStreamReceiver::MajorGrants),
+        (
+            5_027_999,
+            FundingStreamReceiver::FutureDevAndLegalDefenseFund,
+        ),
+    ] {
         let height = Height(height);
         let values =
             funding_stream_values(height, &network, scheduled_block_subsidy(height, &network)?)?;
-        assert_eq!(
-            values[&FundingStreamReceiver::MajorGrants].zatoshis(),
-            4_166_666
-        );
+        assert_eq!(values[&grants_or_fdldf].zatoshis(), 4_166_666);
         assert_eq!(
             values[&FundingStreamReceiver::Deferred].zatoshis(),
             6_249_999

@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Fixed
+body: 'Compared `Transaction::auth_digest` alongside `txid` in `Transaction::eq`, so V5, V6, and V7 transactions (and blocks containing them) with identical `txid`s but distinct authorizing data no longer compare equal.'
+time: 2026-12-11T03:13:30.000000000Z

@@ -388,6 +388,58 @@ fn v7_has_no_shared_sighash() {
     ));
 }
 
+/// ZIP 248 defines V7 transparent signature digests only for `SIGHASH_ALL`, so `Transaction::sighash`
+/// rejects any other `HashType` instead of silently returning the `SIGHASH_ALL` digest.
+#[test]
+fn v7_transparent_sighash_requires_sighash_all() {
+    let _init_guard = zebra_test::init();
+
+    let vector = &tx::TEST_VECTORS[0];
+    assert_eq!(vector.scenario, "transparent_1in_1out");
+    let tx: Transaction = vector.tx.zcash_deserialize_into().expect("valid vector");
+    let prev_outputs = Arc::new(vec![transparent::Output {
+        value: vector.amounts[0].try_into().expect("valid amount"),
+        lock_script: transparent::Script::new(vector.script_pubkeys[0]),
+    }]);
+    let pq_spent = Arc::new(Vec::new());
+    let script_code = vector.script_pubkeys[0].to_vec();
+
+    let all_digest = tx
+        .sighash(
+            NetworkUpgrade::Nu8,
+            HashType::ALL,
+            prev_outputs.clone(),
+            pq_spent.clone(),
+            Some((0, script_code.clone())),
+        )
+        .expect("SIGHASH_ALL is supported on V7 transparent inputs");
+    assert_eq!(all_digest.0, vector.transparent_sighashes[0]);
+
+    for hash_type in [
+        HashType::NONE,
+        HashType::SINGLE,
+        HashType::ANYONECANPAY,
+        HashType::ALL_ANYONECANPAY,
+        HashType::NONE_ANYONECANPAY,
+        HashType::SINGLE_ANYONECANPAY,
+    ] {
+        let result = tx.sighash(
+            NetworkUpgrade::Nu8,
+            hash_type,
+            prev_outputs.clone(),
+            pq_spent.clone(),
+            Some((0, script_code.clone())),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(Error::Conversion(ref msg)) if msg == "V7 transparent inputs only support SIGHASH_ALL"
+            ),
+            "expected Err for {hash_type:?}, got {result:?}"
+        );
+    }
+}
+
 /// Every truncation of a V7 transaction is an end of file error.
 #[test]
 fn truncated_v7_is_an_eof_error() {
@@ -550,4 +602,62 @@ fn invalid_pq_fields_are_rejected() {
     bytes[prevout..prevout + 32].fill(0);
     bytes[prevout + 32..prevout + 36].fill(0xff);
     assert!(Transaction::zcash_deserialize(&bytes[..]).is_err());
+}
+
+/// Two V7 transactions (and blocks containing them) that share the same `txid` but carry distinct
+/// authorizing data (`auth_digest`), such as different post-quantum unlock scripts, are not equal.
+#[test]
+fn v7_transactions_with_distinct_auth_digests_are_not_equal() {
+    use crate::{
+        block::Height,
+        transaction::{Hash, LockTime},
+        transparent::{PqFormat, PqInput, PqLock, PqOutput, PqScheme, PQ_COMMITMENT_LEN},
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let tx_with_pq_script = |unlock_byte: u8| {
+        Transaction::test_v7(
+            Vec::new(),
+            Vec::new(),
+            vec![PqInput {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([0x22; 32]),
+                    index: 0,
+                },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[unlock_byte]),
+            }],
+            vec![PqOutput::new(
+                4000.try_into().expect("valid amount"),
+                PqLock {
+                    format: PqFormat::ZERO,
+                    scheme: PqScheme::BONSAI,
+                    commitment: [0x09; PQ_COMMITMENT_LEN],
+                },
+            )],
+            LockTime::unlocked(),
+            Height(20),
+        )
+    };
+
+    let tx_a = tx_with_pq_script(0x51);
+    let tx_b = tx_with_pq_script(0x52);
+
+    assert_eq!(tx_a.hash(), tx_b.hash());
+    assert_ne!(tx_a.auth_digest(), tx_b.auth_digest());
+    assert_eq!(tx_a, tx_a.clone());
+    assert_ne!(tx_a, tx_b);
+
+    let base_block: Block = zebra_test::vectors::BLOCK_MAINNET_1046400_BYTES
+        .zcash_deserialize_into()
+        .expect("valid block");
+    let mut block_a = base_block.clone();
+    let mut block_b = base_block;
+    block_a.transactions.push(Arc::new(tx_a));
+    block_b.transactions.push(Arc::new(tx_b));
+
+    assert_eq!(block_a.hash(), block_b.hash());
+    assert_ne!(block_a.auth_data_root(), block_b.auth_data_root());
+    assert_ne!(block_a, block_b);
 }
