@@ -1,0 +1,4 @@
+project: zebrad
+kind: network-upgrade
+body: Scheduled Mainnet NU8 at block 3,685,000. Upgrade before that block to follow Mainnet. The 8% ZCG funding stream moves to the Future Dev and Legal Defense Fund Lockbox, and the Deferred lockbox continues receiving 12%. If your miner address has only a Sapling receiver, configure a transparent or Orchard receiver before restarting.
+time: 2026-12-14T04:00:00.000000000Z

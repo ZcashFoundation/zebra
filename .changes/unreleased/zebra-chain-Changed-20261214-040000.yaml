@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: Added Mainnet NU8 activation at height 3,685,000. Funding queries return an addressless Future Dev and Legal Defense Fund share in place of ZCG from activation through block 6,132,389.
+time: 2026-12-14T04:00:00.000000000Z
