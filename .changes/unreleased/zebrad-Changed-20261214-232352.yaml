@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: This release is supported for 29 days, so it stops around 13 January 2027, 02:00 UTC, after Mainnet block 3,778,100, about four weeks after 8.0.0-rc.1. It logs an end of support warning for the last 7 days, from about 6 January (after block 3,753,908). Upgrade to the next release before it stops.
+time: 2026-12-14T23:23:52.850321087Z
