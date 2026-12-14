@@ -56,8 +56,9 @@
 //!
 //! - A PQ commitment is not a transparent address. An RPC response that lists transparent
 //!   receivers, such as `z_listunifiedreceivers`, therefore omits a PQ receiver.
-//! - The block template cannot pay a PQ receiver. A lookup string therefore cannot be a
-//!   miner address.
+//! - A lookup string is still a valid Unified Address, so it can be a miner address: from
+//!   NU8, the block template pays a PQ receiver with a PQ output in a V7 coinbase
+//!   transaction.
 //!
 //! # Why Zebra parses lookup strings itself
 //!

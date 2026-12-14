@@ -183,8 +183,9 @@ fn check_tcp_slow_start_after_idle() {
 fn check_tcp_slow_start_after_idle() {}
 
 /// Returns an error if `mining.miner_address` has no receiver that the coinbase transaction of a
-/// block template can pay, because NU8 closes the Sapling pool to coinbase outputs, or because
-/// `mempool.reject_shielded_pools` leaves none.
+/// block template can pay, because NU8 closes the Sapling pool to coinbase outputs, because the
+/// network doesn't schedule the NU8 activation that lets a coinbase pay a post-quantum receiver,
+/// or because `mempool.reject_shielded_pools` leaves none.
 fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkError> {
     // Zebra starts without miner parameters when the miner address is missing or invalid.
     let network = &config.network.network;
@@ -208,8 +209,25 @@ fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkE
         .into());
     }
 
-    // An address that no block template can pay without the list is not this check's to refuse.
     let has_receiver = |pools: &[ShieldedPool]| miner_params.has_receiver_outside(pools, network);
+
+    // Only a V7 coinbase transaction, from NU8, can pay a post-quantum (PQ) P2SH receiver
+    // (ZIP 273), so no block template on a network that doesn't schedule NU8 can pay an address
+    // whose only other receivers it can't pay either.
+    if miner_params.pq_receiver().is_some()
+        && NetworkUpgrade::Nu8.activation_height(network).is_none()
+        && !has_receiver(&[])
+    {
+        return Err(std::io::Error::other(format!(
+            "mining.miner_address has no receiver other than a post-quantum (PQ) receiver that a \
+             block template can pay, and only V7 coinbase transactions can pay one (ZIP 273), \
+             from NU8, which {network} doesn't schedule. Use a unified address with an Orchard \
+             receiver beside the PQ receiver",
+        ))
+        .into());
+    }
+
+    // An address that no block template can pay without the list is not this check's to refuse.
     if has_receiver(&config.mempool.reject_shielded_pools) || !has_receiver(&[]) {
         return Ok(());
     }
@@ -1652,5 +1670,49 @@ mod tests {
         assert!(!StartCmd::zcashd_compat_supervisor_should_exit(Err(
             join_err
         )));
+    }
+
+    /// Startup refuses a miner address whose only receiver is a post-quantum (PQ) receiver on a
+    /// network that doesn't schedule NU8, because only a V7 coinbase transaction can pay one. It
+    /// accepts the address on a network that schedules NU8.
+    #[test]
+    fn startup_refuses_a_pq_only_miner_address_without_nu8() {
+        use zebra_chain::{
+            parameters::{testnet::ConfiguredActivationHeights, Network, NetworkKind},
+            transparent::{pq_address, PqScheme},
+        };
+
+        let pq_only = |kind| pq_address::encode(kind, PqScheme::BONSAI.to_u8(), &[7; 32]);
+        let config = |network: Network, address: String| {
+            let mut config = ZebradConfig::default();
+            config.mining.miner_address = Some(address.parse().expect("the address parses"));
+            config.network.network = network;
+            config
+        };
+
+        let regtest = |nu8| {
+            Network::new_regtest(
+                ConfiguredActivationHeights {
+                    nu7: Some(1),
+                    nu8,
+                    ..Default::default()
+                }
+                .into(),
+            )
+        };
+
+        let error = super::check_miner_address_receivers(&config(
+            regtest(None),
+            pq_only(NetworkKind::Regtest),
+        ))
+        .expect_err("the network doesn't schedule NU8")
+        .to_string();
+        assert!(error.contains("(ZIP 273)"), "{error}");
+
+        super::check_miner_address_receivers(&config(
+            regtest(Some(2)),
+            pq_only(NetworkKind::Regtest),
+        ))
+        .expect("a coinbase pays the PQ receiver from NU8");
     }
 }

@@ -17,7 +17,7 @@ use zcash_primitives::transaction::{
     zip248::{CoinbaseBundle, LockboxId},
 };
 use zcash_protocol::{consensus::BlockHeight, memo::MemoBytes, value::ZatBalance, value::Zatoshis};
-use zcash_transparent::builder::NoPqKeys;
+use zcash_transparent::{builder::NoPqKeys, bundle::pq};
 use zebra_chain::{
     amount::{self, Amount, NegativeAllowed, NegativeOrZero, NonNegative},
     block::{self, merkle::AUTH_DIGEST_PLACEHOLDER, Height},
@@ -31,7 +31,7 @@ use zebra_chain::{
     primitives::ed25519,
     sapling::ValueCommitment,
     transaction::{self, SerializedTransaction, Transaction, TxVersion, VerifiedUnminedTx},
-    transparent::{OutPoint, Script, Utxo},
+    transparent::{OutPoint, PqLock, Script, Utxo},
 };
 use zebra_consensus::error::TransactionError;
 use zebra_script::Sigops;
@@ -171,10 +171,7 @@ impl TransactionTemplate<NegativeOrZero> {
         let miner_reward = miner_subsidy(height, net, block_subsidy)? + miner_fees;
         let miner_reward = Zatoshis::try_from(miner_reward?)?;
 
-        // No V7 coinbase is valid in a block that has lockbox disbursements: it states the whole
-        // funding stream as its deposit. An earlier version stays valid.
-        let is_v7 = NetworkUpgrade::current(net, height) >= NetworkUpgrade::Nu8
-            && net.lockbox_disbursements(height).is_empty();
+        let is_v7 = super::get_block_template::coinbase_is_v7(net, height);
         let build_config = if is_v7 {
             let bundle = v7_coinbase_bundle(net, height, miner_params, block_subsidy)?;
             BuildConfig::V7Coinbase(V7CoinbaseConfig::new(bundle, txs_fee.try_into()?))
@@ -240,6 +237,17 @@ impl TransactionTemplate<NegativeOrZero> {
             )
         };
 
+        // A PQ P2SH receiver is paid by a PQ output in the V7 transparent bundle (ZIP 273), which
+        // only a V7 coinbase transaction has (ZIP 248).
+        let add_pq_reward = |builder: &mut Builder<_, _>, lock: PqLock| {
+            builder.add_transparent_pq_output(pq::Output::new(
+                miner_reward,
+                pq::Scheme::from_byte(lock.scheme.to_u8()),
+                pq::Commitment::from_bytes(lock.commitment),
+            ));
+            Some(())
+        };
+
         use super::get_block_template::ShieldedPool::{self, Sapling};
         // A coinbase transaction pays into neither the frozen pools nor the rejected pools.
         let frozen_pools = miner_params.shielded_pool_freezes.frozen_pools(height);
@@ -254,11 +262,29 @@ impl TransactionTemplate<NegativeOrZero> {
         let sapling_pool = super::get_block_template::sapling_receiver_pool(net, height);
 
         let is_payable = |pools: &[ShieldedPool]| {
-            miner_params.can_be_paid_outside(pools, orchard_pool, sapling_pool)
+            miner_params.can_be_paid_outside(pools, orchard_pool, sapling_pool, is_v7)
         };
+
+        // Name the missing V7 coinbase when it is what leaves the miner address without a
+        // receiver.
+        if !is_payable(&[])
+            && miner_params.can_be_paid_outside(&[], orchard_pool, sapling_pool, true)
+        {
+            Err(TransactionError::CoinbaseConstruction(format!(
+                "the miner address has no receiver other than a post-quantum (PQ) receiver, and \
+                 only a V7 coinbase transaction can pay one (ZIP 273). The coinbase transaction \
+                 at height {} isn't V7, because NU8 isn't active or the block has lockbox \
+                 disbursements. Use a unified address with an Orchard receiver beside the PQ \
+                 receiver",
+                height.0,
+            )))?;
+        }
+
         // ZIP 219 asks block template software to reject a Sapling-only miner address with a clear
         // error.
-        if !is_payable(&[]) && miner_params.can_be_paid_outside(&[], orchard_pool, Some(Sapling)) {
+        if !is_payable(&[])
+            && miner_params.can_be_paid_outside(&[], orchard_pool, Some(Sapling), is_v7)
+        {
             Err(TransactionError::CoinbaseConstruction(format!(
                 "the miner address has no receiver other than Sapling that a coinbase \
                  transaction can pay, and coinbase transactions can't pay into the Sapling pool \
@@ -319,10 +345,15 @@ impl TransactionTemplate<NegativeOrZero> {
                         .and_then(|addr| add_sapling_reward(&mut builder, addr))
                 })
                 .or_else(|| {
-                    // A coinbase transaction can't pay a post-quantum P2SH receiver yet.
                     addr.transparent()
                         .and_then(zcash_keys::address::TransparentReceiver::legacy)
                         .and_then(|addr| add_transparent_reward(&mut builder, addr))
+                })
+                .or_else(|| {
+                    miner_params
+                        .pq_receiver()
+                        .filter(|_| is_v7)
+                        .and_then(|lock| add_pq_reward(&mut builder, lock))
                 }),
 
             Address::Sapling(addr) if pays_sapling => add_sapling_reward(&mut builder, addr),
