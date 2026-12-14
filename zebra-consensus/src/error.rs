@@ -519,7 +519,13 @@ impl TransactionError {
             | CoinbaseInMempool
             | NonCoinbaseHasCoinbaseInput
             | CoinbaseExpiryBlockHeight { .. }
+            | MaximumExpiryHeight { .. }
             | IncorrectFee
+            | DuplicateTransparentSpend(_)
+            | DuplicateSproutNullifier(_)
+            | DuplicateSaplingNullifier(_)
+            | DuplicateOrchardNullifier(_)
+            | DuplicateIronwoodNullifier(_)
             | Subsidy(_)
             | WrongVersion
             | NoInputs
@@ -687,6 +693,7 @@ impl BlockError {
             | BadMerkleRoot { .. }
             | WrongTransactionConsensusBranchId
             | TooManyTransparentSignatureOperations { .. }
+            | SummingMinerFees { .. }
             // A block over a ZIP 218 shielded action limit is unambiguously invalid from its own
             // contents, so an honest peer never relays one.
             | TooManyShieldedActions { .. }
@@ -694,6 +701,7 @@ impl BlockError {
             // nodes never produce one: it is the CVE-2012-2459 Merkle-malleability case,
             // checked in `block::check::merkle_root_validity()`.
             | DuplicateTransaction => 100,
+            Transaction(TransactionError::UnsupportedByNetworkUpgrade(..)) => 100,
             Transaction(err) => err.mempool_misbehavior_score(),
             _other => 0,
         }
