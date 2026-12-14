@@ -3630,25 +3630,26 @@ fn backup_restore_drops_blocks_in_frozen_shielded_pools() -> Result<()> {
     );
 
     // Returns a fake child of `parent` with `work`, whose coinbase transaction has a Sapling
-    // output if `sapling` is true. A fake child copies its parent's coinbase transaction.
-    let child = |parent: &Arc<Block>, work, sapling| {
+    // output only if `sapling` is true. A fake child copies its parent's coinbase transaction, so
+    // the child of a block with the output has it removed.
+    let child = |parent: &Arc<Block>, work, sapling: bool| {
         let mut child = Block::clone(&parent.make_fake_child().set_work(work));
-        if sapling {
-            let coinbase = zebra_chain::transaction::Transaction::clone(&child.transactions[0])
-                .with_sapling_bundle(sapling_bundle.clone());
-            child.transactions[0] = Arc::new(coinbase);
-        }
+        let coinbase = zebra_chain::transaction::Transaction::clone(&child.transactions[0])
+            .with_sapling_bundle(sapling.then(|| sapling_bundle.clone()).flatten());
+        child.transactions[0] = Arc::new(coinbase);
         Arc::new(child)
     };
 
-    // Each chain gets a Sapling output in its second block.
+    // Each chain gets a Sapling output in its second block only. The third block of the best
+    // chain has no component in the pool, so it is only dropped for coming after the second.
     let best1 = child(&block1, 10, false);
     let best2 = child(&best1, 10, true);
     let best3 = child(&best2, 10, false);
     let side1 = child(&block1, 5, false);
     let side2 = child(&side1, 5, true);
     assert!(!best1.transactions[0].uses_shielded_pool(ShieldedPool::Sapling));
-    assert!(best3.transactions[0].uses_shielded_pool(ShieldedPool::Sapling));
+    assert!(best2.transactions[0].uses_shielded_pool(ShieldedPool::Sapling));
+    assert!(!best3.transactions[0].uses_shielded_pool(ShieldedPool::Sapling));
 
     let (mut state, finalized_state) = new_invalidate_test_state(&network);
     state.commit_new_chain(block1.clone().prepare(), &finalized_state)?;

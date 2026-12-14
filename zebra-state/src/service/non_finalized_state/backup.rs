@@ -45,6 +45,9 @@ pub(super) fn restore_backup(
     let started = Instant::now();
     let mut restored_blocks: usize = 0;
     let mut store: BTreeMap<Height, Vec<SemanticallyVerifiedBlock>> = BTreeMap::new();
+    // The blocks with a component in a frozen pool, and the blocks after them in their chains.
+    let mut frozen_chain_blocks: HashSet<block::Hash> = HashSet::new();
+    let mut blocks_after_frozen_blocks: usize = 0;
 
     for block in read_non_finalized_blocks_from_backup(backup_dir_path, finalized_state) {
         store.entry(block.height).or_default().push(block);
@@ -64,7 +67,15 @@ pub(super) fn restore_backup(
                 break 'restore;
             }
 
-            // The blocks after this block in its chain fail to commit without it.
+            // A block can't be committed without its parent, and a failed commit logs the whole
+            // block, so skip the blocks after a block in a frozen pool here. Blocks are restored
+            // in height order, so a parent is always checked before its children.
+            if frozen_chain_blocks.contains(&block.block.header.previous_block_hash) {
+                frozen_chain_blocks.insert(block.hash);
+                blocks_after_frozen_blocks += 1;
+                continue;
+            }
+
             if let Some((pool, freeze)) = block.block.transactions.iter().find_map(|transaction| {
                 shielded_pool_freezes.frozen_pool_used_by(transaction, height)
             }) {
@@ -76,6 +87,7 @@ pub(super) fn restore_backup(
                     "not restoring a non-finalized block from the backup directory: it has a \
                      component in a frozen shielded pool"
                 );
+                frozen_chain_blocks.insert(block.hash);
                 continue;
             }
 
@@ -103,6 +115,14 @@ pub(super) fn restore_backup(
                 restored_blocks += 1;
             }
         }
+    }
+
+    if blocks_after_frozen_blocks > 0 {
+        tracing::warn!(
+            blocks_after_frozen_blocks,
+            "not restoring the non-finalized blocks in the backup directory that come after a \
+             block with a component in a frozen shielded pool"
+        );
     }
 
     // A restore holds far fewer blocks than f64 represents exactly.
