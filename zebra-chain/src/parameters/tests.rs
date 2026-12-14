@@ -301,6 +301,22 @@ fn nu8_branch_id_and_configured_activation() {
     assert_eq!(Nu8.averaging_window(), Nu7.averaging_window());
 }
 
+/// Mainnet consensus and transaction signing switch to NU8 at the same block.
+#[test]
+fn mainnet_nu8_activation() {
+    let _test_guard = zebra_test::init();
+    let activation = block::Height(3_685_000);
+
+    assert_eq!(Nu8.activation_height(&Mainnet), Some(activation));
+    for (height, upgrade, branch) in [
+        (activation.previous().unwrap(), Nu7, BranchId::Nu7),
+        (activation, Nu8, BranchId::Nu8),
+    ] {
+        assert_eq!(NetworkUpgrade::current(&Mainnet, height), upgrade);
+        assert_eq!(BranchId::for_height(&Mainnet, height.0.into()), branch);
+    }
+}
+
 /// Public Testnet switches consensus and transaction signing to NU8 at its agreed height.
 #[test]
 fn public_testnet_nu8_activation() -> Result<(), color_eyre::Report> {
