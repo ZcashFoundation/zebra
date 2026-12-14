@@ -39,6 +39,9 @@ pub struct Config {
     /// Address for receiving miner subsidy and tx fees.
     ///
     /// Used in coinbase tx constructed in `getblocktemplate` RPC.
+    ///
+    /// A post-quantum (PQ) receiver of a unified address is paid only from NU8, by a V7 coinbase
+    /// transaction, and only if the address has no Orchard receiver that the coinbase can pay.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub miner_address: Option<ZcashAddress>,
 

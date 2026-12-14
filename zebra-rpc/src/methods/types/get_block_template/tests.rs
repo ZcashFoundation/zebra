@@ -742,7 +742,12 @@ fn coinbase_skips_receivers_in_rejected_pools() {
             let is_named = error.to_string().contains(&named);
             assert_eq!(
                 is_named,
-                params.can_be_paid_outside(&[], orchard_pool, sapling_pool),
+                params.can_be_paid_outside(
+                    &[],
+                    orchard_pool,
+                    sapling_pool,
+                    super::coinbase_is_v7(&net, height)
+                ),
                 "{error}"
             );
         }
@@ -1376,25 +1381,42 @@ fn proposal_transactions_are_bounded() {
     );
 }
 
-/// A coinbase transaction can't pay a post-quantum (PQ) P2SH receiver ([ZIP 273]), so a miner
-/// address whose only receiver is one has no receiver that it can pay, and an Orchard receiver
-/// beside one is paid like an Orchard-only address.
+/// From NU8, a coinbase transaction pays a post-quantum (PQ) P2SH receiver ([ZIP 273]) with a PQ
+/// output in its V7 transparent bundle ([ZIP 248]). It pays an Orchard receiver beside one first,
+/// and pays the PQ receiver when the Orchard receiver's pool is rejected. Before NU8, it can't pay
+/// one, and fails with an error that names ZIP 273 when the miner address has no other receiver.
+/// A miner address whose PQ receiver has a scheme that consensus rules don't define is invalid.
 ///
+/// The Orchard receiver's output needs a proof. The workspace `dev` profile optimizes the proving
+/// crates, so this test runs without `--release`.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
 /// [ZIP 273]: https://zips.z.cash/zip-0273
 #[test]
-fn miner_addresses_with_a_pq_receiver_are_paid_only_at_their_other_receivers() {
-    use zcash_address::unified::{
-        self, Container, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision,
+fn miner_addresses_with_a_pq_receiver_are_paid_from_nu8() {
+    use zcash_address::{
+        unified::{self, Container, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision},
+        ZcashAddress,
     };
-    use zebra_chain::parameters::test_networks;
+    use zcash_transparent::address::TransparentAddress;
+    use zebra_chain::{
+        parameters::test_networks,
+        transparent::{self, PqFormat, PqLock},
+    };
+
+    use crate::config::mining::Config;
 
     let _init_guard = zebra_test::init();
 
-    let net = test_networks::with_activations(ConfiguredActivationHeights {
+    let heights = |nu8| ConfiguredActivationHeights {
         nu7: Some(5),
-        nu8: Some(10),
+        nu8,
         ..Default::default()
-    });
+    };
+    let net = test_networks::with_activations(heights(Some(10)));
+    let without_nu8 = test_networks::with_activations(heights(None));
+    let nu8 = NetworkUpgrade::Nu8.activation_height(&net).unwrap();
+    let before = nu8.previous().unwrap();
 
     let (network_type, _, default_ua) = unified::Address::decode(default_miner_address(
         net.kind(),
@@ -1406,24 +1428,107 @@ fn miner_addresses_with_a_pq_receiver_are_paid_only_at_their_other_receivers() {
         .into_iter()
         .find(|item| matches!(item, Receiver::Orchard(_)))
         .expect("the default Unified miner address has an Orchard receiver");
-    let pq = Receiver::PqP2sh(PqP2shReceiver::from_parts(PqScheme::BONSAI, [7; 32]));
-    let address = |items: Vec<Receiver>| {
-        let encoded = unified::Address::try_from_items(
+    let commitment = [7; 32];
+    let pq = |scheme| Receiver::PqP2sh(PqP2shReceiver::from_parts(scheme, commitment));
+    let encode = |items: Vec<Receiver>| {
+        unified::Address::try_from_items(
             Revision::R2,
             items.into_iter().map(unified::Uitem::Data).collect(),
         )
         .expect("the items make a valid Unified Address")
-        .encode(&network_type);
-        MinerParams::from(Address::decode(&net, &encoded).expect("the address decodes"))
+        .encode(&network_type)
+    };
+    let params = |encoded: &str| {
+        let address: ZcashAddress = encoded.parse().expect("the address parses");
+        MinerParams::new(
+            &net,
+            Config {
+                miner_address: Some(address),
+                ..Default::default()
+            },
+        )
     };
 
-    let pq_only = address(vec![pq.clone()]);
-    assert!(!pq_only.can_be_paid_outside(&[], Some(Ironwood), Some(Sapling)));
-    assert!(!pq_only.has_receiver_outside(&[], &net));
-    assert!(!pq_only.has_shielded_component());
+    let pq_only = params(&encode(vec![pq(PqScheme::BONSAI)])).expect("Bonsai is defined");
+    let orchard_and_pq =
+        params(&encode(vec![orchard, pq(PqScheme::BONSAI)])).expect("Bonsai is defined");
+    let lock = PqLock {
+        format: PqFormat::ZERO,
+        scheme: transparent::PqScheme::BONSAI,
+        commitment,
+    };
+    assert_eq!(pq_only.pq_receiver(), Some(lock));
+    assert_eq!(orchard_and_pq.pq_receiver(), Some(lock));
 
-    let orchard_and_pq = address(vec![orchard, pq]);
-    assert!(orchard_and_pq.has_receiver_outside(&[], &net));
-    assert!(!orchard_and_pq.has_receiver_outside(&[Ironwood], &net));
+    // Consensus rules define no scheme but Bonsai, so an output that pays another one is invalid.
+    let error = params(&encode(vec![pq(PqScheme::from_u8(2))]))
+        .expect_err("scheme 2 isn't defined")
+        .to_string();
+    assert!(error.contains("signature scheme"), "{error}");
+
+    // Startup judges the address as the coinbase pays it from NU8 on.
+    assert!(!pq_only.can_be_paid_outside(&[], Some(Ironwood), Some(Sapling), false));
+    assert!(pq_only.can_be_paid_outside(&[], Some(Ironwood), None, true));
+    assert!(pq_only.has_receiver_outside(&[], &net));
+    assert!(!pq_only.has_receiver_outside(&[], &without_nu8));
+    assert!(!pq_only.has_shielded_component());
+    assert!(orchard_and_pq.has_receiver_outside(&[Ironwood], &net));
+    assert!(!orchard_and_pq.has_receiver_outside(&[Ironwood], &without_nu8));
     assert!(orchard_and_pq.has_shielded_component());
+
+    let coinbase = |params: &MinerParams, height| {
+        TransactionTemplate::new_coinbase(&net, height, params, Amount::zero()).map(|template| {
+            template
+                .data
+                .as_ref()
+                .zcash_deserialize_into::<Transaction>()
+                .expect("the coinbase transaction deserializes")
+        })
+    };
+    let with_rejected = |params: &MinerParams, pools: Vec<_>| {
+        let mut params = params.clone();
+        params.rejected_pools = pools;
+        params
+    };
+
+    // Before NU8, the coinbase can't pay the PQ receiver.
+    let error = coinbase(&pq_only, before).expect_err("no V7 coinbase before NU8");
+    assert!(error.to_string().contains("(ZIP 273)"), "{error}");
+    let error = coinbase(&with_rejected(&orchard_and_pq, vec![Ironwood]), before)
+        .expect_err("no V7 coinbase before NU8");
+    assert!(
+        error
+            .to_string()
+            .contains("rejected shielded pools (ironwood)"),
+        "{error}"
+    );
+
+    // From NU8, the coinbase pays the PQ receiver what it would pay a transparent address.
+    let miner = TransparentAddress::PublicKeyHash([0x7e; 20]);
+    let miner_script = transparent::Address::from_pub_key_hash(net.kind(), [0x7e; 20]).script();
+    let transparent_coinbase = coinbase(&MinerParams::from(Address::from(miner)), nu8)
+        .expect("a coinbase can pay a transparent address");
+    let (miner_outputs, other_outputs): (Vec<_>, Vec<_>) = transparent_coinbase
+        .outputs()
+        .into_iter()
+        .partition(|output| output.lock_script == miner_script);
+    let [miner_output] = &miner_outputs[..] else {
+        panic!("the coinbase pays the transparent address once");
+    };
+
+    for params in [&pq_only, &with_rejected(&orchard_and_pq, vec![Ironwood])] {
+        let pq_coinbase = coinbase(params, nu8).expect("a V7 coinbase can pay a PQ receiver");
+        assert_eq!(pq_coinbase.version(), 7);
+        assert!(!pq_coinbase.has_ironwood_shielded_data());
+        assert_eq!(pq_coinbase.outputs(), other_outputs);
+        assert_eq!(
+            pq_coinbase.pq_outputs(),
+            [transparent::PqOutput::new(miner_output.value(), lock)],
+        );
+    }
+
+    // An Orchard receiver beside the PQ receiver is paid first, into the Ironwood pool.
+    let shielded_coinbase = coinbase(&orchard_and_pq, nu8).expect("a coinbase can pay Ironwood");
+    assert!(shielded_coinbase.has_ironwood_shielded_data());
+    assert!(shielded_coinbase.pq_outputs().is_empty());
 }
