@@ -15,6 +15,7 @@ fn zip_2008_preserves_the_activation_period_and_expired_streams() -> color_eyre:
         let network = Parameters::build()
             .with_activation_heights(ConfiguredActivationHeights {
                 nu7: activation,
+                nu8: None,
                 ..Network::Mainnet.activation_list().into()
             })?
             .with_funding_streams(Vec::new())
