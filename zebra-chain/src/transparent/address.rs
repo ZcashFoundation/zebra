@@ -137,12 +137,45 @@ impl fmt::Display for Address {
     }
 }
 
-/// The maximum length of a string that [`Address::from_str`](std::str::FromStr::from_str)
-/// attempts to decode, in bytes.
+/// The length of a Base58Check-encoded P2PKH or P2SH address, in bytes, before encoding:
+/// two version bytes, a 20-byte hash and a 4-byte checksum.
+const BASE58CHECK_ADDRESS_BYTES: usize = 2 + 20 + 4;
+
+/// The maximum length of a Base58Check-encoded P2PKH or P2SH address string, in bytes.
 ///
-/// The longest valid encoding of a transparent address is a Regtest TEX address, at 49
-/// characters. P2PKH and P2SH addresses have 35 characters.
-const MAX_ADDRESS_STRING_LEN: usize = 64;
+/// Each byte encodes to at most `log(256) / log(58)`, or about 1.37, Base58 characters. This
+/// rounds that up, as Bitcoin does when it sizes its Base58 encoding buffer.
+const MAX_BASE58CHECK_ADDRESS_STRING_LEN: usize = BASE58CHECK_ADDRESS_BYTES * 138 / 100 + 1;
+
+/// The length of a Bech32m-encoded TEX address string after its human-readable part, in
+/// bytes: the `1` separator, a 20-byte hash in 5-bit characters, and a 6-character checksum.
+const TEX_ADDRESS_STRING_SUFFIX_LEN: usize = 1 + (20usize * 8).div_ceil(5) + 6;
+
+/// The maximum length of a string that [`Address::from_str`](std::str::FromStr::from_str)
+/// attempts to decode, in bytes: the length of the longest valid transparent address string.
+///
+/// `zcash_address` does not export address string lengths, so this is derived from its TEX
+/// human-readable parts and the fixed sizes of the encodings.
+const MAX_ADDRESS_STRING_LEN: usize = {
+    let mut max = MAX_BASE58CHECK_ADDRESS_STRING_LEN;
+
+    let hrps = [
+        zcash_address::constants::mainnet::HRP_TEX_ADDRESS,
+        zcash_address::constants::testnet::HRP_TEX_ADDRESS,
+        zcash_address::constants::regtest::HRP_TEX_ADDRESS,
+    ];
+
+    let mut i = 0;
+    while i < hrps.len() {
+        let len = hrps[i].len() + TEX_ADDRESS_STRING_SUFFIX_LEN;
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+
+    max
+};
 
 impl std::str::FromStr for Address {
     type Err = SerializationError;
@@ -489,7 +522,9 @@ mod tests {
                 .expect_err("an over-long string is not a valid address");
         }
 
-        // The bound leaves room for every valid encoding.
+        // The bound leaves room for every valid encoding, and is the length of the longest one.
+        let mut longest = 0;
+
         for network_kind in [
             NetworkKind::Mainnet,
             NetworkKind::Testnet,
@@ -503,6 +538,7 @@ mod tests {
                 let encoded = ZcashAddress::from(address).encode();
 
                 assert!(encoded.len() <= MAX_ADDRESS_STRING_LEN);
+                longest = longest.max(encoded.len());
                 // Regtest shares its Base58Check prefixes with Testnet, so only check that the
                 // string is accepted.
                 encoded
@@ -510,6 +546,8 @@ mod tests {
                     .expect("a valid address is within the length bound");
             }
         }
+
+        assert_eq!(longest, MAX_ADDRESS_STRING_LEN);
     }
 
     #[test]
