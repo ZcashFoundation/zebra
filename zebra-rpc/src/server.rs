@@ -144,12 +144,16 @@ impl RpcServer {
         } else {
             None
         };
+        // `getnodeaddresses` only lists the node's peer history to authenticated callers.
+        let verbose_node_addresses_allowed = auth.is_some();
         let http_middleware_layer =
             HttpRequestMiddlewareLayer::with_auth(auth, max_request_body_size);
 
         let http_middleware = tower::ServiceBuilder::new().layer(http_middleware_layer);
 
-        let rpc = rpc.into_rpc();
+        let rpc = rpc
+            .with_verbose_node_addresses(verbose_node_addresses_allowed)
+            .into_rpc();
         let registered_methods: Arc<HashSet<_>> = Arc::new(rpc.method_names().collect());
         let traced_methods = registered_methods.clone();
 

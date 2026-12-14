@@ -1,0 +1,75 @@
+---
+source: zebra-rpc/src/methods/tests/snapshot.rs
+expression: get_node_addresses_verbose
+---
+[
+  {
+    "address": "192.0.2.5",
+    "port": 18233,
+    "network": "ipv4",
+    "connection_state": "never_connected",
+    "inbound": false,
+    "source": "initial"
+  },
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "198.51.100.1",
+    "port": 18233,
+    "network": "ipv4",
+    "connection_state": "connected",
+    "inbound": false,
+    "source": "initial",
+    "last_response": "[time]",
+    "subver": "/Zebra:7.3.0/",
+    "version": "[version]"
+  },
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "198.51.100.2",
+    "port": 51734,
+    "network": "ipv4",
+    "connection_state": "failed",
+    "inbound": true,
+    "source": "inbound",
+    "last_response": "[time]",
+    "last_failure": "[time]",
+    "subver": "/MagicBean:6.10.0/",
+    "version": "[version]"
+  },
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "203.0.113.3",
+    "port": 18233,
+    "network": "ipv4",
+    "connection_state": "never_connected",
+    "inbound": false,
+    "source": "gossiped",
+    "untrusted_last_seen": "[time]"
+  },
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "203.0.113.4",
+    "port": 18233,
+    "network": "ipv4",
+    "connection_state": "connecting",
+    "inbound": false,
+    "source": "gossiped",
+    "untrusted_last_seen": "[time]",
+    "last_attempt": "[time]"
+  },
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "2001:db8::6",
+    "port": 18233,
+    "network": "ipv6",
+    "connection_state": "never_connected",
+    "inbound": false,
+    "source": "gossiped",
+    "untrusted_last_seen": "[time]"
+  }
+]

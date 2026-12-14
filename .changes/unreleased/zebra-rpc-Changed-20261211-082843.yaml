@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: '`PeerInfo::from_meta_addr` cleans the peer''s user agent as zcashd does.'
+time: 2026-12-11T08:28:43.547713439Z

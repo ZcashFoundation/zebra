@@ -304,20 +304,30 @@ impl AddressBook {
     /// Get the active addresses in `self` in random order with sanitized timestamps,
     /// including our local listener address.
     pub(crate) fn sanitized(&self, now: chrono::DateTime<Utc>) -> Vec<MetaAddr> {
-        use rand::seq::SliceRandom;
         let _guard = self.span.enter();
+        let local_listener = self.local_listener_meta_addr(now);
 
-        let mut peers = self.by_addr.clone();
+        Self::sanitized_for_gossip(self.by_addr.clone(), local_listener, &self.network, now)
+    }
+
+    /// Get the active addresses in `peers` in random order with sanitized timestamps,
+    /// including `local_listener`, which replaces any entry with the same address.
+    pub(crate) fn sanitized_for_gossip(
+        mut peers: IndexMap<PeerSocketAddr, MetaAddr>,
+        local_listener: MetaAddr,
+        network: &Network,
+        now: chrono::DateTime<Utc>,
+    ) -> Vec<MetaAddr> {
+        use rand::seq::SliceRandom;
 
         // Advertise our local listener even when it is suppressed as a dial target.
         // The address book and change constructors make sure the SocketAddr is canonical.
-        let local_listener = self.local_listener_meta_addr(now);
         peers.insert(local_listener.addr, local_listener);
 
         // Then sanitize and shuffle
         let mut peers: Vec<MetaAddr> = peers
             .values()
-            .filter_map(|meta_addr| meta_addr.sanitize(&self.network))
+            .filter_map(|meta_addr| meta_addr.sanitize(network))
             // # Security
             //
             // Remove peers that:

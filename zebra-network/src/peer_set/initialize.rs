@@ -52,8 +52,8 @@ use crate::{
         PeerSet,
     },
     protocol::external::{canonical_peer_addr, canonical_socket_addr},
-    AddressBook, BanList, BoxError, Config, MisbehaviorReport, NetworkService, PeerSocketAddr,
-    Request, Response,
+    AddressBook, AddressBookReader, BanList, BoxError, Config, MisbehaviorReport, NetworkService,
+    PeerSocketAddr, Request, Response,
 };
 
 #[cfg(test)]
@@ -108,6 +108,9 @@ type DiscoveredPeer = (PeerSocketAddr, peer::Client);
 /// local transport writes to selected peers; admission alone and zero-peer fanout are not success.
 /// Readiness waits for an eligible connected peer, independently of ordinary request readiness.
 ///
+/// The fifth result is an [`AddressBookReader`] of the full address book. Network shutdown
+/// aborts its refresher task.
+///
 /// # Panics
 ///
 /// If `config.config.peerset_initial_target_size` is zero.
@@ -124,6 +127,7 @@ pub async fn init<S, C>(
     Arc<std::sync::Mutex<AddressBook>>,
     mpsc::Sender<MisbehaviorReport>,
     super::BlockAdvertiser<C>,
+    AddressBookReader,
 )
 where
     S: Service<Request, Response = Response, Error = BoxError> + Clone + Send + Sync + 'static,
@@ -158,6 +162,7 @@ pub async fn init_with_block_gossip_peer_ips<S, C>(
     Arc<std::sync::Mutex<AddressBook>>,
     mpsc::Sender<MisbehaviorReport>,
     super::BlockAdvertiser<C>,
+    AddressBookReader,
 )
 where
     S: Service<Request, Response = Response, Error = BoxError> + Clone + Send + Sync + 'static,
@@ -174,6 +179,12 @@ where
         address_metrics,
         address_book_updater_guard,
     ) = AddressBookUpdater::spawn(&config, listen_addr);
+
+    let (address_book_reader, address_book_reader_guard) = AddressBookReader::spawn(
+        address_book_service.clone(),
+        config.network.clone(),
+        listen_addr,
+    );
 
     let (misbehavior_tx, misbehavior_rx) = mpsc::channel::<MisbehaviorReport>(
         // Leave enough room for a misbehaviour update on every peer connection
@@ -263,9 +274,12 @@ where
     // Also route queued peer set requests as soon as a peer that might serve them is ready.
     let block_advertiser = peer_set.block_advertiser();
     let (mut peer_set, poll_peer_set_guard) = peer_set.into_buffer(constants::PEERSET_BUFFER_SIZE);
+    // The address book reader's refresher exits when every reader is dropped, so it must not be
+    // sent to the peer set with `handle_tx`: the peer set fails when any of those tasks exits.
     peer_set.extend_tasks([
         address_book_updater_guard.abort_handle(),
         misbehavior_guard.abort_handle(),
+        address_book_reader_guard.abort_handle(),
     ]);
 
     // Connect peerset_tx to the 3 peer sources:
@@ -357,7 +371,13 @@ where
         ])
         .unwrap();
 
-    (peer_set, address_book, misbehavior_tx, block_advertiser)
+    (
+        peer_set,
+        address_book,
+        misbehavior_tx,
+        block_advertiser,
+        address_book_reader,
+    )
 }
 
 /// Use the provided `outbound_connector` to connect to the configured DNS seeder and

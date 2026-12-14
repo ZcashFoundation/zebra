@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Added
+body: 'Added `methods::RpcServer::get_node_addresses`, the `getnodeaddresses` RPC handler, with `RpcImpl::with_address_book_reader` to give it the address book, and its `client::GetNodeAddressesResponse`, `client::NodeAddress` and `client::BookEntry` response types.'
+time: 2026-12-11T08:00:00.000000000Z

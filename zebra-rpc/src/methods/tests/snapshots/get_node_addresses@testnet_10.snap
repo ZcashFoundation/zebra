@@ -1,0 +1,41 @@
+---
+source: zebra-rpc/src/methods/tests/snapshot.rs
+expression: get_node_addresses
+---
+[
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "192.0.2.1",
+    "port": 18233,
+    "network": "ipv4"
+  },
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "198.51.100.1",
+    "port": 18233,
+    "network": "ipv4"
+  },
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "203.0.113.3",
+    "port": 18233,
+    "network": "ipv4"
+  },
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "203.0.113.4",
+    "port": 18233,
+    "network": "ipv4"
+  },
+  {
+    "time": "[time]",
+    "services": 1,
+    "address": "2001:db8::6",
+    "port": 18233,
+    "network": "ipv6"
+  }
+]

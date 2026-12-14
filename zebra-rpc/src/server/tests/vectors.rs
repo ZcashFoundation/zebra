@@ -217,18 +217,26 @@ async fn rpc_server_spawn_port_conflict() {
     block_verifier_router.expect_no_requests().await;
 }
 
-/// Sends `body` to the RPC server at `addr` over a plain HTTP/1.1 connection.
+/// Sends `body` to the RPC server at `addr` over a plain HTTP/1.1 connection, with the
+/// `Authorization` header value `authorization`, if any.
 ///
 /// Returns the HTTP status code and the raw response body.
-async fn post_raw(addr: std::net::SocketAddr, body: &str) -> (u16, Vec<u8>) {
+async fn post_raw(
+    addr: std::net::SocketAddr,
+    body: &str,
+    authorization: Option<&str>,
+) -> (u16, Vec<u8>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = tokio::net::TcpStream::connect(addr)
         .await
         .expect("RPC server should accept connections");
+    let authorization = authorization
+        .map(|authorization| format!("Authorization: {authorization}\r\n"))
+        .unwrap_or_default();
     let request = format!(
         "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         {authorization}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream
@@ -280,6 +288,7 @@ async fn assert_v2_dialect_responses(listen_addr: std::net::SocketAddr) -> serde
     let (status, canonical_raw) = post_raw(
         listen_addr,
         r#"{"jsonrpc":"2.0","method":"validateaddress","params":["x"],"id":1}"#,
+        None,
     )
     .await;
     assert_eq!(status, 200);
@@ -298,6 +307,7 @@ async fn assert_v2_dialect_responses(listen_addr: std::net::SocketAddr) -> serde
     let (status, body) = post_raw(
         listen_addr,
         r#"{"jsonrpc": "2.0", "method": "validateaddress", "params": ["x"], "id": 1}"#,
+        None,
     )
     .await;
     assert_eq!(status, 200);
@@ -315,6 +325,7 @@ async fn assert_v1_dialect_responses(
     let (status, body) = post_raw(
         listen_addr,
         r#"{"jsonrpc":"1.0","method":"validateaddress","params":["x"],"id":"lwd"}"#,
+        None,
     )
     .await;
     assert_eq!(status, 200);
@@ -327,6 +338,7 @@ async fn assert_v1_dialect_responses(
     let (status, body) = post_raw(
         listen_addr,
         r#"{"method":"validateaddress","params":["x"],"id":"cli"}"#,
+        None,
     )
     .await;
     assert_eq!(status, 200);
@@ -345,6 +357,7 @@ async fn assert_notification_and_batch_responses(
     let (status, body) = post_raw(
         listen_addr,
         r#"{"jsonrpc":"2.0","method":"validateaddress","params":["x"]}"#,
+        None,
     )
     .await;
     assert_eq!(status, 200);
@@ -358,6 +371,7 @@ async fn assert_notification_and_batch_responses(
     let (status, body) = post_raw(
         listen_addr,
         r#"[{"jsonrpc":"2.0","method":"validateaddress","params":["x"],"id":1},{"jsonrpc":"2.0","method":"validateaddress","params":["x"],"id":2}]"#,
+        None,
     )
     .await;
     assert_eq!(status, 200);
@@ -437,4 +451,87 @@ async fn rpc_server_http_compatibility_end_to_end() {
     block_verifier_router.expect_no_requests().await;
 
     rpc.abort();
+}
+
+/// Test that `getnodeaddresses` refuses `verbose` through a server without authentication, and
+/// answers it through a server that requires static credentials.
+#[tokio::test]
+async fn rpc_server_getnodeaddresses_verbose_needs_authentication() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let _init_guard = zebra_test::init();
+
+    const DEFAULT_REQUEST: &str =
+        r#"{"jsonrpc":"2.0","method":"getnodeaddresses","params":[0],"id":1}"#;
+    const VERBOSE_REQUEST: &str =
+        r#"{"jsonrpc":"2.0","method":"getnodeaddresses","params":[0,null,true],"id":2}"#;
+    let authorization = format!("Basic {}", STANDARD.encode("zebra:getnodeaddresses-test"));
+
+    for (rpc_user, authorization, is_refused) in [
+        (None, None, true),
+        (
+            Some("zebra".to_string()),
+            Some(authorization.as_str()),
+            false,
+        ),
+    ] {
+        // `RpcServer::start` doesn't return its bound address, so reserve a free port first.
+        let listen_addr = std::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a free local port should exist");
+        let conf = Config {
+            listen_addr: Some(listen_addr),
+            enable_cookie_auth: false,
+            rpc_password: rpc_user.as_ref().map(|_| "getnodeaddresses-test".into()),
+            rpc_user,
+            // A zero limit rejects every response, so use the real default.
+            max_response_body_size: Config::default().max_response_body_size,
+            ..Default::default()
+        };
+
+        let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+        let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+        let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+        let block_verifier_router: MockService<_, _, _, BoxError> =
+            MockService::build().for_unit_tests();
+
+        let (_tx, rx) = watch::channel(None);
+        let (rpc_impl, _) = RpcImpl::new(
+            Mainnet,
+            Default::default(),
+            false,
+            "RPC test",
+            "RPC test",
+            Buffer::new(mempool, 1),
+            Buffer::new(state, 1),
+            Buffer::new(read_state, 1),
+            Buffer::new(block_verifier_router, 1),
+            MockSyncStatus::default(),
+            NoChainTip,
+            MockAddressBookPeers::default(),
+            rx,
+            None,
+        );
+        let listener = "192.0.2.1:8233"
+            .parse()
+            .expect("the test listener is valid");
+        let reader = zebra_network::AddressBookReader::from_entries(Vec::new(), Mainnet, listener);
+        let rpc = RpcServer::start(rpc_impl.with_address_book_reader(reader), conf)
+            .await
+            .expect("RPC server should start");
+
+        // The default answer needs no authentication.
+        for (request, is_refused) in [(DEFAULT_REQUEST, false), (VERBOSE_REQUEST, is_refused)] {
+            let (status, body) = post_raw(listen_addr, request, authorization).await;
+            assert_eq!(status, 200);
+            let response = parse_json_body(&body);
+            if is_refused {
+                assert_eq!(response["error"]["code"], -8, "{response}");
+            } else {
+                assert!(response["result"].is_array(), "{response}");
+            }
+        }
+
+        rpc.abort();
+    }
 }

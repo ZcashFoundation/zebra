@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: '`getpeerinfo` keeps only letters, digits and ` .-/:` of each peer''s `subver`, as zcashd does, so peers cannot put control, quote or bidi characters in its output.'
+time: 2026-12-11T08:28:43.547713439Z

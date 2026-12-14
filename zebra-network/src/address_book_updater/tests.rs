@@ -12,10 +12,12 @@ use crate::{
     address_book_updater::{
         AddressBookRequest, AddressBookResponse, AddressBookUpdater, MIN_CHANNEL_SIZE,
     },
-    constants::{DEFAULT_MAX_CONNS_PER_IP, MAX_PEER_MISBEHAVIOR_SCORE},
+    constants::{
+        CURRENT_NETWORK_PROTOCOL_VERSION, DEFAULT_MAX_CONNS_PER_IP, MAX_PEER_MISBEHAVIOR_SCORE,
+    },
     protocol::types::PeerServices,
     types::MetaAddr,
-    AddressBook,
+    AddressBook, PeerAddrState, PeerSocketAddr,
 };
 
 /// The number of candidate peers used in the concurrency test.
@@ -132,6 +134,58 @@ async fn address_book_service_serves_all_request_variants() {
         }
         other => panic!("gossiped peers should be available for reconnection: {other:?}"),
     }
+
+    // Add an entry that an inbound connection created, and a failed peer with unknown services.
+    let inbound_addr: PeerSocketAddr = SocketAddr::from_str("127.1.2.1:41234").unwrap().into();
+    let failed_addr: PeerSocketAddr = SocketAddr::from_str("127.1.2.2:1").unwrap().into();
+    for change in [
+        MetaAddr::new_connected(
+            inbound_addr,
+            &PeerServices::NODE_NETWORK,
+            true,
+            "/inbound peer/".to_owned(),
+            CURRENT_NETWORK_PROTOCOL_VERSION,
+        ),
+        MetaAddr::new_errored(failed_addr, None),
+    ] {
+        let response = address_book_service
+            .clone()
+            .oneshot(AddressBookRequest::Change(change))
+            .await
+            .expect("service should be running");
+        assert!(
+            matches!(response, AddressBookResponse::Updated(Some(_))),
+            "a new peer should add an entry: {response:?}",
+        );
+    }
+
+    // A `FullBook` request returns every entry, unsanitized.
+    let response = address_book_service
+        .clone()
+        .oneshot(AddressBookRequest::FullBook)
+        .await
+        .expect("service should be running");
+    let AddressBookResponse::Peers(full_book) = response else {
+        panic!("unexpected response variant: {response:?}");
+    };
+
+    let mut expected: HashSet<PeerSocketAddr> =
+        (0..3).map(|number| gossiped_addr(number).into()).collect();
+    expected.extend([inbound_addr, failed_addr]);
+    assert_eq!(full_book.len(), expected.len(), "{full_book:?}");
+    assert_eq!(
+        full_book
+            .iter()
+            .map(|peer| peer.addr)
+            .collect::<HashSet<_>>(),
+        expected,
+    );
+    assert!(full_book
+        .iter()
+        .any(|peer| peer.addr == inbound_addr && peer.is_inbound()));
+    assert!(full_book.iter().any(|peer| peer.addr == failed_addr
+        && peer.last_connection_state() == PeerAddrState::Failed
+        && peer.services().is_none()));
 }
 
 /// Test that concurrent `NextReconnectPeer` requests never return the same peer.

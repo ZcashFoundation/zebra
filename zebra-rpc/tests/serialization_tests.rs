@@ -37,6 +37,7 @@ use zebra_rpc::client::{
     SubmitBlockResponse, SubtreeRpcData, TransactionObject, TransactionTemplate, Treestate, Utxo,
     ValidateAddressResponse, ZListUnifiedReceiversResponse, ZValidateAddressResponse,
 };
+use zebra_rpc::client::{BookEntry, GetNodeAddressesResponse, NodeAddress};
 
 #[test]
 fn test_get_info() -> Result<(), Box<dyn std::error::Error>> {
@@ -628,6 +629,128 @@ fn test_get_raw_mempool_true() -> Result<(), Box<dyn std::error::Error>> {
     let new_obj = GetRawMempoolResponse::Verbose(mempool_map);
 
     assert_eq!(obj, new_obj);
+
+    Ok(())
+}
+
+#[test]
+fn test_get_node_addresses() -> Result<(), Box<dyn std::error::Error>> {
+    let json = r#"
+[
+  {
+    "time": 1765400000,
+    "services": 1,
+    "address": "203.0.113.7",
+    "port": 8233,
+    "network": "ipv4"
+  }
+]
+"#;
+    let obj: GetNodeAddressesResponse = serde_json::from_str(json)?;
+
+    // A default answer lacks the fields that a verbose entry requires.
+    let GetNodeAddressesResponse::Default(addresses) = &obj else {
+        panic!("Expected Default variant");
+    };
+
+    let addresses = addresses
+        .iter()
+        .map(|address| {
+            NodeAddress::new(
+                address.time(),
+                address.services(),
+                address.address().clone(),
+                address.port(),
+                address.network().clone(),
+            )
+        })
+        .collect();
+
+    let new_obj = GetNodeAddressesResponse::Default(addresses);
+
+    assert_eq!(obj, new_obj);
+    assert_eq!(
+        serde_json::to_value(&new_obj)?,
+        serde_json::from_str::<serde_json::Value>(json)?
+    );
+
+    // An empty default answer has no fields to tell the variants apart.
+    let obj: GetNodeAddressesResponse = serde_json::from_str("[]")?;
+    assert_eq!(obj, GetNodeAddressesResponse::Verbose(Vec::new()));
+
+    Ok(())
+}
+
+#[test]
+fn test_get_node_addresses_verbose() -> Result<(), Box<dyn std::error::Error>> {
+    // An entry with every field, and an entry that leaves out the ones it doesn't know. Both
+    // would also decode as default entries, which don't deny unknown fields.
+    let json = r#"
+[
+  {
+    "time": 1765400212,
+    "services": 1,
+    "address": "192.0.2.10",
+    "port": 8233,
+    "network": "ipv4",
+    "connection_state": "failed",
+    "inbound": false,
+    "source": "gossiped",
+    "last_response": 1765400212,
+    "untrusted_last_seen": 1765388000,
+    "last_attempt": 1765396000,
+    "last_failure": 1765400190,
+    "subver": "/Zebra:7.3.0/",
+    "version": 170140
+  },
+  {
+    "time": 1765388000,
+    "services": 1,
+    "address": "2001:db8::5",
+    "port": 8233,
+    "network": "ipv6",
+    "connection_state": "never_connected",
+    "inbound": false,
+    "source": "gossiped",
+    "untrusted_last_seen": 1765388000
+  }
+]
+"#;
+    let obj: GetNodeAddressesResponse = serde_json::from_str(json)?;
+
+    let GetNodeAddressesResponse::Verbose(entries) = &obj else {
+        panic!("Expected Verbose variant, got: {obj:?}");
+    };
+
+    let entries = entries
+        .iter()
+        .map(|entry| {
+            BookEntry::new(
+                *entry.time(),
+                *entry.services(),
+                entry.address().clone(),
+                entry.port(),
+                entry.network().clone(),
+                entry.connection_state().clone(),
+                entry.inbound(),
+                entry.source().clone(),
+                *entry.last_response(),
+                *entry.untrusted_last_seen(),
+                *entry.last_attempt(),
+                *entry.last_failure(),
+                entry.subver().clone(),
+                *entry.version(),
+            )
+        })
+        .collect();
+
+    let new_obj = GetNodeAddressesResponse::Verbose(entries);
+
+    assert_eq!(obj, new_obj);
+    assert_eq!(
+        serde_json::to_value(&new_obj)?,
+        serde_json::from_str::<serde_json::Value>(json)?
+    );
 
     Ok(())
 }

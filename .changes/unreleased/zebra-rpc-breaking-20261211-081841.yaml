@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: breaking
+body: 'Updated `zebra-network` to the major version that adds `AddressBookReader`, which `RpcImpl::with_address_book_reader` takes. `zebra-network` types also appear in the `AddressBookPeers` bound of `RpcImpl` and in `PeerInfo::from_meta_addr`, so upgrade both crates together. The `Rpc` trait also has a new required `get_node_addresses` method.'
+time: 2026-12-11T08:18:41.705523653Z

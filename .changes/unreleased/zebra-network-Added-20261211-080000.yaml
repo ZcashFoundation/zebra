@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Added
+body: 'Added `AddressBookReader`, a cloneable handle that reads an `AddressBookSnapshot` of every address book entry, at most 30 seconds old, without locking the address book. Made `MetaAddr::last_response` and `MetaAddr::untrusted_last_seen` public, so callers can tell this node''s own times from the times peers claim.'
+time: 2026-12-11T08:00:00.000000000Z
