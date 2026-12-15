@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'This release stops around 12 January 2027, 19:00 UTC, after Mainnet block 3,777,123, which is after NU8 activates at block 3,685,000. It logs an end of support warning for the last 7 days, from about 5 January 2027 (after block 3,752,931). Upgrade to the next release before it stops.'
+time: 2026-12-14T22:50:00.000000000Z
