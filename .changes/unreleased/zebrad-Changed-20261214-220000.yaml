@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'Updated the pinned zcashd-compat sidecar to [`zebra-compat-v1.4.0`](https://github.com/ZcashFoundation/zcashd/releases/tag/zebra-compat-v1.4.0), which follows the NU8 network upgrade. Earlier sidecar builds cannot follow Testnet past NU8 at height 4,726,000, or Mainnet past NU8 at height 3,685,000. `zcashd_source = "embedded"` and the installer''s `split-binary` mode now download this build.'
+time: 2026-12-14T22:00:00.000000000Z
