@@ -5,10 +5,12 @@ use crate::{
     block::Height,
     parameters::{
         subsidy::{
+            funding_stream_address,
             FundingStreamReceiver::{Deferred, FutureDevAndLegalDefenseFund, MajorGrants},
             FundingStreamRecipient, FundingStreams,
         },
         testnet::Parameters,
+        Network,
     },
 };
 
@@ -45,4 +47,28 @@ fn nu8_handoff_rounding_vector() {
     let expected = [(FutureDevAndLegalDefenseFund, 801), (Deferred, 1_202)].into();
 
     check_handoff(&network, height, 10_019_i64.try_into().unwrap(), &expected);
+}
+
+/// Mainnet redirects the ZCG share to FDLDF through the original exclusive expiry.
+#[test]
+fn mainnet_nu8_funding_handoff() {
+    let _test_guard = zebra_test::init();
+    let network = Network::Mainnet;
+    let activation = Height(3_685_000);
+    let expiry = Height(6_132_390);
+    let subsidy = 52_083_333_i64.try_into().unwrap();
+    let expected = [
+        (FutureDevAndLegalDefenseFund, 4_166_666),
+        (Deferred, 6_249_999),
+    ]
+    .into();
+
+    let last_zcg = activation.previous().unwrap();
+    let address = funding_stream_address(last_zcg, &network, MajorGrants).unwrap();
+
+    assert_eq!(address.to_string(), "t1MkHnkxVjNpNbCrSs3AJ8J7ZSp6NTYiUcG");
+    for height in [activation, expiry.previous().unwrap()] {
+        check_handoff(&network, height, subsidy, &expected);
+    }
+    assert!(network.funding_streams(expiry).is_none());
 }

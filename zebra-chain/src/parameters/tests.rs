@@ -301,6 +301,22 @@ fn nu8_branch_id_and_configured_activation() {
     assert_eq!(Nu8.averaging_window(), Nu7.averaging_window());
 }
 
+/// Mainnet consensus and transaction signing switch to NU8 at the same block.
+#[test]
+fn mainnet_nu8_activation() {
+    let _test_guard = zebra_test::init();
+    let activation = block::Height(3_685_000);
+
+    assert_eq!(Nu8.activation_height(&Mainnet), Some(activation));
+    for (height, upgrade, branch) in [
+        (activation.previous().unwrap(), Nu7, BranchId::Nu7),
+        (activation, Nu8, BranchId::Nu8),
+    ] {
+        assert_eq!(NetworkUpgrade::current(&Mainnet, height), upgrade);
+        assert_eq!(BranchId::for_height(&Mainnet, height.0.into()), branch);
+    }
+}
+
 /// Public Testnet switches consensus and transaction signing to NU8 at its agreed height.
 #[test]
 fn public_testnet_nu8_activation() -> Result<(), color_eyre::Report> {
@@ -536,9 +552,7 @@ fn full_activation_list_contains_all_upgrades() {
     let network = Network::Mainnet;
     let full_list = network.full_activation_list();
 
-    // NU8 is unscheduled on Mainnet (no activation height committed), so it is absent from the
-    // full activation list even though it is always present in the iter.
-    assert_eq!(full_list.len(), NetworkUpgrade::iter().count() - 1);
+    assert_eq!(full_list.len(), NETWORK_UPGRADES_IN_ORDER.len());
 }
 
 /// Minimum difficulty keeps its historical start gate and strict timestamp boundary through NU7.
