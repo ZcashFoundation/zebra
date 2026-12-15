@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [21.0.0] - 2026-12-15
+
+### Changed
+
+- Raised the advertised peer protocol version from `170200` to `170210` so peers can negotiate the Mainnet NU8 minimum.
+
 ## [20.0.0] - 2026-12-11
 
 ### Changed

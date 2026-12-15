@@ -1,4 +1,0 @@
-project: zebra-rpc
-kind: Added
-body: Added `MinerParams::pq_receiver`. `TransactionTemplate::new_coinbase` pays a post-quantum (PQ) receiver of the miner address from NU8, and `MinerParams::new` rejects a PQ receiver whose signature scheme the consensus rules don't define.
-time: 2026-12-14T14:26:10.759007829Z
