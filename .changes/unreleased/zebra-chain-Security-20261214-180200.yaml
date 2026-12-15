@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Security
+body: 'Fixed `transparent::Address::from_str` taking time quadratic in the length of its input. It now rejects strings longer than the longest valid transparent address without decoding them ([GHSA-7vxv-9632-vrcj](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-7vxv-9632-vrcj)).'
+time: 2026-12-14T18:02:00.000000000Z

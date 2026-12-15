@@ -1,0 +1,4 @@
+project: zebrad
+kind: Security
+body: 'Fixed a denial of service where one request with a very long address string could keep a node thread busy for minutes or hours. It affected the built-in lightwalletd gRPC server, which needs no authentication, and the `validateaddress`, `z_validateaddress`, `z_converttex`, `generatetoaddress`, `getaddressbalance`, `getaddresstxids` and `getaddressutxos` RPCs ([GHSA-7vxv-9632-vrcj](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-7vxv-9632-vrcj)).'
+time: 2026-12-14T18:00:00.000000000Z
