@@ -527,13 +527,10 @@ where
     Ok(active_outbound_connections)
 }
 
-/// Limit the number of `initial_peers` addresses entries to the configured
-/// `peerset_initial_target_size`.
+/// Select up to `peerset_initial_target_size` initial peers, preferring the network's
+/// default P2P port and choosing randomly among equally preferred peers.
 ///
-/// Returns randomly chosen entries from the provided set of addresses,
-/// in a random order.
-///
-/// Also adds every initial peer to the address book, before returning.
+/// Add every valid initial peer to the address book, including unselected peers.
 async fn limit_initial_peers(
     config: &Config,
     address_book_service: &AddressBookService,
@@ -549,8 +546,6 @@ async fn limit_initial_peers(
         );
     }
 
-    // Filter out invalid initial peers, and prioritise valid peers for initial connections.
-    // (This treats initial peers the same way we treat gossiped peers.)
     for peer_addr in all_peers {
         let preference = PeerPreference::new(peer_addr, config.network.clone());
 
@@ -568,7 +563,6 @@ async fn limit_initial_peers(
     }
 
     // Send every initial peer to the address book, in preferred order.
-    // (This treats initial peers the same way we treat gossiped peers.)
     //
     // # Security
     //

@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Fixed initial peer selection to prefer the network's default P2P port when there are more candidates than available slots.
+time: 2026-12-15T19:38:09.958304325Z

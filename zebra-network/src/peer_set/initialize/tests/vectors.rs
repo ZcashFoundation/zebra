@@ -293,6 +293,61 @@ async fn written_peer_cache_is_automatically_read_on_startup() {
     assert_eq!(loaded_peers, expected_peers);
 }
 
+#[test]
+fn default_port_preference_requires_a_matching_network() {
+    let preference = |port, network| {
+        peer::PeerPreference::new(([127, 0, 0, 1], port), network).expect("valid peer port")
+    };
+
+    for (network, own, other) in [
+        (Mainnet, 8233, 18233),
+        (Network::new_default_testnet(), 18233, 8233),
+    ] {
+        let fallback = preference(9000, Some(network.clone()));
+        assert!(preference(own, Some(network.clone())) < fallback);
+        assert_eq!(preference(other, Some(network)), fallback);
+        assert_eq!(preference(own, None), preference(9000, None));
+    }
+}
+
+#[tokio::test]
+async fn initial_peers_prefer_the_default_port_and_keep_fallbacks() {
+    let _init_guard = zebra_test::init();
+
+    for network in test_networks::public() {
+        let peers = IndexSet::from(
+            [8233, 18233, 9000, 8232, 18232].map(|port| format!("127.0.0.1:{port}")),
+        );
+        let mut config = Config {
+            initial_mainnet_peers: peers.clone(),
+            initial_testnet_peers: peers,
+            cache_dir: CacheDir::disabled(),
+            peerset_initial_target_size: 1,
+            network,
+            ..Config::default()
+        };
+        let (book, _bans, _changes, service, _metrics, _updater) =
+            AddressBookUpdater::spawn(&config, config.listen_addr);
+
+        let addr = |port| PeerSocketAddr::from(([127, 0, 0, 1], port));
+        let preferred = addr(config.network.default_port());
+        let selected = limit_initial_peers(&config, &service).await;
+        assert_eq!(selected, HashSet::from([preferred]));
+
+        let valid = HashSet::from([addr(8233), addr(18233), addr(9000)]);
+        {
+            let book = book.lock().unwrap();
+            assert_eq!(
+                book.peers().map(|p| p.addr()).collect::<HashSet<_>>(),
+                valid
+            );
+        }
+
+        config.peerset_initial_target_size = 3;
+        assert_eq!(limit_initial_peers(&config, &service).await, valid);
+    }
+}
+
 /// Test the crawler with an outbound peer limit of zero peers, and a connector that panics.
 #[tokio::test(start_paused = true)]
 async fn crawler_peer_limit_zero_connect_panic() {
