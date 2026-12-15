@@ -1,4 +1,0 @@
-project: zebra-script
-kind: breaking
-body: 'Updated `zcash_primitives` to 0.32.0, whose `transaction::Transaction` implements `Sigops`.'
-time: 2026-12-14T19:55:03.000000000Z

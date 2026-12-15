@@ -1,4 +1,0 @@
-project: zebrad
-kind: Fixed
-body: 'Fixed `getblocksubsidy` to return `"fundingstreams": []` when no direct funding streams are active, so mining pools can always iterate the field.'
-time: 2026-12-14T14:58:13.196040092Z
