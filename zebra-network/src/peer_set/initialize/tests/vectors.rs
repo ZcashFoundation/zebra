@@ -348,6 +348,44 @@ async fn initial_peers_prefer_the_default_port_and_keep_fallbacks() {
     }
 }
 
+#[tokio::test]
+async fn configured_peer_keeps_its_slot_when_the_cache_has_enough_default_ports() {
+    let _init_guard = zebra_test::init();
+
+    for network in test_networks::public() {
+        let cache = tempfile::tempdir().expect("a temporary peer cache can be created");
+        let configured = "127.0.0.1:9000";
+        let config = Config {
+            initial_mainnet_peers: [configured.to_owned()].into(),
+            initial_testnet_peers: [configured.to_owned()].into(),
+            cache_dir: CacheDir::custom_path(cache.path()),
+            peerset_initial_target_size: 2,
+            network,
+            ..Config::default()
+        };
+        let configured: PeerSocketAddr = configured.parse().expect("valid configured address");
+        let default_port = config.network.default_port();
+        let cached = HashSet::from([
+            configured,
+            PeerSocketAddr::from(([127, 0, 0, 2], default_port)),
+            PeerSocketAddr::from(([127, 0, 0, 3], default_port)),
+            PeerSocketAddr::from(([127, 0, 0, 4], 9000)),
+        ]);
+        config.update_peer_cache(cached.clone()).await.unwrap();
+        let (book, _bans, _changes, service, _metrics, _updater) =
+            AddressBookUpdater::spawn(&config, config.listen_addr);
+
+        let selected = limit_initial_peers(&config, &service).await;
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains(&configured));
+        assert_eq!(
+            selected.iter().filter(|p| p.port() == default_port).count(),
+            1
+        );
+        assert_eq!(book.lock().unwrap().peers().count(), cached.len());
+    }
+}
+
 /// Test the crawler with an outbound peer limit of zero peers, and a connector that panics.
 #[tokio::test(start_paused = true)]
 async fn crawler_peer_limit_zero_connect_panic() {

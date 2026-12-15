@@ -42,8 +42,8 @@ use crate::{
     constants,
     meta_addr::MetaAddr,
     peer::{
-        self, address_is_valid_for_inbound_listeners, HandshakeRequest, MinimumPeerVersion,
-        OutboundConnectorRequest, PeerPreference,
+        self, address_is_valid_for_inbound_listeners, AttributePreference, HandshakeRequest,
+        MinimumPeerVersion, OutboundConnectorRequest, PeerPreference,
     },
     peer_cache_updater::peer_cache_updater,
     peer_set::{
@@ -527,18 +527,18 @@ where
     Ok(active_outbound_connections)
 }
 
-/// Select up to `peerset_initial_target_size` initial peers, preferring the network's
-/// default P2P port and choosing randomly among equally preferred peers.
+/// Select configured peers before public DNS and cached peers. Within each group,
+/// prefer the network's default P2P port and choose randomly among ties.
 ///
 /// Add every valid initial peer to the address book, including unselected peers.
 async fn limit_initial_peers(
     config: &Config,
     address_book_service: &AddressBookService,
 ) -> HashSet<PeerSocketAddr> {
-    let all_peers: HashSet<PeerSocketAddr> = config.initial_peers().await;
-    let mut preferred_peers: BTreeMap<PeerPreference, Vec<PeerSocketAddr>> = BTreeMap::new();
+    let peers = config.initial_peers_with_sources().await;
+    let mut preferred_peers: BTreeMap<_, Vec<PeerSocketAddr>> = BTreeMap::new();
 
-    let all_peers_count = all_peers.len();
+    let all_peers_count = peers.all.len();
     if all_peers_count > config.peerset_initial_target_size {
         info!(
             "limiting the initial peers list from {} to {}",
@@ -546,12 +546,13 @@ async fn limit_initial_peers(
         );
     }
 
-    for peer_addr in all_peers {
+    for peer_addr in peers.all {
+        let source = AttributePreference::preferred_from(peers.configured.contains(&peer_addr));
         let preference = PeerPreference::new(peer_addr, config.network.clone());
 
         match preference {
             Ok(preference) => preferred_peers
-                .entry(preference)
+                .entry((source, preference))
                 .or_default()
                 .push(peer_addr),
             Err(error) => info!(

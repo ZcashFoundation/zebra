@@ -52,9 +52,12 @@ the node sits behind a firewall or NAT, open the P2P port and consider setting
 [`external_addr`](https://docs.rs/zebra-network/latest/zebra_network/config/struct.Config.html#structfield.external_addr)
 to your public IP so peers can discover it.
 
-When Zebra has more initial peers than connection slots, it prefers peers on
-the network's default P2P port. Peers on other valid ports can fill any
-remaining slots. Zebra keeps them in the address book for later connections.
+When Zebra has more initial peers than connection slots, it selects peers from
+your custom entries in `network.initial_mainnet_peers` or
+`network.initial_testnet_peers` first. It fills any remaining slots from the
+built-in DNS seeders and the peer cache. Within each group, Zebra prefers the
+network's default P2P port. Other valid peers stay in the address book for
+later connections.
 
 ### Typical Mainnet Network Usage
 
