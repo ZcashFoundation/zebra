@@ -231,7 +231,9 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
   cross-crate LTO disabled and build scripts and proc-macros kept at optimisation level 0.
   Nextest runs at most two of the grouped proof-heavy tests at a time. The `zebrad` build
   script tracks Git HEAD for version diagnostics, so a new revision can rebuild `zebrad` while
-  reusing dependency artifacts.
+  reusing dependency artifacts. A parallel job runs the `zebra-state` tests that need the
+  `indexer` feature: that build resolves features differently and shares few artifacts with
+  the workspace build.
 - **Live Network Tests** (`tests-live.yml`): the `live` test tier, via `cargo test-live`. Runs weekly,
   on request, and on PRs that change `zebrad/tests/live/`. It never blocks a merge, because the result
   depends on public peers. A scheduled failure opens a `ci-fail/live` issue.
