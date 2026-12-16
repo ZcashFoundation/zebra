@@ -237,7 +237,7 @@ pub struct MetaAddr {
     /// The user agent string reported by the peer during handshake, if available.
     user_agent: Option<String>,
 
-    /// The protocol version negotiated with the peer during handshake, if available.
+    /// The protocol version negotiated with or last reported by the peer during handshake, if available.
     negotiated_version: Option<Version>,
 }
 
@@ -770,9 +770,14 @@ impl MetaAddr {
         self.user_agent.as_deref()
     }
 
-    /// Returns the negotiated protocol version for this peer, if available.
+    /// Returns the protocol version negotiated with or last reported by this peer, if available.
     pub fn negotiated_version(&self) -> Option<Version> {
         self.negotiated_version
+    }
+
+    /// Record the protocol version reported by this peer during a handshake.
+    pub(crate) fn set_negotiated_version(&mut self, version: Version) {
+        self.negotiated_version = Some(version);
     }
 
     /// Return a sanitized version of this `MetaAddr`, for sending to a remote peer.

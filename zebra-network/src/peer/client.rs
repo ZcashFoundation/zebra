@@ -39,6 +39,10 @@ pub struct Client {
     /// This is always Some except when we take it on drop.
     pub(crate) shutdown_tx: Option<oneshot::Sender<CancelHeartbeatTask>>,
 
+    /// Sends [`MetaAddrChange`](crate::meta_addr::MetaAddrChange) updates to the address book
+    /// when this client shuts down.
+    pub(crate) address_book_updater: Option<crate::address_book_updater::AddressBookChangeSender>,
+
     /// Used to send [`Request`]s to the remote peer.
     pub(crate) server_tx: mpsc::Sender<ClientRequest>,
 
@@ -438,19 +442,39 @@ impl Client {
 
     /// Shut down the resources held by the client half of this peer connection.
     ///
-    /// Stops further requests to the remote peer, and stops the heartbeat task.
+    /// Stops further requests to the remote peer, updates the address book, and stops the
+    /// connection and heartbeat tasks.
     fn shutdown(&mut self) {
         // Prevent any senders from sending more messages to this peer.
         self.server_tx.close_channel();
 
-        // Ask the heartbeat task to stop.
-        if let Some(shutdown_tx) = self.shutdown_tx.take() {
-            let _ = shutdown_tx.send(CancelHeartbeatTask);
-        }
-
-        // Force the connection and heartbeat tasks to stop.
+        // Force the connection and heartbeat tasks to stop before waking `shutdown_rx`,
+        // so the heartbeat task cannot race and send a duplicate shutdown update.
         self.connection_task.abort();
         self.heartbeat_task.abort();
+
+        // Ask the heartbeat task to stop, and mark the peer as shut down in the address book.
+        // Aborting `heartbeat_task` cancels `handle_heartbeat_shutdown` before it runs, so
+        // `Client::shutdown` must enqueue `MetaAddr::new_shutdown` directly.
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(CancelHeartbeatTask);
+
+            if let (Some(address_book_updater), Some(book_addr)) = (
+                self.address_book_updater.take(),
+                self.connection_info.connected_addr.get_address_book_addr(),
+            ) {
+                let change = crate::types::MetaAddr::new_shutdown(book_addr);
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(change)) =
+                    address_book_updater.try_send(change)
+                {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = address_book_updater.send(change).await;
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Fixed
+body: Updated peer address book state immediately when a peer `Client` shuts down instead of keeping disconnected peers in `PeerAddrState::Responded` for up to 119 seconds, and deprioritized outbound reconnection attempts to peers whose last negotiated or handshake-reported protocol version is below the current minimum.
+time: 2026-12-11T23:45:17.000000000Z
