@@ -227,6 +227,29 @@ jobs:
               print("No flaky or failed tests.")
           PY
 
+      - name: Prepare test timing reports
+        id: timings
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          dir="$RUNNER_TEMP/test-timings"
+          mkdir -p "$dir"
+          for suite in unit:"$JUNIT_UNIT_REPORT" lightwalletd:"$JUNIT_LIGHTWALLETD_REPORT" indexer:"$JUNIT_INDEXER_REPORT"; do
+            if [ -f "${suite#*:}" ]; then
+              python3 .github/workflows/scripts/test-timings.py "${suite#*:}" "$dir/${suite%%:*}.xml"
+            fi
+          done
+
+      - name: Retain nextest results
+        if: ${{ !cancelled() && steps.timings.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a #v7.0.1
+        with:
+          name: nextest-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/test-timings/
+          if-no-files-found: warn
+          retention-days: 30
+
   check-no-git-dependencies:
     name: Check no git dependencies
     needs: changes
