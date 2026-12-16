@@ -25,7 +25,7 @@ The version number is incremented based on the level of change included in the r
 
 ### Supported Releases
 
-Every Zebra version released by the Zcash Foundation is supported up to a specific height. The length of the support window changes from release to release (see `EOS_PANIC_AFTER` in `zebrad/src/components/sync/end_of_support.rs`), and each release's notes give its end of support height.
+Every Zebra version released by the Zcash Foundation is supported up to a specific height. Each release sets its end of support height in `EOS_HEIGHT` in `zebrad/src/components/sync/end_of_support.rs`, so the length of the support window changes from release to release, and each release's notes give that height.
 
 When the Zcash chain reaches this end of support height, `zebrad` will shut down and the binary will refuse to start.
 

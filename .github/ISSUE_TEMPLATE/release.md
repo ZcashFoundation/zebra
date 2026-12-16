@@ -30,15 +30,17 @@ For performance and security, we want to update the Zebra checkpoints in every r
 
 ## Update end of service (EoS) height
 
-- [ ] Double-check if the current service length is appropriate and change it
-  (`EOS_PANIC_AFTER` in `end_of_support.rs`) if required. Consider:
+- [ ] Set `EOS_HEIGHT` in `end_of_support.rs` to the last Mainnet block this
+  release supports. Estimate it from the height of the chain at the predicted
+  release time plus the support length (3,456 blocks a day with 25-second
+  blocks). Consider:
   - If there is an upcoming network upgrade and the EoS would happen _after_ the
     rough planned mainnet activation, then reduce the length so EoS happens before
     it.
   - If the length was reduced for the previous reason and you're now releasing a
     NU mainnet-supporting release, then restore the previous length being used.
-- [ ] Change `ESTIMATED_RELEASE_HEIGHT` in `end_of_support.rs` to the
-  approximate height of the chain at the predicted release time
+- [ ] Double-check `EOS_WARN_DAYS` in `end_of_support.rs`, the number of days
+  before `EOS_HEIGHT` when Zebra starts warning about the end of support.
 
 # Network Upgrade checks
 
