@@ -21,7 +21,9 @@ use crate::transaction::VerificationRulesEpoch;
 /// Returns the networks of the epoch tests, with the shielded pool freezes that they apply: Mainnet,
 /// the default Testnet, a Regtest that activates several network upgrades at one height, a Testnet
 /// that activates the soft fork that temporarily disables Orchard actions at another height inside
-/// NU6.1, and the default Testnet with its pools frozen inside NU6.1, two of them at one height.
+/// NU6.1, and the default Testnet with its pools frozen inside NU6.1, two of them at one height,
+/// and with the Sapling and Orchard pools closed to note creation at two other heights inside
+/// NU6.1.
 fn networks() -> Vec<(Network, ShieldedPoolFreezes)> {
     let testnet = Network::new_default_testnet();
     let nu6_1 = NetworkUpgrade::Nu6_1
@@ -45,7 +47,9 @@ fn networks() -> Vec<(Network, ShieldedPoolFreezes)> {
     let frozen = ShieldedPoolFreezes::default()
         .with_configured_height(ShieldedPool::Sapling, Height(nu6_1.0 + 20))
         .with_configured_height(ShieldedPool::Orchard, Height(nu6_1.0 + 20))
-        .with_configured_height(ShieldedPool::Ironwood, Height(nu6_1.0 + 30));
+        .with_configured_height(ShieldedPool::Ironwood, Height(nu6_1.0 + 30))
+        .with_unchecked_note_creation_closure_height(ShieldedPool::Sapling, Height(nu6_1.0 + 40))
+        .with_unchecked_note_creation_closure_height(ShieldedPool::Orchard, Height(nu6_1.0 + 50));
 
     let regtest = Network::new_regtest(
         ConfiguredActivationHeights {
@@ -67,14 +71,20 @@ fn networks() -> Vec<(Network, ShieldedPoolFreezes)> {
 }
 
 /// Returns the heights at which an epoch starts on `network` with `freezes`: its network upgrade
-/// activations, the activation of the soft fork that temporarily disables Orchard actions, and the
-/// freeze heights.
+/// activations, the activation of the soft fork that temporarily disables Orchard actions, the
+/// freeze heights, and the note creation closure heights.
 fn epoch_starts(network: &Network, freezes: &ShieldedPoolFreezes) -> BTreeSet<Height> {
     network
         .activation_list()
         .into_keys()
         .chain(network.temporary_orchard_disabling_soft_fork_height())
         .chain(freezes.heights())
+        .chain(
+            freezes
+                .note_creation_closure_heights()
+                .iter()
+                .map(|(_, height)| height),
+        )
         .collect()
 }
 

@@ -84,6 +84,10 @@ pub struct NonFinalizedState {
     /// The configured Zcash network.
     pub network: Network,
 
+    /// The rule on Orchard anchors of the note creation closure of the Orchard pool, if the pool
+    /// has a closure height. Clones share the finalized roots that it has read.
+    orchard_anchor_closure: Option<check::anchors::OrchardAnchorClosure>,
+
     /// The maximum [`Self::index_entry_count`] of all chains, if any.
     max_index_entries: Option<usize>,
 
@@ -131,6 +135,7 @@ impl Clone for NonFinalizedState {
         Self {
             chain_set: self.chain_set.clone(),
             network: self.network.clone(),
+            orchard_anchor_closure: self.orchard_anchor_closure.clone(),
             max_index_entries: self.max_index_entries,
             // Only the write task reports evicted blocks.
             evicted_block_hashes: Vec::new(),
@@ -153,6 +158,7 @@ impl NonFinalizedState {
         NonFinalizedState {
             chain_set: Default::default(),
             network: network.clone(),
+            orchard_anchor_closure: None,
             max_index_entries: Some(if network.is_a_test_network() {
                 MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS
             } else {
@@ -219,9 +225,10 @@ impl NonFinalizedState {
     }
 
     /// Does what [`Self::with_backup`] does, but doesn't restore a block with a component in a
-    /// pool that `shielded_pool_freezes` freezes at its height.
+    /// pool that `shielded_pool_freezes` freezes at its height, and applies the rule on Orchard
+    /// anchors of its note creation closure to the blocks that this state validates.
     pub(crate) async fn with_backup_and_shielded_pool_freezes(
-        self,
+        mut self,
         backup_dir_path: Option<PathBuf>,
         finalized_state: &ZebraDb,
         should_restore_backup: bool,
@@ -232,6 +239,8 @@ impl NonFinalizedState {
         watch::Sender<NonFinalizedState>,
         WatchReceiver<NonFinalizedState>,
     ) {
+        self.apply_note_creation_closure(&shielded_pool_freezes);
+
         let with_watch_channel = |non_finalized_state: NonFinalizedState| {
             let (sender, receiver) = watch::channel(non_finalized_state.clone());
             (non_finalized_state, sender, WatchReceiver::new(receiver))
@@ -974,6 +983,7 @@ impl NonFinalizedState {
             finalized_state,
             &new_chain,
             &prepared,
+            self.orchard_anchor_closure.as_ref(),
         )?;
 
         // Reads from disk
@@ -1271,6 +1281,22 @@ impl NonFinalizedState {
                     .contains_key(sapling_nullifier)
             })
             .unwrap_or(false)
+    }
+
+    /// Applies the rule on Orchard anchors of the note creation closure in
+    /// `shielded_pool_freezes` to the blocks that this state validates. A new state applies none.
+    pub(crate) fn apply_note_creation_closure(
+        &mut self,
+        shielded_pool_freezes: &ShieldedPoolFreezes,
+    ) {
+        self.orchard_anchor_closure =
+            check::anchors::OrchardAnchorClosure::new(shielded_pool_freezes);
+    }
+
+    /// Returns the rule on Orchard anchors of the note creation closure of the Orchard pool, if
+    /// the pool has a closure height.
+    pub(crate) fn orchard_anchor_closure(&self) -> Option<&check::anchors::OrchardAnchorClosure> {
+        self.orchard_anchor_closure.as_ref()
     }
 
     /// Returns `true` if the best chain contains `orchard_nullifier`.

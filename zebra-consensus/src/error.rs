@@ -383,6 +383,23 @@ pub enum TransactionError {
         freeze_height: block::Height,
     },
 
+    /// A transaction has a Sapling output, or Orchard pool actions with outputs enabled, at a
+    /// height where that pool is closed to note creation.
+    ///
+    /// Nodes that haven't adopted the closure still relay such transactions and blocks, so this
+    /// error doesn't make a peer misbehave.
+    #[error(
+        "transaction can create a {pool} note, but the {pool} pool is closed to note creation \
+         from height {}",
+        closure_height.0
+    )]
+    NoteCreationClosed {
+        /// The pool that the transaction can create a note in.
+        pool: ShieldedPool,
+        /// The first height at which the pool is closed to note creation.
+        closure_height: block::Height,
+    },
+
     #[error("unexpected error")]
     Other(String),
 }
@@ -540,9 +557,10 @@ impl TransactionError {
             | LegacyInputSpendsPqCoin { .. }
             | PqInputSpendsLegacyCoin { .. } => 100,
 
-            // Nodes that haven't adopted a shielded pool freeze relay transactions and blocks
-            // that break it honestly, so a peer that sends one isn't misbehaving.
-            FrozenShieldedPool { .. } => 0,
+            // Nodes that haven't adopted a shielded pool freeze or a note creation closure
+            // relay transactions and blocks that break it honestly, so a peer that sends one
+            // isn't misbehaving.
+            FrozenShieldedPool { .. } | NoteCreationClosed { .. } => 0,
 
             // Standardness (policy) rejections must not be punished: non-standard
             // transactions are consensus-valid, and zcashd relays a reject message

@@ -10,6 +10,8 @@ The draft ZIP [Emergency Freeze of Shielded Pools](https://github.com/zcash/zips
 
 A freeze stays in force through later network upgrades. No pool has a freeze height until a freeze announcement assigns one, so by default this changes nothing.
 
+To reject only new notes in the Sapling or Orchard pool from a height, and keep accepting spends from it, see [Closing the Sapling and Orchard Pools to Note Creation](note-creation-closure.md).
+
 ## Adopting a freeze
 
 When a freeze announcement assigns a height, set it in the `[consensus]` section of the config, then restart Zebra:

@@ -767,6 +767,194 @@ fn shielded_pool_freeze_applies_from_its_height() {
     );
 }
 
+/// A configured note creation closure height must be at or above the NU8 activation height, and
+/// above the last checkpoint. Each of the Sapling and Orchard pools has its own height. From the
+/// closure height of the Sapling pool, a transaction breaks the closure if it has a Sapling
+/// output, and from that of the Orchard pool, if it has Orchard pool actions with outputs enabled.
+#[test]
+fn note_creation_closure_applies_from_its_height() {
+    use std::sync::Arc;
+
+    use ::orchard::{bundle::Flags, ValuePool};
+
+    use crate::{
+        shielded_pool::ShieldedPool::{self, *},
+        transaction::{
+            arbitrary::{
+                fake_bundle_for_branch, fake_v6_transaction, transactions_from_blocks,
+                with_orchard_flags,
+            },
+            Transaction,
+        },
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let nu8 = Nu8
+        .activation_height(&Mainnet)
+        .expect("Mainnet activates NU8");
+    let before_nu8 = nu8.previous().expect("NU8 activates above genesis");
+    let after_nu8 = nu8.next().expect("NU8 activates below the maximum height");
+    let heights = |sapling, orchard| NoteCreationClosureHeights { sapling, orchard };
+    let none = heights(None, None);
+    let closed_from = |network: &Network, configured, max_checkpoint_height| {
+        ShieldedPoolFreezes::default()
+            .with_note_creation_closure_heights(network, &configured, max_checkpoint_height)
+            .map(|freezes| freezes.note_creation_closure_heights())
+    };
+    assert_eq!(closed_from(&Mainnet, none, nu8), Ok(none));
+    // Each pool has its own height, and a pool without one stays open.
+    for configured in [
+        heights(Some(nu8), None),
+        heights(None, Some(nu8)),
+        heights(Some(nu8), Some(after_nu8)),
+    ] {
+        assert_eq!(
+            closed_from(&Mainnet, configured, before_nu8),
+            Ok(configured)
+        );
+    }
+    assert_eq!(
+        closed_from(
+            &Mainnet,
+            heights(Some(nu8), Some(before_nu8)),
+            block::Height(0)
+        ),
+        Err(ShieldedPoolFreezeError::NoteCreationClosureBeforeNu8 {
+            pool: Orchard,
+            configured: before_nu8,
+            nu8_activation_height: Some(nu8),
+        })
+    );
+    assert_eq!(
+        closed_from(&Mainnet, heights(Some(nu8), None), nu8),
+        Err(
+            ShieldedPoolFreezeError::NoteCreationClosureAtOrBelowCheckpoint {
+                pool: Sapling,
+                configured: nu8,
+                max_checkpoint_height: nu8,
+            }
+        )
+    );
+    // A network that doesn't activate NU8 can't close a pool.
+    let without_nu8 = test_networks::with_activations(testnet::ConfiguredActivationHeights {
+        nu7: Some(1),
+        ..Default::default()
+    });
+    assert_eq!(
+        closed_from(&without_nu8, heights(Some(nu8), None), block::Height(0)),
+        Err(ShieldedPoolFreezeError::NoteCreationClosureBeforeNu8 {
+            pool: Sapling,
+            configured: nu8,
+            nu8_activation_height: None,
+        })
+    );
+
+    let closure_height = block::Height(100);
+    let below = block::Height(99);
+    let above = block::Height(101);
+    let closed = |pools: &[ShieldedPool]| {
+        pools
+            .iter()
+            .fold(ShieldedPoolFreezes::default(), |freezes, pool| {
+                freezes.with_unchecked_note_creation_closure_height(*pool, closure_height)
+            })
+    };
+    let both = closed(&[Sapling, Orchard]);
+
+    let find = |kind: &dyn Fn(&Transaction) -> bool| {
+        transactions_from_blocks(Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .find(|tx| kind(tx))
+            .expect("the Mainnet block test vectors have a transaction of each kind")
+    };
+    let has_sapling_outputs = |tx: &Transaction| tx.sapling_outputs().next().is_some();
+    let sapling_outputs = find(&|tx| has_sapling_outputs(tx) && tx.orchard_flags().is_none());
+    let sapling_spends = find(&|tx| tx.sapling_spends_count() > 0 && !tx.has_shielded_outputs());
+    let orchard_outputs = find(&|tx| {
+        !has_sapling_outputs(tx) && tx.orchard_flags().is_some_and(|f| f.outputs_enabled())
+    });
+    let orchard_spends = with_orchard_flags(
+        Transaction::clone(&orchard_outputs),
+        Flags::OUTPUTS_DISABLED,
+    );
+    let ironwood_outputs = fake_v6_transaction(
+        Nu6_3,
+        None,
+        fake_bundle_for_branch(BranchId::Nu6_3, ValuePool::Ironwood, 1, 1),
+    );
+    assert!(ironwood_outputs
+        .ironwood_flags()
+        .is_some_and(|flags| flags.outputs_enabled()));
+
+    // Each transaction, and the pool that it can create a note in.
+    let cases = [
+        (sapling_outputs.clone(), Some(Sapling)),
+        (sapling_spends.clone(), None),
+        (orchard_outputs.clone(), Some(Orchard)),
+        (Arc::new(orchard_spends), None),
+        (Arc::new(ironwood_outputs), None),
+    ];
+    for (tx, pool) in cases {
+        let broken = pool.map(|pool| (pool, closure_height));
+
+        assert_eq!(both.note_creation_closure_broken_by(&tx, below), None);
+        assert_eq!(
+            both.note_creation_closure_broken_by(&tx, closure_height),
+            broken
+        );
+        assert_eq!(both.note_creation_closure_broken_by(&tx, above), broken);
+        assert_eq!(
+            ShieldedPoolFreezes::default().note_creation_closure_broken_by(&tx, above),
+            None
+        );
+
+        // Closing one pool leaves the other open.
+        for closed_pool in [Sapling, Orchard] {
+            assert_eq!(
+                closed(&[closed_pool]).note_creation_closure_broken_by(&tx, above),
+                broken.filter(|(pool, _)| *pool == closed_pool)
+            );
+        }
+    }
+
+    // The pools can close at different heights.
+    let staggered = closed(&[Sapling]).with_unchecked_note_creation_closure_height(Orchard, above);
+    assert_eq!(
+        staggered.note_creation_closure_broken_by(&orchard_outputs, closure_height),
+        None
+    );
+    assert_eq!(
+        staggered.note_creation_closure_broken_by(&orchard_outputs, above),
+        Some((Orchard, above))
+    );
+    assert_eq!(
+        staggered.note_creation_closure_broken_by(&sapling_outputs, closure_height),
+        Some((Sapling, closure_height))
+    );
+    assert!(staggered.is_note_creation_closure_height(closure_height));
+    assert!(staggered.is_note_creation_closure_height(above));
+    assert!(!staggered.is_note_creation_closure_height(below));
+
+    // A pool can be closed to note creation and later frozen. Its spends stay valid until the
+    // freeze height.
+    let closed_then_frozen = closed(&[Sapling]).with_configured_height(Sapling, above);
+    assert_eq!(
+        closed_then_frozen.note_creation_closure_broken_by(&sapling_spends, above),
+        None
+    );
+    assert_eq!(
+        closed_then_frozen.frozen_pool_used_by(&sapling_spends, closure_height),
+        None
+    );
+    assert_eq!(
+        closed_then_frozen
+            .frozen_pool_used_by(&sapling_spends, above)
+            .map(|(pool, _)| pool),
+        Some(Sapling)
+    );
+}
+
 /// A configured freeze height applies when the pool has no built-in height, and is above the
 /// last checkpoint and not superseded. A built-in height takes precedence, and a different
 /// configured height is refused.

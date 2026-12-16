@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use zebra_chain::parameters::{
-    Network, ShieldedPoolFreezeError, ShieldedPoolFreezeHeights, ShieldedPoolFreezes,
+    Network, NoteCreationClosureHeights, ShieldedPoolFreezeError, ShieldedPoolFreezeHeights,
+    ShieldedPoolFreezes,
 };
 
 /// Configuration for parallel semantic verification:
@@ -51,11 +52,29 @@ pub struct Config {
     /// the last checkpoint of this release. It also refuses to start if a stored block at or above
     /// a freeze height has a component in the frozen pool.
     pub shielded_pool_freeze_heights: ShieldedPoolFreezeHeights,
+
+    /// The height from which each of the Sapling and Orchard pools is closed to note creation,
+    /// under the draft ZIP "Closing the Sapling and Orchard Pools to Note Creation"
+    /// (<https://github.com/zcash/zips/pull/1582>).
+    ///
+    /// From the Sapling height, Zebra rejects every transaction with a Sapling output. From the
+    /// Orchard height, it rejects every transaction with Orchard pool actions that have outputs
+    /// enabled. A closed pool can still be spent from, unlike a pool that
+    /// `shielded_pool_freeze_heights` freezes. The draft ZIP closes both pools at one height, so
+    /// set the same height for both to adopt it. Set a height only when a soft fork announcement
+    /// asks you to.
+    ///
+    /// Zebra refuses to start if a height is below the NU8 activation height, or is at or below
+    /// the last checkpoint of this release. It applies a height to the blocks and transactions
+    /// that it verifies after the height is set, and doesn't check the blocks that it already
+    /// stores, so set a height before the chain reaches it.
+    pub note_creation_closure_heights: NoteCreationClosureHeights,
 }
 
 impl Config {
     /// Returns the effective shielded pool freeze heights on `network`, from the heights built
-    /// into this release and the configured heights.
+    /// into this release and the configured heights, with the effective note creation closure
+    /// heights.
     ///
     /// # Errors
     ///
@@ -66,10 +85,17 @@ impl Config {
     ) -> Result<ShieldedPoolFreezes, ShieldedPoolFreezeError> {
         // Zebra checks the stored blocks up to the last checkpoint against the checkpoint list
         // whether or not it syncs with checkpoints, so this is the whole list's last checkpoint.
+        let max_checkpoint_height = network.checkpoint_list().max_height();
+
         ShieldedPoolFreezes::new(
             network,
             &self.shielded_pool_freeze_heights,
-            network.checkpoint_list().max_height(),
+            max_checkpoint_height,
+        )?
+        .with_note_creation_closure_heights(
+            network,
+            &self.note_creation_closure_heights,
+            max_checkpoint_height,
         )
     }
 }
@@ -79,12 +105,14 @@ impl From<InnerConfig> for Config {
         InnerConfig {
             checkpoint_sync,
             shielded_pool_freeze_heights,
+            note_creation_closure_heights,
             ..
         }: InnerConfig,
     ) -> Self {
         Self {
             checkpoint_sync,
             shielded_pool_freeze_heights,
+            note_creation_closure_heights,
         }
     }
 }
@@ -94,11 +122,13 @@ impl From<Config> for InnerConfig {
         Config {
             checkpoint_sync,
             shielded_pool_freeze_heights,
+            note_creation_closure_heights,
         }: Config,
     ) -> Self {
         Self {
             checkpoint_sync,
             shielded_pool_freeze_heights,
+            note_creation_closure_heights,
             _debug_skip_parameter_preload: false,
         }
     }
@@ -120,6 +150,12 @@ pub struct InnerConfig {
     #[serde(skip_serializing_if = "ShieldedPoolFreezeHeights::is_empty")]
     pub shielded_pool_freeze_heights: ShieldedPoolFreezeHeights,
 
+    /// See [`Config`] for more details.
+    ///
+    /// Left out of generated configs while no pool has a note creation closure height.
+    #[serde(skip_serializing_if = "NoteCreationClosureHeights::is_empty")]
+    pub note_creation_closure_heights: NoteCreationClosureHeights,
+
     #[serde(skip_serializing, rename = "debug_skip_parameter_preload")]
     /// Unused config field for backwards compatibility.
     pub _debug_skip_parameter_preload: bool,
@@ -133,6 +169,7 @@ impl Default for Config {
         Self {
             checkpoint_sync: true,
             shielded_pool_freeze_heights: ShieldedPoolFreezeHeights::default(),
+            note_creation_closure_heights: NoteCreationClosureHeights::default(),
         }
     }
 }
@@ -142,6 +179,7 @@ impl Default for InnerConfig {
         Self {
             checkpoint_sync: Config::default().checkpoint_sync,
             shielded_pool_freeze_heights: Config::default().shielded_pool_freeze_heights,
+            note_creation_closure_heights: Config::default().note_creation_closure_heights,
             _debug_skip_parameter_preload: false,
         }
     }

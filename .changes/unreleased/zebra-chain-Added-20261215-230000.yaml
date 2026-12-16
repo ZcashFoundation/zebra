@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: Added `NoteCreationClosureHeights`, the height from which each of the Sapling and Orchard pools is closed to note creation under the draft ZIP "Closing the Sapling and Orchard Pools to Note Creation". Added `ShieldedPoolFreezes::with_note_creation_closure_heights`, `note_creation_closure_heights`, `is_note_creation_closure_height` and `note_creation_closure_broken_by`, which hold and apply the heights next to the freeze heights. Added the `NoteCreationClosureBeforeNu8` and `NoteCreationClosureAtOrBelowCheckpoint` variants to `ShieldedPoolFreezeError`. Added the test helper `transaction::arbitrary::fake_v5_orchard_spend_transaction`.
+time: 2026-12-15T23:00:00.000000000Z

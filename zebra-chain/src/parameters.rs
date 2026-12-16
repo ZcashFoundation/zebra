@@ -30,8 +30,8 @@ pub use network::{magic::Magic, subsidy, testnet, Network, NetworkKind};
 pub use network::test_networks;
 pub use network_upgrade::*;
 pub use shielded_pool_freeze::{
-    FreezeHeightSource, ShieldedPoolFreeze, ShieldedPoolFreezeError, ShieldedPoolFreezeHeights,
-    ShieldedPoolFreezes,
+    FreezeHeightSource, NoteCreationClosureHeights, ShieldedPoolFreeze, ShieldedPoolFreezeError,
+    ShieldedPoolFreezeHeights, ShieldedPoolFreezes,
 };
 pub use transaction::*;
 

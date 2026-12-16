@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: Added the `consensus.note_creation_closure_heights` config, which closes the Sapling pool, the Orchard pool, or both to note creation from an announced height, under the soft fork of the draft ZIP "Closing the Sapling and Orchard Pools to Note Creation". From a pool's height, Zebra rejects transactions with a Sapling output, or with Orchard pool actions that have outputs enabled or an anchor from that height or later, in blocks, the mempool and block templates. It doesn't check the blocks that it already stores, so set a height before the chain reaches it. A closed pool can still be spent from, and it can also have a freeze height in `consensus.shielded_pool_freeze_heights`. No height is set by default. See the [Closing the Sapling and Orchard Pools to Note Creation](https://zebra.zfnd.org/user/note-creation-closure.html) page.
+time: 2026-12-15T23:00:00.000000000Z

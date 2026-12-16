@@ -6,10 +6,22 @@
 //! across network upgrades.
 //!
 //! Every built-in freeze height is undefined, so the freeze changes nothing until one is set.
+//!
+//! The draft ZIP "Closing the Sapling and Orchard Pools to Note Creation"
+//! (<https://github.com/zcash/zips/pull/1582>) defines a narrower soft fork: from the note
+//! creation closure height, no transaction may have a Sapling output, or Orchard pool actions
+//! with outputs enabled, and an Orchard anchor must be the final treestate of a block below that
+//! height. Spends from both pools stay valid. The rule on anchors needs the chain, so the state
+//! applies it.
+//!
+//! Each of the two pools has its own closure height here, next to its freeze height, so a pool can
+//! be closed to note creation, frozen, or closed and later frozen. The draft ZIP closes both
+//! pools at one height, which is the same closure height for each pool. A closure height comes
+//! from the config, so there is none until one is configured.
 
 use crate::{block::Height, shielded_pool::ShieldedPool, transaction::Transaction};
 
-use super::Network;
+use super::{Network, NetworkUpgrade};
 
 /// The built-in Mainnet freeze height of each pool.
 ///
@@ -122,7 +134,49 @@ impl ShieldedPoolFreezeHeights {
     }
 }
 
-/// A configured freeze height that a node refuses to start with.
+/// The height from which each shielded pool is closed to note creation, from the config table
+/// `consensus.note_creation_closure_heights`.
+///
+/// The draft ZIP closes the Sapling and Orchard pools, so only they can have a height. Operators
+/// set a height only when a soft fork announcement asks them to.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NoteCreationClosureHeights {
+    /// The height from which the Sapling pool is closed to note creation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sapling: Option<Height>,
+
+    /// The height from which the Orchard pool is closed to note creation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchard: Option<Height>,
+}
+
+impl NoteCreationClosureHeights {
+    /// Returns the note creation closure height of `pool`. The Ironwood pool never has one.
+    pub fn get(&self, pool: ShieldedPool) -> Option<Height> {
+        match pool {
+            ShieldedPool::Sapling => self.sapling,
+            ShieldedPool::Orchard => self.orchard,
+            ShieldedPool::Ironwood => None,
+        }
+    }
+
+    /// Returns `true` if no pool has a note creation closure height.
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+
+    /// Returns each pool that has a note creation closure height, with its height.
+    pub fn iter(&self) -> impl Iterator<Item = (ShieldedPool, Height)> {
+        let heights = *self;
+
+        ShieldedPool::ALL
+            .into_iter()
+            .filter_map(move |pool| heights.get(pool).map(|height| (pool, height)))
+    }
+}
+
+/// A configured freeze height or note creation closure height that a node refuses to start with.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ShieldedPoolFreezeError {
@@ -173,6 +227,43 @@ pub enum ShieldedPoolFreezeError {
         /// The height of the last checkpoint of this release.
         max_checkpoint_height: Height,
     },
+
+    /// The configured note creation closure height of a pool is below the NU8 activation height.
+    #[error(
+        "consensus.note_creation_closure_heights.{pool} is {}, but a pool can't be closed to note \
+         creation before NU8, which {}",
+        configured.0,
+        nu8_activation_height.map_or_else(
+            || "has no activation height on this network".to_string(),
+            |height| format!("activates at height {}", height.0)
+        )
+    )]
+    NoteCreationClosureBeforeNu8 {
+        /// The pool.
+        pool: ShieldedPool,
+        /// The configured height.
+        configured: Height,
+        /// The NU8 activation height on the network, if it has one.
+        nu8_activation_height: Option<Height>,
+    },
+
+    /// The configured note creation closure height of a pool is at or below the last checkpoint
+    /// of this release.
+    #[error(
+        "consensus.note_creation_closure_heights.{pool} is {}, which is at or below the last \
+         checkpoint of this release, at height {}. Zebra doesn't check transactions in \
+         checkpointed blocks, so it can't apply a closure from this height",
+        configured.0,
+        max_checkpoint_height.0
+    )]
+    NoteCreationClosureAtOrBelowCheckpoint {
+        /// The pool.
+        pool: ShieldedPool,
+        /// The configured height.
+        configured: Height,
+        /// The height of the last checkpoint of this release.
+        max_checkpoint_height: Height,
+    },
 }
 
 /// Where an effective freeze height comes from.
@@ -203,15 +294,22 @@ pub struct ShieldedPoolFreeze {
     pub source: FreezeHeightSource,
 }
 
-/// The effective freeze height of each shielded pool on one network.
+/// The effective freeze height of each shielded pool on one network, and the effective height
+/// from which the Sapling pool and the Orchard pool are each closed to note creation.
 ///
 /// From a pool's freeze height, every transaction, including a coinbase transaction, must have no
 /// component in the pool. See [`Transaction::uses_shielded_pool`].
+///
+/// From a pool's note creation closure height, every transaction must create no notes in the
+/// pool, and can still spend from it. See [`Self::note_creation_closure_broken_by`]. A pool can
+/// have both heights: the closure only matters below the freeze height, because a frozen pool
+/// has no components at all.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShieldedPoolFreezes {
     sapling: Option<ShieldedPoolFreeze>,
     orchard: Option<ShieldedPoolFreeze>,
     ironwood: Option<ShieldedPoolFreeze>,
+    note_creation_closure_heights: NoteCreationClosureHeights,
 }
 
 impl ShieldedPoolFreezes {
@@ -336,6 +434,133 @@ impl ShieldedPoolFreezes {
             source: FreezeHeightSource::Configured,
         });
         self
+    }
+
+    /// Returns these freezes, with each pool closed to note creation from its `configured` height
+    /// on `network`, or still open if it has none.
+    ///
+    /// `max_checkpoint_height` is the height of the last checkpoint in this release's checkpoint
+    /// list, as in [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for the first pool whose configured height is below the NU8 activation
+    /// height of `network`, which the draft ZIP requires it to be at or above, or is at or below
+    /// `max_checkpoint_height`.
+    pub fn with_note_creation_closure_heights(
+        mut self,
+        network: &Network,
+        configured: &NoteCreationClosureHeights,
+        max_checkpoint_height: Height,
+    ) -> Result<Self, ShieldedPoolFreezeError> {
+        let nu8_activation_height = NetworkUpgrade::Nu8.activation_height(network);
+
+        for (pool, configured) in configured.iter() {
+            if nu8_activation_height.is_none_or(|nu8| configured < nu8) {
+                return Err(ShieldedPoolFreezeError::NoteCreationClosureBeforeNu8 {
+                    pool,
+                    configured,
+                    nu8_activation_height,
+                });
+            }
+            if configured <= max_checkpoint_height {
+                return Err(
+                    ShieldedPoolFreezeError::NoteCreationClosureAtOrBelowCheckpoint {
+                        pool,
+                        configured,
+                        max_checkpoint_height,
+                    },
+                );
+            }
+        }
+
+        self.note_creation_closure_heights = *configured;
+        Ok(self)
+    }
+
+    /// Returns these freezes with `pool` closed to note creation from `height`, as if the
+    /// operator configured it.
+    ///
+    /// This doesn't check the height, so it is only for tests.
+    ///
+    /// # Panics
+    ///
+    /// If `pool` is the Ironwood pool, which the draft ZIP doesn't close to note creation.
+    #[cfg(any(test, feature = "proptest-impl"))]
+    pub fn with_unchecked_note_creation_closure_height(
+        mut self,
+        pool: ShieldedPool,
+        height: Height,
+    ) -> Self {
+        let closure_height = match pool {
+            ShieldedPool::Sapling => &mut self.note_creation_closure_heights.sapling,
+            ShieldedPool::Orchard => &mut self.note_creation_closure_heights.orchard,
+            ShieldedPool::Ironwood => {
+                panic!("the draft ZIP doesn't close the Ironwood pool to note creation")
+            }
+        };
+        *closure_height = Some(height);
+        self
+    }
+
+    /// Returns the first height at which each pool is closed to note creation. A pool without a
+    /// height stays open.
+    pub fn note_creation_closure_heights(&self) -> NoteCreationClosureHeights {
+        self.note_creation_closure_heights
+    }
+
+    /// Returns `true` if `height` is the note creation closure height of any pool.
+    pub fn is_note_creation_closure_height(&self, height: Height) -> bool {
+        self.note_creation_closure_heights
+            .iter()
+            .any(|(_, closure_height)| closure_height == height)
+    }
+
+    /// Returns the first pool that is closed to note creation at `height` and that `transaction`
+    /// can create a note in, with the pool's closure height, or `None` if the transaction is
+    /// valid under the closures at `height`.
+    ///
+    /// # Consensus
+    ///
+    /// From the note creation closure height onward:
+    ///
+    /// > A transaction MUST NOT contain any Sapling Output descriptions.
+    ///
+    /// > If a transaction contains any Orchard-pool Action descriptions, the `enableOutputs` flag
+    /// > that applies to them MUST be 0.
+    ///
+    /// <https://github.com/zcash/zips/pull/1582>
+    ///
+    /// The first rule applies from the closure height of the Sapling pool, and the second from
+    /// the closure height of the Orchard pool. The rules apply to every transaction version, and
+    /// to coinbase transactions. An Orchard bundle always has actions, so the second rule checks
+    /// the flags of the bundle. Ironwood pool actions are in a separate bundle, which the rules
+    /// leave alone.
+    ///
+    /// The draft ZIP has a third rule, on the anchor of Orchard pool actions. It depends on the
+    /// chain, so this doesn't check it: the state does, where it checks that anchors are final
+    /// treestates.
+    pub fn note_creation_closure_broken_by(
+        &self,
+        transaction: &Transaction,
+        height: Height,
+    ) -> Option<(ShieldedPool, Height)> {
+        let closed_from = |pool| {
+            self.note_creation_closure_heights
+                .get(pool)
+                .filter(|closure_height| height >= *closure_height)
+                .map(|closure_height| (pool, closure_height))
+        };
+
+        closed_from(ShieldedPool::Sapling)
+            .filter(|_| transaction.sapling_outputs().next().is_some())
+            .or_else(|| {
+                closed_from(ShieldedPool::Orchard).filter(|_| {
+                    transaction
+                        .orchard_flags()
+                        .is_some_and(|flags| flags.outputs_enabled())
+                })
+            })
     }
 
     /// Returns the effective freeze of `pool`, or `None` if it has no freeze height.

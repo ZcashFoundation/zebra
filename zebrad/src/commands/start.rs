@@ -499,6 +499,14 @@ impl StartCmd {
             );
         }
         warn_if_frozen_pools_leave_miner_address_without_receiver(&config, &shielded_pool_freezes);
+        for (pool, height) in shielded_pool_freezes.note_creation_closure_heights().iter() {
+            info!(
+                %pool,
+                ?height,
+                "the {pool} pool is closed to note creation from height {}",
+                height.0,
+            );
+        }
 
         info!("opening database, this may take a few minutes");
 
@@ -1443,6 +1451,49 @@ mod tests {
                 [(max_checkpoint + 1).unwrap()]
             );
         }
+    }
+
+    /// Zebra refuses to start with a configured note creation closure height below the NU8
+    /// activation height, and starts with one at or above it that is above the last checkpoint.
+    /// A pool without a configured height stays open.
+    #[test]
+    fn configured_note_creation_closure_height_is_checked_at_startup() {
+        use zebra_chain::parameters::{NetworkUpgrade, NoteCreationClosureHeights};
+
+        let mut config = ZebradConfig::default();
+        let network = config.network.network.clone();
+        let nu8 = NetworkUpgrade::Nu8
+            .activation_height(&network)
+            .expect("the default network activates NU8");
+
+        config.consensus.note_creation_closure_heights.orchard = nu8.previous().ok();
+        let error = StartCmd::default()
+            .override_config(config.clone())
+            .expect_err("the height is below the NU8 activation height");
+        let error = format!("{error:?}");
+        assert!(
+            error.contains("consensus.note_creation_closure_heights.orchard")
+                && error.contains("NU8"),
+            "{error}"
+        );
+
+        let above_checkpoints = (network.checkpoint_list().max_height() + 1).unwrap();
+        let height = nu8.max(above_checkpoints);
+        config.consensus.note_creation_closure_heights.orchard = Some(height);
+        let config = StartCmd::default()
+            .override_config(config)
+            .expect("the height is valid");
+        let freezes = config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)
+            .expect("the height is valid");
+        assert_eq!(
+            freezes.note_creation_closure_heights(),
+            NoteCreationClosureHeights {
+                sapling: None,
+                orchard: Some(height),
+            }
+        );
     }
 
     /// Zebra refuses to start when `mempool.reject_shielded_pools`, with the pools that

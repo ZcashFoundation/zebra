@@ -407,8 +407,9 @@ fn reserves_space_for_the_fees_of_a_v7_coinbase() {
     }
 }
 
-/// Transaction selection leaves out the transactions in a frozen pool, and the transactions that
-/// depend on them.
+/// Transaction selection leaves out the transactions in a frozen pool, the transactions that
+/// create a note in a pool that is closed to note creation, and the transactions that depend on
+/// them.
 #[test]
 fn excludes_txs_in_frozen_pools() {
     use zebra_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool::Sapling};
@@ -417,9 +418,11 @@ fn excludes_txs_in_frozen_pools() {
     let network = Network::Mainnet;
     let height = Height(1_000_000);
     let unmined_txs: Vec<_> = network.unmined_transactions_in_blocks(..).collect();
+    // A Sapling output puts a transaction in the Sapling pool, and creates a note in it.
     let uses_sapling = |tx: &&_| {
         let tx: &zebra_chain::transaction::VerifiedUnminedTx = tx;
-        tx.transaction.transaction.uses_shielded_pool(Sapling)
+        let tx = &tx.transaction.transaction;
+        tx.uses_shielded_pool(Sapling) && tx.sapling_outputs().next().is_some()
     };
     let sapling_tx = unmined_txs
         .iter()
@@ -445,11 +448,10 @@ fn excludes_txs_in_frozen_pools() {
         )],
     );
 
-    let select = |freeze_height| {
+    let select = |freezes| {
         let mut miner_params =
             MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
-        miner_params.shielded_pool_freezes =
-            ShieldedPoolFreezes::default().with_configured_height(Sapling, freeze_height);
+        miner_params.shielded_pool_freezes = freezes;
         let selected = select_mempool_transactions(
             &network,
             height,
@@ -477,9 +479,17 @@ fn excludes_txs_in_frozen_pools() {
         ids
     };
 
-    assert_eq!(select(height), ids(&[&independent_tx]));
-    assert_eq!(
-        select(Height(height.0 + 1)),
-        ids(&[&sapling_tx, &independent_tx, &dependent_tx])
-    );
+    let frozen_from =
+        |height| ShieldedPoolFreezes::default().with_configured_height(Sapling, height);
+    let closed_from = |height| {
+        ShieldedPoolFreezes::default().with_unchecked_note_creation_closure_height(Sapling, height)
+    };
+    let rules: [&dyn Fn(Height) -> ShieldedPoolFreezes; 2] = [&frozen_from, &closed_from];
+    for rules_from in rules {
+        assert_eq!(select(rules_from(height)), ids(&[&independent_tx]));
+        assert_eq!(
+            select(rules_from(Height(height.0 + 1))),
+            ids(&[&sapling_tx, &independent_tx, &dependent_tx])
+        );
+    }
 }
