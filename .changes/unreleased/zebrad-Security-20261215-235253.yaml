@@ -1,0 +1,4 @@
+project: zebrad
+kind: Security
+body: Stopped logging the IP address of peers that send or advertise transactions, in mempool download log lines.
+time: 2026-12-15T23:52:53.284201842Z

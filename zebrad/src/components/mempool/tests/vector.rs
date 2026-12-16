@@ -3328,7 +3328,7 @@ async fn cancel_handles_drained_after_verification_timeout() {
 /// was rejected with `FullQueue`.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn verification_timeout_releases_peer_slot() {
-    use std::net::SocketAddr;
+    use zebra_network::PeerSocketAddr;
 
     use futures::stream::StreamExt;
     use tower::timeout::Timeout;
@@ -3356,7 +3356,7 @@ async fn verification_timeout_releases_peer_slot() {
         Arc::new(Notify::new()),
     ));
 
-    let source: SocketAddr = "127.0.0.1:8233".parse().expect("valid socket addr");
+    let source: PeerSocketAddr = "127.0.0.1:8233".parse().expect("valid socket addr");
 
     let mut iter = Network::Mainnet.unmined_transactions_in_blocks(1..=10);
 
@@ -3411,7 +3411,7 @@ async fn verification_timeout_releases_peer_slot() {
 /// `MAX_INBOUND_CONCURRENCY_PER_PEER` bucket.
 #[tokio::test(flavor = "current_thread")]
 async fn per_peer_cap_is_keyed_on_ip_not_socket_addr() {
-    use std::net::SocketAddr;
+    use zebra_network::PeerSocketAddr;
 
     use tower::timeout::Timeout;
     use zebra_node_services::mempool::Gossip;
@@ -3438,7 +3438,7 @@ async fn per_peer_cap_is_keyed_on_ip_not_socket_addr() {
     let mut iter = Network::Mainnet.unmined_transactions_in_blocks(1..=10);
 
     // Fill the per-host budget from one `(IP, port)`.
-    let first: SocketAddr = "127.0.0.1:8233".parse().expect("valid socket addr");
+    let first: PeerSocketAddr = "127.0.0.1:8233".parse().expect("valid socket addr");
     for i in 0..MAX_INBOUND_CONCURRENCY_PER_PEER {
         let tx = iter.next().expect("enough vector txs").transaction;
         downloads
@@ -3451,7 +3451,7 @@ async fn per_peer_cap_is_keyed_on_ip_not_socket_addr() {
     // rejected, because the cap is keyed on the host IP. Before the fix it
     // landed in a separate `SocketAddr` bucket and was accepted.
     let tx = iter.next().expect("enough vector txs").transaction;
-    let same_ip_other_port: SocketAddr = "127.0.0.1:9999".parse().expect("valid socket addr");
+    let same_ip_other_port: PeerSocketAddr = "127.0.0.1:9999".parse().expect("valid socket addr");
     let result = downloads.as_mut().download_if_needed_and_verify(
         Gossip::Tx(tx),
         Some(same_ip_other_port),

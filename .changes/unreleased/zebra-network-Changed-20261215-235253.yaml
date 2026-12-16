@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Changed
+body: Changed the Display and Debug output of PeerSocketAddr from v4redacted:<port> / v6redacted:<port> to <tag>:<port> for IPv4 and <prefix tag>.<address tag>:<port> for IPv6, where the tags come from a keyed hash with a random per-process key.
+time: 2026-12-15T23:52:53.300711299Z
