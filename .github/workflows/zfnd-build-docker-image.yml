@@ -290,7 +290,7 @@ jobs:
   merge:
     name: Create multi-arch manifest
     runs-on: ubuntu-26.04
-    needs: [determine-environment, prepare-matrix, build]
+    needs: [determine-environment, build]
     environment: ${{ needs.determine-environment.outputs.environment }}
     permissions:
       contents: read

@@ -140,7 +140,12 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        features: [all-features, no-default-features]
+        include:
+          - features: all-features
+            tool: cargo-hack
+            args: hack build --locked --bins --all-features -p zebra-fuzz-targets -p zebra-utils -p zebrad
+          - features: no-default-features
+            args: build --locked --bins --no-default-features -p zebrad
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -155,19 +160,18 @@ jobs:
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
-        if: matrix.features == 'all-features'
+        if: matrix.tool
         with:
-          tool: cargo-hack
+          tool: ${{ matrix.tool }}
 
       - uses: ./.github/actions/setup-zebra-build
 
-      - name: Link binary crates, all-features
-        if: matrix.features == 'all-features'
-        run: cargo hack build --locked --bins --all-features -p zebra-fuzz-targets -p zebra-utils -p zebrad
-
-      - name: Link zebrad, no-default-features
-        if: matrix.features == 'no-default-features'
-        run: cargo build --locked --bins --no-default-features -p zebrad
+      - name: Link binaries, ${{ matrix.features }}
+        env:
+          CARGO_ARGS: ${{ matrix.args }}
+        run: |
+          read -ra args <<< "$CARGO_ARGS"
+          cargo "${args[@]}"
 
   # One check for all the library crates, which share the workspace MSRV. The
   # binary's higher MSRV is checked separately in lint.yml.

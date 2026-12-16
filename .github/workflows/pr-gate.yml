@@ -370,7 +370,6 @@ jobs:
   # Dry-runs the release batching over every pending fragment, so the set that separate PRs
   # combine on the merge queue ref and on `main` is checked too.
   changelog-fragments:
-    needs: changes
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
