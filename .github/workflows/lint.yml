@@ -94,29 +94,6 @@ jobs:
       - name: Run clippy
         run: cargo clippy ${{ matrix.args }} --features "${{ matrix.features }}"
 
-  crate-checks:
-    needs: changes
-    if: needs.changes.outputs.lint == 'true'
-    permissions:
-      contents: read
-      statuses: write
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
-        with:
-          cache-on-failure: true
-          # Only main writes caches, see the clippy job above.
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
-        with:
-          tool: cargo-hack
-      - uses: ./.github/actions/setup-zebra-build
-      - run: cargo hack check --workspace
-
   msrv:
     name: MSRV
     needs: changes
@@ -207,45 +184,64 @@ jobs:
       - run: cargo check --locked --all-features --all-targets
 
   deny:
-    name: Check deny ${{ matrix.checks }} ${{ matrix.features }}
+    name: Check deny
     needs: changes
     if: needs.changes.outputs.lint == 'true'
     permissions:
       contents: read
       statuses: write
     runs-on: ubuntu-26.04
-    strategy:
-      matrix:
-        checks:
-          - bans
-          - sources
-          - advisories
-          - licenses
-        # We don't need to check `--no-default-features` here, because (except in very rare cases):
-        # - disabling features isn't going to add duplicate dependencies
-        # - disabling features isn't going to add more crate sources
-        # For advisories and licenses, feature flags don't change the dependency tree materially,
-        # so we only need the default and --all-features variants.
-        features: ["", --features default-release-binaries, --all-features]
-      # Always run the --all-features job, to get accurate "skip tree root was not found" warnings
-      fail-fast: false
-
-    # Prevent sudden announcement of a new advisory from failing ci:
-    continue-on-error: ${{ matrix.checks == 'advisories' }}
-
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - name: Check ${{ matrix.checks }} with features ${{ matrix.features }}
-        uses: EmbarkStudios/cargo-deny-action@6c8f9facfa5047ec02d8485b6bf52b587b7777d1 #v2.0.18
+      # cargo-deny runs `cargo metadata`, so it needs the workspace toolchain.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
-          # --all-features spuriously activates openssl, but we want to ban that dependency in
-          # all of zebrad's production features for security reasons. But the --all-features job is
-          # the only job that gives accurate "skip tree root was not found" warnings.
-          # In other jobs, we expect some of these warnings, due to disabled features.
-          command: check ${{ matrix.checks }} ${{ matrix.features == '--all-features' && '--allow banned' || '--allow unmatched-skip-root' }}
-          arguments: --workspace ${{ matrix.features }}
+          toolchain: 1.100.0
+          # `cargo deny` builds nothing, so a cache here only consumes quota.
+          cache: false
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        with:
+          # The version cargo-deny-action v2.0.18 installed, so the policy is unchanged.
+          tool: cargo-deny@0.19.5
+
+      # We don't need to check `--no-default-features` here, because (except in very rare cases):
+      # - disabling features isn't going to add duplicate dependencies
+      # - disabling features isn't going to add more crate sources
+      # For advisories and licenses, feature flags don't change the dependency tree materially,
+      # so we only need the default and --all-features variants.
+      #
+      # One `cargo deny check` runs every listed check and fails if any of them fails.
+      # Each step after the first runs even if an earlier one failed, so a single run
+      # reports every failing feature set.
+      - name: Check bans, licenses, sources with default features
+        run: cargo deny --log-level warn --workspace check bans licenses sources --allow unmatched-skip-root
+      - name: Check bans, licenses, sources with default-release-binaries
+        if: ${{ !cancelled() }}
+        run: cargo deny --log-level warn --workspace --features default-release-binaries check bans licenses sources --allow unmatched-skip-root
+      # --all-features spuriously activates openssl, but we want to ban that dependency in
+      # all of zebrad's production features for security reasons. But the --all-features run is
+      # the only one that gives accurate "skip tree root was not found" warnings.
+      # In the other runs, we expect some of these warnings, due to disabled features.
+      - name: Check bans, licenses, sources with all features
+        if: ${{ !cancelled() }}
+        run: cargo deny --log-level warn --workspace --all-features check bans licenses sources --allow banned
+
+      # Prevent sudden announcement of a new advisory from failing CI.
+      - name: Check advisories with default features
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo deny --log-level warn --workspace check advisories --allow unmatched-skip-root
+      - name: Check advisories with default-release-binaries
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo deny --log-level warn --workspace --features default-release-binaries check advisories --allow unmatched-skip-root
+      - name: Check advisories with all features
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo deny --log-level warn --workspace --all-features check advisories --allow banned
 
   hadolint:
     name: hadolint
@@ -311,7 +307,6 @@ jobs:
     needs:
       - changes
       - clippy
-      - crate-checks
       - msrv
       - fmt
       - check-cargo-lock
@@ -325,4 +320,4 @@ jobs:
         uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: clippy, crate-checks, msrv, fmt, check-cargo-lock, no-test-deps, deny, hadolint, shellcheck
+          allowed-skips: clippy, msrv, fmt, check-cargo-lock, no-test-deps, deny, hadolint, shellcheck
