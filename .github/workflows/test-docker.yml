@@ -228,7 +228,7 @@ jobs:
 
   test-docker:
     runs-on: ubuntu-26.04
-    if: always() && needs.changes.result != 'skipped'
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' }}
     needs:
       - changes
       - build-docker-image

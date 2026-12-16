@@ -535,7 +535,7 @@ jobs:
     name: end-to-end tests success
     runs-on: ubuntu-26.04
     # A gate that failed, rather than skipped, must still fail this check.
-    if: ${{ always() && needs.gate.result != 'skipped' }}
+    if: ${{ !cancelled() && needs.gate.result != 'skipped' }}
     needs:
       - gate
       - build
