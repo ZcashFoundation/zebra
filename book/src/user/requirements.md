@@ -52,9 +52,12 @@ the node sits behind a firewall or NAT, open the P2P port and consider setting
 [`external_addr`](https://docs.rs/zebra-network/latest/zebra_network/config/struct.Config.html#structfield.external_addr)
 to your public IP so peers can discover it.
 
-Zebra makes outbound connections to peers on any port. But `zcashd` prefers
-peers on the default ports, so that it can't be used for DDoS attacks on other
-networks.
+Zebra makes outbound connections to peers on most ports, but it prefers peers on
+the default ports 8233 and 18233, and skips peers on the RPC ports 8232 and
+18232. A Mainnet node also skips peers on 18233, and a public Testnet node skips
+peers on 8233. Regtest and custom testnets accept peers on both default ports.
+`zcashd` also prefers peers on the default ports, so that it can't be used for
+DDoS attacks on other networks.
 
 ### Typical Mainnet Network Usage
 

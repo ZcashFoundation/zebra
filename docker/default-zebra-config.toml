@@ -13,7 +13,9 @@
 
 [network]
 network = "Mainnet"
-listen_addr = "[::]:8233"
+# Without a port, Zebra listens on the configured network's default port:
+# 8233 on Mainnet, 18233 on Testnet.
+listen_addr = "[::]"
 
 # Set to your public IP:port if behind a NAT or load balancer.
 
