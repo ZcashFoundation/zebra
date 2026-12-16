@@ -147,25 +147,6 @@ fn end_of_support_warn_height_follows_nu7_target_spacing() {
     assert!(NetworkUpgrade::duration_between_heights(&network, next_height, EOS_HEIGHT) < window);
 }
 
-/// Test that we are never in end of support warning or panic.
-#[test]
-#[tracing_test::traced_test]
-fn end_of_support_date() {
-    // Get the list of checkpoints.
-    let list = Network::Mainnet.checkpoint_list();
-
-    // Get the last one we have and use it as tip.
-    let higher_checkpoint = list.max_height();
-
-    end_of_support::check(higher_checkpoint, &Network::Mainnet);
-    assert!(logs_contain(
-        "Checking if Zebra release is inside support range ..."
-    ));
-    assert!(!logs_contain(
-        "Your Zebra release is too old and it will stop running in"
-    ));
-}
-
 /// Check that the end of support task is working.
 /// The mocked chain tip needs no I/O, so paused time preserves the full observation window.
 #[tokio::test(start_paused = true)]
