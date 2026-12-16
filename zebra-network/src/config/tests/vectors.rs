@@ -780,6 +780,28 @@ async fn failing_dns_returns_cached_peers() {
 }
 
 #[test]
+fn configured_peers_keep_priority_regardless_of_dns_response_order() {
+    use super::super::InitialPeers;
+
+    let shared = crate::PeerSocketAddr::from(([127, 0, 0, 1], 8233));
+    let public_only = crate::PeerSocketAddr::from(([127, 0, 0, 2], 8233));
+    let custom_port = crate::PeerSocketAddr::from(([127, 0, 0, 3], 9000));
+    let public = ("dnsseed.z.cash:8233", [shared, public_only].into());
+    let configured = ("seed.example:8233", [shared].into());
+
+    for seeds in [[public.clone(), configured.clone()], [configured, public]] {
+        let mut peers = InitialPeers::default();
+        for (seed, addresses) in seeds {
+            peers.add_seed(seed, addresses);
+        }
+        peers.add_seed("dnsseed.z.cash:9000", [custom_port].into());
+
+        assert_eq!(peers.all, [shared, public_only, custom_port].into());
+        assert_eq!(peers.configured, [shared, custom_port].into());
+    }
+}
+
+#[test]
 fn initial_peer_metric_labels_only_name_default_seeders() {
     use super::super::seed_metric_label;
 

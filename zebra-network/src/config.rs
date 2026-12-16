@@ -70,6 +70,22 @@ const DEFAULT_TESTNET_PEERS: [&str; 3] = [
     "testnet.seeder.zfnd.org:18233",
 ];
 
+/// Initial addresses and the subset resolved from operator-supplied seeds.
+#[derive(Debug, Default)]
+pub(crate) struct InitialPeers {
+    pub(crate) all: HashSet<PeerSocketAddr>,
+    pub(crate) configured: HashSet<PeerSocketAddr>,
+}
+
+impl InitialPeers {
+    fn add_seed(&mut self, seed: &str, addresses: HashSet<PeerSocketAddr>) {
+        if default_seed_endpoint(seed).is_none() {
+            self.configured.extend(&addresses);
+        }
+        self.all.extend(addresses);
+    }
+}
+
 /// Configuration for networking code.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, default, into = "DConfig")]
@@ -310,24 +326,28 @@ impl Config {
     ///
     /// If a configured address is an invalid [`SocketAddr`] or DNS name.
     pub async fn initial_peers(&self) -> HashSet<PeerSocketAddr> {
-        let hostnames = self.initial_peer_hostnames().iter().cloned().collect();
+        self.initial_peers_with_sources().await.all
+    }
+
+    /// Keep configured peers identifiable even when the cache or a public seed also lists them.
+    pub(crate) async fn initial_peers_with_sources(&self) -> InitialPeers {
+        let hostnames = self.initial_peer_hostnames();
 
         if self.network.local_initial_peers_only() {
             // Only return localhost seed peer addresses and skip loading the disk peer cache.
-            return Config::resolve_peers(&hostnames, true)
-                .await
-                .into_iter()
-                .filter(PeerSocketAddr::is_localhost)
-                .collect();
+            let mut peers = Config::resolve_peers(&hostnames, true).await;
+            peers.all.retain(PeerSocketAddr::is_localhost);
+            peers.configured.retain(PeerSocketAddr::is_localhost);
+            return peers;
         }
 
         // Load the disk cache first, so that failing DNS can't stop Zebra using cached peers.
         // Ignore disk errors because the cache is optional and the method already logs them.
         let disk_peers = self.load_peer_cache().await.unwrap_or_default();
 
-        let dns_peers = Config::resolve_peers(&hostnames, disk_peers.is_empty()).await;
-
-        dns_peers.into_iter().chain(disk_peers).collect()
+        let mut peers = Config::resolve_peers(&hostnames, disk_peers.is_empty()).await;
+        peers.all.extend(disk_peers);
+        peers
     }
 
     /// Concurrently resolves `peers` into zero or more IP addresses, with a
@@ -335,10 +355,7 @@ impl Config {
     ///
     /// If DNS resolution fails or times out for all peers, and `retry_until_found` is true,
     /// continues retrying until at least one peer is found.
-    async fn resolve_peers(
-        peers: &HashSet<String>,
-        retry_until_found: bool,
-    ) -> HashSet<PeerSocketAddr> {
+    async fn resolve_peers(peers: &IndexSet<String>, retry_until_found: bool) -> InitialPeers {
         use futures::stream::StreamExt;
 
         if peers.is_empty() {
@@ -348,7 +365,7 @@ impl Config {
                  give it some previously cached peer IP addresses on disk, \
                  or make sure Zebra's listener port gets inbound connections."
             );
-            return HashSet::new();
+            return InitialPeers::default();
         }
 
         loop {
@@ -356,14 +373,20 @@ impl Config {
             // no peers in the combined list. DNS failures are correlated, so all
             // peers can fail DNS, leaving Zebra with a small list of custom IP
             // address peers. Individual retries avoid this issue.
-            let peer_addresses = peers
+            let mut resolutions = peers
                 .iter()
-                .map(|s| Config::resolve_host(s, MAX_SINGLE_SEED_PEER_DNS_RETRIES))
-                .collect::<futures::stream::FuturesUnordered<_>>()
-                .concat()
-                .await;
+                .map(|seed| async move {
+                    let addresses =
+                        Config::resolve_host(seed, MAX_SINGLE_SEED_PEER_DNS_RETRIES).await;
+                    (seed, addresses)
+                })
+                .collect::<futures::stream::FuturesUnordered<_>>();
+            let mut peer_addresses = InitialPeers::default();
+            while let Some((seed, addresses)) = resolutions.next().await {
+                peer_addresses.add_seed(seed, addresses);
+            }
 
-            if !peer_addresses.is_empty() {
+            if !peer_addresses.all.is_empty() {
                 return peer_addresses;
             }
 
@@ -976,16 +999,18 @@ fn is_default_initial_peer(peer: &str) -> bool {
         .any(|default| peer_host.eq_ignore_ascii_case(hostname(default)))
 }
 
-/// Returns `host` if it is exactly one of the default DNS seeders, and `custom` otherwise.
-///
-/// Operators can configure private peer addresses, which must not reach metrics backends.
-fn seed_metric_label(host: &str) -> &'static str {
+/// Match the whole endpoint so an explicitly configured port keeps its priority.
+fn default_seed_endpoint(host: &str) -> Option<&'static str> {
     DEFAULT_MAINNET_PEERS
         .iter()
         .chain(&DEFAULT_TESTNET_PEERS)
         .find(|default| **default == host)
         .copied()
-        .unwrap_or("custom")
+}
+
+/// Operators can configure private peer addresses, which must not reach metrics backends.
+fn seed_metric_label(host: &str) -> &'static str {
+    default_seed_endpoint(host).unwrap_or("custom")
 }
 
 fn build_configured_testnet<'de, D>(
