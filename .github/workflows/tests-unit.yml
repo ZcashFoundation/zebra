@@ -95,11 +95,34 @@ jobs:
         with:
           toolchain: 1.100.0
           cache-key: unit-tests-1.100.0-ci-test
-          cache-on-failure: true
+          cache-workspace-crates: true
+          cache-directories: ${{ runner.temp }}/unit-test-trees
+          cache-on-failure: false
           # Restore on every ref, but only write from main. This is the longest
           # job in CI, so it is the one that suffers most when PR-scoped caches
           # evict main's copy. See "Rust build caching" in README.md.
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore source timestamps for unchanged workspace crates
+        shell: bash
+        run: |
+          # A fresh checkout makes even identical sources newer than Cargo's cached
+          # fingerprints. Keep a pre-build timestamp with each crate's Git tree.
+          stamps="$RUNNER_TEMP/unit-test-trees"
+          mkdir -p "$stamps"
+          for manifest in */Cargo.toml; do
+            crate=${manifest%/*}
+            tree=$(git rev-parse "HEAD:$crate")
+            stamp="$stamps/$crate"
+            if ! git diff --quiet HEAD -- "$crate/"; then
+              # A build from modified files cannot seed a cache for the committed tree.
+              rm -f -- "$stamp"
+            elif [[ -f "$stamp" && $(<"$stamp") == "$tree" ]]; then
+              echo "Unchanged crate: $crate"
+              git ls-files -z -- "$crate/" | xargs -0 -r touch -ch -r "$stamp" --
+            else
+              echo "$tree" > "$stamp"
+            fi
+          done
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
           tool: cargo-nextest

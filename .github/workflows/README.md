@@ -153,6 +153,13 @@ Rust jobs cache `~/.cargo` and dependency artifacts in `target/` through
 which wraps [`Swatinem/rust-cache`](https://github.com/Swatinem/rust-cache). Caching is on by
 default, so a job opts _out_ with `cache: false` rather than opting in.
 
+The unit test job also caches compiled workspace crates. A fresh checkout gives unchanged
+files new timestamps, which can make Cargo rebuild them. The job saves each top-level
+crate's Git tree ID and a timestamp from before the build. It restores that timestamp
+only when the crate's tracked files match the cached tree. Cargo still checks dependencies
+and build settings, and Nextest still runs the tests. Only successful runs on `main`
+can save this cache.
+
 GitHub gives each repository 10 GB of cache storage by default; administrators can configure a
 higher paid limit. Least-recently-used entries are evicted when the configured limit is exceeded.
 Caches are also branch-scoped: a branch can read its own caches and the default branch's,
