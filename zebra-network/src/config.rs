@@ -38,11 +38,14 @@ use crate::{
 };
 
 mod cache_dir;
+mod initial_peers;
 
 #[cfg(test)]
 mod tests;
 
 pub use cache_dir::CacheDir;
+
+use initial_peers::{deserialize_peer_list, validate_initial_peers};
 
 /// The number of times Zebra will retry each initial peer's DNS resolution,
 /// before checking if any other initial peers have returned addresses.
@@ -131,10 +134,14 @@ pub struct Config {
 
     /// A list of initial peers for the peerset when operating on
     /// mainnet.
+    ///
+    /// Also accepts a comma-separated string, so environment variables can set it.
     pub initial_mainnet_peers: IndexSet<String>,
 
     /// A list of initial peers for the peerset when operating on
     /// testnet.
+    ///
+    /// Also accepts a comma-separated string, so environment variables can set it.
     pub initial_testnet_peers: IndexSet<String>,
 
     /// An optional root directory for storing cached peer address data.
@@ -697,7 +704,9 @@ struct DConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     testnet_parameters: Option<DTestnetParameters>,
 
+    #[serde(deserialize_with = "deserialize_peer_list")]
     initial_mainnet_peers: IndexSet<String>,
+    #[serde(deserialize_with = "deserialize_peer_list")]
     initial_testnet_peers: IndexSet<String>,
     cache_dir: CacheDir,
     peerset_initial_target_size: usize,
@@ -867,6 +876,9 @@ impl<'de> Deserialize<'de> for Config {
                 Network::new_regtest(Default::default())
             }
         };
+
+        validate_initial_peers(&network, &initial_mainnet_peers, &initial_testnet_peers)
+            .map_err(de::Error::custom)?;
 
         let listen_addr = match listen_addr.parse::<SocketAddr>().or_else(|_| format!("{listen_addr}:{}", network.default_port()).parse()) {
             Ok(socket) => Ok(socket),
