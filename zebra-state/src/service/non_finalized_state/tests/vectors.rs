@@ -3842,8 +3842,9 @@ fn transparent_address_queries_are_limited_to_max_entries() -> Result<()> {
 }
 
 /// Restoring the non-finalized backup doesn't restore a block with a component in a frozen
-/// shielded pool, in the best chain or in a side chain, or the blocks after it in its chain, and
-/// restores the blocks below the freeze height.
+/// shielded pool, or one that creates a note in a pool that is closed to note creation, in the
+/// best chain or in a side chain, or the blocks after it in its chain, and restores the blocks
+/// below the freeze or closure height.
 #[test]
 fn backup_restore_drops_blocks_in_frozen_shielded_pools() -> Result<()> {
     use zebra_chain::{
@@ -3923,21 +3924,58 @@ fn backup_restore_drops_blocks_in_frozen_shielded_pools() -> Result<()> {
         Some(best3.hash())
     );
 
-    // With the Sapling pool frozen from the height of the second blocks, the blocks from that
-    // height aren't restored.
+    // With the Sapling pool frozen, or closed to note creation, from the height of the second
+    // blocks, the blocks from that height aren't restored.
     let freeze_height = (height1 + 2).expect("the height is valid");
-    let frozen =
-        ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Sapling, freeze_height);
-    let restored = restore(&frozen);
-    assert_eq!(restored.chain_count(), 2);
-    assert_eq!(
-        restored.best_tip().map(|(_, hash)| hash),
-        Some(best1.hash())
-    );
-    assert!(restored.any_chain_contains(&side1.hash()));
-    for dropped in [&best2, &best3, &side2] {
-        assert!(!restored.any_chain_contains(&dropped.hash()));
+    for freezes in [
+        ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Sapling, freeze_height),
+        ShieldedPoolFreezes::default()
+            .with_unchecked_note_creation_closure_height(ShieldedPool::Sapling, freeze_height),
+    ] {
+        let restored = restore(&freezes);
+        assert_eq!(restored.chain_count(), 2);
+        assert_eq!(
+            restored.best_tip().map(|(_, hash)| hash),
+            Some(best1.hash())
+        );
+        assert!(restored.any_chain_contains(&side1.hash()));
+        for dropped in [&best2, &best3, &side2] {
+            assert!(!restored.any_chain_contains(&dropped.hash()));
+        }
     }
 
     Ok(())
+}
+
+/// The non-finalized state applies the rule on Orchard anchors of the note creation closure in
+/// the shielded pool freezes that it is given, and so do the copies of it that the read state
+/// service gets from its channel. Without them, it applies the closure built into this release,
+/// which has no height.
+#[tokio::test]
+async fn note_creation_closure_reaches_the_orchard_anchor_checks() {
+    use zebra_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool};
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let finalized_state = FinalizedState::new(&Config::ephemeral(), &network)
+        .expect("opening an ephemeral finalized state succeeds");
+    let closure_height = |state: &NonFinalizedState| {
+        state
+            .orchard_anchor_closure()
+            .map(|closure| closure.height())
+    };
+
+    let closed = ShieldedPoolFreezes::default()
+        .with_unchecked_note_creation_closure_height(ShieldedPool::Orchard, Height(3));
+    let (state, _sender, receiver) = NonFinalizedState::new(&network)
+        .with_backup_and_shielded_pool_freezes(None, &finalized_state.db, false, true, closed)
+        .await;
+    assert_eq!(closure_height(&state), Some(Height(3)));
+    assert_eq!(
+        receiver.borrow_mapped(|state| closure_height(&state)),
+        Some(Height(3))
+    );
+
+    assert_eq!(closure_height(&NonFinalizedState::new(&network)), None);
 }

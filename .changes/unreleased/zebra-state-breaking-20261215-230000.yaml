@@ -1,0 +1,4 @@
+project: zebra-state
+kind: breaking
+body: Changed the error type of `ReadStateService::check_stored_chain_shielded_pool_freezes` from `FrozenShieldedPoolBlockError` to the new `RejectedStoredBlockError`, which has it as a variant.
+time: 2026-12-15T23:00:00.000000000Z

@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: Block templates leave out transactions that break a note creation closure of the `ShieldedPoolFreezes` set with `RpcImpl::with_shielded_pool_freezes`.
+time: 2026-12-15T23:00:00.000000000Z

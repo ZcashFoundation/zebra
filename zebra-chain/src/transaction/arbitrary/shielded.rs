@@ -391,6 +391,41 @@ pub fn with_orchard_flags(
     tx.with_orchard_bundle(Some(rebuilt))
 }
 
+/// Returns a V5 transaction with one fake Orchard pool action, which has outputs disabled and
+/// the Orchard `anchor`.
+///
+/// Distinct `seed`s give actions with distinct nullifiers and note commitments.
+pub fn fake_v5_orchard_spend_transaction(
+    seed: u64,
+    anchor: crate::orchard::tree::Root,
+) -> crate::transaction::Transaction {
+    let bundle = fake_bundle_for_branch(
+        zcash_protocol::consensus::BranchId::Nu5,
+        ::orchard::ValuePool::Orchard,
+        1,
+        seed,
+    )
+    .expect("NU5 defines the Orchard pool");
+    let bundle = Bundle::try_from_parts(
+        bundle.actions().clone(),
+        Flags::OUTPUTS_DISABLED,
+        *bundle.value_balance(),
+        Anchor::from(anchor.0),
+        bundle.authorization().clone(),
+        bundle.bundle_version(),
+    )
+    .expect("the Orchard pool can disable outputs from NU5");
+
+    crate::transaction::Transaction::test_v5_with_orchard(
+        crate::parameters::NetworkUpgrade::Nu5,
+        Vec::new(),
+        Vec::new(),
+        crate::transaction::LockTime::unlocked(),
+        crate::block::Height(0),
+        Some(bundle),
+    )
+}
+
 /// Returns a copy of `tx` whose Orchard bundle keeps its effects but has garbage authorizing
 /// data: a corrupt proof, binding signature, and spend authorization signatures.
 ///

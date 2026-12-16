@@ -17,9 +17,9 @@ use zebra_chain::{
 /// doesn't contain, so the block context rules can't check it.
 ///
 /// An epoch starts at a network upgrade activation, at the activation of the soft fork that
-/// temporarily disables Orchard actions, or at a shielded pool freeze height, and ends before the
-/// next of these activations. The mempool clears and verifies its transactions again at the same
-/// heights.
+/// temporarily disables Orchard actions, at a shielded pool freeze height, or at a note creation
+/// closure height, and ends before the next of these activations. The mempool clears and verifies
+/// its transactions again at the same heights.
 ///
 /// # Correctness
 ///
@@ -112,10 +112,10 @@ impl VerificationRulesEpoch {
 /// Returns the activation heights of the soft forks that change the rules for verifying a
 /// transaction inside a network upgrade.
 ///
-/// The rules of the soft fork that temporarily disables Orchard actions and of the shielded pool
-/// freezes are also checked in `check_block_context_rules`. Epochs still split at their
-/// activations, because the mempool clears and verifies its transactions again there, so the
-/// epochs end where the mempool's verifications do.
+/// The rules of the soft fork that temporarily disables Orchard actions, of the shielded pool
+/// freezes, and of the note creation closures are also checked in `check_block_context_rules`.
+/// Epochs still split at their activations, because the mempool clears and verifies its
+/// transactions again there, so the epochs end where the mempool's verifications do.
 fn rule_activations_inside_upgrades(
     network: &Network,
     shielded_pool_freezes: &ShieldedPoolFreezes,
@@ -124,4 +124,10 @@ fn rule_activations_inside_upgrades(
         .temporary_orchard_disabling_soft_fork_height()
         .into_iter()
         .chain(shielded_pool_freezes.heights())
+        .chain(
+            shielded_pool_freezes
+                .note_creation_closure_heights()
+                .iter()
+                .map(|(_, height)| height),
+        )
 }

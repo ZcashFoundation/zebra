@@ -397,14 +397,14 @@ impl Application for ZebradApp {
                     //
                     // Don't ask users to create bug reports for timeouts, peer errors, RPC
                     // credential configuration errors, or stored blocks that a shielded pool
-                    // freeze rejects.
+                    // freeze or a note creation closure rejects.
                     if error.is::<tower::timeout::error::Elapsed>()
                         || error.is::<tokio::time::error::Elapsed>()
                         || error.is::<zebra_network::PeerError>()
                         || error.is::<zebra_network::SharedPeerError>()
                         || error.is::<zebra_network::HandshakeError>()
                         || error.is::<zebra_rpc::config::rpc::StaticCredentialsError>()
-                        || error.is::<zebra_state::FrozenShieldedPoolBlockError>()
+                        || error.is::<zebra_state::RejectedStoredBlockError>()
                     {
                         return false;
                     }

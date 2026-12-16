@@ -32,8 +32,9 @@ pub(crate) const MIN_DURATION_BETWEEN_BACKUP_UPDATES: Duration = Duration::from_
 /// attempts to commit them to the non-finalized state.
 ///
 /// Doesn't restore a block with a component in a pool that `shielded_pool_freezes` freezes at its
-/// height, or the blocks after it in its chain. Restoring doesn't verify transactions, and the
-/// block write task can finalize the restored blocks before Zebra checks its stored chain.
+/// height, a block that breaks one of its note creation closures, or the blocks after either in
+/// their chains. Restoring doesn't verify transactions, and the block write task can finalize the
+/// restored blocks before Zebra checks its stored chain.
 ///
 /// Returns the resulting non-finalized state.
 pub(super) fn restore_backup(
@@ -45,7 +46,8 @@ pub(super) fn restore_backup(
     let started = Instant::now();
     let mut restored_blocks: usize = 0;
     let mut store: BTreeMap<Height, Vec<SemanticallyVerifiedBlock>> = BTreeMap::new();
-    // The blocks with a component in a frozen pool, and the blocks after them in their chains.
+    // The blocks with a component in a frozen pool or that break a note creation closure, and
+    // the blocks after them in their chains.
     let mut frozen_chain_blocks: HashSet<block::Hash> = HashSet::new();
     let mut blocks_after_frozen_blocks: usize = 0;
 
@@ -91,6 +93,23 @@ pub(super) fn restore_backup(
                 continue;
             }
 
+            if let Some((pool, closure_height)) =
+                block.block.transactions.iter().find_map(|transaction| {
+                    shielded_pool_freezes.note_creation_closure_broken_by(transaction, height)
+                })
+            {
+                tracing::warn!(
+                    ?height,
+                    hash = ?block.hash,
+                    %pool,
+                    ?closure_height,
+                    "not restoring a non-finalized block from the backup directory: it can \
+                     create a note in a pool that is closed to note creation"
+                );
+                frozen_chain_blocks.insert(block.hash);
+                continue;
+            }
+
             #[cfg(test)]
             let commit_result = if non_finalized_state
                 .any_chain_contains(&block.block.header.previous_block_hash)
@@ -121,7 +140,7 @@ pub(super) fn restore_backup(
         tracing::warn!(
             blocks_after_frozen_blocks,
             "not restoring the non-finalized blocks in the backup directory that come after a \
-             block with a component in a frozen shielded pool"
+             block that a shielded pool freeze or a note creation closure rejects"
         );
     }
 

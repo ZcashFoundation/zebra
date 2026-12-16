@@ -9,7 +9,7 @@ use zebra_chain::{
         checkpoint::list::CheckpointList, FreezeHeightSource, Network, ShieldedPoolFreezes,
     },
     serialization::ZcashDeserializeInto,
-    shielded_pool::ShieldedPool::Sapling,
+    shielded_pool::ShieldedPool::{Orchard, Sapling},
     transaction::{arbitrary::v5_transactions, LockTime, Transaction},
 };
 
@@ -27,6 +27,17 @@ const LAST_VECTOR_HEIGHT: u32 = 10;
 /// blocks up to `tip`. The coinbase transaction of a fake block at a height in `sapling` has a
 /// Sapling output.
 fn finalized_chain(tip: u32, sapling: &[u32]) -> FinalizedState {
+    finalized_chain_with(tip, sapling, |_, _| None)
+}
+
+/// Returns the finalized state that [`finalized_chain`] does, where the fake block at each height
+/// also has the transaction that `extra_transaction` returns for the state below it and its
+/// height.
+fn finalized_chain_with(
+    tip: u32,
+    sapling: &[u32],
+    extra_transaction: impl Fn(&FinalizedState, u32) -> Option<Transaction>,
+) -> FinalizedState {
     let network = Network::Mainnet;
     let mut state = FinalizedState::new(&Config::ephemeral(), &network)
         .expect("opening an ephemeral finalized state succeeds");
@@ -67,6 +78,9 @@ fn finalized_chain(tip: u32, sapling: &[u32]) -> FinalizedState {
                         .flatten(),
                 );
                 block.transactions[0] = Arc::new(coinbase);
+                block
+                    .transactions
+                    .extend(extra_transaction(&state, height).map(Arc::new));
                 Arc::new(block)
             }
             _ => network
@@ -119,7 +133,7 @@ fn sapling_error(
     state: &FinalizedState,
     height: u32,
     freeze_height: u32,
-) -> FrozenShieldedPoolBlockError {
+) -> RejectedStoredBlockError {
     FrozenShieldedPoolBlockError {
         hash: state
             .db
@@ -132,6 +146,7 @@ fn sapling_error(
             source: FreezeHeightSource::Configured,
         },
     }
+    .into()
 }
 
 /// The check refuses the lowest finalized block at or above the freeze height that has a
@@ -179,6 +194,138 @@ fn finalized_blocks_in_a_frozen_pool_are_refused() {
         ),
         Ok(())
     );
+}
+
+/// The check refuses the lowest finalized block at or above the note creation closure height of
+/// the Sapling pool that has a Sapling output, and doesn't record the check. It ignores the blocks
+/// below the closure height, and up to the last checkpoint. A lower closure height is checked from
+/// the new height. Closing the Orchard pool accepts the Sapling outputs, and its recorded check
+/// doesn't cover the Sapling pool.
+#[test]
+fn finalized_blocks_that_break_the_note_creation_closure_are_refused() {
+    let _init_guard = zebra_test::init();
+
+    let state = finalized_chain(16, &[12, 14]);
+    let check = |pool, closure_height, last_checkpoint| {
+        check_finalized_blocks(
+            &state.db,
+            &ShieldedPoolFreezes::default()
+                .with_unchecked_note_creation_closure_height(pool, Height(closure_height)),
+            &checkpoints(&state, &[last_checkpoint]),
+        )
+    };
+    let recorded_heights = || {
+        CheckedFreezes::read(&record_path(&state))
+            .expect("the check wrote a record")
+            .note_creation_closure_heights
+    };
+    let error = |height, closure_height| {
+        RejectedStoredBlockError::from(NoteCreationClosedBlockError {
+            hash: state
+                .db
+                .hash(Height(height))
+                .expect("the block is finalized"),
+            height: Height(height),
+            pool: Sapling,
+            closure_height: Height(closure_height),
+        })
+    };
+
+    assert_eq!(check(Sapling, 11, 0), Err(error(12, 11)));
+    assert!(!record_path(&state).exists());
+
+    // Block 12 is below the closure height, or at the last checkpoint.
+    assert_eq!(check(Sapling, 13, 0), Err(error(14, 13)));
+    assert_eq!(check(Sapling, 11, 12), Err(error(14, 11)));
+
+    // No block has Orchard pool actions, and the Sapling pool stays open.
+    assert_eq!(check(Orchard, 11, 0), Ok(()));
+    assert_eq!(
+        recorded_heights(),
+        NoteCreationClosureHeights {
+            sapling: None,
+            orchard: Some(Height(11)),
+        }
+    );
+
+    // The recorded check of the Orchard pool doesn't cover the Sapling pool.
+    assert_eq!(check(Sapling, 11, 0), Err(error(12, 11)));
+
+    // Every block with a Sapling output is below the closure height.
+    assert_eq!(check(Sapling, 15, 0), Ok(()));
+    assert_eq!(
+        recorded_heights(),
+        NoteCreationClosureHeights {
+            sapling: Some(Height(15)),
+            orchard: None,
+        }
+    );
+
+    // The recorded check doesn't cover a lower closure height.
+    assert_eq!(check(Sapling, 13, 0), Err(error(14, 13)));
+}
+
+/// The check refuses the lowest finalized block at or above the note creation closure height of
+/// the Orchard pool whose Orchard anchor is the root of a block from that height. It accepts the
+/// anchors that are the root of a block below the closure height, and ignores the blocks up to
+/// the last checkpoint.
+#[test]
+fn finalized_blocks_with_orchard_anchors_from_the_closure_are_refused() {
+    use zebra_chain::transaction::arbitrary::fake_v5_orchard_spend_transaction;
+
+    let _init_guard = zebra_test::init();
+
+    // Each height with Orchard actions, and the height of the block whose root is their anchor.
+    // No block changes the Orchard tree at height 13, so it has the root of height 12 there.
+    let anchor_heights = [(11, 10), (12, 11), (14, 12), (15, 14), (16, 11)];
+    let state = finalized_chain_with(16, &[], |state, height| {
+        let (_, anchor_height) = anchor_heights
+            .iter()
+            .find(|(orchard_height, _)| *orchard_height == height)?;
+        let anchor = state
+            .db
+            .orchard_tree_by_height(&Height(*anchor_height))
+            .expect("the anchor's block is finalized")
+            .root();
+
+        Some(fake_v5_orchard_spend_transaction(height.into(), anchor))
+    });
+    let check = |closure_height, last_checkpoint| {
+        check_finalized_blocks(
+            &state.db,
+            &ShieldedPoolFreezes::default()
+                .with_unchecked_note_creation_closure_height(Orchard, Height(closure_height)),
+            &checkpoints(&state, &[last_checkpoint]),
+        )
+    };
+    let error = |height, closure_height| {
+        RejectedStoredBlockError::from(NoteCreationClosedBlockError {
+            hash: state
+                .db
+                .hash(Height(height))
+                .expect("the block is finalized"),
+            height: Height(height),
+            pool: Orchard,
+            closure_height: Height(closure_height),
+        })
+    };
+
+    // The anchor of block 12 is the root of block 11, which is at the closure height.
+    assert_eq!(check(11, 0), Err(error(12, 11)));
+    assert!(!record_path(&state).exists());
+
+    // Block 12 is at the last checkpoint, and the anchor of block 14 is the root of block 12.
+    assert_eq!(check(11, 12), Err(error(14, 11)));
+    assert_eq!(check(12, 0), Err(error(14, 12)));
+
+    // The anchor of block 14 is the root of the last block below the closure height, and the
+    // anchor of block 15 is the root of block 14.
+    assert_eq!(check(13, 0), Err(error(15, 13)));
+    assert_eq!(check(14, 0), Err(error(15, 14)));
+
+    // The anchors of blocks 15 and 16 are the roots of blocks below the closure height.
+    assert_eq!(check(15, 0), Ok(()));
+    assert_eq!(check(16, 0), Ok(()));
 }
 
 /// The check skips only the blocks up to the highest checkpoint at or below the finalized tip,
@@ -249,6 +396,7 @@ fn checks_skip_the_blocks_that_a_previous_check_covered() {
                 sapling,
                 ..Default::default()
             },
+            note_creation_closure_heights: NoteCreationClosureHeights::default(),
         }
         .write(path.clone())
     };
@@ -260,6 +408,7 @@ fn checks_skip_the_blocks_that_a_previous_check_covered() {
         Some(CheckedFreezes {
             tip: Some(tip),
             freeze_heights: ShieldedPoolFreezeHeights::default(),
+            note_creation_closure_heights: NoteCreationClosureHeights::default(),
         })
     );
 
@@ -341,6 +490,10 @@ fn check_records_round_trip() {
                 orchard: None,
                 ironwood: Some(Height(20)),
             },
+            note_creation_closure_heights: NoteCreationClosureHeights {
+                sapling: Some(Height(15)),
+                orchard: Some(Height(18)),
+            },
         },
     ];
     for record in records {
@@ -360,6 +513,8 @@ fn check_records_round_trip() {
         format!("{valid}sprout = 1\n"),
         format!("{valid}sapling = 14\n"),
         format!("{valid}orchard = -1\n"),
+        format!("{valid}ironwood_note_creation_closure = 14\n"),
+        format!("{valid}sapling_note_creation_closure = 14\nsapling_note_creation_closure = 15\n"),
         format!("tip_height = 16\ntip_hash = {hash}\n"),
         "tip_height\n".to_string(),
     ] {

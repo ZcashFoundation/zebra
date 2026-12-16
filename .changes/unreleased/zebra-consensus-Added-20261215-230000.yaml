@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Added
+body: Added `Config::note_creation_closure_heights`, the height from which each of the Sapling and Orchard pools is closed to note creation under the draft ZIP "Closing the Sapling and Orchard Pools to Note Creation". From a pool's height, the transaction verifiers return `TransactionError::NoteCreationClosed` for a transaction with a Sapling output, or with Orchard pool actions that have outputs enabled. `Config::shielded_pool_freezes` checks the heights and returns them with the freeze heights. No height is set by default.
+time: 2026-12-15T23:00:00.000000000Z

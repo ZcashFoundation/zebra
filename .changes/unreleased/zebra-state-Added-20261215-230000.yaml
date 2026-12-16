@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: Added `RejectedStoredBlockError` and `NoteCreationClosedBlockError`. `ReadStateService::check_stored_chain_shielded_pool_freezes` also checks the finalized blocks against the note creation closure heights of its `shielded_pool_freezes` argument. The `ChainTipChange` that `init` returns also resets at those heights, and `init` doesn't restore a non-finalized block that breaks a closure from the non-finalized state backup. From the note creation closure height of the Orchard pool that `init` is given, the state rejects a block, and a transaction in `ReadRequest::CheckBestChainTipNullifiersAndAnchors`, whose Orchard anchor is not the final treestate of a block below that height, with the new `ValidateContextError::OrchardAnchorAfterNoteCreationClosure`.
+time: 2026-12-15T23:00:00.000000000Z

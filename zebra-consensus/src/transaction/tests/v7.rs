@@ -1568,6 +1568,152 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected() {
     );
 }
 
+/// From the note creation closure height of the Sapling pool, both verifiers reject a V7
+/// transaction with a Sapling output, and from that of the Orchard pool, one with Orchard pool
+/// actions that have outputs enabled, without penalizing the peer that sent it. The block context
+/// rules, which the block verifier runs alone on a transaction from the mempool, reject it too.
+/// They accept it below the closure height, and while only the other pool is closed. While both
+/// pools are closed they accept Sapling spends, Orchard pool actions with outputs disabled, and
+/// Ironwood pool actions with outputs enabled.
+///
+/// The bundles have zeroed proofs and signatures, which the verifiers would reject if they
+/// reached them: the closure rejects the transactions first.
+#[tokio::test]
+async fn v7_transactions_that_create_notes_in_a_closed_pool_are_rejected() {
+    let network = network();
+    let block = BlockContext {
+        height: NU8_HEIGHT,
+        time: DateTime::<Utc>::MAX_UTC,
+        network_upgrade: NetworkUpgrade::Nu8,
+    };
+    let after_nu8 = (NU8_HEIGHT + 1).expect("the height is valid");
+    let closed_from = |pools: &[ShieldedPool], height| {
+        pools
+            .iter()
+            .fold(ShieldedPoolFreezes::default(), |freezes, pool| {
+                freezes.with_unchecked_note_creation_closure_height(*pool, height)
+            })
+    };
+    let both = [ShieldedPool::Sapling, ShieldedPool::Orchard];
+
+    // A Sapling bundle with one spend of a Mainnet transaction, and no outputs.
+    let sapling_spend = {
+        let fixture = v5_transactions(Network::Mainnet.block_iter())
+            .find(|tx| tx.sapling_spends_count() > 0)
+            .expect("Mainnet fixtures contain a V5 Sapling spend");
+        let bundle = fixture
+            .sapling_bundle()
+            .expect("the fixture has a Sapling bundle");
+
+        sapling_crypto::Bundle::from_parts(
+            bundle.shielded_spends()[..1].to_vec(),
+            Vec::new(),
+            ZatBalance::from_i64(500).expect("the test values are valid balances"),
+            *bundle.authorization(),
+        )
+    };
+    let sapling_withdrawal = |sapling| V7Parts {
+        deltas: vec![
+            delta(BundleType::TRANSPARENT, 1_000),
+            delta(BundleType::SAPLING, 500),
+            delta(BundleType::FEE, -1_500),
+        ],
+        sapling,
+        ..valid_spend()
+    };
+    // With outputs disabled, the Orchard pool actions create no notes, so the transaction needs
+    // its transparent output.
+    let orchard_withdrawal = |flags| V7Parts {
+        deltas: vec![
+            delta(BundleType::TRANSPARENT, 1_000),
+            delta(BundleType::ORCHARD, 10_000),
+            delta(BundleType::FEE, -11_000),
+        ],
+        orchard: shielded_bundle(flags, 10_000, BundleVersion::orchard_v3()),
+        ..valid_spend()
+    };
+    // Spends enabled, outputs disabled, and no cross-address transfers, as the Orchard pool
+    // requires from NU6.3.
+    let outputs_disabled = Flags::from_byte(0b01, BundleVersion::orchard_v3())
+        .expect("the flags are valid for the Orchard pool");
+
+    // The name of the case, the pool that it can create a note in, and the transaction.
+    let cases = [
+        (
+            "a Sapling output",
+            Some(ShieldedPool::Sapling),
+            sapling_withdrawal(sapling_bundle(500)),
+        ),
+        ("a Sapling spend", None, sapling_withdrawal(sapling_spend)),
+        (
+            "Orchard actions with outputs enabled",
+            Some(ShieldedPool::Orchard),
+            orchard_withdrawal(Flags::CROSS_ADDRESS_DISABLED),
+        ),
+        (
+            "Orchard actions with outputs disabled",
+            None,
+            orchard_withdrawal(outputs_disabled),
+        ),
+        (
+            "Ironwood actions with outputs enabled",
+            None,
+            V7Parts {
+                deltas: vec![
+                    delta(BundleType::IRONWOOD, 10_000),
+                    delta(BundleType::FEE, -10_000),
+                ],
+                ironwood: shielded_bundle(Flags::ENABLED, 10_000, BundleVersion::ironwood_v3()),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (name, pool, parts) in cases {
+        let (transaction, library_verdict) = parts.build();
+        assert_eq!(library_verdict, Ok(()), "{name}");
+
+        let block_context_rules =
+            |freezes| check_block_context_rules(&transaction, &block, &network, &freezes);
+
+        let Some(pool) = pool else {
+            assert_eq!(
+                block_context_rules(closed_from(&both, NU8_HEIGHT)),
+                Ok(()),
+                "{name}"
+            );
+            continue;
+        };
+        let other_pool = match pool {
+            ShieldedPool::Sapling => ShieldedPool::Orchard,
+            _ => ShieldedPool::Sapling,
+        };
+
+        let rejected = TransactionError::NoteCreationClosed {
+            pool,
+            closure_height: NU8_HEIGHT,
+        };
+        assert_eq!(rejected.mempool_misbehavior_score(), 0, "{name}");
+        for closed in [
+            closed_from(&[pool], NU8_HEIGHT),
+            closed_from(&both, NU8_HEIGHT),
+        ] {
+            assert_eq!(
+                verdicts_with_freezes(&transaction, NU8_HEIGHT, Utxos::new(), closed).await,
+                [Err(rejected.clone()), Err(rejected.clone())],
+                "{name}",
+            );
+            assert_eq!(block_context_rules(closed), Err(rejected.clone()), "{name}");
+        }
+        for open in [
+            closed_from(&both, after_nu8),
+            closed_from(&[other_pool], NU8_HEIGHT),
+        ] {
+            assert_eq!(block_context_rules(open), Ok(()), "{name}");
+        }
+    }
+}
+
 /// From NU8, both verifiers accept a signed V7 transaction that removes value from circulation
 /// (ZIP 233), including one whose removal is its only output. Without the NSM delta, a
 /// transaction with no outputs is rejected with `NoOutputs`. Before NU8, the V7 consensus branch
