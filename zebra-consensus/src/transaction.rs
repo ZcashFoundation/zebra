@@ -1261,6 +1261,18 @@ fn check_common_consensus_rules(
         });
     }
 
+    // Soft fork: no Sapling outputs from the note creation closure height of the Sapling pool,
+    // and no Orchard pool actions with outputs enabled from that of the Orchard pool. Like a
+    // freeze, a closure applies to coinbase transactions.
+    if let Some((pool, closure_height)) =
+        shielded_pool_freezes.note_creation_closure_broken_by(tx, height)
+    {
+        return Err(TransactionError::NoteCreationClosed {
+            pool,
+            closure_height,
+        });
+    }
+
     Ok(())
 }
 

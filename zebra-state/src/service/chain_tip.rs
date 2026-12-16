@@ -611,10 +611,11 @@ impl ChainTipChange {
         // Fork changes can activate or deactivate a network upgrade.
         // So we must perform the same actions for network upgrades and skipped blocks.
         //
-        // The soft fork that temporarily disables Orchard actions and the shielded pool freezes
-        // are not network upgrades, but they have the same memory-pool requirement and are
-        // verified against the next height in the same way, so we also reset when the next
-        // height is the soft fork's activation height or a freeze height.
+        // The soft fork that temporarily disables Orchard actions, the shielded pool freezes,
+        // and the note creation closures are not network upgrades, but they have the same
+        // memory-pool requirement and are verified against the next height in the same way, so
+        // we also reset when the next height is the soft fork's activation height, a freeze
+        // height, or a closure height.
         //
         // The next height always exists because the chain tip height is far below `Height::MAX`.
         let next_height = block
@@ -626,7 +627,9 @@ impl ChainTipChange {
             || self
                 .network
                 .is_temporary_orchard_disabling_soft_fork_activation_height(next_height)
-            || self.shielded_pool_freezes.is_freeze_height(next_height)
+            || self
+                .shielded_pool_freezes
+                .is_rule_change_height(next_height)
         {
             TipAction::reset_with(block)
         } else {

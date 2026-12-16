@@ -82,6 +82,7 @@ fn check_sprout_anchors() {
             &finalized_state.db,
             non_finalized_state.best_chain(),
             unmined_tx,
+            None,
         )
     });
 
@@ -107,6 +108,7 @@ fn check_sprout_anchors() {
             &finalized_state.db,
             non_finalized_state.best_chain(),
             unmined_tx,
+            None,
         )
     });
 
@@ -382,6 +384,7 @@ fn check_sapling_anchors() {
             &finalized_state.db,
             non_finalized_state.best_chain(),
             unmined_tx,
+            None,
         )
     });
 
@@ -402,6 +405,7 @@ fn check_sapling_anchors() {
             &finalized_state.db,
             non_finalized_state.best_chain(),
             unmined_tx,
+            None,
         )
     });
 
@@ -413,4 +417,197 @@ fn check_sapling_anchors() {
     );
 }
 
-// TODO: create a test for orchard anchors
+// Orchard
+
+// TODO: create a test for orchard anchors without the note creation closure
+
+/// From the note creation closure height of the Orchard pool, an Orchard anchor must be the final
+/// treestate of a block below that height, in a block and in an unmined transaction, whether the
+/// blocks from the closure height are non-finalized or finalized. The roots that those blocks
+/// change the Orchard tree to are still valid anchors without the closure. The read state service
+/// applies the rule of the non-finalized state that it reads.
+#[tokio::test]
+async fn check_orchard_anchors_after_note_creation_closure() {
+    use zebra_chain::{
+        block::Height,
+        orchard,
+        parameters::{Network, ShieldedPoolFreezes},
+        shielded_pool::ShieldedPool,
+        transaction::arbitrary::fake_v5_orchard_spend_transaction,
+    };
+
+    use tower::ServiceExt;
+
+    use crate::{
+        service::{
+            check::anchors::OrchardAnchorClosure, non_finalized_state::NonFinalizedState,
+            watch_receiver::WatchReceiver, ReadStateService,
+        },
+        ReadRequest, ReadResponse,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    const CLOSURE_HEIGHT: Height = Height(2);
+
+    let (mut finalized_state, mut non_finalized_state, _genesis) = new_state_with_mainnet_genesis();
+    let db = finalized_state.db.clone();
+    let closed = ShieldedPoolFreezes::default()
+        .with_unchecked_note_creation_closure_height(ShieldedPool::Orchard, CLOSURE_HEIGHT);
+    non_finalized_state.orchard_anchor_closure = OrchardAnchorClosure::new(&closed);
+    let closure = non_finalized_state
+        .orchard_anchor_closure
+        .clone()
+        .expect("the Orchard pool has a closure height");
+
+    // Returns the Mainnet block at `height`, with a transaction that has an Orchard action and
+    // each of the `anchors`.
+    let block = |height: u32, anchors: &[orchard::tree::Root]| {
+        let mut block = Network::Mainnet
+            .block_map()
+            .get(&height)
+            .expect("the Mainnet test vectors have the block")
+            .zcash_deserialize_into::<Block>()
+            .expect("block should deserialize");
+
+        // convert the coinbase transaction to a version that the non-finalized state will accept
+        block.transactions[0] = transaction_v4_from_coinbase(&block.transactions[0]).into();
+        for (index, anchor) in (0u64..).zip(anchors) {
+            let seed = u64::from(height) * 10 + index;
+            block
+                .transactions
+                .push(Arc::new(fake_v5_orchard_spend_transaction(seed, *anchor)));
+        }
+
+        Arc::new(block).prepare()
+    };
+    let commit = |non_finalized_state: &mut NonFinalizedState, block| {
+        validate_and_commit_non_finalized(&db, non_finalized_state, block)
+    };
+    let unmined_tx_anchor = |non_finalized_state: &NonFinalizedState, anchor| {
+        tx_anchors_refer_to_final_treestates(
+            &db,
+            non_finalized_state.best_chain(),
+            &UnminedTx::from(Arc::new(fake_v5_orchard_spend_transaction(1_000, anchor))),
+            Some(&closure),
+        )
+    };
+    let best_chain_root = |non_finalized_state: &NonFinalizedState, height| {
+        *non_finalized_state
+            .best_chain()
+            .expect("the state has a best chain")
+            .orchard_anchors_by_height
+            .get(&Height(height))
+            .expect("the best chain has the block")
+    };
+    let is_closed = |result: Result<(), ValidateContextError>, anchor| {
+        matches!(
+            result,
+            Err(ValidateContextError::OrchardAnchorAfterNoteCreationClosure {
+                anchor: rejected,
+                closure_height: CLOSURE_HEIGHT,
+                ..
+            }) if rejected == anchor
+        )
+    };
+
+    let empty_root = orchard::tree::NoteCommitmentTree::default().root();
+
+    // Block 1 changes the Orchard tree. Block 2, at the closure height, leaves it alone, so
+    // its root is still the root of the last block below the closure height.
+    commit(&mut non_finalized_state, block(1, &[empty_root])).expect("block 1 is valid");
+    let root_1 = best_chain_root(&non_finalized_state, 1);
+    assert_ne!(root_1, empty_root);
+
+    commit(&mut non_finalized_state, block(2, &[])).expect("block 2 is valid");
+    assert_eq!(best_chain_root(&non_finalized_state, 2), root_1);
+
+    // Above the closure height, the roots of the blocks below it are valid anchors: the root
+    // of the finalized genesis block, and the root of a non-finalized block.
+    for anchor in [empty_root, root_1] {
+        assert_eq!(unmined_tx_anchor(&non_finalized_state, anchor), Ok(()));
+    }
+    commit(&mut non_finalized_state, block(3, &[empty_root, root_1])).expect("block 3 is valid");
+    let root_3 = best_chain_root(&non_finalized_state, 3);
+    assert_ne!(root_3, root_1);
+
+    // The root that a block above the closure height changed the tree to isn't a valid anchor,
+    // in the next block or in an unmined transaction.
+    assert!(is_closed(
+        unmined_tx_anchor(&non_finalized_state, root_3),
+        root_3
+    ));
+    assert!(is_closed(
+        commit(&mut non_finalized_state, block(4, &[root_3])),
+        root_3
+    ));
+
+    // Without the closure, it is a valid anchor.
+    let mut open_state = non_finalized_state.clone();
+    open_state.orchard_anchor_closure = None;
+    assert_eq!(commit(&mut open_state, block(4, &[root_3])), Ok(()));
+
+    // A block with a valid anchor changes the tree again, to a root that is also rejected.
+    commit(&mut non_finalized_state, block(4, &[root_1])).expect("block 4 is valid");
+    let root_4 = best_chain_root(&non_finalized_state, 4);
+    assert_ne!(root_4, root_3);
+
+    // The read state service answers the mempool's request with the rule of the non-finalized
+    // state in its channel.
+    let read_state_request = |non_finalized_state: &NonFinalizedState, anchor| {
+        let (_sender, receiver) = tokio::sync::watch::channel(non_finalized_state.clone());
+        let read_state =
+            ReadStateService::new(&finalized_state, None, WatchReceiver::new(receiver));
+        let transaction = Arc::new(fake_v5_orchard_spend_transaction(1_000, anchor));
+
+        read_state.oneshot(ReadRequest::CheckBestChainTipNullifiersAndAnchors(
+            UnminedTx::from(transaction),
+        ))
+    };
+    for (state, anchor) in [
+        (&non_finalized_state, root_1),
+        (&open_state, root_1),
+        (&open_state, root_3),
+    ] {
+        assert!(matches!(
+            read_state_request(state, anchor).await,
+            Ok(ReadResponse::ValidBestChainTipNullifiersAndAnchors)
+        ));
+    }
+    let error = read_state_request(&non_finalized_state, root_3)
+        .await
+        .expect_err("the anchor is the root that a block above the closure height changed to");
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(ValidateContextError::OrchardAnchorAfterNoteCreationClosure { anchor, .. })
+                if *anchor == root_3
+        ),
+        "unexpected error: {error:?}"
+    );
+
+    // The roots are rejected while their blocks are non-finalized, and as each block from the
+    // closure height is finalized.
+    for finalized_tip in [0, 2, 3, 4] {
+        while db.finalized_tip_height() < Some(Height(finalized_tip)) {
+            let block = non_finalized_state.finalize();
+            finalized_state
+                .commit_finalized_direct(block, None, "test")
+                .expect("the block is valid");
+        }
+
+        for anchor in [root_3, root_4] {
+            assert!(
+                is_closed(unmined_tx_anchor(&non_finalized_state, anchor), anchor),
+                "finalized tip: {finalized_tip}, anchor: {anchor:?}"
+            );
+        }
+        for anchor in [empty_root, root_1] {
+            assert_eq!(
+                unmined_tx_anchor(&non_finalized_state, anchor),
+                Ok(()),
+                "finalized tip: {finalized_tip}, anchor: {anchor:?}"
+            );
+        }
+    }
+}
