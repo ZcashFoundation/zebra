@@ -74,10 +74,12 @@ jobs:
       contents: read
       statuses: write
     # Most of this job is building the workspace crates, which a 4-CPU runner limits.
-    # The organisation's larger runner is billed, so only the merge queue and pushes to `main` use
-    # it. Pull requests and forks use the standard runner, which is free for this public repository.
+    # The organisation's larger runner is billed, so only the merge queue, pushes to `main`, and
+    # pull requests from branches in this repository use it. Fork pull requests use the standard
+    # runner, which is free for this public repository.
     runs-on: >-
-      ${{ github.repository_owner == 'ZcashFoundation' && github.event_name != 'pull_request'
+      ${{ github.repository_owner == 'ZcashFoundation'
+      && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
       && 'ubuntu-latest-xl' || 'ubuntu-26.04' }}
     timeout-minutes: 120
     env:
