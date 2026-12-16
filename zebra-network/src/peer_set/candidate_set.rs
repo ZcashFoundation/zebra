@@ -108,7 +108,9 @@ use futures::FutureExt;
 use tower::{Service, ServiceExt};
 
 use crate::{
-    address_book_updater::{AddressBookRequest, AddressBookResponse, AddressBookService},
+    address_book_updater::{
+        AddressBookRequest, AddressBookResponse, AddressBookService, ReconnectPriority,
+    },
     constants,
     types::MetaAddr,
     BoxError, Request, Response,
@@ -195,7 +197,7 @@ pub(crate) async fn next_reconnect_peer(
 /// ahead of other candidates while still sharing [`NextPeerService`]'s rate limiter.
 pub(crate) async fn next_reconnect_peer_with_priority(
     next_peer_service: &mut NextPeerService,
-    priority_addrs: std::sync::Arc<std::collections::HashSet<crate::PeerSocketAddr>>,
+    priority_addrs: ReconnectPriority,
 ) -> Option<MetaAddr> {
     let request = if priority_addrs.is_empty() {
         AddressBookRequest::NextReconnectPeer

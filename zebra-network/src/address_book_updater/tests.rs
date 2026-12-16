@@ -101,7 +101,7 @@ async fn address_book_service_serves_all_request_variants() {
         .await
         .expect("service should be running");
     match response {
-        AddressBookResponse::Peers(peers) => assert!(peers.is_empty()),
+        AddressBookResponse::CacheablePeers { peers, .. } => assert!(peers.is_empty()),
         other => panic!("unexpected response variant: {other:?}"),
     }
 

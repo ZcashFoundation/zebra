@@ -48,7 +48,8 @@ use crate::{
         crawler_services,
         initialize::{
             accept_inbound_connections, add_initial_peers, batch_misbehavior_updates,
-            crawl_and_dial, limit_initial_peers, open_listener, DiscoveredPeer,
+            crawl_and_dial, limit_initial_peers, open_listener, select_initial_peers,
+            DiscoveredPeer, InitialConnections,
         },
         set::MorePeers,
         ActiveConnectionCounter, ConnectionTracker,
@@ -383,6 +384,146 @@ async fn configured_peer_keeps_its_slot_when_the_cache_has_enough_default_ports(
             1
         );
         assert_eq!(book.lock().unwrap().peers().count(), cached.len());
+    }
+}
+
+#[tokio::test]
+async fn peer_cache_tries_the_responder_and_keeps_fallbacks_in_the_address_book() {
+    for network in test_networks::public() {
+        let cache = tempfile::tempdir().unwrap();
+        let config = Config {
+            network: network.clone(),
+            cache_dir: CacheDir::custom_path(cache.path()),
+            initial_mainnet_peers: IndexSet::new(),
+            initial_testnet_peers: IndexSet::new(),
+            ..Config::default()
+        };
+        let old = (1..=u8::try_from(constants::MAX_PEER_DISK_CACHE_SIZE).unwrap())
+            .map(|i| PeerSocketAddr::from(([127, 0, 0, i], network.default_port())))
+            .collect();
+        let recent = PeerSocketAddr::from(([127, 1, 0, 1], 39000));
+        config.update_peer_cache(old).await.unwrap();
+        config
+            .write_peer_cache([recent].into(), Some(Default::default()))
+            .await
+            .unwrap();
+        let (book, _, _, service, _, _task) =
+            AddressBookUpdater::spawn(&config, config.listen_addr);
+        for _ in 0..8 {
+            let peers = limit_initial_peers(&config, &service).await;
+            assert_eq!(peers.len(), config.peerset_initial_target_size);
+            assert!(peers.contains(&recent));
+        }
+        assert_eq!(
+            book.lock().unwrap().len(),
+            constants::MAX_PEER_DISK_CACHE_SIZE
+        );
+    }
+}
+
+#[tokio::test]
+async fn peer_cache_preserves_seed_priority_and_tries_recent_peers_before_older_ones() {
+    use crate::config::{InitialPeers, PeerCache};
+
+    for network in test_networks::public() {
+        let mut config = Config {
+            network: network.clone(),
+            ..Config::default()
+        };
+        let addr = |i| PeerSocketAddr::from(([127, 0, 0, i], network.default_port()));
+        let custom = PeerSocketAddr::from(([127, 1, 0, 1], 9000));
+        let recent = PeerSocketAddr::from(([127, 1, 0, 2], 9000));
+        let old_custom = PeerSocketAddr::from(([127, 1, 0, 3], 9000));
+        let dns: HashSet<_> = (1..=5).map(addr).collect();
+        let fallback: HashSet<_> = (6..=10).map(addr).chain([old_custom]).collect();
+        let (book, _, _, service, _, _task) =
+            AddressBookUpdater::spawn(&config, config.listen_addr);
+        for size in [1, 5, 6, 7, 8, 12, 13] {
+            config.peerset_initial_target_size = size;
+            let peers = InitialPeers {
+                all: dns
+                    .union(&fallback)
+                    .copied()
+                    .chain([recent, custom])
+                    .collect(),
+                configured: [custom].into(),
+                cache: PeerCache {
+                    primary: [recent].into(),
+                    fallback: fallback.clone(),
+                },
+            };
+            let selected = select_initial_peers(&config, &peers, &service).await;
+            assert_eq!(selected.len(), size);
+            assert!(selected.contains(&custom));
+            assert_eq!(selected.contains(&recent), size >= 7);
+            assert_eq!(selected.contains(&old_custom), size == 13);
+            assert_eq!(
+                selected.intersection(&dns).count(),
+                (size - 1).min(dns.len())
+            );
+            assert_eq!(
+                selected.intersection(&fallback).count(),
+                size.saturating_sub(7)
+            );
+        }
+        assert_eq!(book.lock().unwrap().len(), 13);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnected_crawler_tries_untried_responders_and_fallbacks_before_retries() {
+    let _init_guard = zebra_test::init();
+    for network in test_networks::public() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = format!("127.0.0.1:{}", network.default_port());
+        let config = Config {
+            initial_mainnet_peers: [seed.clone()].into(),
+            initial_testnet_peers: [seed.clone()].into(),
+            cache_dir: CacheDir::custom_path(dir.path()),
+            peerset_initial_target_size: 1,
+            network: network.clone(),
+            ..Config::default()
+        };
+        let older = PeerSocketAddr::from(([127, 0, 0, 2], network.default_port()));
+        let recent = PeerSocketAddr::from(([127, 0, 0, 3], 39000));
+        config.update_peer_cache([older].into()).await.unwrap();
+        config
+            .write_peer_cache([recent].into(), Some(Default::default()))
+            .await
+            .unwrap();
+
+        let (_, _, changes, service, _, _task) =
+            AddressBookUpdater::spawn(&config, config.listen_addr);
+        let (dial_tx, mut dials) = mpsc::unbounded();
+        let connector = service_fn(move |req: OutboundConnectorRequest| {
+            dial_tx.unbounded_send(req.addr).unwrap();
+            async move { Err::<DiscoveredPeer, BoxError>("test peer closed the connection".into()) }
+        });
+        let (tx, _rx) = mpsc::channel(4);
+        let initial = add_initial_peers(
+            config.clone(),
+            connector.clone(),
+            tx.clone(),
+            service.clone(),
+        )
+        .await
+        .unwrap();
+        let empty =
+            service_fn(|_: Request| async { Err::<Response, BoxError>("no active peers".into()) });
+        let (next, crawl) = crawler_services(service.clone(), empty);
+        let (mut demand_tx, demand_rx) = mpsc::channel(4);
+        demand_tx.try_send(MorePeers).unwrap();
+        let crawler = tokio::spawn(crawl_and_dial(
+            config, demand_tx, demand_rx, next, crawl, service, connector, tx, initial, changes,
+        ));
+        let attempts = tokio::time::timeout(
+            Duration::from_secs(5),
+            dials.by_ref().take(3).collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        stop_crawler(crawler).await;
+        assert_eq!(attempts, [seed.parse().unwrap(), recent, older]);
     }
 }
 
@@ -812,7 +953,6 @@ async fn crawler_refills_spare_outbound_capacity_on_timer() {
 
     let (next_peer_service, crawl_service) =
         crawler_services(address_book_service.clone(), empty_peer_set);
-    let active_outbound_connections = ActiveConnectionCounter::new_counter();
 
     let crawl_task_handle = tokio::spawn(crawl_and_dial(
         config.clone(),
@@ -823,7 +963,7 @@ async fn crawler_refills_spare_outbound_capacity_on_timer() {
         address_book_service,
         success_stay_open_outbound_connector,
         peerset_tx,
-        active_outbound_connections,
+        InitialConnections::empty(),
         address_book_updater,
     ));
 
@@ -924,7 +1064,7 @@ async fn crawler_does_not_readd_initial_peers_after_finding_candidates() {
         address_book_service,
         outbound_connector,
         peerset_tx,
-        ActiveConnectionCounter::new_counter(),
+        InitialConnections::empty(),
         address_book_updater,
     ));
 
@@ -1620,7 +1760,7 @@ where
         address_book_service,
         outbound_connector,
         peerset_tx,
-        ActiveConnectionCounter::new_counter(),
+        InitialConnections::empty(),
         address_book_updater,
     ));
 
@@ -3176,10 +3316,6 @@ where
     let (next_peer_service, crawl_service) =
         crawler_services(address_book_service.clone(), nil_peer_set);
 
-    // In zebra_network::initialize() the counter would already have some initial peer connections,
-    // but in this test we start with an empty counter.
-    let active_outbound_connections = ActiveConnectionCounter::new_counter();
-
     // Add fake demand over the limit.
     for _ in 0..over_limit_peers {
         let _ = demand_tx.try_send(MorePeers);
@@ -3195,7 +3331,7 @@ where
         address_book_service,
         outbound_connector,
         peerset_tx,
-        active_outbound_connections,
+        InitialConnections::empty(),
         address_book_updater,
     );
     let crawl_task_handle = tokio::spawn(crawl_fut);
@@ -3389,7 +3525,7 @@ async fn spawn_add_initial_peers<C>(
     peer_count: usize,
     outbound_connector: C,
 ) -> (
-    JoinHandle<Result<ActiveConnectionCounter, BoxError>>,
+    JoinHandle<Result<InitialConnections, BoxError>>,
     mpsc::Receiver<DiscoveredPeer>,
     JoinHandle<Result<(), BoxError>>,
 )

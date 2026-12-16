@@ -36,15 +36,15 @@ in the [ZebradConfig documentation][config-options].
 
 ### Reconnecting to Peers After a Restart
 
-Zebra combines addresses from its configured seeds and its local peer cache.
-The cache helps Zebra reconnect when DNS seeders are unavailable. By default,
-Zebra saves up to 75 outbound peers that responded directly in the last three
-hours. If none qualify, Zebra keeps the previous cache.
+The [peer cache](./requirements.md#network-requirements-and-ports) helps Zebra reconnect
+when DNS seeders are unavailable. Zebra saves up to 75 addresses per network.
+Only outbound peers that replied directly in the last three hours can enter
+the cache. If none qualify, Zebra keeps the previous file.
 
-If the first nonempty update would shrink the cache below
-`network.peerset_initial_target_size`, Zebra saves the new addresses in a
-temporary `.peers.pending` file alongside the existing `.peers` file. A restart
-can use both lists. The next nonempty update replaces them with recent responders.
+When fewer than 75 peers qualify, Zebra keeps older addresses in the remaining
+slots. These fallbacks can survive multiple restarts. Zebra lists them below
+`# fallback` in the same `.peers` file. The file contains no timestamps.
+Zebra 8.0.0 skips the marker and can still use every address.
 
 ### Configuring Progress Bars
 

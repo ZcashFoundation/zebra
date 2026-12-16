@@ -683,35 +683,6 @@ async fn regtest_skips_public_seed_resolution() {
 }
 
 #[tokio::test]
-async fn peer_cache_writes_immediately_on_cold_start_or_at_the_target() {
-    let cache = tempfile::tempdir().unwrap();
-    let config = Config {
-        cache_dir: crate::config::CacheDir::custom_path(cache.path()),
-        peerset_initial_target_size: 2,
-        ..Config::default()
-    };
-    let addr = |i| crate::PeerSocketAddr::from(([127, 0, 0, i], 8233));
-    config
-        .write_peer_cache([addr(1)].into(), true)
-        .await
-        .unwrap();
-    assert_eq!(config.load_peer_cache().await.unwrap(), [addr(1)].into());
-
-    config
-        .update_peer_cache([addr(1), addr(2), addr(3)].into())
-        .await
-        .unwrap();
-    config
-        .write_peer_cache([addr(4), addr(5)].into(), true)
-        .await
-        .unwrap();
-    assert_eq!(
-        config.load_peer_cache().await.unwrap(),
-        [addr(4), addr(5)].into()
-    );
-}
-
-#[tokio::test]
 async fn peer_cache_keeps_new_responders_and_bounds_the_startup_fallback() {
     use crate::{constants::MAX_PEER_DISK_CACHE_SIZE, PeerSocketAddr};
     use std::collections::HashSet;
@@ -731,19 +702,140 @@ async fn peer_cache_keeps_new_responders_and_bounds_the_startup_fallback() {
         .collect();
     let recent: HashSet<_> = [addr(1), addr(201), addr(202)].into();
 
-    config.update_peer_cache(old).await.unwrap();
-    let original = std::fs::read(&file).unwrap();
-    config.write_peer_cache(recent.clone(), true).await.unwrap();
-    config.update_peer_cache(HashSet::new()).await.unwrap();
-    assert_eq!(std::fs::read(&file).unwrap(), original);
-    let loaded = config.load_peer_cache().await.unwrap();
-    assert_eq!(loaded.len(), MAX_PEER_DISK_CACHE_SIZE);
-    assert!(recent.is_subset(&loaded));
+    config.update_peer_cache(old.clone()).await.unwrap();
+    for _ in 0..4 {
+        config
+            .write_peer_cache(recent.clone(), Some(Default::default()))
+            .await
+            .unwrap();
+        let loaded = config.load_peer_cache().await.unwrap();
+        assert_eq!(loaded.len(), MAX_PEER_DISK_CACHE_SIZE);
+        assert!(recent.is_subset(&loaded));
+        assert!(loaded.difference(&recent).all(|peer| old.contains(peer)));
+    }
 
-    // Even if Zebra restarts, the first nonempty refresh retires the fallback.
-    config.write_peer_cache(recent.clone(), true).await.unwrap();
+    let before = std::fs::read(&file).unwrap();
+    config.update_peer_cache(HashSet::new()).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    config
+        .write_peer_cache(old.clone(), Some(Default::default()))
+        .await
+        .unwrap();
+    assert_eq!(config.load_peer_cache().await.unwrap(), old);
+
+    config.update_peer_cache(recent.clone()).await.unwrap();
     assert_eq!(config.load_peer_cache().await.unwrap(), recent);
+}
+
+#[tokio::test]
+async fn peer_cache_reads_only_complete_addresses_from_the_main_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        cache_dir: crate::CacheDir::custom_path(dir.path()),
+        ..Config::default()
+    };
+    let file = config
+        .cache_dir
+        .peer_cache_file_path(&config.network)
+        .unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file.with_extension("peers.pending"), "127.0.0.9:8233").unwrap();
+    let mut data = b"127.0.0.1:8233\n\xff\n# fallback\n127.0.0.1:8233\n127.0.0.2:8233\n".to_vec();
+    let partial = b"\n127.0.0.3:823";
+    data.resize(8 * 1024 - partial.len(), b'x');
+    data.extend_from_slice(partial);
+    data.extend_from_slice(b"3\n");
+    std::fs::write(file, data).unwrap();
+
+    let peers = config.load_cached_peers().await.unwrap();
+    assert_eq!(peers.primary, ["127.0.0.1:8233".parse().unwrap()].into());
+    assert_eq!(peers.fallback, ["127.0.0.2:8233".parse().unwrap()].into());
+}
+
+#[tokio::test]
+async fn peer_cache_promotes_only_responders_and_keeps_seeds_out_of_the_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = "127.0.0.1:9000";
+    let config = Config {
+        cache_dir: crate::CacheDir::custom_path(dir.path()),
+        initial_mainnet_peers: [seed.to_owned()].into(),
+        ..Config::default()
+    };
+    let seed = seed.parse().unwrap();
+    let a = "127.0.0.2:8233".parse().unwrap();
+    let b = "127.0.0.3:8233".parse().unwrap();
+    let c = "127.0.0.4:8233".parse().unwrap();
+    config.update_peer_cache([a, seed, b].into()).await.unwrap();
+    config
+        .write_peer_cache([c, b].into(), Some(Default::default()))
+        .await
+        .unwrap();
+
+    let peers = config.initial_peers_with_sources().await;
+    assert_eq!(peers.configured, [seed].into());
+    assert_eq!(peers.cache.primary, [b, c].into());
+    assert_eq!(peers.cache.fallback, [a].into());
+    assert_eq!(peers.all, [a, b, c, seed].into());
+
+    let file = config
+        .cache_dir
+        .peer_cache_file_path(&config.network)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "127.0.0.3:8233\n127.0.0.4:8233\n# fallback\n127.0.0.1:9000\n127.0.0.2:8233"
+    );
     assert!(!file.with_extension("peers.pending").exists());
+    std::fs::remove_file(file).unwrap();
+    config
+        .write_peer_cache([a].into(), Some(Default::default()))
+        .await
+        .unwrap();
+    assert_eq!(config.load_peer_cache().await.unwrap(), [a].into());
+}
+
+#[test]
+fn peer_cache_reads_a_complete_snapshot_during_replacement() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let cache = tempfile::tempdir().unwrap();
+        let config = Config {
+            cache_dir: crate::config::CacheDir::custom_path(cache.path()),
+            ..Config::default()
+        };
+        let addr = |i| crate::PeerSocketAddr::from(([127, 0, 0, i], 8233));
+        config
+            .update_peer_cache([addr(1), addr(2)].into())
+            .await
+            .unwrap();
+        config
+            .write_peer_cache([addr(3)].into(), Some(Default::default()))
+            .await
+            .unwrap();
+
+        // Queue the read on the only blocking worker, then finish it without polling
+        // its async caller again until the replacement has been written.
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || wait.blocking_recv().unwrap());
+        let read = config.load_peer_cache();
+        futures::pin_mut!(read);
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        config
+            .update_peer_cache([addr(3), addr(4)].into())
+            .await
+            .unwrap();
+        assert_eq!(read.await.unwrap(), [addr(1), addr(2), addr(3)].into());
+        assert_eq!(
+            config.load_peer_cache().await.unwrap(),
+            [addr(3), addr(4)].into()
+        );
+    });
 }
 
 /// Test that failing DNS doesn't stop Zebra loading its cached peers.

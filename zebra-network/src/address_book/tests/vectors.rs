@@ -968,7 +968,7 @@ fn cacheable_prefers_distinct_groups_but_fills_spare_slots_with_alternatives() {
         ]
     });
     let mut distinct = connected_test_addr("[2001:db8:0:1::1]:8233", false);
-    distinct.set_last_response(stamp.saturating_sub(Duration32::from_minutes(1)));
+    distinct.set_last_response(stamp.saturating_sub(Duration32::from_minutes(10)));
     let book = cache_test_book(alternatives.chain([distinct.clone()]));
     let peers = book.cacheable(now);
     assert_eq!(peers.len(), 2 * MAX_PEER_DISK_CACHE_SIZE + 1);
@@ -997,9 +997,7 @@ async fn peer_cache_keeps_live_peers_when_the_cache_overflows() {
     let book = cache_test_book(live.iter().cloned().chain(quiet));
     let (_, _, _, mut service, _, _task) =
         AddressBookUpdater::spawn_with_address_book(book, MIN_CHANNEL_SIZE);
-    assert!(update_peer_cache_once(&config, &mut service, true)
-        .await
-        .unwrap());
+    assert!(update_peer_cache_once(&config, &mut service).await.unwrap());
     let cached = config.load_peer_cache().await.unwrap();
     assert_eq!(cached.len(), MAX_PEER_DISK_CACHE_SIZE);
     assert_eq!(cached, live.into_iter().map(|peer| peer.addr()).collect());
@@ -1022,21 +1020,28 @@ async fn peer_cache_keeps_new_and_previous_candidates_for_a_sparse_restart() {
     let gossiped = previous.iter().map(|addr| {
         MetaAddr::new_gossiped_meta_addr(*addr, PeerServices::NODE_NETWORK, DateTime32::now())
     });
-    let book = cache_test_book(gossiped.chain([new.clone()]));
+    let mut book = cache_test_book(gossiped.chain([new.clone()]));
+    for _ in 0..2 {
+        let (_, _, _, mut service, _, _task) =
+            AddressBookUpdater::spawn_with_address_book(book.clone(), MIN_CHANNEL_SIZE);
+        assert!(update_peer_cache_once(&config, &mut service).await.unwrap());
+        let candidates = config.initial_peers().await;
+        assert!(candidates.contains(&new.addr()));
+        assert!(previous.is_subset(&candidates));
+    }
+
+    let banned = crate::PeerSocketAddr::from(([127, 0, 1, 1], 8233));
+    book.update(MetaAddrChange::UpdateMisbehavior {
+        addr: banned,
+        score_increment: MAX_PEER_MISBEHAVIOR_SCORE,
+        reason: "test misbehavior".into(),
+    });
     let (_, _, _, mut service, _, _task) =
         AddressBookUpdater::spawn_with_address_book(book, MIN_CHANNEL_SIZE);
-    assert!(update_peer_cache_once(&config, &mut service, true)
-        .await
-        .unwrap());
+    assert!(update_peer_cache_once(&config, &mut service).await.unwrap());
     let candidates = config.initial_peers().await;
-    assert!(candidates.contains(&new.addr()));
-    assert!(previous.is_subset(&candidates));
-
-    // A second successful refresh must not keep extending the old cache's lifetime.
-    assert!(update_peer_cache_once(&config, &mut service, false)
-        .await
-        .unwrap());
-    assert_eq!(config.initial_peers().await, [new.addr()].into());
+    assert!(!candidates.contains(&banned));
+    assert_eq!(candidates.len(), previous.len());
 }
 
 /// Suppression survives queued updates, re-gossip, cloning, and batch application.

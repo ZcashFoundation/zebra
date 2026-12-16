@@ -3,6 +3,7 @@
 
 use std::{
     cmp::max,
+    collections::HashSet,
     net::SocketAddr,
     sync::Arc,
     task::{Context, Poll},
@@ -23,7 +24,7 @@ use crate::{
     address_book::AddressMetrics,
     address_book_peers::AddressBookPeers,
     meta_addr::{MetaAddr, MetaAddrChange},
-    AddressBook, BanList, BoxError, Config,
+    AddressBook, BanList, BoxError, Config, PeerSocketAddr,
 };
 
 #[cfg(test)]
@@ -48,6 +49,9 @@ pub struct AddressBookUpdater;
 #[derive(Copy, Clone, Debug, Error, Eq, PartialEq, Hash)]
 #[error("all address book updater senders are closed")]
 pub struct AllAddressBookUpdaterSendersClosed;
+
+/// Ordered groups of addresses to try before ordinary reconnection candidates.
+pub(crate) type ReconnectPriority = Arc<[HashSet<PeerSocketAddr>]>;
 
 /// A request to the address book updater task.
 #[derive(Clone, Debug)]
@@ -84,10 +88,10 @@ pub enum AddressBookRequest {
     /// attempted by other tasks immediately afterwards.
     ReadyPeerCount,
 
-    /// Choose the next reconnection candidate, preferring any eligible address in
-    /// the given set ahead of other candidates, and mark it as
+    /// Choose the next reconnection candidate, preferring eligible addresses in
+    /// the first available group, and mark it as
     /// [`AttemptPending`](crate::PeerAddrState::AttemptPending) atomically.
-    NextReconnectPeerWithPriority(Arc<std::collections::HashSet<crate::PeerSocketAddr>>),
+    NextReconnectPeerWithPriority(ReconnectPriority),
 }
 
 /// A response from the address book updater task.
@@ -108,10 +112,12 @@ pub enum AddressBookResponse {
     /// or `None` if no peers are ready for a connection attempt.
     NextReconnectPeer(Option<MetaAddr>),
 
-    /// A list of peers, in response to
-    /// [`RecentlyLivePeers`](AddressBookRequest::RecentlyLivePeers) or
-    /// [`CacheablePeers`](AddressBookRequest::CacheablePeers).
+    /// The peers returned by [`RecentlyLivePeers`](AddressBookRequest::RecentlyLivePeers).
+    #[allow(dead_code)]
     Peers(Vec<MetaAddr>),
+
+    /// Read the bans and responders together so a banned group can't re-enter via the fallback.
+    CacheablePeers { peers: Vec<MetaAddr>, bans: BanList },
 
     /// The number of candidate peers that are currently ready for a
     /// connection attempt.
@@ -247,9 +253,10 @@ impl AddressBookHandler {
                 AddressBookResponse::Peers(address_book.recently_live_peers(Utc::now()))
             }
 
-            AddressBookRequest::CacheablePeers => {
-                AddressBookResponse::Peers(address_book.cacheable(Utc::now()))
-            }
+            AddressBookRequest::CacheablePeers => AddressBookResponse::CacheablePeers {
+                peers: address_book.cacheable(Utc::now()),
+                bans: address_book.bans(),
+            },
 
             AddressBookRequest::ReadyPeerCount => {
                 let ready_peer_count = address_book
@@ -263,14 +270,14 @@ impl AddressBookHandler {
                 let instant_now = Instant::now();
                 let chrono_now = Utc::now();
                 let next_peer = address_book
-                    .reconnection_peers(instant_now, chrono_now)
-                    .find(|peer| priority_addrs.contains(&peer.addr))
+                    .preferred_reconnection_peer(&priority_addrs, instant_now, chrono_now)
                     .or_else(|| {
                         address_book
                             .reconnection_peers(instant_now, chrono_now)
                             .next()
+                            .map(|peer| peer.addr)
                     })
-                    .map(|next_peer| MetaAddr::new_reconnect(next_peer.addr));
+                    .map(MetaAddr::new_reconnect);
                 let next_peer = next_peer.and_then(|change| address_book.update(change));
 
                 AddressBookResponse::NextReconnectPeer(next_peer)
