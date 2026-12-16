@@ -31,10 +31,10 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
-            xl: ${{ vars.RELEASE_RUNNER_AMD64 }}
+            xl: ${{ vars.DOCKER_BUILD_RUNNER_AMD64 }}
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
-            xl: ${{ vars.RELEASE_RUNNER_ARM64 }}
+            xl: ${{ vars.DOCKER_BUILD_RUNNER_ARM64 }}
     # Attest in the build job. The attestation identifies the workflow and
     # runner, not the nested container, whose digest is pinned below.
     permissions:
@@ -100,9 +100,8 @@ jobs:
               bash -euc '
                 export PATH="/root/.cargo/bin:$PATH"
                 sed -i "s|http://ports.ubuntu.com/ubuntu-ports|https://ports.ubuntu.com/ubuntu-ports|g" /etc/apt/sources.list
-                apt=(apt-get -o Acquire::Retries=2 -o Acquire::https::CaInfo=/host-ca.crt)
-                "${apt[@]}" update -qq
-                "${apt[@]}" install -y --no-install-recommends git ca-certificates build-essential \
+                echo "Acquire::https::CaInfo \"/host-ca.crt\";" > /etc/apt/apt.conf.d/99host-ca
+                .github/scripts/apt-install.sh git ca-certificates build-essential \
                   clang libclang-dev cmake protobuf-compiler pkg-config libssl-dev python3
                 git config --global --add safe.directory /zebra
                 exec "$@"

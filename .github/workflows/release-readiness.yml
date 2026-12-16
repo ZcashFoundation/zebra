@@ -22,7 +22,7 @@ jobs:
     runs-on: >-
       ${{ (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository)
-          && vars.CI_XL_RUNNER || 'ubuntu-26.04' }}
+          && vars.DOCKER_BUILD_RUNNER_AMD64 || 'ubuntu-26.04' }}
     timeout-minutes: 90
     permissions:
       contents: read

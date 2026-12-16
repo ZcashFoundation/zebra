@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Install apt packages on a GitHub-hosted Ubuntu runner, bounding how long a
+# Install apt packages on an Ubuntu runner or in a build container, bounding how long a
 # stalling mirror can block the job.
 #
 # The runner images point apt at `mirror+file:/etc/apt/apt-mirrors.txt`, which
@@ -16,7 +16,7 @@
 #
 # Exit codes:
 #   0 - packages installed
-#   1 - no packages given, the download failed twice, or the install failed
+#   1 - no packages or index, the download failed twice, or the install failed
 
 set -euo pipefail
 
@@ -33,11 +33,6 @@ APT_OPTS=(
   -o Acquire::https::Timeout=15
 )
 
-HAVE_TIMEOUT=false
-if command -v timeout > /dev/null; then
-  HAVE_TIMEOUT=true
-fi
-
 # `sudo timeout`, not `timeout sudo`: timeout then runs as root and signals
 # apt-get directly, rather than depending on sudo to forward the signal. And no
 # `--foreground`, so the signal reaches the whole process group -- apt's acquire
@@ -45,20 +40,27 @@ fi
 # apt-get itself.
 apt_get() {
   local limit="$1"
+  local -a prefix=()
   shift
 
-  if [ "$HAVE_TIMEOUT" = "true" ]; then
-    sudo timeout --kill-after=10s "$limit" apt-get "${APT_OPTS[@]}" "$@"
-  else
-    sudo apt-get "${APT_OPTS[@]}" "$@"
+  if (( EUID != 0 )); then
+    prefix+=(sudo)
   fi
+  if command -v timeout > /dev/null; then
+    prefix+=(timeout --kill-after=10s "$limit")
+  fi
+  "${prefix[@]}" apt-get "${APT_OPTS[@]}" "$@"
 }
 
 # `-q` rather than `-qq` keeps the `Hit:`/`Ign:` lines that identify which mirror
-# is stalling. A stale index is usually survivable, because the runner image
-# ships a populated one, so warn here and let the install decide.
-apt_get 90s -q update ||
-  echo "::warning::apt-get update timed out or failed; continuing with the package index from the runner image"
+# is stalling. Hosted runners ship an index, but a fresh container has none.
+if ! apt_get 90s -q update; then
+  if ! compgen -G '/var/lib/apt/lists/*_Packages*' > /dev/null; then
+    echo "::error::apt-get update failed and no package index is available"
+    exit 1
+  fi
+  echo "::warning::apt-get update timed out or failed; continuing with the available package index"
+fi
 
 # Download first and install separately, so a timeout only ever interrupts a
 # download. apt-get runs dpkg in a session of its own, so the process-group kill

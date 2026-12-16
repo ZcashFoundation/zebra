@@ -144,14 +144,29 @@ variables to Linux runner labels. Leave a variable unset to use its default.
 A configured label must be available to the repository. GitHub does not
 switch a queued job to the default if the selected runner is unavailable.
 
+The Docker build labels also select runners for release jobs. Use trusted
+GitHub-hosted runners with Docker and the matching CPU architecture. Changing
+either label affects all jobs that share it, including billed jobs.
+
+- `DOCKER_BUILD_RUNNER_AMD64` selects the x86_64 runner for Docker builds,
+  unit and indexer tests, release readiness, crate publication, and Linux
+  x86_64 binaries. The default is `ubuntu-26.04` except for binaries, which
+  use `ubuntu-22.04`.
+- `DOCKER_BUILD_RUNNER_ARM64` selects the Arm runner for Docker builds and
+  Linux Arm binaries. The defaults are `ubuntu-24.04-arm` for Docker builds
+  and `ubuntu-22.04-arm` for binaries.
+
+On configured runners, binary builds use a pinned Ubuntu 22.04 container to
+preserve the glibc requirement. The existing publishing, attestation, and
+deployment restrictions still apply.
+
+You can override individual test jobs without changing the release runners.
+
 | Repository variable | Jobs | Default |
 | --- | --- | --- |
-| `CI_XL_RUNNER` | Unit tests, release readiness, and crate publication | `ubuntu-26.04` |
-| `UNIT_TEST_RUNNER` | Unit tests on internal PRs and pushes to `main` | `CI_XL_RUNNER`, then `ubuntu-26.04` |
+| `UNIT_TEST_RUNNER` | Unit tests on internal PRs and pushes to `main` | x86_64 runner above |
 | `SLOW_CRATE_RUNNER` | Clippy part 2 and MSRV on internal PRs and pushes to `main` | `ubuntu-26.04` |
-| `INDEXER_RUNNER` | Parallel indexer tests | `ubuntu-26.04` |
-| `RELEASE_RUNNER_AMD64` | Native x86_64 binary build | `ubuntu-22.04` |
-| `RELEASE_RUNNER_ARM64` | Native aarch64 binary build | `ubuntu-22.04-arm` |
+| `INDEXER_RUNNER` | Parallel indexer tests, including the merge queue | x86_64 runner above |
 
 For example, to try [Luxor](https://luxor.ai/docs/runners/quickstart) on internal
 PRs, install the app for the repository and set `UNIT_TEST_RUNNER`
@@ -161,14 +176,6 @@ on pushes to `main` to populate its [cache](https://luxor.ai/docs/runners/cachin
 Merge queue runs ignore these two overrides. If the providers use separate
 caches, the queue can miss the main branch's unit and MSRV caches. Check
 **Set up job** in Actions to confirm where a job ran.
-
-Use trusted GitHub-hosted runners for `CI_XL_RUNNER` and both release labels.
-Set `CI_XL_RUNNER` before rollout to retain an existing larger runner for
-the merge queue and release jobs. Set `INDEXER_RUNNER` independently to
-run the indexer in parallel on a larger runner. The optional release hosts
-need Docker and must match the target architecture. They compile in a
-pinned Ubuntu 22.04 image to preserve the glibc requirement. The existing
-publishing, attestation, and deployment restrictions still apply.
 
 #### Self-hosted Runners (GKE)
 
