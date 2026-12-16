@@ -297,16 +297,16 @@ To fix a CI sync timeout, follow these steps until the timeouts are fixed:
 
    b. If it's an update sync test, [increase the update sync timeouts](https://github.com/ZcashFoundation/zebra/commit/9fb87425b76ba3747985ea2f22043ff0276a03bd#diff-92f93c26e696014d82c3dc1dbf385c669aa61aa292f44848f52167ab747cb6f6R51)
 
-### Fixing Duplicate Dependencies in `Check deny.toml bans`
+### Fixing Duplicate Dependencies in `Check deny`
 
 Zebra's CI checks for duplicate crate dependencies: multiple dependencies on different versions of the same crate.
-If a developer or dependabot adds a duplicate dependency, the `Check deny.toml bans` CI job will fail.
+If a developer or dependabot adds a duplicate dependency, the `Check deny` CI job will fail.
 
 You can view Zebra's entire dependency tree using `cargo tree`. It can also show the active features on each dependency.
 
 To fix duplicate dependencies, follow these steps until the duplicate dependencies are fixed:
 
-1. Check for updates to the crates mentioned in the `Check deny.toml bans` logs, and try doing them in the same PR.
+1. Check for updates to the crates mentioned in the `bans` errors in the `Check deny` logs, and try doing them in the same PR.
    For an example, see [PR #5009](https://github.com/ZcashFoundation/zebra/pull/5009#issuecomment-1232488943).
 
    a. Check for open dependabot PRs, and
@@ -331,9 +331,9 @@ To fix duplicate dependencies, follow these steps until the duplicate dependenci
 
 4. Repeat step 3 until the dependency warnings are fixed. Adding a single `skip-tree` exception can resolve multiple warnings.
 
-#### Fixing "unmatched skip root" warnings in `Check deny.toml bans`
+#### Fixing "unmatched skip root" warnings in `Check deny`
 
-1. Run `cargo deny --all-features check bans`, or look at the output of the latest "Check deny.toml bans --all-features" job on the `main` branch
+1. Run `cargo deny --all-features check bans`, or look at the output of the "Check bans, licenses, sources with all features" step in the latest `Check deny` job on the `main` branch
 
 2. If there are any "skip tree root was not found in the dependency graph" warnings, delete those versions from `deny.toml`
 
