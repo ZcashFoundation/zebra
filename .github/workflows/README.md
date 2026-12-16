@@ -137,6 +137,15 @@ _The diagram above illustrates the parallel execution patterns in our CI/CD syst
 - Standard CI/CD operations
 - Limited to 6-hour runtime
 
+#### Configurable Fast CI Runner
+
+Set the repository variable `CI_FAST_RUNNER` (in **Settings > Secrets and variables > Actions > Variables**) to a Linux runner label to accelerate the slowest CI jobs on pushes, the merge queue, and internal pull requests:
+
+- `run-unit-tests` in `tests-unit.yml` (defaults to `ubuntu-latest-xl` on `ZcashFoundation`, `ubuntu-26.04` on forks)
+- `Clippy` part `2/2` and `Check library crates with MSRV` in `test-crates.yml` (default to `ubuntu-26.04`)
+
+External pull requests from forks and unconfigured forks always use `ubuntu-26.04`. Release and publishing workflows stay on explicit GitHub-hosted runner labels and do not read `CI_FAST_RUNNER`.
+
 #### Self-hosted Runners (GKE)
 
 - All Integration Tests jobs (deployed to GCP)
@@ -166,8 +175,10 @@ Three rules keep the quota usable:
 2. **Jobs that run the same build share keys.** The `test-crates.yml` clippy
    jobs use `cache-shared-key`: one key for each feature set. Each feature set
    is split into two partitions, and only the first, which checks `zebrad` and
-   so compiles nearly every dependency, writes the key. The link jobs and the
-   MSRV job have keys of their own.
+   so compiles nearly every dependency, writes the key by default. When
+   `CI_FAST_RUNNER` is set, the second partition writes its own `-part2` key on
+   `main` so it can populate a separate cache service if needed. The link jobs
+   and the MSRV job have keys of their own.
 3. **Jobs that don't build don't cache.** `fmt` and `no-test-deps` set `cache: false`.
 
 Release jobs never cache. The `zebrad` binary build in `zfnd-release-binaries.yml` and the crate

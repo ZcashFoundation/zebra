@@ -19,7 +19,11 @@ permissions: {}
 jobs:
   check:
     name: Check
-    runs-on: ubuntu-latest-xl
+    runs-on: >-
+      ${{ github.repository_owner == 'ZcashFoundation'
+          && (github.event_name != 'pull_request' ||
+              github.event.pull_request.head.repo.full_name == github.repository)
+          && 'ubuntu-latest-xl' || 'ubuntu-26.04' }}
     timeout-minutes: 90
     permissions:
       contents: read

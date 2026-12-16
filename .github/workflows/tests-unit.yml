@@ -74,13 +74,14 @@ jobs:
       contents: read
       statuses: write
     # Most of this job is building the workspace crates, which a 4-CPU runner limits.
-    # The organisation's larger runner is billed, so only the merge queue, pushes to `main`, and
-    # pull requests from branches in this repository use it. Fork pull requests use the standard
-    # runner, which is free for this public repository.
+    # Only the merge queue, pushes to `main`, and pull requests from branches in this
+    # repository use `CI_FAST_RUNNER` (or `ubuntu-latest-xl` on ZcashFoundation).
+    # External fork pull requests and unconfigured forks use the standard runner.
     runs-on: >-
-      ${{ github.repository_owner == 'ZcashFoundation'
-      && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
-      && 'ubuntu-latest-xl' || 'ubuntu-26.04' }}
+      ${{ (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+          && (vars.CI_FAST_RUNNER || (github.repository_owner == 'ZcashFoundation' && 'ubuntu-latest-xl'))
+          || 'ubuntu-26.04' }}
     timeout-minutes: 120
     env:
       JUNIT_REPORT: target/nextest/ci/junit.xml

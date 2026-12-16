@@ -40,6 +40,10 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
+      fast_runner: >-
+        ${{ (github.event_name != 'pull_request' ||
+             github.event.pull_request.head.repo.full_name == github.repository)
+            && vars.CI_FAST_RUNNER || '' }}
       # Edits report the checks as skipped for `main`, whose merge queue reruns them.
       # `next` has no queue, so edits there, such as a retarget, rerun the filter.
       test_crates: ${{ github.event.action == 'edited' && github.base_ref != 'next' && 'false' || steps.filter.outputs.test_crates || 'true' }}
@@ -63,8 +67,8 @@ jobs:
   # `cargo hack` checks one crate after another, so each feature set is split
   # into two jobs with `--partition`, which gives each job a contiguous half of
   # the package list. The first half starts with `zebrad`, which depends on
-  # almost every other crate, so only that half writes the shared cache and the
-  # second half restores it.
+  # almost every other crate. Share its cache unless the second half runs on
+  # `CI_FAST_RUNNER`, which may use a separate cache service.
   clippy:
     name: Clippy, ${{ matrix.features }}, part ${{ matrix.partition }}
     needs: changes
@@ -73,7 +77,7 @@ jobs:
       contents: read
       statuses: write
     timeout-minutes: 60
-    runs-on: ubuntu-26.04
+    runs-on: ${{ matrix.partition == '2/2' && needs.changes.outputs.fast_runner || 'ubuntu-26.04' }}
     strategy:
       fail-fast: true
       matrix:
@@ -94,11 +98,13 @@ jobs:
         with:
           toolchain: 1.100.0
           components: clippy
-          cache-shared-key: crate-clippy-${{ matrix.features }}
+          cache-shared-key: crate-clippy-${{ matrix.features }}${{ matrix.partition == '2/2' && needs.changes.outputs.fast_runner && '-part2' || '' }}
           cache-on-failure: true
           # Only main writes the caches, see "Rust build caching" in
           # .github/workflows/README.md.
-          cache-save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == '1/2' }}
+          cache-save-if: >-
+            ${{ github.ref == 'refs/heads/main' &&
+                (matrix.partition == '1/2' || needs.changes.outputs.fast_runner != '') }}
 
       - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
@@ -179,7 +185,7 @@ jobs:
       contents: read
       statuses: write
     timeout-minutes: 60
-    runs-on: ubuntu-26.04
+    runs-on: ${{ needs.changes.outputs.fast_runner || 'ubuntu-26.04' }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
