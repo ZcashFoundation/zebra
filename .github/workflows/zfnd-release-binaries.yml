@@ -23,7 +23,7 @@ permissions: {}
 jobs:
   build:
     name: Build zebrad (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.xl || matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -31,11 +31,12 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
+            xl: ${{ vars.RELEASE_RUNNER_AMD64 }}
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
-    # Attestation must be generated in the same job that produces the binary
-    # so the provenance describes the actual build environment (ubuntu-22.04 /
-    # ubuntu-22.04-arm), not the downstream publisher's runner.
+            xl: ${{ vars.RELEASE_RUNNER_ARM64 }}
+    # Attest in the build job. The attestation identifies the workflow and
+    # runner, not the nested container, whose digest is pinned below.
     permissions:
       contents: read
       id-token: write # authenticate build provenance
@@ -50,6 +51,7 @@ jobs:
           persist-credentials: false
 
       - name: Install build dependencies
+        if: ${{ !matrix.xl }}
         run: |
           sudo sed -i 's|http://ports.ubuntu.com/ubuntu-ports|https://ports.ubuntu.com/ubuntu-ports|g' /etc/apt/sources.list
           .github/scripts/apt-install.sh clang libclang-dev cmake protobuf-compiler
@@ -63,6 +65,8 @@ jobs:
           build-warnings: warn
 
       - name: Build and package zebrad
+        env:
+          XL_RUNNER: ${{ matrix.xl }}
         run: |
           set -euo pipefail
 
@@ -78,7 +82,32 @@ jobs:
           export CARGO_PROFILE_RELEASE_STRIP=symbols
           # ROCKSDB_LIB_DIR is left unset so librocksdb-sys builds and links RocksDB
           # statically; the binary then depends only on glibc and libstdc++.
-          cargo build --locked --release --features "${FEATURES}" --package zebrad --bin zebrad
+          rustc -vV | grep -Fx "host: ${TARGET}"
+          build=(cargo build --locked --release --features "${FEATURES}" --package zebrad --bin zebrad)
+          if [[ -z "$XL_RUNNER" ]]; then
+            "${build[@]}"
+          else
+            # A larger host can run a newer Ubuntu. Compile with Jammy's native
+            # libraries on both architectures to keep the same glibc requirement.
+            docker run --rm --workdir /zebra --volume "$PWD:/zebra" \
+              --volume "${RUSTUP_HOME:-$HOME/.rustup}:/root/.rustup:ro" \
+              --volume "${CARGO_HOME:-$HOME/.cargo}/bin:/root/.cargo/bin:ro" \
+              --volume /etc/ssl/certs/ca-certificates.crt:/host-ca.crt:ro \
+              --env RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)" \
+              --env RUSTFLAGS="--remap-path-prefix=/root/.cargo=/cargo" \
+              --env CARGO_PROFILE_RELEASE_STRIP --env SOURCE_DATE_EPOCH --env DEBIAN_FRONTEND=noninteractive \
+              ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f \
+              bash -euc '
+                export PATH="/root/.cargo/bin:$PATH"
+                sed -i "s|http://ports.ubuntu.com/ubuntu-ports|https://ports.ubuntu.com/ubuntu-ports|g" /etc/apt/sources.list
+                apt=(apt-get -o Acquire::Retries=2 -o Acquire::https::CaInfo=/host-ca.crt)
+                "${apt[@]}" update -qq
+                "${apt[@]}" install -y --no-install-recommends git ca-certificates build-essential \
+                  clang libclang-dev cmake protobuf-compiler pkg-config libssl-dev python3
+                git config --global --add safe.directory /zebra
+                exec "$@"
+              ' bash "${build[@]}"
+          fi
 
           # Documented floor for Zebra's pre-built binaries (Ubuntu 22.04+,
           # Debian 12+, RHEL 9+, Amazon Linux 2023). Bump together with
@@ -107,8 +136,6 @@ jobs:
           rm -rf "dist/${stage}"
           ( cd dist && sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256" )
 
-      # Generated in the build job so the attestation reflects the matrix
-      # runner (ubuntu-22.04 / ubuntu-22.04-arm), not the publish job's runner.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
         with:

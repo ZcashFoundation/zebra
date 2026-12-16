@@ -274,7 +274,7 @@ jobs:
     if: >-
       github.repository == 'ZcashFoundation/zebra' &&
       needs.release-target.outputs.operation == 'resume'
-    runs-on: ubuntu-latest-xl
+    runs-on: ${{ vars.CI_XL_RUNNER || 'ubuntu-26.04' }}
     timeout-minutes: 120
     permissions:
       contents: read # inspect release state; the app token performs finalization

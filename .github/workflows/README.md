@@ -131,11 +131,44 @@ _The diagram above illustrates the parallel execution patterns in our CI/CD syst
 
 ### 4. Test Infrastructure
 
-#### GitHub-hosted Runners
+#### Choosing CI runners
 
-- All Tests and Live Network Tests jobs
-- Standard CI/CD operations
-- Limited to 6-hour runtime
+Enable Actions on your fork to run the unit and crate checks on pushes to
+`main` and on eligible pull requests. With no configuration, these checks
+use standard GitHub-hosted runners. A pull request from another repository
+also uses standard runners, even if the base repository has configured larger ones.
+
+To opt in, give the repository access to the runner first. In **Settings >
+Secrets and variables > Actions > Variables**, set the relevant repository
+variables to Linux runner labels. Leave a variable unset to use its default.
+A configured label must be available to the repository. GitHub does not
+switch a queued job to the default if the selected runner is unavailable.
+
+| Repository variable | Jobs | Default |
+| --- | --- | --- |
+| `CI_XL_RUNNER` | Unit tests, release readiness, and crate publication | `ubuntu-26.04` |
+| `UNIT_TEST_RUNNER` | Unit tests on internal PRs and pushes to `main` | `CI_XL_RUNNER`, then `ubuntu-26.04` |
+| `SLOW_CRATE_RUNNER` | Clippy part 2 and MSRV on internal PRs and pushes to `main` | `ubuntu-26.04` |
+| `INDEXER_RUNNER` | Parallel indexer tests | `ubuntu-26.04` |
+| `RELEASE_RUNNER_AMD64` | Native x86_64 binary build | `ubuntu-22.04` |
+| `RELEASE_RUNNER_ARM64` | Native aarch64 binary build | `ubuntu-22.04-arm` |
+
+For example, to try [Luxor](https://luxor.ai/docs/runners/quickstart) on internal
+PRs, install the app for the repository and set `UNIT_TEST_RUNNER`
+and `SLOW_CRATE_RUNNER` to `luxor-ubuntu-large-plus-16c-32g`. This selects one unit job,
+three Clippy partitions, and one MSRV job. The same jobs run on that provider
+on pushes to `main` to populate its [cache](https://luxor.ai/docs/runners/caching).
+Merge queue runs ignore these two overrides. If the providers use separate
+caches, the queue can miss the main branch's unit and MSRV caches. Check
+**Set up job** in Actions to confirm where a job ran.
+
+Use trusted GitHub-hosted runners for `CI_XL_RUNNER` and both release labels.
+Set `CI_XL_RUNNER` before rollout to retain an existing larger runner for
+the merge queue and release jobs. Set `INDEXER_RUNNER` independently to
+run the indexer in parallel on a larger runner. The optional release hosts
+need Docker and must match the target architecture. They compile in a
+pinned Ubuntu 22.04 image to preserve the glibc requirement. The existing
+publishing, attestation, and deployment restrictions still apply.
 
 #### Self-hosted Runners (GKE)
 
@@ -166,8 +199,9 @@ Three rules keep the quota usable:
 2. **Jobs that run the same build share keys.** The `test-crates.yml` clippy
    jobs use `cache-shared-key`: one key for each feature set. Each feature set
    is split into two partitions, and only the first, which checks `zebrad` and
-   so compiles nearly every dependency, writes the key. The link jobs and the
-   MSRV job have keys of their own.
+   so compiles nearly every dependency, writes the key by default. When
+   `SLOW_CRATE_RUNNER` is set, the second partition writes its own key on
+   `main`. The link jobs and the MSRV job have keys of their own.
 3. **Jobs that don't build don't cache.** `fmt` and `no-test-deps` set `cache: false`.
 
 Release jobs never cache. The `zebrad` binary build in `zfnd-release-binaries.yml` and the crate

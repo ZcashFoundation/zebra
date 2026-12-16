@@ -73,14 +73,12 @@ jobs:
     permissions:
       contents: read
       statuses: write
-    # Most of this job is building the workspace crates, which a 4-CPU runner limits.
-    # The organisation's larger runner is billed, so only the merge queue, pushes to `main`, and
-    # pull requests from branches in this repository use it. Fork pull requests use the standard
-    # runner, which is free for this public repository.
+    # Compare repository identities so a fork's own internal PRs can use its runners.
     runs-on: >-
-      ${{ github.repository_owner == 'ZcashFoundation'
-      && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
-      && 'ubuntu-latest-xl' || 'ubuntu-26.04' }}
+      ${{ (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+          && (github.event_name != 'merge_group' && vars.UNIT_TEST_RUNNER || vars.CI_XL_RUNNER)
+          || 'ubuntu-26.04' }}
     timeout-minutes: 120
     env:
       JUNIT_REPORT: target/nextest/ci/junit.xml
@@ -231,7 +229,10 @@ jobs:
       github.event.label.name == 'release')
     permissions:
       contents: read
-    runs-on: ubuntu-26.04
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+          && vars.INDEXER_RUNNER || 'ubuntu-26.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
