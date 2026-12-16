@@ -7474,7 +7474,7 @@ dependencies = [
 
 [[package]]
 name = "zebra-network"
-version = "21.0.0"
+version = "21.0.1"
 dependencies = [
  "bitflags",
  "byteorder",
@@ -7707,7 +7707,7 @@ dependencies = [
 
 [[package]]
 name = "zebrad"
-version = "8.0.0"
+version = "8.0.1"
 dependencies = [
  "abscissa_core",
  "bytes",

@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [Zebra 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) - 2026-12-16
+
+### Fixed
+
+- Fixed initial peer selection to prioritize custom seed entries over built-in DNS results and cached peers. Zebra prefers the network's default P2P port within each group.
+- Fixed the end of support warning and halt messages to give the last supported Mainnet block instead of the estimated release height.
+- Fixed a startup issue where addresses Zebra had never reached could displace responsive peers in the cache.
+
 ## [Zebra 8.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0) - 2026-12-15
 
 ### Network Upgrade

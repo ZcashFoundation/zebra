@@ -1,4 +1,0 @@
-project: zebrad
-kind: Fixed
-body: Fixed the end of support warning and halt messages to give the last supported Mainnet block instead of the estimated release height.
-time: 2026-12-15T23:24:48.872538383Z

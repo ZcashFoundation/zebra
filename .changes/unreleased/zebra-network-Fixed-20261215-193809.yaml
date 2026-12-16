@@ -1,4 +1,0 @@
-project: zebra-network
-kind: Fixed
-body: Fixed initial peer selection to prioritize custom seed entries over built-in DNS results and cached peers. Zebra prefers the network's default P2P port within each group.
-time: 2026-12-15T19:38:09.958303794Z
