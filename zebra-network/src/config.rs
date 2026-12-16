@@ -9,7 +9,6 @@ use std::{
 };
 
 use indexmap::IndexSet;
-use itertools::Itertools;
 use serde::{de, Deserialize, Deserializer};
 
 use tracing::Span;
@@ -76,8 +75,8 @@ pub(crate) struct InitialPeers {
     pub(crate) all: HashSet<PeerSocketAddr>,
     pub(crate) configured: HashSet<PeerSocketAddr>,
     pub(crate) fallback: HashSet<PeerSocketAddr>,
-    /// Cached addresses in recovery order, including peers also returned by DNS.
-    pub(crate) cached: Vec<PeerSocketAddr>,
+    /// Cached addresses, including peers also returned by DNS.
+    pub(crate) cached: HashSet<PeerSocketAddr>,
 }
 
 impl InitialPeers {
@@ -90,11 +89,7 @@ impl InitialPeers {
 
     fn add_cache(&mut self, cache: PeerCache) {
         self.fallback = cache.fallback.difference(&self.all).copied().collect();
-        // Preserve the address book's tie-breaker for untried peers in each group.
-        self.cached
-            .extend(cache.primary.into_iter().sorted_unstable());
-        self.cached
-            .extend(cache.fallback.into_iter().sorted_unstable());
+        self.cached = cache.into_all();
         self.all.extend(&self.cached);
     }
 }

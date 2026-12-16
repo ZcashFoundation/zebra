@@ -764,18 +764,26 @@ impl AddressBook {
             .cloned()
     }
 
-    /// Try eligible priority addresses first, then use the usual address book order.
+    /// Try untried bootstrap peers before retries, using address book order within each group.
     pub(crate) fn next_reconnection_peer(
         &self,
-        priority: &[PeerSocketAddr],
+        priority: &[(PeerSocketAddr, usize)],
         instant_now: Instant,
         chrono_now: chrono::DateTime<Utc>,
     ) -> Option<PeerSocketAddr> {
+        let eligible =
+            |peer: &MetaAddr| self.is_reconnection_candidate(peer, instant_now, chrono_now);
         priority
             .iter()
-            .filter_map(|addr| self.by_addr.get(addr))
-            .chain(self.by_addr.values())
-            .find(|peer| self.is_reconnection_candidate(peer, instant_now, chrono_now))
+            .filter_map(|&(addr, group)| {
+                let (index, _, peer) = self.by_addr.get_full(&addr)?;
+                // Re-adding a failed seed resets its state but keeps the local attempt times.
+                let retry = peer.last_attempt().is_some() || peer.last_failure().is_some();
+                eligible(peer).then_some(((retry, group, index), peer))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, peer)| peer)
+            .or_else(|| self.by_addr.values().find(|peer| eligible(peer)))
             .map(|peer| peer.addr)
     }
 

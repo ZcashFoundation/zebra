@@ -13,7 +13,6 @@ use std::{
 };
 
 use futures::{future::FutureExt, sink::SinkExt, stream::StreamExt, TryFutureExt};
-use itertools::Itertools;
 use rand::seq::SliceRandom;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -389,8 +388,7 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
-    let peers = config.initial_peers_with_sources().await;
-    let initial_peers = select_initial_peers(&config, &peers, &address_book_service).await;
+    let (initial_peers, mut recovery) = select_initial_peers(&config, &address_book_service).await;
     let mut handshake_success_total: usize = 0;
     let mut handshake_error_total: usize = 0;
 
@@ -532,16 +530,9 @@ where
         "finished connecting to initial seed and disk cache peers"
     );
 
-    // Give untried configured and cached peers a chance before retrying failed seeds.
     let untried = if active_outbound_connections.open_count() == 0 {
-        peers
-            .configured
-            .into_iter()
-            .sorted_unstable()
-            .chain(peers.cached)
-            .filter(|addr| !initial_peers.contains(addr))
-            .unique()
-            .collect()
+        recovery.retain(|(addr, _)| !initial_peers.contains(addr));
+        recovery.into()
     } else {
         Arc::default()
     };
@@ -551,21 +542,27 @@ where
     })
 }
 
-/// Select configured peers first, then public seeds and recent responders, then
-/// older cached addresses. Prefer the network's default P2P port within each group.
-async fn limit_initial_peers(
-    config: &Config,
-    address_book_service: &AddressBookService,
-) -> HashSet<PeerSocketAddr> {
-    let peers = config.initial_peers_with_sources().await;
-    select_initial_peers(config, &peers, address_book_service).await
-}
-
+/// Adds every valid initial peer to the address book, then returns the peers to dial now
+/// and the crawler's reconnection priority list.
+///
+/// The selection takes configured peers first, then public seeds and recent responders,
+/// then older cached addresses, up to `peerset_initial_target_size`. It prefers the
+/// network's default P2P port within each group, and picks randomly among equal peers.
+///
+/// The priority list pairs each selected, configured, or cached peer with the rank of its
+/// group, lowest first. The crawler uses it only while Zebra has no outbound connection:
+/// startup passes the peers it did not dial, and recovery passes the whole list.
+///
+/// Unselected DNS results stay ordinary address book candidates, behind eligible priority
+/// peers. Once the dialed peers have failed, Zebra tries peers it already knows before more
+/// answers from the seeders. DNS answers have no fixed limit, so leaving them out also keeps
+/// the list within the configured peers, the cache, and the target. Priority does not skip
+/// reconnection delays, so the crawler still reaches those DNS results.
 async fn select_initial_peers(
     config: &Config,
-    peers: &crate::config::InitialPeers,
     address_book_service: &AddressBookService,
-) -> HashSet<PeerSocketAddr> {
+) -> (HashSet<PeerSocketAddr>, Vec<(PeerSocketAddr, usize)>) {
+    let peers = config.initial_peers_with_sources().await;
     let mut preferred_peers: BTreeMap<_, Vec<PeerSocketAddr>> = BTreeMap::new();
 
     let all_peers_count = peers.all.len();
@@ -622,24 +619,28 @@ async fn select_initial_peers(
         }
     }
 
-    // Split out the `initial_peers` that will be shuffled and returned,
-    // choosing preferred peers first.
-    let mut initial_peers: HashSet<PeerSocketAddr> = HashSet::new();
-    for better_peers in preferred_peers.values() {
-        let mut better_peers = better_peers.clone();
-        let (chosen_peers, _unused_peers) = better_peers.partial_shuffle(
+    let mut selected = HashSet::new();
+    let mut recovery = Vec::new();
+    for (group, mut candidates) in preferred_peers.into_values().enumerate() {
+        let (chosen, _) = candidates.partial_shuffle(
             &mut rand::rng(),
-            config.peerset_initial_target_size - initial_peers.len(),
+            config.peerset_initial_target_size - selected.len(),
         );
+        selected.extend(chosen.iter().copied());
 
-        initial_peers.extend(chosen_peers.iter());
-
-        if initial_peers.len() >= config.peerset_initial_target_size {
-            break;
-        }
+        // Keep configured and cached peers in priority order even outside the first batch.
+        recovery.extend(
+            candidates
+                .into_iter()
+                .filter(|addr| {
+                    selected.contains(addr)
+                        || peers.configured.contains(addr)
+                        || peers.cached.contains(addr)
+                })
+                .map(|addr| (addr, group)),
+        );
     }
-
-    initial_peers
+    (selected, recovery)
 }
 
 /// Batches peer misbehaviour reports from `misbehavior_rx`, and sends them to the address
@@ -1096,7 +1097,7 @@ enum CrawlerAction {
     /// Clear a finished re-add of the initial peers, with the chosen `recovered_peers`
     /// and the number of `ready_candidates` left ready to dial.
     InitialPeersReadded {
-        recovered_peers: HashSet<PeerSocketAddr>,
+        recovered_peers: ReconnectPriority,
         ready_candidates: usize,
     },
 }
@@ -1411,18 +1412,18 @@ where
                             // cached peers, so stop it before the next re-add.
                             let recovered_peers = match tokio::time::timeout(
                                 constants::INITIAL_PEER_RECOVERY_TIMEOUT,
-                                limit_initial_peers(&config, &address_book_service),
+                                select_initial_peers(&config, &address_book_service),
                             )
                             .await
                             {
-                                Ok(peers) => peers,
+                                Ok((_, recovery)) => recovery.into(),
                                 Err(_elapsed) => {
                                     info!(
                                         timeout = ?constants::INITIAL_PEER_RECOVERY_TIMEOUT,
                                         "timed out resolving the initial peers, \
                                          retrying after the next recovery interval",
                                     );
-                                    HashSet::new()
+                                    Arc::default()
                                 }
                             };
 
@@ -1443,7 +1444,7 @@ where
             }) => {
                 // Prioritize eligible recovered initial peers ahead of untried gossiped
                 // peers on subsequent outbound dials until an outbound peer connects.
-                recovered_initial_peers = recovered_peers.into_iter().sorted_unstable().collect();
+                recovered_initial_peers = recovered_peers;
 
                 // Recompute spare capacity after DNS resolution finishes so dials that
                 // failed while resolving initial peers don't suppress recovery demand.

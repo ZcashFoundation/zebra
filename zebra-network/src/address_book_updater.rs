@@ -48,8 +48,8 @@ pub struct AddressBookUpdater;
 #[error("all address book updater senders are closed")]
 pub struct AllAddressBookUpdaterSendersClosed;
 
-/// Addresses to try in order before ordinary reconnection candidates.
-pub(crate) type ReconnectPriority = Arc<[PeerSocketAddr]>;
+/// Bootstrap addresses with their preference group, lowest first.
+pub(crate) type ReconnectPriority = Arc<[(PeerSocketAddr, usize)]>;
 
 /// A request to the address book updater task.
 #[derive(Clone, Debug)]
@@ -67,7 +67,7 @@ pub enum AddressBookRequest {
     ///
     /// Because the address book updater serves one request at a time,
     /// concurrent `NextReconnectPeer` requests never return the same peer.
-    /// Priority addresses are tried in order before other eligible candidates.
+    /// Eligible bootstrap addresses take priority over other candidates.
     NextReconnectPeer(ReconnectPriority),
 
     /// Return the peers that should be written to the peer cache on disk.

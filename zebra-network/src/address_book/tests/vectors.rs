@@ -906,6 +906,41 @@ fn cache_test_book(peers: impl IntoIterator<Item = MetaAddr>) -> AddressBook {
 }
 
 #[test]
+fn readded_peers_try_untried_addresses_before_eligible_retries() {
+    let mut book = cache_test_book([]);
+    let failed = "127.0.0.1:8233".parse().unwrap();
+    let fresh = "127.0.0.2:8233".parse().unwrap();
+    let recently_seen = "127.0.0.3:8233".parse().unwrap();
+    book.update(MetaAddr::new_initial_peer(failed)).unwrap();
+    book.update(MetaAddr::new_reconnect(failed)).unwrap();
+    book.update(MetaAddr::new_errored(failed, None)).unwrap();
+    book.update(MetaAddr::new_initial_peer(failed)).unwrap();
+    book.update(MetaAddr::new_initial_peer(fresh)).unwrap();
+    book.update(gossiped_change(
+        recently_seen,
+        PeerServices::NODE_NETWORK,
+        DateTime32::now(),
+    ))
+    .unwrap();
+    book.update(MetaAddr::new_initial_peer(recently_seen))
+        .unwrap();
+
+    let later = Instant::now() + crate::constants::MIN_PEER_RECONNECTION_DELAY;
+    let now = Utc::now();
+    assert_eq!(book.reconnection_peers(later, now).count(), 3);
+    assert_eq!(
+        book.next_reconnection_peer(&[(failed, 0), (fresh, 1), (recently_seen, 1)], later, now),
+        Some(recently_seen)
+    );
+
+    // Unselected DNS results are left out of the priority list, so they wait for its retries.
+    assert_eq!(
+        book.next_reconnection_peer(&[(failed, 0)], later, now),
+        Some(failed)
+    );
+}
+
+#[test]
 fn cacheable_requires_a_recent_direct_response_without_changing_gossip() {
     let now = Utc::now();
     let stamp = DateTime32::try_from(now).unwrap();
