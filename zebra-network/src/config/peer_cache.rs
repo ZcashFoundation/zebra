@@ -7,18 +7,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use itertools::Itertools;
 use zebra_chain::common::atomic_write;
 
-use crate::{constants::MAX_PEER_DISK_CACHE_SIZE, BanList, PeerSocketAddr};
+use crate::{
+    constants::MAX_PEER_DISK_CACHE_SIZE, protocol::external::canonical_peer_addr, BanList,
+    PeerSocketAddr,
+};
 
 #[derive(Debug, Default)]
-pub(crate) struct PeerCache {
-    pub(crate) primary: HashSet<PeerSocketAddr>,
-    pub(crate) fallback: HashSet<PeerSocketAddr>,
+pub(super) struct PeerCache {
+    pub(super) primary: HashSet<PeerSocketAddr>,
+    pub(super) fallback: HashSet<PeerSocketAddr>,
 }
 
 impl PeerCache {
-    // Older versions skip unparseable lines and can still use every address.
+    // Older versions ignore the marker and still read both sets of addresses.
     const FALLBACK_MARKER: &'static str = "# fallback";
 
     pub(super) fn read(file: &Path) -> io::Result<Self> {
@@ -50,6 +54,12 @@ impl PeerCache {
             match Self::read(&file) {
                 Ok(previous) => peers.keep_fallback(previous, &bans),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    warn!(
+                        ?error,
+                        "cannot read the previous cache, saving only responders"
+                    );
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -68,28 +78,30 @@ impl PeerCache {
     }
 
     fn parse(data: &[u8]) -> Self {
-        let mut peers = Self::default();
-        let mut fallback = false;
-        for line in String::from_utf8_lossy(data).lines() {
-            if line == Self::FALLBACK_MARKER {
-                fallback = true;
-                continue;
-            }
-            match line.parse() {
-                Ok(addr) if !fallback => {
-                    peers.primary.insert(addr);
-                }
-                Ok(addr) if !peers.primary.contains(&addr) => {
-                    peers.fallback.insert(addr);
-                }
-                Ok(_) => {}
-                Err(error) => info!(?error, "invalid peer address in cached peer list, skipping"),
-            }
-            if peers.len() == MAX_PEER_DISK_CACHE_SIZE {
-                break;
-            }
-        }
-        peers
+        let text = String::from_utf8_lossy(data);
+        let mut lines = text.lines();
+        let address = |line: &str| {
+            line.parse::<PeerSocketAddr>()
+                .map(canonical_peer_addr)
+                .inspect_err(|error| {
+                    info!(?error, "invalid peer address in cached peer list, skipping")
+                })
+                .ok()
+        };
+        let primary: HashSet<_> = lines
+            .by_ref()
+            .take_while(|line| *line != Self::FALLBACK_MARKER)
+            .filter_map(address)
+            .unique()
+            .take(MAX_PEER_DISK_CACHE_SIZE)
+            .collect();
+        let fallback = lines
+            .filter_map(address)
+            .filter(|addr| !primary.contains(addr))
+            .unique()
+            .take(MAX_PEER_DISK_CACHE_SIZE - primary.len())
+            .collect();
+        Self { primary, fallback }
     }
 
     fn keep_fallback(&mut self, previous: Self, bans: &BanList) {

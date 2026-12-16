@@ -344,7 +344,7 @@ impl AddressBook {
         let _guard = self.span.enter();
 
         // A gossiped last-seen time is useful for discovery but does not establish reachability.
-        let (mut live, mut other): (Vec<_>, Vec<_>) = self
+        let mut peers: Vec<_> = self
             .by_addr
             .values()
             .filter(|peer| {
@@ -354,12 +354,9 @@ impl AddressBook {
                     })
                     && peer.last_known_info_is_valid_for_outbound(&self.network)
             })
-            .partition(|peer| peer.was_recently_live(now));
+            .collect();
 
-        live.sort_by_key(|peer| Reverse(peer.last_response()));
-        other.sort_by_key(|peer| Reverse(peer.last_response()));
-        let mut peers = live;
-        peers.extend(other);
+        peers.sort_by_key(|peer| (!peer.was_recently_live(now), Reverse(peer.last_response())));
         if peers.len() > constants::MAX_PEER_DISK_CACHE_SIZE {
             let mut groups = HashSet::new();
             let alternatives: Vec<_> = peers
@@ -767,25 +764,19 @@ impl AddressBook {
             .cloned()
     }
 
-    /// Try each group in order, preserving address book order within a group.
-    pub(crate) fn preferred_reconnection_peer(
+    /// Try eligible priority addresses first, then use the usual address book order.
+    pub(crate) fn next_reconnection_peer(
         &self,
-        groups: &[HashSet<PeerSocketAddr>],
+        priority: &[PeerSocketAddr],
         instant_now: Instant,
         chrono_now: chrono::DateTime<Utc>,
     ) -> Option<PeerSocketAddr> {
-        // Look up the small priority groups by address instead of scanning the
-        // whole address book for each group on every recovery attempt.
-        groups.iter().find_map(|group| {
-            group
-                .iter()
-                .filter_map(|addr| self.by_addr.get_full(addr))
-                .filter(|(_, _, peer)| {
-                    self.is_reconnection_candidate(peer, instant_now, chrono_now)
-                })
-                .min_by_key(|(index, _, _)| *index)
-                .map(|(_, addr, _)| *addr)
-        })
+        priority
+            .iter()
+            .filter_map(|addr| self.by_addr.get(addr))
+            .chain(self.by_addr.values())
+            .find(|peer| self.is_reconnection_candidate(peer, instant_now, chrono_now))
+            .map(|peer| peer.addr)
     }
 
     /// Return an iterator over all the peers in `state`,

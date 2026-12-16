@@ -9,6 +9,7 @@ use std::{
 };
 
 use indexmap::IndexSet;
+use itertools::Itertools;
 use serde::{de, Deserialize, Deserializer};
 
 use tracing::Span;
@@ -42,7 +43,7 @@ mod peer_cache;
 mod tests;
 
 pub use cache_dir::CacheDir;
-pub(crate) use peer_cache::PeerCache;
+use peer_cache::PeerCache;
 
 /// The number of times Zebra will retry each initial peer's DNS resolution,
 /// before checking if any other initial peers have returned addresses.
@@ -74,7 +75,9 @@ const DEFAULT_TESTNET_PEERS: [&str; 3] = [
 pub(crate) struct InitialPeers {
     pub(crate) all: HashSet<PeerSocketAddr>,
     pub(crate) configured: HashSet<PeerSocketAddr>,
-    pub(crate) cache: PeerCache,
+    pub(crate) fallback: HashSet<PeerSocketAddr>,
+    /// Cached addresses in recovery order, including peers also returned by DNS.
+    pub(crate) cached: Vec<PeerSocketAddr>,
 }
 
 impl InitialPeers {
@@ -85,12 +88,14 @@ impl InitialPeers {
         self.all.extend(addresses);
     }
 
-    fn add_cache(&mut self, mut cache: PeerCache) {
-        // A seed result keeps its priority even if it is also an older cache entry.
-        cache.fallback.retain(|addr| !self.all.contains(addr));
-        self.all.extend(&cache.primary);
-        self.all.extend(&cache.fallback);
-        self.cache = cache;
+    fn add_cache(&mut self, cache: PeerCache) {
+        self.fallback = cache.fallback.difference(&self.all).copied().collect();
+        // Preserve the address book's tie-breaker for untried peers in each group.
+        self.cached
+            .extend(cache.primary.into_iter().sorted_unstable());
+        self.cached
+            .extend(cache.fallback.into_iter().sorted_unstable());
+        self.all.extend(&self.cached);
     }
 }
 
@@ -506,7 +511,7 @@ impl Config {
         let file = peer_cache_file.clone();
         let peer_list = match tokio::task::spawn_blocking(move || PeerCache::read(&file))
             .await
-            .expect("the peer cache reader should not panic")
+            .map_err(io::Error::other)?
         {
             Ok(peers) => peers,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(PeerCache::default()),
@@ -550,7 +555,8 @@ impl Config {
     /// Atomic writes avoid corrupting the cache if Zebra panics or crashes, or if multiple Zebra
     /// instances try to read and write the same cache file.
     pub async fn update_peer_cache(&self, peer_list: HashSet<PeerSocketAddr>) -> io::Result<()> {
-        self.write_peer_cache(peer_list, None).await
+        let canonical = peer_list.into_iter().map(canonical_peer_addr).collect();
+        self.write_peer_cache(canonical, None).await
     }
 
     /// Automatic refreshes carry forward unbanned addresses into unused slots.
@@ -577,7 +583,7 @@ impl Config {
             span.in_scope(|| PeerCache::persist(peer_cache_file, peer_list, fallback_bans))
         })
         .await
-        .expect("the peer cache writer should not panic")?;
+        .map_err(io::Error::other)??;
 
         info!(cached_ip_count = ?count, ?peer_cache_file, "updated cached peer IP addresses");
         metrics::counter!("zcash.net.peers.cache")

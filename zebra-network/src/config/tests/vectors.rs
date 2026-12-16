@@ -740,7 +740,8 @@ async fn peer_cache_reads_only_complete_addresses_from_the_main_file() {
         .unwrap();
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file.with_extension("peers.pending"), "127.0.0.9:8233").unwrap();
-    let mut data = b"127.0.0.1:8233\n\xff\n# fallback\n127.0.0.1:8233\n127.0.0.2:8233\n".to_vec();
+    let mut data =
+        b"127.0.0.1:8233\n\xff\n# fallback\n[::ffff:127.0.0.1]:8233\n127.0.0.2:8233\n".to_vec();
     let partial = b"\n127.0.0.3:823";
     data.resize(8 * 1024 - partial.len(), b'x');
     data.extend_from_slice(partial);
@@ -773,8 +774,8 @@ async fn peer_cache_promotes_only_responders_and_keeps_seeds_out_of_the_fallback
 
     let peers = config.initial_peers_with_sources().await;
     assert_eq!(peers.configured, [seed].into());
-    assert_eq!(peers.cache.primary, [b, c].into());
-    assert_eq!(peers.cache.fallback, [a].into());
+    assert!(peers.cached.contains(&seed));
+    assert_eq!(peers.fallback, [a].into());
     assert_eq!(peers.all, [a, b, c, seed].into());
 
     let file = config

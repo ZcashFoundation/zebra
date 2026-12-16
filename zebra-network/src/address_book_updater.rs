@@ -3,7 +3,6 @@
 
 use std::{
     cmp::max,
-    collections::HashSet,
     net::SocketAddr,
     sync::Arc,
     task::{Context, Poll},
@@ -22,7 +21,6 @@ use tracing::{Instrument, Level, Span};
 
 use crate::{
     address_book::AddressMetrics,
-    address_book_peers::AddressBookPeers,
     meta_addr::{MetaAddr, MetaAddrChange},
     AddressBook, BanList, BoxError, Config, PeerSocketAddr,
 };
@@ -50,8 +48,8 @@ pub struct AddressBookUpdater;
 #[error("all address book updater senders are closed")]
 pub struct AllAddressBookUpdaterSendersClosed;
 
-/// Ordered groups of addresses to try before ordinary reconnection candidates.
-pub(crate) type ReconnectPriority = Arc<[HashSet<PeerSocketAddr>]>;
+/// Addresses to try in order before ordinary reconnection candidates.
+pub(crate) type ReconnectPriority = Arc<[PeerSocketAddr]>;
 
 /// A request to the address book updater task.
 #[derive(Clone, Debug)]
@@ -69,14 +67,8 @@ pub enum AddressBookRequest {
     ///
     /// Because the address book updater serves one request at a time,
     /// concurrent `NextReconnectPeer` requests never return the same peer.
-    NextReconnectPeer,
-
-    /// Return the peers that are considered alive, in connection order.
-    //
-    // Hot reads like `getpeerinfo` currently use the shared address book
-    // handle instead of this request, so they stay off the write queue.
-    #[allow(dead_code)]
-    RecentlyLivePeers,
+    /// Priority addresses are tried in order before other eligible candidates.
+    NextReconnectPeer(ReconnectPriority),
 
     /// Return the peers that should be written to the peer cache on disk.
     CacheablePeers,
@@ -87,11 +79,6 @@ pub enum AddressBookRequest {
     /// The returned count is a snapshot: candidates can become ready or be
     /// attempted by other tasks immediately afterwards.
     ReadyPeerCount,
-
-    /// Choose the next reconnection candidate, preferring eligible addresses in
-    /// the first available group, and mark it as
-    /// [`AttemptPending`](crate::PeerAddrState::AttemptPending) atomically.
-    NextReconnectPeerWithPriority(ReconnectPriority),
 }
 
 /// A response from the address book updater task.
@@ -111,10 +98,6 @@ pub enum AddressBookResponse {
     /// [`AttemptPending`](crate::PeerAddrState::AttemptPending),
     /// or `None` if no peers are ready for a connection attempt.
     NextReconnectPeer(Option<MetaAddr>),
-
-    /// The peers returned by [`RecentlyLivePeers`](AddressBookRequest::RecentlyLivePeers).
-    #[allow(dead_code)]
-    Peers(Vec<MetaAddr>),
 
     /// Read the bans and responders together so a banned group can't re-enter via the fallback.
     CacheablePeers { peers: Vec<MetaAddr>, bans: BanList },
@@ -237,20 +220,11 @@ impl AddressBookHandler {
                 AddressBookResponse::Extended
             }
 
-            AddressBookRequest::NextReconnectPeer => {
-                // Choose the next candidate, and mark it as `AttemptPending`,
-                // in a single atomic request.
+            AddressBookRequest::NextReconnectPeer(priority) => {
                 let next_peer = address_book
-                    .reconnection_peers(Instant::now(), Utc::now())
-                    .next()
-                    .map(|next_peer| MetaAddr::new_reconnect(next_peer.addr));
-                let next_peer = next_peer.and_then(|change| address_book.update(change));
-
+                    .next_reconnection_peer(&priority, Instant::now(), Utc::now())
+                    .and_then(|addr| address_book.update(MetaAddr::new_reconnect(addr)));
                 AddressBookResponse::NextReconnectPeer(next_peer)
-            }
-
-            AddressBookRequest::RecentlyLivePeers => {
-                AddressBookResponse::Peers(address_book.recently_live_peers(Utc::now()))
             }
 
             AddressBookRequest::CacheablePeers => AddressBookResponse::CacheablePeers {
@@ -264,23 +238,6 @@ impl AddressBookHandler {
                     .count();
 
                 AddressBookResponse::ReadyPeerCount(ready_peer_count)
-            }
-
-            AddressBookRequest::NextReconnectPeerWithPriority(priority_addrs) => {
-                let instant_now = Instant::now();
-                let chrono_now = Utc::now();
-                let next_peer = address_book
-                    .preferred_reconnection_peer(&priority_addrs, instant_now, chrono_now)
-                    .or_else(|| {
-                        address_book
-                            .reconnection_peers(instant_now, chrono_now)
-                            .next()
-                            .map(|peer| peer.addr)
-                    })
-                    .map(MetaAddr::new_reconnect);
-                let next_peer = next_peer.and_then(|change| address_book.update(change));
-
-                AddressBookResponse::NextReconnectPeer(next_peer)
             }
         }
     }

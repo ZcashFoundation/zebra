@@ -13,6 +13,7 @@ use std::{
 };
 
 use futures::{future::FutureExt, sink::SinkExt, stream::StreamExt, TryFutureExt};
+use itertools::Itertools;
 use rand::seq::SliceRandom;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -360,7 +361,7 @@ where
     (peer_set, address_book, misbehavior_tx, block_advertiser)
 }
 
-/// Outbound connections and priority groups passed to the crawler at startup.
+/// Outbound connections and untried bootstrap peers passed to the crawler at startup.
 #[derive(Debug)]
 struct InitialConnections {
     active: ActiveConnectionCounter,
@@ -390,19 +391,6 @@ where
 {
     let peers = config.initial_peers_with_sources().await;
     let initial_peers = select_initial_peers(&config, &peers, &address_book_service).await;
-    let untried = if peers.cache.fallback.is_empty() {
-        ReconnectPriority::default()
-    } else {
-        let mut groups = [peers.configured, peers.cache.primary, peers.cache.fallback];
-        for group in &mut groups {
-            group.retain(|addr| !initial_peers.contains(addr));
-        }
-        groups
-            .into_iter()
-            .filter(|group| !group.is_empty())
-            .collect()
-    };
-
     let mut handshake_success_total: usize = 0;
     let mut handshake_error_total: usize = 0;
 
@@ -428,7 +416,7 @@ where
     // Seed attempts belong to this task, including when initialization is cancelled.
     let network = config.network.clone();
     let mut handshakes = JoinSet::new();
-    for (i, addr) in initial_peers.into_iter().enumerate() {
+    for (i, addr) in initial_peers.iter().copied().enumerate() {
         let connection_tracker = active_outbound_connections.track_connection();
         let req = OutboundConnectorRequest {
             addr,
@@ -544,6 +532,19 @@ where
         "finished connecting to initial seed and disk cache peers"
     );
 
+    // Give untried configured and cached peers a chance before retrying failed seeds.
+    let untried = if active_outbound_connections.open_count() == 0 {
+        peers
+            .configured
+            .into_iter()
+            .sorted_unstable()
+            .chain(peers.cached)
+            .filter(|addr| !initial_peers.contains(addr))
+            .unique()
+            .collect()
+    } else {
+        Arc::default()
+    };
     Ok(InitialConnections {
         active: active_outbound_connections,
         untried,
@@ -577,7 +578,7 @@ async fn select_initial_peers(
 
     for &peer_addr in &peers.all {
         let source = AttributePreference::preferred_from(peers.configured.contains(&peer_addr));
-        let fallback = peers.cache.fallback.contains(&peer_addr);
+        let fallback = peers.fallback.contains(&peer_addr);
         let preference = PeerPreference::new(peer_addr, config.network.clone());
 
         match preference {
@@ -1202,13 +1203,7 @@ where
     let has_initial_peer_sources = !config.initial_peer_hostnames().is_empty()
         || (config.cache_dir.is_enabled() && !config.network.local_initial_peers_only());
     let mut last_initial_peer_readd: Option<Instant> = None;
-    // If startup left us disconnected, try the remaining configured and
-    // cached peers before immediately retrying the same seed addresses.
-    let mut recovered_initial_peers = if active_outbound_connections.open_count() == 0 {
-        initial_connections.untried
-    } else {
-        Arc::default()
-    };
+    let mut recovered_initial_peers = initial_connections.untried;
     let mut disconnected_since: Option<Instant> =
         (active_outbound_connections.open_count() == 0).then(Instant::now);
 
@@ -1448,11 +1443,7 @@ where
             }) => {
                 // Prioritize eligible recovered initial peers ahead of untried gossiped
                 // peers on subsequent outbound dials until an outbound peer connects.
-                recovered_initial_peers = if recovered_peers.is_empty() {
-                    Arc::default()
-                } else {
-                    Arc::from([recovered_peers])
-                };
+                recovered_initial_peers = recovered_peers.into_iter().sorted_unstable().collect();
 
                 // Recompute spare capacity after DNS resolution finishes so dials that
                 // failed while resolving initial peers don't suppress recovery demand.

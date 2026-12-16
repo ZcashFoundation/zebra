@@ -60,9 +60,8 @@ built-in DNS seeders and the [peer cache](./run.md#reconnecting-to-peers-after-a
 Zebra selects public DNS results and recent responders before older cached
 addresses. Within each group, it prefers the network's default P2P port.
 All valid addresses stay in the address book. If no outbound connection
-succeeds and the cache includes older addresses, the crawler tries any
-remaining custom entries, recent responders, and older addresses, in that
-order, before retrying failed seeds.
+succeeds, the crawler tries remaining custom entries, recent responders,
+and older addresses, in that order, before retrying failed seeds.
 
 ### Typical Mainnet Network Usage
 

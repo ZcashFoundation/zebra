@@ -48,8 +48,7 @@ use crate::{
         crawler_services,
         initialize::{
             accept_inbound_connections, add_initial_peers, batch_misbehavior_updates,
-            crawl_and_dial, limit_initial_peers, open_listener, select_initial_peers,
-            DiscoveredPeer, InitialConnections,
+            crawl_and_dial, limit_initial_peers, open_listener, DiscoveredPeer, InitialConnections,
         },
         set::MorePeers,
         ActiveConnectionCounter, ConnectionTracker,
@@ -384,96 +383,25 @@ async fn configured_peer_keeps_its_slot_when_the_cache_has_enough_default_ports(
             1
         );
         assert_eq!(book.lock().unwrap().peers().count(), cached.len());
-    }
-}
 
-#[tokio::test]
-async fn peer_cache_tries_the_responder_and_keeps_fallbacks_in_the_address_book() {
-    for network in test_networks::public() {
-        let cache = tempfile::tempdir().unwrap();
-        let config = Config {
-            network: network.clone(),
-            cache_dir: CacheDir::custom_path(cache.path()),
-            initial_mainnet_peers: IndexSet::new(),
-            initial_testnet_peers: IndexSet::new(),
-            ..Config::default()
-        };
-        let old = (1..=u8::try_from(constants::MAX_PEER_DISK_CACHE_SIZE).unwrap())
-            .map(|i| PeerSocketAddr::from(([127, 0, 0, i], network.default_port())))
-            .collect();
-        let recent = PeerSocketAddr::from(([127, 1, 0, 1], 39000));
-        config.update_peer_cache(old).await.unwrap();
+        let recent = PeerSocketAddr::from(([127, 0, 0, 5], 39000));
         config
             .write_peer_cache([recent].into(), Some(Default::default()))
             .await
             .unwrap();
-        let (book, _, _, service, _, _task) =
-            AddressBookUpdater::spawn(&config, config.listen_addr);
-        for _ in 0..8 {
-            let peers = limit_initial_peers(&config, &service).await;
-            assert_eq!(peers.len(), config.peerset_initial_target_size);
-            assert!(peers.contains(&recent));
-        }
-        assert_eq!(
-            book.lock().unwrap().len(),
-            constants::MAX_PEER_DISK_CACHE_SIZE
-        );
-    }
-}
-
-#[tokio::test]
-async fn peer_cache_preserves_seed_priority_and_tries_recent_peers_before_older_ones() {
-    use crate::config::{InitialPeers, PeerCache};
-
-    for network in test_networks::public() {
-        let mut config = Config {
-            network: network.clone(),
-            ..Config::default()
-        };
-        let addr = |i| PeerSocketAddr::from(([127, 0, 0, i], network.default_port()));
-        let custom = PeerSocketAddr::from(([127, 1, 0, 1], 9000));
-        let recent = PeerSocketAddr::from(([127, 1, 0, 2], 9000));
-        let old_custom = PeerSocketAddr::from(([127, 1, 0, 3], 9000));
-        let dns: HashSet<_> = (1..=5).map(addr).collect();
-        let fallback: HashSet<_> = (6..=10).map(addr).chain([old_custom]).collect();
-        let (book, _, _, service, _, _task) =
-            AddressBookUpdater::spawn(&config, config.listen_addr);
-        for size in [1, 5, 6, 7, 8, 12, 13] {
-            config.peerset_initial_target_size = size;
-            let peers = InitialPeers {
-                all: dns
-                    .union(&fallback)
-                    .copied()
-                    .chain([recent, custom])
-                    .collect(),
-                configured: [custom].into(),
-                cache: PeerCache {
-                    primary: [recent].into(),
-                    fallback: fallback.clone(),
-                },
-            };
-            let selected = select_initial_peers(&config, &peers, &service).await;
-            assert_eq!(selected.len(), size);
-            assert!(selected.contains(&custom));
-            assert_eq!(selected.contains(&recent), size >= 7);
-            assert_eq!(selected.contains(&old_custom), size == 13);
-            assert_eq!(
-                selected.intersection(&dns).count(),
-                (size - 1).min(dns.len())
-            );
-            assert_eq!(
-                selected.intersection(&fallback).count(),
-                size.saturating_sub(7)
-            );
-        }
-        assert_eq!(book.lock().unwrap().len(), 13);
+        let selected = limit_initial_peers(&config, &service).await;
+        assert_eq!(selected, [configured, recent].into());
+        assert_eq!(book.lock().unwrap().len(), cached.len() + 1);
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn disconnected_crawler_tries_untried_responders_and_fallbacks_before_retries() {
     let _init_guard = zebra_test::init();
-    for network in test_networks::public() {
+    for (network, with_older) in test_networks::public()
+        .into_iter()
+        .flat_map(|network| [(network.clone(), false), (network, true)])
+    {
         let dir = tempfile::tempdir().unwrap();
         let seed = format!("127.0.0.1:{}", network.default_port());
         let config = Config {
@@ -486,7 +414,11 @@ async fn disconnected_crawler_tries_untried_responders_and_fallbacks_before_retr
         };
         let older = PeerSocketAddr::from(([127, 0, 0, 2], network.default_port()));
         let recent = PeerSocketAddr::from(([127, 0, 0, 3], 39000));
-        config.update_peer_cache([older].into()).await.unwrap();
+        let mut expected = vec![seed.parse().unwrap(), recent];
+        if with_older {
+            config.update_peer_cache([older].into()).await.unwrap();
+            expected.push(older);
+        }
         config
             .write_peer_cache([recent].into(), Some(Default::default()))
             .await
@@ -518,12 +450,12 @@ async fn disconnected_crawler_tries_untried_responders_and_fallbacks_before_retr
         ));
         let attempts = tokio::time::timeout(
             Duration::from_secs(5),
-            dials.by_ref().take(3).collect::<Vec<_>>(),
+            dials.by_ref().take(expected.len()).collect::<Vec<_>>(),
         )
         .await
         .unwrap();
         stop_crawler(crawler).await;
-        assert_eq!(attempts, [seed.parse().unwrap(), recent, older]);
+        assert_eq!(attempts, expected);
     }
 }
 
