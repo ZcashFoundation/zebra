@@ -493,8 +493,8 @@ jobs:
     steps:
       # A test failed when the `Result of <test_id> test` step of zfnd-deploy-integration-tests-gcp.yml
       # failed, or was cancelled by the job timeout while zebrad was still running.
-      # Testnet tip jobs and the `success` roll-up jobs are left out: Testnet failures are expected,
-      # and the roll-ups only repeat the failures of the jobs they summarize.
+      # Testnet tip jobs and the `deployment success` roll-up jobs are left out: Testnet failures
+      # are expected, and the roll-ups only repeat the failures of the jobs they summarize.
       - name: Classify the failure
         id: classify
         # `bash` sets `pipefail`, so a failed job query stops the step instead of classifying as `infra`.
@@ -509,7 +509,7 @@ jobs:
             "repos/${REPOSITORY}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs" \
             --jq '.jobs[]
               | select(.conclusion == "failure")
-              | select(.name | test("(^| / )(Testnet tip disk|e2e::testnet::tip::)|deployment success$|(^| / )end-to-end tests success$") | not)' \
+              | select(.name | test("(^| / )(Testnet tip disk|e2e::testnet::tip::)|deployment success$") | not)' \
             | jq -s .)
 
           if jq -e 'any(.[].steps[];
@@ -531,30 +531,3 @@ jobs:
           # If there is already an open issue with this label, any failures become comments on that issue.
           always-create-new-issue: false
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-  e2e-tests-success:
-    name: end-to-end tests success
-    runs-on: ubuntu-26.04
-    # A gate that failed, rather than skipped, must still fail this check.
-    if: ${{ !cancelled() && needs.gate.result != 'skipped' }}
-    needs:
-      - gate
-      - build
-      - list-tests
-      - get-available-disks
-      - get-available-disks-testnet
-      - checkpoint-builder
-      - mainnet-tip-builder
-      - testnet-tip-builder
-      - mainnet-lwd-cache-builder
-      - checkpoint-readers
-      - mainnet-tip-readers
-      - mainnet-tip-lwd-readers
-      - testnet-tip-readers
-    timeout-minutes: 30
-    steps:
-      - name: Decide whether the needed jobs succeeded or failed
-        uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
-        with:
-          allowed-skips: checkpoint-builder,mainnet-tip-builder,testnet-tip-builder,mainnet-lwd-cache-builder,checkpoint-readers,mainnet-tip-readers,mainnet-tip-lwd-readers,testnet-tip-readers
-          jobs: ${{ toJSON(needs) }}

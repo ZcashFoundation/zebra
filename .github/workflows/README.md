@@ -276,7 +276,7 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Delete GCP resources** (`zfnd-delete-gcp-resources.yml`): Cleanup utilities
 - Helper scripts in `.github/workflows/scripts/` used by the above
 
-Required-check workflows follow a `changes` (paths-filter) + gated workers + aggregator pattern. File-to-workflow mapping lives in [`.github/path-filters.yml`](../path-filters.yml). The aggregator job ID matches the workflow basename and the GitHub ruleset context (`lint`, `unit-tests`, `test-crates`, ...). See [`book/src/dev/continuous-integration.md`](../../book/src/dev/continuous-integration.md).
+Required-check workflows follow a `changes` (paths-filter) + gated workers + aggregator pattern. File-to-workflow mapping lives in [`.github/path-filters.yml`](../path-filters.yml). The aggregator job ID matches the workflow basename and the GitHub ruleset context (`lint`, `unit-tests`, `test-crates`, ...). See [`book/src/dev/continuous-integration.md`](../../book/src/dev/continuous-integration.md). Workflows that are not required checks filter with native `on.pull_request.paths` instead and have no aggregator.
 
 ## Test Execution Strategy
 

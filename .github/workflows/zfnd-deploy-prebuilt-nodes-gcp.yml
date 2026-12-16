@@ -536,18 +536,6 @@ jobs:
           gcloud logging read "logName=\"projects/${GCP_PROJECT}/logs/cos_containers\" AND resource.labels.instance_id=\"${INSTANCE_ID}\"" \
             --freshness=2h --limit=50 --format='value(jsonPayload.message)' | tac || true
 
-  deploy-nodes-success:
-    name: Deploy nodes success
-    runs-on: ubuntu-26.04
-    if: ${{ !cancelled() && needs.deploy-nodes.result != 'skipped' }}
-    needs: [validate, get-disk-name-mainnet, get-disk-name-testnet, ensure-health-checks, deploy-nodes]
-    timeout-minutes: 1
-    steps:
-      - uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
-        with:
-          jobs: ${{ toJSON(needs) }}
-          allowed-skips: get-disk-name-mainnet, get-disk-name-testnet
-
   # Sentry only creates bare releases from events, and its GitHub integration never
   # records deploys or release commits, so record both here. Dev deploys come from
   # arbitrary branches and are not recorded.
