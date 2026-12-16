@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Fixed
+body: Fixed `AddressBook::cacheable` to return only recent outbound responders and prioritize live peers before the cache size limit is applied.
+time: 2026-12-16T13:42:33.420964654Z

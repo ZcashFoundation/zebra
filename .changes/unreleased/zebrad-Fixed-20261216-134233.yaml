@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Fixed a startup issue where addresses Zebra had never reached could displace responsive peers in the cache.
+time: 2026-12-16T13:42:33.423616218Z

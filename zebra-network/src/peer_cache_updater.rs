@@ -8,7 +8,7 @@ use tower::ServiceExt;
 
 use crate::{
     address_book_updater::{AddressBookRequest, AddressBookResponse, AddressBookService},
-    constants::{DNS_LOOKUP_TIMEOUT, PEER_DISK_CACHE_UPDATE_INTERVAL},
+    constants::{DNS_LOOKUP_TIMEOUT, MAX_PEER_DISK_CACHE_SIZE, PEER_DISK_CACHE_UPDATE_INTERVAL},
     meta_addr::MetaAddr,
     BoxError, Config,
 };
@@ -29,7 +29,8 @@ pub async fn peer_cache_updater(
     loop {
         // Ignore errors because updating the cache is optional.
         // Errors are already logged by the functions we're calling.
-        wrote_cache |= update_peer_cache_once(&config, &mut address_book_service)
+        let first_update = !wrote_cache;
+        wrote_cache |= update_peer_cache_once(&config, &mut address_book_service, first_update)
             .await
             .unwrap_or(false);
 
@@ -73,15 +74,18 @@ async fn initial_update_interval(config: &Config) -> Duration {
 pub async fn update_peer_cache_once(
     config: &Config,
     address_book_service: &mut AddressBookService,
+    first_update: bool,
 ) -> io::Result<bool> {
+    // Choose the cache members before the unordered set discards their preference order.
     let peer_list: std::collections::HashSet<_> = cacheable_peers(address_book_service)
         .await?
-        .iter()
+        .into_iter()
+        .take(MAX_PEER_DISK_CACHE_SIZE)
         .map(|meta_addr| meta_addr.addr)
         .collect();
     let has_peers = !peer_list.is_empty();
 
-    config.update_peer_cache(peer_list).await?;
+    config.write_peer_cache(peer_list, first_update).await?;
 
     Ok(has_peers)
 }

@@ -4,6 +4,7 @@ use std::{
     collections::HashSet,
     io::{self, ErrorKind},
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -151,7 +152,8 @@ pub struct Config {
     ///
     /// # Functionality
     ///
-    /// The peer cache is a list of the addresses of some recently useful peers.
+    /// Zebra saves up to 75 outbound peers that responded directly within the
+    /// last three hours. It keeps the previous cache if none qualify.
     ///
     /// For privacy reasons, the cache does *not* include any other information about peers,
     /// such as when they were connected to the node.
@@ -160,7 +162,7 @@ pub struct Config {
     /// - reliability: if DNS or the Zcash DNS seeders are unavailable or broken
     /// - security: if DNS is compromised with malicious peers
     ///
-    /// If you delete it, Zebra will replace it with a fresh set of peers from the DNS seeders.
+    /// If you delete it, Zebra uses its configured seeds to find peers again.
     ///
     /// # Defaults
     ///
@@ -187,14 +189,16 @@ pub struct Config {
     /// address book. These lists are stored in `network/mainnet.peers` and
     /// `network/testnet.peers` files, underneath the `cache_dir` path.
     ///
-    /// Previous peer lists are automatically loaded at startup, and used to populate the
-    /// initial peer set and address book.
+    /// If the first nonempty update after startup would shrink a larger cache below
+    /// the initial peer target, Zebra saves the new addresses in a temporary
+    /// `.peers.pending` file. A restart can use both lists until the next
+    /// nonempty update replaces them with recent responders.
     pub cache_dir: CacheDir,
 
     /// The initial target size for the peer set.
     ///
-    /// Also used to limit the number of inbound and outbound connections made by Zebra,
-    /// and the size of the cached peer list.
+    /// Also used to limit inbound and outbound connections and to decide
+    /// whether to keep a larger peer cache during startup.
     ///
     /// If you have a slow network connection, and Zebra is having trouble
     /// syncing, try reducing the peer set size. You can also reduce the peer
@@ -464,7 +468,7 @@ impl Config {
         }
     }
 
-    /// Returns the addresses in the peer list cache file, if available.
+    /// Returns cached addresses, including any pending startup update.
     pub async fn load_peer_cache(&self) -> io::Result<HashSet<PeerSocketAddr>> {
         let Some(peer_cache_file) = self.cache_dir.peer_cache_file_path(&self.network) else {
             return Ok(HashSet::new());
@@ -486,22 +490,19 @@ impl Config {
             }
         };
 
-        // Skip and log addresses that don't parse, and automatically deduplicate using the HashSet.
-        // (These issues shouldn't happen unless users modify the file.)
-        let peer_list: HashSet<PeerSocketAddr> = peer_list
-            .lines()
-            .filter_map(|peer| {
-                peer.parse()
-                    .map_err(|peer_parse_error| {
-                        info!(
-                            ?peer_parse_error,
-                            "invalid peer address in cached peer list, skipping"
-                        );
-                        peer_parse_error
-                    })
-                    .ok()
-            })
-            .collect();
+        let mut peer_list = parse_cached_peers(&peer_list);
+        // Keep new responders if the two lists together exceed the cache limit.
+        if let Ok(pending) =
+            fs::read_to_string(peer_cache_file.with_extension("peers.pending")).await
+        {
+            let recent = parse_cached_peers(&pending);
+            peer_list = recent
+                .iter()
+                .chain(peer_list.difference(&recent))
+                .take(MAX_PEER_DISK_CACHE_SIZE)
+                .copied()
+                .collect();
+        }
 
         // This log is needed for user debugging, but it's annoying during tests.
         #[cfg(not(test))]
@@ -534,6 +535,15 @@ impl Config {
     /// Atomic writes avoid corrupting the cache if Zebra panics or crashes, or if multiple Zebra
     /// instances try to read and write the same cache file.
     pub async fn update_peer_cache(&self, peer_list: HashSet<PeerSocketAddr>) -> io::Result<()> {
+        self.write_peer_cache(peer_list, false).await
+    }
+
+    /// Preserve a larger fallback for one refresh while discovery is still starting.
+    pub(crate) async fn write_peer_cache(
+        &self,
+        peer_list: HashSet<PeerSocketAddr>,
+        first_update: bool,
+    ) -> io::Result<()> {
         let Some(peer_cache_file) = self.cache_dir.peer_cache_file_path(&self.network) else {
             return Ok(());
         };
@@ -557,35 +567,65 @@ impl Config {
         // Sort to destroy any peer order, which could leak peer connection times.
         // (Currently the HashSet argument does this as well.)
         peer_list.sort();
-        // Make a newline-separated list
-        let peer_data = peer_list.join("\n");
-
-        // Write the peer cache file atomically so the cache is not corrupted if Zebra shuts down
-        // or crashes.
+        let count = peer_list.len();
+        let sparse_start = first_update && count < self.peerset_initial_target_size;
         let span = Span::current();
-        let write_result = tokio::task::spawn_blocking(move || {
-            span.in_scope(move || atomic_write(peer_cache_file, peer_data.as_bytes()))
+        let peer_cache_file = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| persist_peer_cache(peer_cache_file, &peer_list, sparse_start))
         })
         .await
         .expect("could not write the peer cache file")?;
 
-        match write_result {
-            Ok(peer_cache_file) => {
-                info!(
-                    cached_ip_count = ?peer_list.len(),
-                    ?peer_cache_file,
-                    "updated cached peer IP addresses"
-                );
+        info!(
+            cached_ip_count = ?count,
+            ?peer_cache_file,
+            "updated cached peer IP addresses"
+        );
 
-                metrics::counter!("zcash.net.peers.cache").increment(
-                    u64::try_from(peer_list.len()).expect("a peer address count fits in u64"),
-                );
+        metrics::counter!("zcash.net.peers.cache")
+            .increment(u64::try_from(count).expect("a peer address count fits in u64"));
 
-                Ok(())
-            }
-            Err(error) => Err(error.error),
+        Ok(())
+    }
+}
+
+fn persist_peer_cache(file: PathBuf, peers: &[String], sparse_start: bool) -> io::Result<PathBuf> {
+    let data = peers.join("\n");
+    let pending = file.with_extension("peers.pending");
+
+    // Keep both sets available across a restart without copying unverified
+    // addresses into the new cache. An existing pending file ends this grace period.
+    if sparse_start
+        && !pending.try_exists()?
+        && std::fs::read_to_string(&file)
+            .is_ok_and(|old| parse_cached_peers(&old).len() > peers.len())
+    {
+        return atomic_write(pending, data.as_bytes())?.map_err(|error| error.error);
+    }
+
+    let written = atomic_write(file, data.as_bytes())?.map_err(|error| error.error)?;
+    if let Err(error) = std::fs::remove_file(pending) {
+        if error.kind() != ErrorKind::NotFound {
+            warn!(?error, "could not remove pending peer cache");
         }
     }
+    Ok(written)
+}
+
+fn parse_cached_peers(contents: &str) -> HashSet<PeerSocketAddr> {
+    contents
+        .lines()
+        .filter_map(|peer| {
+            peer.parse()
+                .inspect_err(|peer_parse_error| {
+                    info!(
+                        ?peer_parse_error,
+                        "invalid peer address in cached peer list, skipping"
+                    );
+                })
+                .ok()
+        })
+        .collect()
 }
 
 impl Default for Config {

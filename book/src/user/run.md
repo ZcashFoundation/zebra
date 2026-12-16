@@ -34,6 +34,18 @@ in the [ZebradConfig documentation][config-options].
 [config-options]: https://docs.rs/zebrad/latest/zebrad/config/struct.ZebradConfig.html
 [config-locations]: https://docs.rs/dirs/latest/dirs/fn.preference_dir.html
 
+### Reconnecting to Peers After a Restart
+
+Zebra combines addresses from its configured seeds and its local peer cache.
+The cache helps Zebra reconnect when DNS seeders are unavailable. By default,
+Zebra saves up to 75 outbound peers that responded directly in the last three
+hours. If none qualify, Zebra keeps the previous cache.
+
+If the first nonempty update would shrink the cache below
+`network.peerset_initial_target_size`, Zebra saves the new addresses in a
+temporary `.peers.pending` file alongside the existing `.peers` file. A restart
+can use both lists. The next nonempty update replaces them with recent responders.
+
 ### Configuring Progress Bars
 
 Configure `tracing.progress_bar` in your `zebrad.toml` to show key metrics in

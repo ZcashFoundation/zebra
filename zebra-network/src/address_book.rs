@@ -2,7 +2,8 @@
 //! seen, and what services they provide.
 
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Instant,
@@ -335,27 +336,42 @@ impl AddressBook {
         peers
     }
 
-    /// Get the active addresses in `self`, in preferred caching order,
-    /// excluding our local listener address.
+    /// Returns outbound peers that responded directly within the last three hours.
+    ///
+    /// Recently live peers come first, followed by other responders in order of
+    /// most recent response. When the cache would overflow, prefer distinct IP
+    /// groups within each class before using alternate addresses.
     pub fn cacheable(&self, now: chrono::DateTime<Utc>) -> Vec<MetaAddr> {
         let _guard = self.span.enter();
 
-        let peers = self.by_addr.clone();
-
-        // Get peers in preferred order, then keep the recently active ones
-        peers
+        // A gossiped last-seen time is useful for discovery but does not establish reachability.
+        let (mut live, mut other): (Vec<_>, Vec<_>) = self
+            .by_addr
             .values()
-            // # Security
-            //
-            // Remove peers that:
-            //   - last responded more than three hours ago, or
-            //   - haven't responded yet but were reported last seen more than three hours ago
-            //
-            // This prevents Zebra from caching nodes that are likely unreachable,
-            // which improves startup time and reliability.
-            .filter(|addr| !addr.is_inbound() && addr.is_active_for_gossip(now))
-            .cloned()
-            .collect()
+            .filter(|peer| {
+                !peer.is_inbound()
+                    && peer.last_response().is_some_and(|time| {
+                        time.saturating_elapsed(now) <= constants::MAX_PEER_ACTIVE_FOR_GOSSIP
+                    })
+                    && peer.last_known_info_is_valid_for_outbound(&self.network)
+            })
+            .partition(|peer| peer.was_recently_live(now));
+
+        let over_limit = live.len() + other.len() > constants::MAX_PEER_DISK_CACHE_SIZE;
+        let mut groups = HashSet::new();
+        for peers in [&mut live, &mut other] {
+            peers.sort_by_key(|peer| Reverse(peer.last_response()));
+            if over_limit {
+                let alternatives: Vec<_> = peers
+                    .extract_if(.., |peer| {
+                        !groups.insert(connection_limit_key(peer.addr().ip()))
+                    })
+                    .collect();
+                peers.extend(alternatives);
+            }
+        }
+
+        live.into_iter().chain(other).cloned().collect()
     }
 
     /// Look up `addr` in the address book, and return its [`MetaAddr`].

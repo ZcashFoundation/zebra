@@ -94,14 +94,14 @@ async fn address_book_service_serves_all_request_variants() {
         "all gossiped peers should be ready for a connection attempt: {response:?}",
     );
 
-    // Recently gossiped peers are cacheable.
+    // Gossip makes a peer a candidate, but only a direct response makes it cacheable.
     let response = address_book_service
         .clone()
         .oneshot(AddressBookRequest::CacheablePeers)
         .await
         .expect("service should be running");
     match response {
-        AddressBookResponse::Peers(peers) => assert_eq!(peers.len(), 3),
+        AddressBookResponse::Peers(peers) => assert!(peers.is_empty()),
         other => panic!("unexpected response variant: {other:?}"),
     }
 
