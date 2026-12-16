@@ -54,10 +54,14 @@ to your public IP so peers can discover it.
 
 When Zebra has more initial peers than connection slots, it selects peers from
 your custom entries in `network.initial_mainnet_peers` or
-`network.initial_testnet_peers` first. It fills any remaining slots from the
-built-in DNS seeders and the peer cache. Within each group, Zebra prefers the
-network's default P2P port. Other valid peers stay in the address book for
-later connections.
+`network.initial_testnet_peers` first. It fills the remaining slots from the
+built-in DNS seeders and the [peer cache](./run.md#reconnecting-to-peers-after-a-restart).
+
+Zebra selects public DNS results and recent responders before older cached
+addresses. Within each group, it prefers the network's default P2P port.
+All valid addresses stay in the address book. If no outbound connection
+succeeds, the crawler tries remaining custom entries, recent responders,
+and older addresses, in that order, before retrying failed seeds.
 
 ### Typical Mainnet Network Usage
 

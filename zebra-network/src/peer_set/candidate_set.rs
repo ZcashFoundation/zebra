@@ -108,7 +108,9 @@ use futures::FutureExt;
 use tower::{Service, ServiceExt};
 
 use crate::{
-    address_book_updater::{AddressBookRequest, AddressBookResponse, AddressBookService},
+    address_book_updater::{
+        AddressBookRequest, AddressBookResponse, AddressBookService, ReconnectPriority,
+    },
     constants,
     types::MetaAddr,
     BoxError, Request, Response,
@@ -188,27 +190,16 @@ where
 pub(crate) async fn next_reconnect_peer(
     next_peer_service: &mut NextPeerService,
 ) -> Option<MetaAddr> {
-    next_reconnect_peer_request(next_peer_service, AddressBookRequest::NextReconnectPeer).await
+    next_reconnect_peer_with_priority(next_peer_service, Default::default()).await
 }
 
 /// Like [`next_reconnect_peer`], but prefers any eligible peer in `priority_addrs`
 /// ahead of other candidates while still sharing [`NextPeerService`]'s rate limiter.
 pub(crate) async fn next_reconnect_peer_with_priority(
     next_peer_service: &mut NextPeerService,
-    priority_addrs: std::sync::Arc<std::collections::HashSet<crate::PeerSocketAddr>>,
+    priority_addrs: ReconnectPriority,
 ) -> Option<MetaAddr> {
-    let request = if priority_addrs.is_empty() {
-        AddressBookRequest::NextReconnectPeer
-    } else {
-        AddressBookRequest::NextReconnectPeerWithPriority(priority_addrs)
-    };
-    next_reconnect_peer_request(next_peer_service, request).await
-}
-
-async fn next_reconnect_peer_request(
-    next_peer_service: &mut NextPeerService,
-    request: AddressBookRequest,
-) -> Option<MetaAddr> {
+    let request = AddressBookRequest::NextReconnectPeer(priority_addrs);
     // Atomically choose the next peer and mark it as `AttemptPending`,
     // in a single address book updater request.
     //

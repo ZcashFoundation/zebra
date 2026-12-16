@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Fixed
+body: Fixed `AddressBook::cacheable` to return only recent outbound responders and prefer distinct IPv4 addresses and IPv6 /64s when the cache would overflow.
+time: 2026-12-16T13:42:33.420964654Z
