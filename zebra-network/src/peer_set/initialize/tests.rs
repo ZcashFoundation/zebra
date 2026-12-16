@@ -10,6 +10,7 @@ impl super::InitialConnections {
         Self {
             active: super::ActiveConnectionCounter::new_counter(),
             untried: Default::default(),
+            dialed: Default::default(),
         }
     }
 }

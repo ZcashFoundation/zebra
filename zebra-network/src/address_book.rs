@@ -767,7 +767,7 @@ impl AddressBook {
     /// Try untried bootstrap peers before retries, using address book order within each group.
     pub(crate) fn next_reconnection_peer(
         &self,
-        priority: &[(PeerSocketAddr, usize)],
+        priority: &[(PeerSocketAddr, usize, bool)],
         instant_now: Instant,
         chrono_now: chrono::DateTime<Utc>,
     ) -> Option<PeerSocketAddr> {
@@ -775,10 +775,12 @@ impl AddressBook {
             |peer: &MetaAddr| self.is_reconnection_candidate(peer, instant_now, chrono_now);
         priority
             .iter()
-            .filter_map(|&(addr, group)| {
+            .filter_map(|&(addr, group, dialed_at_startup)| {
                 let (index, _, peer) = self.by_addr.get_full(&addr)?;
                 // Re-adding a failed seed resets its state but keeps the local attempt times.
-                let retry = peer.last_attempt().is_some() || peer.last_failure().is_some();
+                let retry = dialed_at_startup
+                    || peer.last_attempt().is_some()
+                    || peer.last_failure().is_some();
                 eligible(peer).then_some(((retry, group, index), peer))
             })
             .min_by_key(|(key, _)| *key)

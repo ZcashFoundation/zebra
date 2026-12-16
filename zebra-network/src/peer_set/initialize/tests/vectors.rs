@@ -480,6 +480,108 @@ async fn check_disconnected_dials(
     assert_eq!(attempts, expected, "startup={startup}, target={target}");
 }
 
+/// Startup dials don't record attempts in the address book. After a re-add, the crawler must
+/// still try untried cached peers before startup peers, and keep the startup peers eligible.
+#[tokio::test(start_paused = true)]
+async fn readded_startup_peers_wait_for_untried_peers_and_stay_eligible() {
+    let _init_guard = zebra_test::init();
+    for cached in [true, false] {
+        check_startup_peer_retries(cached).await;
+    }
+}
+
+async fn check_startup_peer_retries(cached: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let refused = PeerSocketAddr::from(([127, 0, 0, 1], 39001));
+    let silent = PeerSocketAddr::from(([127, 0, 0, 2], 39001));
+    let config = Config {
+        initial_mainnet_peers: [refused, silent]
+            .iter()
+            .map(|addr| addr.remove_socket_addr_privacy().to_string())
+            .collect(),
+        cache_dir: CacheDir::custom_path(dir.path()),
+        peerset_initial_target_size: 2,
+        network: Mainnet,
+        ..Config::default()
+    };
+    let limit = config.peerset_outbound_connection_limit();
+
+    // Slow cached peers hold every outbound slot until after the re-add, so the crawler can't
+    // dial the startup peers again first.
+    let slow: Vec<_> = (1..=limit)
+        .map(|i| PeerSocketAddr::from(([127, 0, 1, u8::try_from(i).unwrap()], 39000)))
+        .collect();
+    let untried = PeerSocketAddr::from(([127, 0, 2, 1], 39000));
+    let mut expected = Vec::new();
+    if cached {
+        config
+            .update_peer_cache(slow.iter().copied().collect())
+            .await
+            .unwrap();
+        expected.extend(slow.iter().copied().chain([untried]));
+    }
+    expected.extend([refused, silent]);
+
+    let (_, _, changes, service, _, _task) = AddressBookUpdater::spawn(&config, config.listen_addr);
+    let (dial_tx, mut dials) = mpsc::unbounded();
+    let connector = service_fn(move |req: OutboundConnectorRequest| {
+        let _ = dial_tx.unbounded_send(req.addr);
+        let tracker = req.connection_tracker;
+        let addr = req.addr;
+        async move {
+            let _tracker = tracker;
+            if addr == refused {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+            } else if addr == silent {
+                futures::future::pending::<()>().await;
+            } else if addr != untried {
+                tokio::time::sleep(constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL * 2).await;
+            }
+            Err::<DiscoveredPeer, BoxError>("test peer closed the connection".into())
+        }
+    });
+
+    // Like `init()`, time out startup handshakes, so the silent peer fails with a timeout.
+    let startup =
+        tower::timeout::TimeoutLayer::new(constants::HANDSHAKE_TIMEOUT).layer(connector.clone());
+    let (tx, _rx) = mpsc::channel(limit);
+    let initial = add_initial_peers(config.clone(), startup, tx.clone(), service.clone())
+        .await
+        .unwrap();
+    let startup_dials = [dials.next().await.unwrap(), dials.next().await.unwrap()];
+    assert_eq!(
+        HashSet::from(startup_dials),
+        HashSet::from([refused, silent])
+    );
+    if cached {
+        // Only the re-add loads this peer, so dialing it shows the re-add ran.
+        let peers = slow.iter().copied().chain([untried]).collect();
+        config.update_peer_cache(peers).await.unwrap();
+    }
+
+    let (demand_tx, demand_rx) = mpsc::channel(limit);
+    let empty =
+        service_fn(|_: Request| async { Err::<Response, BoxError>("no active peers".into()) });
+    let (next, crawl) = crawler_services(service.clone(), empty);
+    let crawler = tokio::spawn(crawl_and_dial(
+        config, demand_tx, demand_rx, next, crawl, service, connector, tx, initial, changes,
+    ));
+    // Without other candidates, the crawler retries the startup peers before any re-add.
+    let wait = if cached {
+        constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL * 3
+    } else {
+        constants::MIN_INITIAL_PEER_RECOVERY_INTERVAL / 2
+    };
+    let attempts = tokio::time::timeout(
+        wait,
+        dials.by_ref().take(expected.len()).collect::<Vec<_>>(),
+    )
+    .await
+    .unwrap();
+    stop_crawler(crawler).await;
+    assert_eq!(attempts, expected, "cached={cached}");
+}
+
 /// Test the crawler with an outbound peer limit of zero peers, and a connector that panics.
 #[tokio::test(start_paused = true)]
 async fn crawler_peer_limit_zero_connect_panic() {

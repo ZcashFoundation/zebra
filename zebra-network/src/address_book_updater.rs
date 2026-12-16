@@ -48,8 +48,9 @@ pub struct AddressBookUpdater;
 #[error("all address book updater senders are closed")]
 pub struct AllAddressBookUpdaterSendersClosed;
 
-/// Bootstrap addresses with their preference group, lowest first.
-pub(crate) type ReconnectPriority = Arc<[(PeerSocketAddr, usize)]>;
+/// Bootstrap addresses with their preference group, lowest first, and whether startup dialed
+/// them. The address book doesn't record startup dials.
+pub(crate) type ReconnectPriority = Arc<[(PeerSocketAddr, usize, bool)]>;
 
 /// A request to the address book updater task.
 #[derive(Clone, Debug)]

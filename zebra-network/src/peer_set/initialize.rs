@@ -365,6 +365,8 @@ where
 struct InitialConnections {
     active: ActiveConnectionCounter,
     untried: ReconnectPriority,
+    /// Startup dials leave no attempt in the address book, so recovery marks these as retries.
+    dialed: HashSet<PeerSocketAddr>,
 }
 
 /// Use the provided `outbound_connector` to connect to the configured DNS seeder and
@@ -532,13 +534,17 @@ where
 
     let untried = if active_outbound_connections.open_count() == 0 {
         recovery.retain(|(addr, _)| !initial_peers.contains(addr));
-        recovery.into()
+        recovery
+            .into_iter()
+            .map(|(addr, group)| (addr, group, false))
+            .collect()
     } else {
         Arc::default()
     };
     Ok(InitialConnections {
         active: active_outbound_connections,
         untried,
+        dialed: initial_peers,
     })
 }
 
@@ -1097,7 +1103,7 @@ enum CrawlerAction {
     /// Clear a finished re-add of the initial peers, with the chosen `recovered_peers`
     /// and the number of `ready_candidates` left ready to dial.
     InitialPeersReadded {
-        recovered_peers: ReconnectPriority,
+        recovered_peers: Vec<(PeerSocketAddr, usize)>,
         ready_candidates: usize,
     },
 }
@@ -1416,14 +1422,14 @@ where
                             )
                             .await
                             {
-                                Ok((_, recovery)) => recovery.into(),
+                                Ok((_, recovery)) => recovery,
                                 Err(_elapsed) => {
                                     info!(
                                         timeout = ?constants::INITIAL_PEER_RECOVERY_TIMEOUT,
                                         "timed out resolving the initial peers, \
                                          retrying after the next recovery interval",
                                     );
-                                    Arc::default()
+                                    Vec::new()
                                 }
                             };
 
@@ -1444,7 +1450,10 @@ where
             }) => {
                 // Prioritize eligible recovered initial peers ahead of untried gossiped
                 // peers on subsequent outbound dials until an outbound peer connects.
-                recovered_initial_peers = recovered_peers;
+                recovered_initial_peers = recovered_peers
+                    .into_iter()
+                    .map(|(addr, group)| (addr, group, initial_connections.dialed.contains(&addr)))
+                    .collect();
 
                 // Recompute spare capacity after DNS resolution finishes so dials that
                 // failed while resolving initial peers don't suppress recovery demand.

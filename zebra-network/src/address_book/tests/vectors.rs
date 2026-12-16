@@ -928,15 +928,35 @@ fn readded_peers_try_untried_addresses_before_eligible_retries() {
     let later = Instant::now() + crate::constants::MIN_PEER_RECONNECTION_DELAY;
     let now = Utc::now();
     assert_eq!(book.reconnection_peers(later, now).count(), 3);
+    let priority = [
+        (failed, 0, false),
+        (fresh, 1, false),
+        (recently_seen, 1, false),
+    ];
     assert_eq!(
-        book.next_reconnection_peer(&[(failed, 0), (fresh, 1), (recently_seen, 1)], later, now),
+        book.next_reconnection_peer(&priority, later, now),
         Some(recently_seen)
     );
 
     // Unselected DNS results are left out of the priority list, so they wait for its retries.
     assert_eq!(
-        book.next_reconnection_peer(&[(failed, 0)], later, now),
+        book.next_reconnection_peer(&[(failed, 0, false)], later, now),
         Some(failed)
+    );
+
+    // Startup dials have no attempt times, so the crawler marks them as retries.
+    let priority = [
+        (failed, 1, false),
+        (fresh, 1, false),
+        (recently_seen, 0, true),
+    ];
+    assert_eq!(
+        book.next_reconnection_peer(&priority, later, now),
+        Some(fresh)
+    );
+    assert_eq!(
+        book.next_reconnection_peer(&[(failed, 1, false), (recently_seen, 0, true)], later, now),
+        Some(recently_seen)
     );
 }
 
