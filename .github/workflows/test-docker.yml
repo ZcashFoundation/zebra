@@ -2,7 +2,7 @@ name: Test Docker Config
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, next]
     # `ready_for_review` runs the tests once a skipped draft is ready;
     # `converted_to_draft` cancels a run in progress.
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]

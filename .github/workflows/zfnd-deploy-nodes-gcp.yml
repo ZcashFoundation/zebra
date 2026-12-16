@@ -95,24 +95,21 @@ on:
       - .github/workflows/zfnd-deploy-prebuilt-nodes-gcp.yml
       - .github/workflows/zfnd-build-docker-image.yml
 
-  # Only runs the Docker image tests, doesn't deploy any instances
+  # Only runs the multi-arch build/publication path on PRs that touch packaging,
+  # dependencies, toolchain, or Docker workflows (#11203); source-only Rust PRs
+  # are covered by Test Docker Config and don't deploy any instances.
   pull_request:
     # `ready_for_review` builds the image once a skipped draft is ready;
     # `converted_to_draft` cancels a build in progress.
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
-    # Skip PRs where Rust code and dependencies aren't modified.
     paths:
-      # code and tests
-      - "**/*.rs"
-      # hard-coded checkpoints and proptest regressions
+      # embedded checkpoints and proptest regressions
       - "**/*.txt"
-      # dependencies
+      # dependencies and Cargo config
       - "**/Cargo.toml"
       - "**/Cargo.lock"
-      # configuration files
       - .cargo/config.toml
-      - "**/clippy.toml"
-      # workflow definitions
+      # Dockerfiles and publication workflows
       - docker/**
       - .dockerignore
       - .github/workflows/zfnd-deploy-nodes-gcp.yml
