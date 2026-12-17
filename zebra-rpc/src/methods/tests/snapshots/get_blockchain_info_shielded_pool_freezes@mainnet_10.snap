@@ -20,6 +20,7 @@ expression: info
   "difficulty": 1.0,
   "estimatedheight": "[Height]",
   "headers": 10,
+  "initial_block_download_complete": false,
   "nsmValueBalance": {
     "chainValue": 0.0,
     "chainValueZat": 0,
