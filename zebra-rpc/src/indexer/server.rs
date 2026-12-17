@@ -1,6 +1,7 @@
 //! A tonic RPC server for Zebra's indexer API.
 
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -12,8 +13,9 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
+    time::Sleep,
 };
 use tokio_stream::StreamExt;
 use tonic::transport::{
@@ -44,9 +46,29 @@ use crate::{
 /// default 4 MiB decode cap. The bound covers incoming request payloads only. It
 /// excludes decoded request objects, state reads, and outgoing response buffers,
 /// such as unary `GetBlock` responses held while the client's HTTP/2 receive
-/// window is zero. It is also per connection, and the server does not limit the
-/// number of connections.
+/// window is zero. It is also per connection: see [`MAX_CONNECTIONS`].
 pub(super) const MAX_CONCURRENT_STREAMS: u32 = 64;
+
+/// Maximum number of connections the indexer gRPC server accepts at once.
+///
+/// The per-connection limits only bound the whole server together with this one. Unread
+/// `GetBlock` responses can hold about 128 MB on one connection, so about 4 GB on all of them.
+/// The server closes connections over the limit as soon as it accepts them.
+pub(super) const MAX_CONNECTIONS: usize = 32;
+
+/// How often the server logs that it is closing connections over the limit.
+const CONNECTION_LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long a new connection has to send the HTTP/2 connection preface. After that, keepalive only
+/// closes peers that stop answering pings, so an idle HTTP/2 client keeps its slot.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the server waits for a request to arrive and its handler to start a response. A
+/// streaming response can then run for as long as its own rules allow.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The length of the HTTP/2 client connection preface, `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`.
+const HTTP2_PREFACE_LEN: usize = 24;
 
 /// Maximum active streaming subscriptions (`ChainTipChange`, `NonFinalizedStateChange`,
 /// and `MempoolChange`) on each indexer gRPC connection.
@@ -112,13 +134,53 @@ where
     }
 }
 
+/// Server-wide limits of the indexer gRPC server, which tests can shorten.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ServerLimits {
+    pub(super) max_connections: usize,
+    pub(super) handshake_timeout: Duration,
+    pub(super) request_timeout: Duration,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_CONNECTIONS,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
+        }
+    }
+}
+
 /// Initializes the indexer RPC server
-#[tracing::instrument(skip_all)]
 pub async fn init<ReadStateService, Tip>(
     listen_addr: SocketAddr,
     read_state: ReadStateService,
     chain_tip_change: Tip,
     mempool_change: MempoolTxSubscriber,
+) -> Result<(ServerTask, SocketAddr), BoxError>
+where
+    ReadStateService: ReadState,
+    Tip: ChainTip + Clone + Send + Sync + 'static,
+{
+    init_with_limits(
+        listen_addr,
+        read_state,
+        chain_tip_change,
+        mempool_change,
+        ServerLimits::default(),
+    )
+    .await
+}
+
+/// Initializes the indexer RPC server with `limits`.
+#[tracing::instrument(name = "init", skip_all)]
+pub(super) async fn init_with_limits<ReadStateService, Tip>(
+    listen_addr: SocketAddr,
+    read_state: ReadStateService,
+    chain_tip_change: Tip,
+    mempool_change: MempoolTxSubscriber,
+    limits: ServerLimits,
 ) -> Result<(ServerTask, SocketAddr), BoxError>
 where
     ReadStateService: ReadState,
@@ -143,11 +205,28 @@ where
     let listen_addr = tcp_listener.local_addr()?;
     tracing::info!("{OPENED_RPC_ENDPOINT_MSG}{}", listen_addr);
 
-    let incoming = tcp_incoming(tcp_listener).map(|result| {
-        result.map(|socket| IndexerConnection {
-            socket,
-            limits: ConnectionLimits::new(),
-        })
+    let connection_permits = Arc::new(Semaphore::new(limits.max_connections));
+    let mut last_limit_log: Option<tokio::time::Instant> = None;
+    let incoming = tcp_incoming(tcp_listener).filter_map(move |result| match result {
+        Ok(socket) => {
+            let Ok(permit) = connection_permits.clone().try_acquire_owned() else {
+                // Dropping the socket closes the connection.
+                if last_limit_log.is_none_or(|at| at.elapsed() >= CONNECTION_LIMIT_LOG_INTERVAL) {
+                    last_limit_log = Some(tokio::time::Instant::now());
+                    tracing::warn!(
+                        max_connections = limits.max_connections,
+                        "closing new indexer gRPC connections: the server is at its connection limit"
+                    );
+                }
+                return None;
+            };
+            Some(Ok(IndexerConnection::new(
+                socket,
+                permit,
+                limits.handshake_timeout,
+            )))
+        }
+        Err(error) => Some(Err(error)),
     });
 
     let server_task: JoinHandle<Result<(), BoxError>> = tokio::spawn(async move {
@@ -155,6 +234,7 @@ where
             .max_concurrent_streams(Some(MAX_CONCURRENT_STREAMS))
             .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
+            .timeout(limits.request_timeout)
             .add_service(reflection_service)
             .add_service(
                 IndexerServer::new(indexer_service)
@@ -193,6 +273,24 @@ impl ConnectionLimits {
 struct IndexerConnection {
     socket: TcpStream,
     limits: ConnectionLimits,
+    /// Fires if the client hasn't sent the HTTP/2 preface in time. `None` once it has.
+    handshake_deadline: Option<Pin<Box<Sleep>>>,
+    /// The number of bytes read before the handshake deadline was cleared.
+    handshake_bytes: usize,
+    /// One of the server's connection slots, freed when the connection closes.
+    _permit: OwnedSemaphorePermit,
+}
+
+impl IndexerConnection {
+    fn new(socket: TcpStream, permit: OwnedSemaphorePermit, handshake_timeout: Duration) -> Self {
+        Self {
+            socket,
+            limits: ConnectionLimits::new(),
+            handshake_deadline: Some(Box::pin(tokio::time::sleep(handshake_timeout))),
+            handshake_bytes: 0,
+            _permit: permit,
+        }
+    }
 }
 
 impl Connected for IndexerConnection {
@@ -209,7 +307,26 @@ impl AsyncRead for IndexerConnection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().socket).poll_read(cx, buf)
+        let this = self.get_mut();
+        let Some(deadline) = this.handshake_deadline.as_mut() else {
+            return Pin::new(&mut this.socket).poll_read(cx, buf);
+        };
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the client didn't send the HTTP/2 preface in time",
+            )));
+        }
+
+        let filled = buf.filled().len();
+        let result = Pin::new(&mut this.socket).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = result {
+            this.handshake_bytes += buf.filled().len() - filled;
+            if this.handshake_bytes >= HTTP2_PREFACE_LEN {
+                this.handshake_deadline = None;
+            }
+        }
+        result
     }
 }
 

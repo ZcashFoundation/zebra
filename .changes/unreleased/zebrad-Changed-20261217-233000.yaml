@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: "The indexer gRPC server now accepts at most 32 connections at once, closes connections that don't start HTTP/2 within 10 seconds, and fails requests that don't arrive and get a response started within 30 seconds."
+time: 2026-12-17T23:30:00.000000000Z

@@ -1,4 +1,5 @@
-//! Regression tests for indexer gRPC decoding, concurrent stream, and subscription limits.
+//! Regression tests for indexer gRPC decoding, connection, concurrent stream, and subscription
+//! limits.
 
 use std::{
     collections::HashSet,
@@ -13,9 +14,11 @@ use std::{
     time::Duration,
 };
 
-use futures::future::try_join_all;
+use futures::{future::try_join_all, StreamExt as _};
 use prost::Message;
 use tokio::{
+    io::AsyncReadExt as _,
+    net::TcpStream,
     sync::{Barrier, Semaphore},
     task::JoinHandle,
 };
@@ -40,7 +43,9 @@ use crate::indexer::{
     self,
     indexer_client::IndexerClient,
     methods::{MAX_BLOCK_RANGE_STREAMS, MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION},
-    server::{MAX_ACTIVE_SUBSCRIPTIONS, MAX_CONCURRENT_STREAMS, MAX_DECODING_MESSAGE_SIZE},
+    server::{
+        ServerLimits, MAX_ACTIVE_SUBSCRIPTIONS, MAX_CONCURRENT_STREAMS, MAX_DECODING_MESSAGE_SIZE,
+    },
     BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty, MempoolChangeMessage,
     NonFinalizedStateChangeRequest,
 };
@@ -615,4 +620,161 @@ async fn block_ranges_beyond_the_connection_or_server_limit_are_rejected() {
     })
     .await
     .expect("cancelling a stream frees its slots");
+}
+
+/// Starts a server with `limits`, returning its address, an endpoint and the chain tip sender.
+async fn start_limited_server<S: ReadState>(
+    read_state: S,
+    limits: ServerLimits,
+) -> (
+    JoinHandle<Result<(), BoxError>>,
+    SocketAddr,
+    Endpoint,
+    MockChainTipSender,
+) {
+    let (chain_tip, chain_tip_sender) = MockChainTip::new();
+    let (mempool_tx_sender, _) = tokio::sync::broadcast::channel(1);
+    let (server_task, listen_addr) = indexer::server::init_with_limits(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        read_state,
+        chain_tip,
+        MempoolTxSubscriber::new(mempool_tx_sender),
+        limits,
+    )
+    .await
+    .expect("indexer gRPC test server binds to ephemeral loopback port");
+    let endpoint = Endpoint::new(format!("http://{listen_addr}"))
+        .expect("loopback endpoint URI is valid")
+        .timeout(Duration::from_secs(5));
+    (server_task, listen_addr, endpoint, chain_tip_sender)
+}
+
+/// Opens a connection and makes one call on it.
+async fn connect_and_call(endpoint: &Endpoint) -> Result<IndexerClient<Channel>, BoxError> {
+    let mut client = IndexerClient::connect(endpoint.clone()).await?;
+    client.chain_tip_change(Empty {}).await?;
+    Ok(client)
+}
+
+#[tokio::test]
+async fn connections_beyond_the_server_limit_are_closed() {
+    let limits = ServerLimits {
+        max_connections: 2,
+        ..ServerLimits::default()
+    };
+    let read_state: MockReadState = MockService::build().for_unit_tests();
+    let (_server_task, _addr, endpoint, _tip_sender) =
+        start_limited_server(read_state, limits).await;
+
+    let mut clients = Vec::new();
+    for _ in 0..limits.max_connections {
+        let client = connect_and_call(&endpoint).await;
+        clients.push(client.expect("a connection within the limit works"));
+    }
+    let error = connect_and_call(&endpoint)
+        .await
+        .expect_err("a connection over the limit is closed");
+    // The connection fails, not the call: the error comes from the transport.
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
+    let mut refused = false;
+    while let Some(error) = source {
+        refused |= error.is::<tonic::transport::Error>();
+        source = error.source();
+    }
+    assert!(refused, "the connection itself fails: {error:?}");
+
+    drop(clients.pop());
+    assert!(
+        wait_for_connection(&endpoint).await,
+        "closing a connection frees its slot"
+    );
+}
+
+/// Waits up to 5 seconds until a new connection works.
+async fn wait_for_connection(endpoint: &Endpoint) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while connect_and_call(endpoint).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn connections_that_never_start_http2_are_closed() {
+    let limits = ServerLimits {
+        max_connections: 1,
+        handshake_timeout: Duration::from_secs(1),
+        ..ServerLimits::default()
+    };
+    let read_state: MockReadState = MockService::build().for_unit_tests();
+    let (_server_task, addr, endpoint, _tip_sender) =
+        start_limited_server(read_state, limits).await;
+
+    let mut idle = TcpStream::connect(addr)
+        .await
+        .expect("the server accepts TCP connections");
+    // The server sends its own HTTP/2 settings first, so read until the connection ends.
+    let mut received = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), idle.read_to_end(&mut received))
+        .await
+        .expect("the server closes an idle connection after the handshake timeout");
+
+    // The idle connection's slot is free again, and an open connection outlives the deadline.
+    let mut client = connect_and_call(&endpoint)
+        .await
+        .expect("the closed connection freed its slot");
+    tokio::time::sleep(limits.handshake_timeout * 3).await;
+    client
+        .chain_tip_change(Empty {})
+        .await
+        .expect("an open connection isn't closed by the handshake timeout");
+}
+
+#[tokio::test]
+async fn requests_that_take_too_long_are_cancelled_but_streams_continue() {
+    let limits = ServerLimits {
+        request_timeout: Duration::from_secs(1),
+        ..ServerLimits::default()
+    };
+    let block: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .expect("mainnet genesis test vector is a valid block");
+    let read_state = GatedReadState {
+        entered: Arc::new(AtomicUsize::new(0)),
+        gate: Arc::new(Semaphore::new(0)),
+        block,
+    };
+    let (_server_task, addr, _endpoint, tip_sender) =
+        start_limited_server(read_state, limits).await;
+    // Without a client timeout, so only the server's can end the call.
+    let mut client = IndexerClient::connect(format!("http://{addr}"))
+        .await
+        .expect("client connects");
+
+    // The state read never finishes, so the request times out.
+    let call = client.get_block(BlockRequest {
+        hash_or_height: 0u32.to_be_bytes().to_vec(),
+    });
+    let status = tokio::time::timeout(Duration::from_secs(3), call)
+        .await
+        .expect("the server ends the call")
+        .expect_err("a request that takes too long fails");
+    assert_eq!(status.code(), Code::Cancelled);
+
+    // A stream that started its response keeps going after the timeout.
+    let mut stream = client
+        .chain_tip_change(Empty {})
+        .await
+        .expect("the subscription starts")
+        .into_inner();
+    tokio::time::sleep(limits.request_timeout * 3).await;
+    tip_sender.send_best_tip_height(block::Height::MIN);
+    tip_sender.send_best_tip_hash(block::Hash([0; 32]));
+    tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("the stream sends the tip change")
+        .expect("the stream is still open")
+        .expect("the stream sends a tip, not an error");
 }
