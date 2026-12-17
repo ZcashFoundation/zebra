@@ -99,9 +99,7 @@ use zebra_state::{
 use crate::{
     client::Treestate,
     config,
-    methods::types::{
-        validate_address::validate_address, z_validate_address::z_validate_address, zec::Zec,
-    },
+    methods::types::zec::Zec,
     queue::Queue,
     server::{
         self,
@@ -143,6 +141,11 @@ use types::{
     unified_address::ZListUnifiedReceiversResponse,
     validate_address::ValidateAddressResponse,
     z_validate_address::ZValidateAddressResponse,
+};
+
+pub use types::{
+    validate_address::{parse_zcash_address, validate_address, MAX_NON_UNIFIED_ADDRESS_STRING_LEN},
+    z_validate_address::z_validate_address,
 };
 
 include!(concat!(env!("OUT_DIR"), "/rpc_openrpc.rs"));
@@ -835,6 +838,25 @@ pub trait Rpc {
     // TODO: Invalidate block hashes even if they're not present in the non-finalized state (#9553).
     #[method(name = "invalidateblock")]
     async fn invalidate_block(&self, block_hash: String) -> Result<()>;
+
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    /// Prefers a non-finalized chain tip over competing tips with equal cumulative work.
+    ///
+    /// Higher-work chains always take precedence. The last call for competing equal-work tips
+    /// wins, and the preference is lost on restart. A call on the best tip keeps it ahead of
+    /// equal-work tips that are committed later. Finalized blocks and known non-tip blocks succeed
+    /// without changing the preference.
+    ///
+    /// Returns null on success, or the "Block not found" error (code -5) if the block hash is
+    /// unknown.
+    ///
+    /// # Parameters
+    ///
+    /// - `block_hash`: (hex-encoded block hash, required) The block hash to prefer.
+    #[method(name = "preciousblock")]
+    async fn precious_block(&self, block_hash: String) -> Result<()>;
 
     /// Reconsiders a previously invalidated block if it exists in the cache of previously invalidated blocks.
     ///
@@ -3837,8 +3859,7 @@ where
         use zcash_address::{ToAddress, ZcashAddress};
         use zebra_chain::{parameters::NetworkKind, primitives};
 
-        let address = address
-            .parse::<ZcashAddress>()
+        let address = parse_zcash_address(&address)
             .ok()
             .and_then(|address| address.convert::<primitives::Address>().ok())
             // zcashd decodes against the active chain params, so a wrong-network address is
@@ -4064,6 +4085,36 @@ where
             .map_misc_error()
     }
 
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    async fn precious_block(&self, block_hash: String) -> Result<()> {
+        let block_hash = block_hash
+            .parse()
+            .map_error(server::error::LegacyCode::InvalidParameter)?;
+
+        let response = self
+            .state
+            .clone()
+            .oneshot(zebra_state::Request::PreciousBlock(block_hash))
+            .await;
+
+        // Like `bitcoind`'s `preciousblock` and Zebra's `getblock`, an unknown block is an
+        // invalid address or key.
+        let code = if response.as_ref().is_err_and(|error| {
+            matches!(
+                error.downcast_ref(),
+                Some(zebra_state::PreciousError::MissingBlock(_))
+            )
+        }) {
+            server::error::LegacyCode::InvalidAddressOrKey
+        } else {
+            server::error::LegacyCode::Misc
+        };
+
+        response
+            .map(|rsp| assert_eq!(rsp, zebra_state::Response::Precious(block_hash)))
+            .map_error(code)
+    }
+
     async fn reconsider_block(&self, block_hash: String) -> Result<Vec<block::Hash>> {
         let block_hash = block_hash
             .parse()
@@ -4155,9 +4206,8 @@ where
 
         // Build miner parameters that pay the coinbase to the requested address,
         // reusing the same coinbase-data and marker handling as configured mining.
-        let miner_address = address
-            .parse()
-            .map_error(server::error::LegacyCode::default())?;
+        let miner_address =
+            parse_zcash_address(&address).map_error(server::error::LegacyCode::default())?;
         let miner_params = MinerParams::new(
             &self.network,
             crate::config::mining::Config {

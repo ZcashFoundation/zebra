@@ -366,7 +366,10 @@ fn nu7_funding_stream_address_period<N: ParameterSubsidy>(
 
 /// Extends a canonical revision-2 funding stream to the ZIP 218 third halving.
 /// A stream that expired before NU7 is not reactivated (ZIP 214 revision 3).
-pub(super) fn nu7_funding_stream_end_height(original_end: Height, nu7: Option<Height>) -> Height {
+pub(super) fn post_nu7_funding_stream_end_height(
+    original_end: Height,
+    nu7: Option<Height>,
+) -> Height {
     match nu7.filter(|&activation| activation < original_end) {
         Some(activation) => (activation
             + (original_end - activation) * HeightDiff::from(NU7_POW_TARGET_SPACING_RATIO))

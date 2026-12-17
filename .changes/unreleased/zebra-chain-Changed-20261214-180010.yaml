@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Changed
-body: 'Documented that a post-quantum (PQ) lookup string is a valid miner address: from NU8, block templates pay its PQ receiver.'
-time: 2026-12-14T18:00:10.165761971Z

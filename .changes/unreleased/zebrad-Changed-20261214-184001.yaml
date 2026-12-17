@@ -1,4 +1,0 @@
-project: zebrad
-kind: Changed
-body: 'Accepted standard post-quantum transactions paying fees at one logical action per 800 post-quantum input bytes (instead of 160) in mempool relay, mempool eviction, and `getblocktemplate` transaction selection, combining V7 legacy and post-quantum input bytes before rounding per [ZIP 273](https://zips.z.cash/zip-0273) and [ZIP 317](https://zips.z.cash/zip-0317) Revision 3 ([zcash/zips#1559](https://github.com/zcash/zips/pull/1559)). A single-key post-quantum spend now requires 10 logical actions (4,000 zatoshis at Zebra marginal fee) instead of 50 (20,000 zatoshis), so standard wallet spends paying 10,000 zatoshis are no longer rejected as unpaid.'
-time: 2026-12-14T18:40:01.000000000Z

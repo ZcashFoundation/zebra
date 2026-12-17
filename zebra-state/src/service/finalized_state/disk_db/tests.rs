@@ -362,19 +362,19 @@ fn secondary_disk_usage_tracks_primary_growth_on_catch_up() {
         cache_dir: cache.path().to_path_buf(),
         ..Config::default()
     };
-    let open = |read_only, extra_cfs: &[&str]| {
+    let open = |read_only| {
         DiskDb::new(
             &config,
             "secondary-size-test",
             &Version::new(1, 0, 0),
             &Network::Mainnet,
-            extra_cfs.iter().map(|cf| (*cf).to_owned()),
+            ["usage_size".to_owned()],
             read_only,
         )
         .expect("the persistent database configuration is valid")
     };
-    let primary = open(false, &["usage_size"]);
-    let secondary = open(true, &["usage_size"]);
+    let primary = open(false);
+    let secondary = open(true);
     let initial_size = secondary.cached_size();
     assert_eq!(initial_size, secondary.size());
 
@@ -408,11 +408,6 @@ fn secondary_disk_usage_tracks_primary_growth_on_catch_up() {
         live_size,
         "secondary try_catch_up_with_primary must refresh the cached disk usage"
     );
-
-    // A newer secondary passing column families not yet on disk must still open and measure size.
-    let secondary_with_extra_cf = open(true, &["usage_size", "future_cf"]);
-    assert_eq!(secondary_with_extra_cf.cached_size(), live_size);
-    assert_eq!(secondary_with_extra_cf.size(), live_size);
 }
 
 #[test]

@@ -440,9 +440,12 @@ fn next_difficulty_matches_template_and_skips_testnet_wall_clock_override() {
         ),
     ];
 
-    for height in 2..=32u32 {
+    // Uneven block times, faster than the target spacing, so a wrong window changes the result.
+    let mut below_limit = 0;
+    for height in 2..=48u32 {
         let prev_height = Height(height - 1);
-        let next_time = prev_block.header.time + chrono::Duration::seconds(150);
+        let spacing = if height % 3 == 0 { 200 } else { 20 };
+        let next_time = prev_block.header.time + chrono::Duration::seconds(spacing);
         let expected_difficulty = AdjustedDifficulty::new_from_header_time(
             next_time,
             prev_height,
@@ -482,8 +485,16 @@ fn next_difficulty_matches_template_and_skips_testnet_wall_clock_override() {
                 Some(expected),
                 "height {height}: in-memory fast path must match next_difficulty"
             );
+            if expected != network.target_difficulty_limit().to_compact() {
+                below_limit += 1;
+            }
         }
     }
+
+    assert!(
+        below_limit > 10,
+        "only {below_limit} results were below the limit"
+    );
 
     // On Testnet, `standard_difficulty_threshold()` ignores the wall-clock min-difficulty override
     // (matching `zcashd`'s `GetNetworkDifficulty`), even when candidate time is far after tip.

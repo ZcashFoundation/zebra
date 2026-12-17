@@ -116,6 +116,58 @@ async fn rpc_getinfo() {
     assert!(rpc_tx_queue_task_result.is_none());
 }
 
+/// `getinfo` and `getblockchaininfo` report a failed difficulty read instead of a made-up value.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_info_methods_return_difficulty_errors() {
+    let _init_guard = zebra_test::init();
+
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(MockService::build().for_unit_tests::<_, _, BoxError>(), 1),
+        Buffer::new(MockService::build().for_unit_tests::<_, _, BoxError>(), 1),
+        Buffer::new(read_state.clone(), 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let info = tokio::spawn({
+        let rpc = rpc.clone();
+        async move { rpc.get_info().await }
+    });
+    read_state
+        .expect_request(ReadRequest::BestChainNextDifficulty)
+        .await
+        .respond_error("headers are incomplete".into());
+    let error = info.await.unwrap().expect_err("the read failed");
+    assert!(error.message().contains("headers are incomplete"));
+
+    let info = tokio::spawn(async move { rpc.get_blockchain_info().await });
+    read_state
+        .expect_request(ReadRequest::UsageInfo)
+        .await
+        .respond(ReadResponse::UsageInfo(0));
+    read_state
+        .expect_request(ReadRequest::TipPoolValues)
+        .await
+        .respond_error("no tip".into());
+    read_state
+        .expect_request(ReadRequest::BestChainNextDifficulty)
+        .await
+        .respond_error("headers are incomplete".into());
+    let error = info.await.unwrap().expect_err("the read failed");
+    assert!(error.message().contains("headers are incomplete"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_getdeprecationinfo() {
     let _init_guard = zebra_test::init();
@@ -7514,6 +7566,55 @@ async fn send_raw_transaction_rejects_trailing_bytes() {
     assert!(rpc_tx_queue.now_or_never().is_none());
 }
 
+/// `preciousblock` reports an unknown block with code -5, as `bitcoind` does, and other state
+/// errors with code -1.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_preciousblock_error_codes() {
+    let _init_guard = zebra_test::init();
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _rpc_tx_queue) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(mempool, 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state, 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let hash = block::Hash([1; 32]);
+    for (error, code) in [
+        (zebra_state::PreciousError::MissingBlock(hash), -5),
+        (zebra_state::PreciousError::PreciousRequestDropped, -1),
+    ] {
+        let rpc = rpc.clone();
+        let call = tokio::spawn(async move { rpc.precious_block(hash.to_string()).await });
+
+        state
+            .expect_request(zebra_state::Request::PreciousBlock(hash))
+            .await
+            .respond_error(error.into());
+
+        let error = call
+            .await
+            .expect("preciousblock doesn't panic")
+            .expect_err("the state returned an error");
+        assert_eq!(error.code(), ErrorCode::ServerError(code).code());
+    }
+}
+
 /// Regression test for #12642: `getblockchaininfo` and `getdifficulty` work against a
 /// `ReadOnlySecondary` `ReadStateService` (reporting flushed SST `size_on_disk` after catch-up
 /// and difficulty without `ReadRequest::ChainInfo`) as well as an empty state (`difficulty == 1.0`
@@ -7532,12 +7633,16 @@ async fn rpc_getblockchaininfo_on_read_only_secondary() {
     // Open a persistent primary state and wait for the version file before opening the secondary.
     let mut primary = zebra_state::FinalizedState::new(&config, &Mainnet)
         .expect("opening persistent primary state succeeds");
-    while zebra_state::state_database_format_version_on_disk(&config, &Mainnet)
-        .expect("reading version file succeeds")
-        .is_none()
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while zebra_state::state_database_format_version_on_disk(&config, &Mainnet)
+            .expect("reading version file succeeds")
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the version file is written");
 
     // Open the read-only secondary while the primary is still empty.
     let (secondary_read_state, secondary_db, _non_finalized_sender) =
