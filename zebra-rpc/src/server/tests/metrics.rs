@@ -160,7 +160,7 @@ async fn start_test_rpc_server(
 
 fn assert_rejected_connections(recorder: &TestMetricsRecorder, rejected: Option<u64>) {
     assert_eq!(
-        recorder.counter("rpc.connections.rejected.total", &[]),
+        recorder.counter("rpc.requests.rejected.total", &[]),
         rejected
     );
 }
@@ -336,7 +336,7 @@ async fn rpc_server_start_initializes_connection_and_request_metrics_at_zero() {
         .expect("RPC server should start");
     assert_eq!(recorder.gauge("rpc.active_requests", &[]), Some(0.0));
     assert_eq!(
-        recorder.counter("rpc.connections.rejected.total", &[]),
+        recorder.counter("rpc.requests.rejected.total", &[]),
         Some(0)
     );
 

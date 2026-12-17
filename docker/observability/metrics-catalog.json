@@ -995,7 +995,7 @@
       "name": "rpc.batch.size",
       "kind": "histogram",
       "unit": "count",
-      "description": "JSON-RPC calls (including notifications) in each non-empty batch request.",
+      "description": "JSON-RPC calls (including notifications) in each non-empty batch request answered with HTTP 200.",
       "labels": [],
       "prometheus": {
         "type": "histogram",
@@ -1016,19 +1016,6 @@
           "rpc_batch_size_bucket",
           "rpc_batch_size_sum",
           "rpc_batch_size_count"
-        ]
-      }
-    },
-    {
-      "name": "rpc.connections.rejected.total",
-      "kind": "counter",
-      "unit": "count",
-      "description": "JSON-RPC HTTP requests rejected with HTTP 429 because all connection permits were in use.",
-      "labels": [],
-      "prometheus": {
-        "type": "counter",
-        "series": [
-          "rpc_connections_rejected_total"
         ]
       }
     },
@@ -1146,7 +1133,7 @@
       "name": "rpc.request.size_bytes",
       "kind": "histogram",
       "unit": "bytes",
-      "description": "HTTP request body size of accepted JSON-RPC requests, in bytes.",
+      "description": "Body size of each JSON-RPC HTTP request answered with HTTP 200, in bytes. A batch is one request.",
       "labels": [],
       "prometheus": {
         "type": "histogram",
@@ -1174,6 +1161,19 @@
       }
     },
     {
+      "name": "rpc.requests.rejected.total",
+      "kind": "counter",
+      "unit": "count",
+      "description": "JSON-RPC HTTP requests rejected with HTTP 429 because the concurrent request limit was reached.",
+      "labels": [],
+      "prometheus": {
+        "type": "counter",
+        "series": [
+          "rpc_requests_rejected_total"
+        ]
+      }
+    },
+    {
       "name": "rpc.requests.total",
       "kind": "counter",
       "unit": "count",
@@ -1193,7 +1193,7 @@
       "name": "rpc.response.size_bytes",
       "kind": "histogram",
       "unit": "bytes",
-      "description": "HTTP response body size of completed JSON-RPC responses, in bytes.",
+      "description": "Body size of each JSON-RPC HTTP 200 response, in bytes. A batch gets one response.",
       "labels": [],
       "prometheus": {
         "type": "histogram",

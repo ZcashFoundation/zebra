@@ -40,24 +40,24 @@ pub fn describe() {
         "JSON-RPC requests currently being handled."
     );
     describe_counter!(
-        "rpc.connections.rejected.total",
+        "rpc.requests.rejected.total",
         Unit::Count,
-        "JSON-RPC HTTP requests rejected with HTTP 429 because all connection permits were in use."
+        "JSON-RPC HTTP requests rejected with HTTP 429 because the concurrent request limit was reached."
     );
     describe_histogram!(
         "rpc.request.size_bytes",
         Unit::Bytes,
-        "HTTP request body size of accepted JSON-RPC requests, in bytes."
+        "Body size of each JSON-RPC HTTP request answered with HTTP 200, in bytes. A batch is one request."
     );
     describe_histogram!(
         "rpc.response.size_bytes",
         Unit::Bytes,
-        "HTTP response body size of completed JSON-RPC responses, in bytes."
+        "Body size of each JSON-RPC HTTP 200 response, in bytes. A batch gets one response."
     );
     describe_histogram!(
         "rpc.batch.size",
         Unit::Count,
-        "JSON-RPC calls (including notifications) in each non-empty batch request."
+        "JSON-RPC calls (including notifications) in each non-empty batch request answered with HTTP 200."
     );
     describe_histogram!(
         "rpc.getblocktemplate.build.duration_seconds",

@@ -168,7 +168,7 @@ impl RpcServer {
             .await?;
 
         metrics::gauge!("rpc.active_requests").increment(0.0);
-        metrics::counter!("rpc.connections.rejected.total").increment(0);
+        metrics::counter!("rpc.requests.rejected.total").increment(0);
 
         info!("{OPENED_RPC_ENDPOINT_MSG}{}", server.local_addr()?);
 

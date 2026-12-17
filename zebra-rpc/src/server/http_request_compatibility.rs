@@ -568,7 +568,7 @@ where
             let parsed = Self::request_to_json_rpc_2(request, max_request_body_size).await?;
             let response = service.call(parsed.request).await.map_err(Into::into)?;
             if response.status() == hyper::StatusCode::TOO_MANY_REQUESTS {
-                metrics::counter!("rpc.connections.rejected.total").increment(1);
+                metrics::counter!("rpc.requests.rejected.total").increment(1);
                 return Ok(response);
             }
 

@@ -1,4 +1,4 @@
 project: zebrad
 kind: Added
-body: Added JSON-RPC HTTP 429 connection-limit rejection counter (`rpc.connections.rejected.total`), JSON-RPC wire payload-size (`rpc.request.size_bytes`, `rpc.response.size_bytes`) and batch-size (`rpc.batch.size`) histograms, and indexer gRPC per-method latency (`indexer.grpc.request.duration_seconds`) and active stream (`indexer.grpc.streams.active`) metrics. They are exported as Prometheus histograms with buckets where applicable.
+body: Added `rpc.requests.rejected.total`, which counts JSON-RPC HTTP requests rejected with HTTP 429, the `rpc.request.size_bytes`, `rpc.response.size_bytes`, and `rpc.batch.size` histograms, and the indexer gRPC metrics `indexer.grpc.request.duration_seconds` and `indexer.grpc.streams.active`, by `method`. The `RPCOverloaded` alert now uses the new counter.
 time: 2026-11-26T10:03:28.515377055Z
