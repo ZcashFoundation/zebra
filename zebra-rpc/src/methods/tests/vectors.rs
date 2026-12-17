@@ -121,8 +121,7 @@ async fn rpc_getinfo() {
 async fn rpc_info_methods_return_difficulty_errors() {
     let _init_guard = zebra_test::init();
 
-    let mut read_state: MockService<_, _, _, BoxError> =
-        MockService::build().for_unit_tests();
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
     let (_tx, rx) = tokio::sync::watch::channel(None);
     let (rpc, _) = RpcImpl::new(
         Mainnet,
