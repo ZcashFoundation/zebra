@@ -74,26 +74,6 @@ test_docker:
   - ".github/workflows/test-docker.yml"
   - ".github/path-filters.yml"
 
-book:
-  - "book/**"
-  - "katex-header.html"
-  - "**/*.rs"
-  - "**/Cargo.toml"
-  - "**/Cargo.lock"
-  - ".cargo/config.toml"
-  - "**/clippy.toml"
-  - ".github/workflows/book.yml"
-  - ".github/path-filters.yml"
-
-coverage:
-  - "**/*.rs"
-  - "**/Cargo.toml"
-  - "**/Cargo.lock"
-  - ".config/nextest.toml"
-  - "codecov.yml"
-  - ".github/workflows/coverage.yml"
-  - ".github/path-filters.yml"
-
 docs_check:
   - "**/*.md"
   - "book/**"
