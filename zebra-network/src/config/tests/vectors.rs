@@ -897,6 +897,25 @@ fn configured_peers_keep_priority_regardless_of_dns_response_order() {
 }
 
 #[test]
+fn retired_seeds_in_older_configs_keep_public_priority() {
+    use super::super::InitialPeers;
+
+    let retired = crate::PeerSocketAddr::from(([127, 0, 0, 1], 8233));
+    let custom_port = crate::PeerSocketAddr::from(([127, 0, 0, 2], 9000));
+
+    let mut peers = InitialPeers::default();
+    peers.add_seed("dnsseed.z.cash:8233", [retired].into());
+    peers.add_seed("dnsseed.z.cash:9000", [custom_port].into());
+
+    assert_eq!(peers.all, [retired, custom_port].into());
+    assert_eq!(peers.configured, [custom_port].into());
+    assert_eq!(
+        super::super::seed_metric_label("dnsseed.z.cash:8233"),
+        "custom"
+    );
+}
+
+#[test]
 fn initial_peer_metric_labels_only_name_default_seeders() {
     use super::super::seed_metric_label;
 

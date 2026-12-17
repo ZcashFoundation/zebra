@@ -87,7 +87,8 @@ pub(crate) struct InitialPeers {
 
 impl InitialPeers {
     fn add_seed(&mut self, seed: &str, addresses: HashSet<PeerSocketAddr>) {
-        if default_seed_endpoint(seed).is_none() {
+        // Configs generated before the seeders were retired still list them explicitly.
+        if default_seed_endpoint(seed).is_none() && !RETIRED_PUBLIC_PEERS.contains(&seed) {
             self.configured.extend(&addresses);
         }
         self.all.extend(addresses);
