@@ -900,19 +900,23 @@ fn configured_peers_keep_priority_regardless_of_dns_response_order() {
 fn retired_seeds_in_older_configs_keep_public_priority() {
     use super::super::InitialPeers;
 
-    let retired = crate::PeerSocketAddr::from(([127, 0, 0, 1], 8233));
-    let custom_port = crate::PeerSocketAddr::from(([127, 0, 0, 2], 9000));
+    let retired_mainnet = crate::PeerSocketAddr::from(([127, 0, 0, 1], 8233));
+    let retired_testnet = crate::PeerSocketAddr::from(([127, 0, 0, 2], 18233));
+    let custom_port = crate::PeerSocketAddr::from(([127, 0, 0, 3], 9000));
 
     let mut peers = InitialPeers::default();
-    peers.add_seed("dnsseed.z.cash:8233", [retired].into());
+    peers.add_seed("dnsseed.z.cash:8233", [retired_mainnet].into());
+    peers.add_seed("dnsseed.testnet.z.cash:18233", [retired_testnet].into());
     peers.add_seed("dnsseed.z.cash:9000", [custom_port].into());
 
-    assert_eq!(peers.all, [retired, custom_port].into());
-    assert_eq!(peers.configured, [custom_port].into());
     assert_eq!(
-        super::super::seed_metric_label("dnsseed.z.cash:8233"),
-        "custom"
+        peers.all,
+        [retired_mainnet, retired_testnet, custom_port].into()
     );
+    assert_eq!(peers.configured, [custom_port].into());
+    for retired in ["dnsseed.z.cash:8233", "dnsseed.testnet.z.cash:18233"] {
+        assert_eq!(super::super::seed_metric_label(retired), "custom");
+    }
 }
 
 #[test]
