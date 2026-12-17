@@ -1,0 +1,82 @@
+# Finishes the long end-to-end tests: the full syncs that save the checkpoint, tip, and
+# lightwalletd disks.
+#
+# These tests run for hours or days, longer than a GitHub-hosted job can wait, so
+# zfnd-deploy-integration-tests-gcp.yml only launches them and hands them over by writing
+# `e2e-*` metadata onto the test instance. Every 30 minutes this workflow checks each
+# handed-over instance, and when its test has ended it:
+#   - saves the cached state image if the test passed, with the same script the short tests use,
+#   - starts the lightwalletd sync on a new Mainnet tip disk when the launching run asked for it,
+#   - reports a failed or timed-out test in the same `ci-fail/main` issue as tests-e2e.yml, and
+#   - deletes the instance.
+# scripts/gcp-finalize-long-tests.sh has the details.
+#
+# It uses no stored secrets: GCP access is by workload identity, SSH keys are generated per run
+# and expire after an hour, and issues and the lightwalletd sync use the job's GITHUB_TOKEN.
+name: Finalize long end-to-end tests
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: GitHub environment with the GCP credentials for the test instances
+        type: environment
+        required: false
+        default: dev
+
+# Two polls must never finalize the same instance at once. A poll that is still saving an
+# image makes the next one wait rather than cancelling it.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  finalize:
+    name: Finalize long end-to-end tests
+    # The same backend check as the `gate` job in tests-e2e.yml, so a fork without its own GCP
+    # setup doesn't fail every scheduled poll.
+    if: ${{ (vars.E2E_BACKEND || (github.repository == 'ZcashFoundation/zebra' && 'gcp')) == 'gcp' }}
+    runs-on: ubuntu-26.04
+    # Saving a 400 GB state disk as an image can take half an hour, and several tests can end
+    # between two polls.
+    timeout-minutes: 180
+    # The test instances of every environment share the GCP project that the `dev`
+    # credentials reach, as in zfnd-delete-gcp-resources.yml.
+    environment: ${{ inputs.environment || 'dev' }}
+    permissions:
+      contents: read
+      id-token: write
+      # Opens or comments on the failure issue.
+      issues: write
+      # Dispatches tests-e2e.yml for the lightwalletd sync on a new Mainnet tip disk.
+      actions: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+
+      # `gcloud compute ssh` generates its own key with `ssh-keygen`.
+      - name: Install the SSH client
+        run: command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 #v3.0.0
+        with:
+          workload_identity_provider: "${{ vars.GCP_WIF }}"
+          service_account: "${{ vars.GCP_DEPLOYMENTS_SA }}"
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db #v3.0.1
+
+      - name: Finalize the long tests that have ended
+        env:
+          GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/workflows/scripts/gcp-finalize-long-tests.sh

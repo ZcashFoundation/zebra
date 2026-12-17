@@ -31,7 +31,12 @@ on:
         required: false
         type: boolean
         default: false
-        description: Does this test need multiple run jobs? (Does it run longer than 6 hours?)
+        description: Does this test run for longer than a job should wait? Long tests are launched here and finished by zfnd-e2e-long-test-finalize.yml
+      trigger_lwd_sync:
+        required: false
+        type: boolean
+        default: false
+        description: Long tests only. Once this test saves its disk, zfnd-e2e-long-test-finalize.yml starts a lightwalletd full sync on it
 
       # Cached state
       #
@@ -83,9 +88,6 @@ on:
         type: boolean
         default: false
         description: If true, test failures won't fail the workflow (shows check mark instead of X)
-    secrets:
-      GCP_SSH_PRIVATE_KEY:
-        required: true
 
 env:
   RUST_LOG: ${{ vars.RUST_LOG }}
@@ -100,9 +102,6 @@ env:
   # but we don't know how long it will be between jobs.
   # 200 lines is about 6-15 minutes of sync logs, or one panic log.
   EXTRA_LOG_LINES: 200
-  # How many blocks to wait before creating an updated cached state image.
-  # 1 day is approximately 1152 blocks.
-  CACHED_STATE_UPDATE_LIMIT: 576
 
 permissions:
   contents: read
@@ -222,23 +221,40 @@ jobs:
       disk_suffix: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && inputs.disk_suffix || '' }}
       test_id: ${{ inputs.test_id }}
 
-  # Show all the test logs, then follow the logs of the test we just launched, until it finishes.
-  # Then check the result of the test.
+  # Launch the test on a GCP instance.
   #
-  # If `inputs.is_long_test` is `true`, the timeout is 5 days, otherwise it's 3 hours.
+  # A short test is followed here: show all the test logs, follow the logs of the test we
+  # just launched until it finishes, then check the result of the test. The job times out
+  # after 3 hours.
+  #
+  # A long test (`inputs.is_long_test`) runs for days, longer than a GitHub-hosted job can
+  # wait. This job only launches it and hands it over: it writes everything the rest of this
+  # workflow would need onto the instance as `e2e-*` metadata, and returns.
+  # zfnd-e2e-long-test-finalize.yml then checks the instance every 30 minutes, saves the
+  # cached state image when the test passes, reports a failure, and deletes the instance.
+  # The instance stops itself after 5 days (`--max-run-duration`), so a hung test can't run
+  # forever.
+  #
+  # SSH uses no stored key. Each `gcloud compute ssh` or `scp` call uses a key generated on the
+  # runner, which gcloud writes to this instance's metadata only, because the instance blocks
+  # project-wide keys, and which expires after an hour. Concurrent tests therefore never race
+  # on the project's metadata.
   test-result:
     name: Run ${{ inputs.test_id }} test
-    runs-on: zfnd-runners
+    runs-on: ubuntu-26.04
     needs: [ determine-environment, get-disk-name ]
     environment: ${{ needs.determine-environment.outputs.environment }}
     if: ${{ !cancelled() && !failure() && (needs.get-disk-name.result == 'success' || needs.get-disk-name.result == 'skipped') }}
     continue-on-error: ${{ inputs.allow_failure }}
-    timeout-minutes: ${{ inputs.is_long_test && 7200 || 180 }}
+    timeout-minutes: ${{ inputs.is_long_test && 60 || 180 }}
     outputs:
       cached_disk_name: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && needs.get-disk-name.outputs.cached_disk_name || '' }}
       state_version: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && needs.get-disk-name.outputs.state_version || '' }}
       container_id: ${{ steps.find-container.outputs.CONTAINER_ID }}
       instance_zone: ${{ steps.create-instance.outputs.instance_zone }}
+      # `true` once a long test belongs to zfnd-e2e-long-test-finalize.yml, so
+      # `delete-instance` must leave its instance alone.
+      handed_over: ${{ steps.in-flight.outputs.found == 'true' || steps.hand-over.outputs.handed_over == 'true' }}
     env:
       CACHED_DISK_NAME: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && needs.get-disk-name.outputs.cached_disk_name || '' }}
     permissions:
@@ -263,18 +279,9 @@ jobs:
           NETWORK_CAPS="${{ inputs.network }}"
           echo "NETWORK=${NETWORK_CAPS,,}" >> "$GITHUB_ENV"
 
-      # Install our SSH secret
-      - name: Install private SSH key
-        uses: shimataro/ssh-key-action@87a8f067114a8ce263df83e9ed5c849953548bc3 #v2.8.1
-        with:
-          key: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
-          name: google_compute_engine
-          known_hosts: unnecessary
-
-      - name: Generate public SSH key
-        run: |
-          .github/scripts/apt-install.sh openssh-client
-          ssh-keygen -y -f ~/.ssh/google_compute_engine > ~/.ssh/google_compute_engine.pub
+      # `gcloud compute ssh` generates its own key with `ssh-keygen`.
+      - name: Install the SSH client
+        run: command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
 
       # Setup gcloud CLI
       - name: Authenticate to Google Cloud
@@ -286,6 +293,48 @@ jobs:
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db #v3.0.1
+
+      # Launch at most one copy of each long test per network.
+      #
+      # A long test outlives the run that launched it, so the builder's `concurrency` group in
+      # tests-e2e.yml no longer serializes it: without this check, every `main` push while a
+      # disk is missing would start another multi-day sync on a large instance. It also keeps a
+      # re-run from launching a second copy of its own test.
+      #
+      # When the new run asked for a lightwalletd sync, it is added to the test in flight.
+      - name: Check for a ${{ inputs.test_id }} test already in flight
+        id: in-flight
+        if: ${{ inputs.is_long_test }}
+        env:
+          TEST_ID: ${{ inputs.test_id }}
+          TRIGGER_LWD_SYNC: ${{ inputs.trigger_lwd_sync }}
+        run: |
+          # Not piped into `head`: `run` steps don't set `pipefail`, so a failed lookup would
+          # read as "none in flight" and launch a duplicate.
+          IN_FLIGHT=$(gcloud compute instances list \
+            --filter="labels.long-test=true AND labels.test=${TEST_ID} AND labels.network=${NETWORK}" \
+            --format='value(name,zone.basename())')
+          IN_FLIGHT="${IN_FLIGHT%%$'\n'*}"
+          if [ -z "${IN_FLIGHT}" ]; then
+            echo "No ${TEST_ID} test in flight on ${NETWORK}"
+            exit 0
+          fi
+
+          read -r IN_FLIGHT_NAME IN_FLIGHT_ZONE <<< "${IN_FLIGHT}"
+          echo "::notice::${IN_FLIGHT_NAME} in ${IN_FLIGHT_ZONE} is already running ${TEST_ID}, so this run does not launch another"
+          if [[ "${TRIGGER_LWD_SYNC}" == "true" ]]; then
+            gcloud compute instances add-metadata "${IN_FLIGHT_NAME}" \
+              --zone "${IN_FLIGHT_ZONE}" \
+              --metadata=e2e-trigger-lwd-sync=true
+            echo "Asked ${IN_FLIGHT_NAME} to start a lightwalletd sync once it saves its disk"
+          fi
+          echo "found=true" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### ${TEST_ID} is already in flight"
+            echo
+            echo "\`${IN_FLIGHT_NAME}\` in \`${IN_FLIGHT_ZONE}\` is already running this test, so this run did not launch another."
+            echo "zfnd-e2e-long-test-finalize.yml finishes it."
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       # Disk Mounting Logic Explanation:
       #
@@ -309,6 +358,7 @@ jobs:
       # $CONTAINER_ENV) or these known paths to access the state data.
       - name: Create ${{ inputs.test_id }} GCP compute instance
         id: create-instance
+        if: ${{ steps.in-flight.outputs.found != 'true' }}
         env:
           WORKFLOW_ENVIRONMENT: ${{ needs.determine-environment.outputs.environment }}
           PRIMARY_ZONE: ${{ vars.GCP_ZONE }}
@@ -325,6 +375,14 @@ jobs:
           # zfnd-delete-gcp-resources.yml.
           IS_LONG_TEST: ${{ inputs.is_long_test }}
         run: |
+
+          # A long test is followed by zfnd-e2e-long-test-finalize.yml rather than by a job, so
+          # the instance bounds its own run time: after 5 days it stops, keeping the state disk
+          # for inspection, and the finalize workflow reports it as a failure.
+          LONG_TEST_PARAMS=""
+          if [[ "${IS_LONG_TEST}" == "true" ]]; then
+            LONG_TEST_PARAMS="--max-run-duration=5d --instance-termination-action=STOP"
+          fi
 
           CONTAINER_MOUNT_DISKS="--container-mount-disk=mount-path=${{ inputs.zebra_state_dir }},name=${NAME},mode=rw"
 
@@ -370,8 +428,11 @@ jobs:
               DISK_ATTACH_PARAMS="--create-disk=size=400GB,type=pd-balanced,name=${NAME},device-name=${NAME}"
             fi
 
-            # DISK_ATTACH_PARAMS and CONTAINER_MOUNT_DISKS each expand to one or more
-            # separate gcloud arguments, so they are deliberately left unquoted.
+            # DISK_ATTACH_PARAMS, CONTAINER_MOUNT_DISKS and LONG_TEST_PARAMS each expand to
+            # zero or more separate gcloud arguments, so they are deliberately left unquoted.
+            #
+            # `block-project-ssh-keys=true` makes `gcloud compute ssh` write its per-job key to
+            # this instance's metadata instead of the project's.
             # shellcheck disable=SC2086
             gcloud compute instances create-with-container "${INSTANCE_NAME}" \
             --machine-type ${{ inputs.is_long_test && vars.GCP_LARGE_MACHINE || vars.GCP_SMALL_MACHINE }} \
@@ -389,7 +450,8 @@ jobs:
             --subnet=${{ vars.GCP_SUBNETWORK }} \
             --scopes cloud-platform \
             --service-account=${{ vars.GCP_DEPLOYMENTS_SA }} \
-            --metadata=google-logging-enabled=true,google-logging-use-fluentbit=true,google-monitoring-enabled=true \
+            ${LONG_TEST_PARAMS} \
+            --metadata=google-logging-enabled=true,google-logging-use-fluentbit=true,google-monitoring-enabled=true,block-project-ssh-keys=true \
             --metadata-from-file=startup-script=.github/workflows/scripts/gcp-vm-startup-script.sh \
             --labels="app=${APP_NAME},environment=${WORKFLOW_ENVIRONMENT},network=${NETWORK},github_ref=${GITHUB_REF_SLUG_URL},test=${TEST_ID},commit=${GITHUB_SHA_SHORT},long-test=${IS_LONG_TEST}" \
             --tags ${{ inputs.app_name }} \
@@ -431,6 +493,7 @@ jobs:
       # Find the container ID and save it for use in subsequent steps
       - name: Find container ID
         id: find-container
+        if: ${{ steps.in-flight.outputs.found != 'true' }}
         env:
           INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
         run: |
@@ -459,6 +522,8 @@ jobs:
             echo "Attempt ${attempt} (${SECONDS}s elapsed): Checking for running container..."
             CONTAINER_ID=$(gcloud compute ssh "${INSTANCE_NAME}" \
               --zone ${{ steps.create-instance.outputs.instance_zone }} \
+              --quiet \
+              --ssh-key-expire-after=1h \
               --ssh-flag="-o ServerAliveInterval=5" \
               --ssh-flag="-o ConnectionAttempts=20" \
               --ssh-flag="-o ConnectTimeout=5" \
@@ -471,6 +536,87 @@ jobs:
 
           echo "Found running container after ${SECONDS}s: ${CONTAINER_ID}"
           echo "CONTAINER_ID=${CONTAINER_ID}" >> "$GITHUB_OUTPUT"
+
+      # Hand a long test over to zfnd-e2e-long-test-finalize.yml.
+      #
+      # The finalize workflow runs from another run, branch and commit, so it gets everything
+      # this workflow would have used from the instance's `e2e-*` metadata. Metadata, unlike
+      # labels, takes arbitrary strings such as `height_grep_text` and URLs; the `long-test=true`
+      # label stays the way to find the instances. Each value is written from a file, so a
+      # comma or `=` in it can't split the `--metadata` list. Empty values are left out, and the
+      # finalize workflow reads a missing key as empty.
+      #
+      # `e2e-container-id` goes in the same call as the rest: the finalize workflow only takes
+      # over an instance that has it.
+      - name: Hand ${{ inputs.test_id }} over to the finalize workflow
+        id: hand-over
+        if: ${{ inputs.is_long_test && steps.in-flight.outputs.found != 'true' }}
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          GCP_ZONE: ${{ steps.create-instance.outputs.instance_zone }}
+          GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+          E2E_TEST_ID: ${{ inputs.test_id }}
+          E2E_NETWORK: ${{ inputs.network }}
+          E2E_ENVIRONMENT: ${{ needs.determine-environment.outputs.environment }}
+          E2E_DISK_NAME: ${{ needs.determine-environment.outputs.disk_name }}
+          E2E_DISK_PREFIX: ${{ inputs.disk_prefix }}
+          E2E_DISK_SUFFIX: ${{ inputs.disk_suffix }}
+          E2E_CACHED_DISK_NAME: ${{ env.CACHED_DISK_NAME }}
+          E2E_STATE_VERSION: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && needs.get-disk-name.outputs.state_version || '' }}
+          E2E_NEEDS_ZEBRA_STATE: ${{ inputs.needs_zebra_state }}
+          E2E_NEEDS_LWD_STATE: ${{ inputs.needs_lwd_state || false }}
+          E2E_SAVES_TO_DISK: ${{ inputs.saves_to_disk }}
+          E2E_FORCE_SAVE_TO_DISK: ${{ inputs.force_save_to_disk }}
+          E2E_ALLOW_FAILURE: ${{ inputs.allow_failure }}
+          E2E_HEIGHT_GREP_TEXT: ${{ inputs.height_grep_text }}
+          E2E_CONTAINER_ID: ${{ steps.find-container.outputs.CONTAINER_ID }}
+          E2E_APP_NAME: ${{ inputs.app_name }}
+          E2E_TRIGGER_LWD_SYNC: ${{ inputs.trigger_lwd_sync }}
+          E2E_LAUNCH_RUN_URL: ${{ format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+          E2E_LAUNCH_SHA: ${{ github.sha }}
+          # The branch to dispatch the lightwalletd sync on, and to name in a failure issue.
+          E2E_LAUNCH_REF: ${{ github.head_ref || github.ref_name }}
+          E2E_LAUNCH_EVENT: ${{ github.event_name }}
+          # The image name and labels use the launching run's slugs, not the finalize run's.
+          E2E_REF_SLUG_URL: ${{ env.GITHUB_REF_SLUG_URL }}
+          E2E_REF_POINT_SLUG_URL: ${{ env.GITHUB_REF_POINT_SLUG_URL }}
+        run: |
+          PROJECT="${GCP_PROJECT:-$(gcloud config get-value project)}"
+          INSTANCE_ID=$(gcloud compute instances describe "${INSTANCE_NAME}" --zone "${GCP_ZONE}" --format='value(id)')
+          # The instance id, unlike its name, is never reused, and its logs stay queryable after
+          # the instance is deleted.
+          LOGS_QUERY="resource.type=\"gce_instance\" AND resource.labels.instance_id=\"${INSTANCE_ID}\""
+          E2E_LOGS_URL="https://console.cloud.google.com/logs/query;query=$(jq -rn --arg q "${LOGS_QUERY}" '$q | @uri');duration=P7D?project=${PROJECT}"
+
+          METADATA_DIR="${RUNNER_TEMP}/e2e-metadata"
+          mkdir -p "${METADATA_DIR}"
+          FILES=()
+          for VAR in $(compgen -v E2E_); do
+            VALUE="${!VAR}"
+            [ -n "${VALUE}" ] || continue
+            # E2E_HEIGHT_GREP_TEXT -> e2e-height-grep-text
+            KEY=$(tr '[:upper:]_' '[:lower:]-' <<< "${VAR}")
+            printf '%s' "${VALUE}" > "${METADATA_DIR}/${KEY}"
+            FILES+=("${KEY}=${METADATA_DIR}/${KEY}")
+          done
+          gcloud compute instances add-metadata "${INSTANCE_NAME}" \
+            --zone "${GCP_ZONE}" \
+            --metadata-from-file="$(IFS=,; echo "${FILES[*]}")"
+          echo "handed_over=true" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### ${E2E_TEST_ID} launched"
+            echo
+            echo "The test keeps running after this run ends. zfnd-e2e-long-test-finalize.yml checks it every 30 minutes, saves its disk when it passes, and reports it when it fails."
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Instance | \`${INSTANCE_NAME}\` |"
+            echo "| Zone | \`${GCP_ZONE}\` |"
+            echo "| Container | \`${E2E_CONTAINER_ID}\` |"
+            echo "| Logs | [Cloud Logging](${E2E_LOGS_URL}) |"
+            echo "| Lightwalletd sync after it | ${E2E_TRIGGER_LWD_SYNC} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       # Check that the container executed at least 1 Rust test harness test, and that all tests passed.
       # Then wait for the container to finish, and exit with the test's exit status.
@@ -491,6 +637,7 @@ jobs:
       # step fails the job, which reports it as an infrastructure failure.
       - name: Result of ${{ inputs.test_id }} test
         id: test-status
+        if: ${{ !inputs.is_long_test }}
         env:
           INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
         run: |
@@ -499,6 +646,8 @@ jobs:
           SSH_STATUS=0
           gcloud compute ssh "${INSTANCE_NAME}" \
           --zone ${{ steps.create-instance.outputs.instance_zone }} \
+          --quiet \
+          --ssh-key-expire-after=1h \
           --ssh-flag="-o ServerAliveInterval=5" \
           --ssh-flag="-o ConnectionAttempts=20" \
           --ssh-flag="-o ConnectTimeout=5" \
@@ -568,6 +717,8 @@ jobs:
         run: |
           gcloud compute ssh "${INSTANCE_NAME}" \
           --zone "${GCP_ZONE}" \
+          --quiet \
+          --ssh-key-expire-after=1h \
           --ssh-flag="-o ServerAliveInterval=5" \
           --ssh-flag="-o ConnectionAttempts=20" \
           --ssh-flag="-o ConnectTimeout=5" \
@@ -614,6 +765,8 @@ jobs:
         run: |
           gcloud compute ssh "${INSTANCE_NAME}" \
             --zone "${GCP_ZONE}" \
+            --quiet \
+            --ssh-key-expire-after=1h \
             --ssh-flag="-o ServerAliveInterval=5" \
             --ssh-flag="-o ConnectionAttempts=20" \
             --ssh-flag="-o ConnectTimeout=5" \
@@ -642,15 +795,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: shimataro/ssh-key-action@87a8f067114a8ce263df83e9ed5c849953548bc3 #v2.8.1
-        with:
-          key: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
-          name: google_compute_engine
-          known_hosts: unnecessary
-      - name: Generate public SSH key
-        run: |
-          .github/scripts/apt-install.sh openssh-client
-          ssh-keygen -y -f ~/.ssh/google_compute_engine > ~/.ssh/google_compute_engine.pub
+      # `gcloud compute scp` generates its own key with `ssh-keygen`.
+      - name: Install the SSH client
+        run: command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
       - name: Authenticate to Google Cloud
         id: auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 #v3.0.0
@@ -670,6 +817,8 @@ jobs:
 
           gcloud compute scp \
             --zone "${GCP_ZONE}" \
+            --quiet \
+            --ssh-key-expire-after=1h \
             "${INSTANCE_NAME}:/tmp/checkpoints.txt" \
             "${OUT}"
 
@@ -687,17 +836,18 @@ jobs:
           path: "*-checkpoints.txt"
           retention-days: 30
 
-  # create a state image from the instance's state disk, if requested by the caller
+  # Create a state image from the instance's state disk, if requested by the caller.
+  #
+  # A long test saves its disk from zfnd-e2e-long-test-finalize.yml instead, when it finishes.
+  # Both run scripts/gcp-create-state-image.sh, which explains how images are named and when
+  # an update is skipped.
   create-state-image:
     name: Create ${{ inputs.test_id }} cached state image
     runs-on: ubuntu-26.04
     needs: [ determine-environment, test-result ]
     environment: ${{ needs.determine-environment.outputs.environment }}
     # The implicit success() check only creates disk images when the test-result job succeeded.
-    if: ${{ inputs.saves_to_disk || inputs.force_save_to_disk }}
-    env:
-      STATE_VERSION: ${{ needs.test-result.outputs.state_version }}
-      CACHED_DISK_NAME: ${{ needs.test-result.outputs.cached_disk_name }}
+    if: ${{ (inputs.saves_to_disk || inputs.force_save_to_disk) && !inputs.is_long_test }}
     permissions:
       contents: read
       id-token: write
@@ -713,44 +863,9 @@ jobs:
           short-length: 7
           slug-maxlength: 23
 
-      # Performs formatting on disk name components.
-      #
-      # Disk images in GCP are required to be in lowercase, but the blockchain network
-      # uses sentence case, so we need to downcase ${{ inputs.network }}.
-      #
-      # Disk image names in GCP are limited to 63 characters, so the cache scope is
-      # limited to 12. The scope is the branch slug in ZcashFoundation/zebra and
-      # `r<repository id>` elsewhere, so a copy of the repository never writes `main` images.
-      # The lookup in `zfnd-find-cached-disks.yml` must compute the same scope.
-      #
-      # Passes ${{ inputs.network }} to subsequent steps using $NETWORK env variable.
-      # Passes the cache scope to subsequent steps using $CACHE_SCOPE env variable.
-      - name: Format network name and cache scope for disks
-        env:
-          NETWORK_INPUT: ${{ inputs.network }}
-          SCOPE: ${{ github.repository == 'ZcashFoundation/zebra' && env.GITHUB_REF_POINT_SLUG_URL || format('r{0}', github.repository_id) }}
-        run: |
-          echo "NETWORK=${NETWORK_INPUT,,}" >> "$GITHUB_ENV"
-          cache_scope="${SCOPE:0:12}"
-          # The lookup skips `r<digits>` scopes in ZcashFoundation/zebra as copies' images,
-          # so a branch slug of that shape gets a prefix.
-          if [[ "${GITHUB_REPOSITORY}" == "ZcashFoundation/zebra" && "${cache_scope}" =~ ^r[0-9]+$ ]]; then
-            cache_scope="b${cache_scope:0:11}"
-          fi
-          echo "CACHE_SCOPE=${cache_scope}" >> "$GITHUB_ENV"
-
-      # Install our SSH secret
-      - name: Install private SSH key
-        uses: shimataro/ssh-key-action@87a8f067114a8ce263df83e9ed5c849953548bc3 #v2.8.1
-        with:
-          key: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
-          name: google_compute_engine
-          known_hosts: unnecessary
-
-      - name: Generate public SSH key
-        run: |
-          .github/scripts/apt-install.sh openssh-client
-          ssh-keygen -y -f ~/.ssh/google_compute_engine > ~/.ssh/google_compute_engine.pub
+      # `gcloud compute ssh` generates its own key with `ssh-keygen`.
+      - name: Install the SSH client
+        run: command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
 
       # Setup gcloud CLI
       - name: Authenticate to Google Cloud
@@ -763,315 +878,45 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db #v3.0.1
 
-      # Sets the $UPDATE_SUFFIX env var to "-u" if updating a previous cached state,
-      # and the empty string otherwise.
-      #
-      # Also sets a unique date and time suffix $TIME_SUFFIX.
-      - name: Set update and time suffixes
-        run: |
-          UPDATE_SUFFIX=""
-
-          if [[ "${{ inputs.needs_zebra_state }}" == "true" ]] && [[ "${{ inputs.app_name }}" == "zebrad" ]]; then
-              UPDATE_SUFFIX="-u"
-          fi
-
-          # TODO: find a better logic for the lwd-sync-full case
-          if [[ "${{ inputs.needs_lwd_state }}" == "true" ]] && [[ "${{ inputs.app_name }}" == "lightwalletd" ]] && [[ "${{ inputs.test_id }}" != 'lwd-sync-full' ]]; then
-              UPDATE_SUFFIX="-u"
-          fi
-
-          # We're going to delete old images after a few days, so we only need the time here
-          TIME_SUFFIX=$(date '+%H%M%S' --utc)
-
-          echo "UPDATE_SUFFIX=$UPDATE_SUFFIX" >> "$GITHUB_ENV"
-          echo "TIME_SUFFIX=$TIME_SUFFIX" >> "$GITHUB_ENV"
-
-      # Get the full initial and running database versions from the test logs.
-      # These versions are used as part of the disk description and labels.
-      #
-      # If these versions are missing from the logs, the job fails.
-      #
-      # Typically, the database versions are around line 20 in the logs..
-      # But we check the first 1000 log lines, just in case the test harness recompiles all the
-      # dependencies before running the test. (This can happen if the cache is invalid.)
-      #
-      # Passes the versions to subsequent steps using the $INITIAL_DISK_DB_VERSION,
-      # $RUNNING_DB_VERSION, and $DB_VERSION_SUMMARY env variables.
-      - name: Get database versions from logs
-        env:
-          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
-        run: |
-          INITIAL_DISK_DB_VERSION=""
-          RUNNING_DB_VERSION=""
-          DB_VERSION_SUMMARY=""
-
-          echo "Fetching first 1000 log entries via SSH for instance ${INSTANCE_NAME} to find DB versions..."
-          CONTAINER_ID="${{ needs.test-result.outputs.container_id }}"
-          # The status has to be collected through `||`. GitHub runs `run:` blocks
-          # under `bash -e`, so a bare `DOCKER_LOGS=$(...)` aborts the step the moment
-          # gcloud exits non-zero - before any status line can run - and the message
-          # below would never be reached.
-          SSH_STATUS=0
-          DOCKER_LOGS=$( \
-          gcloud compute ssh "${INSTANCE_NAME}" \
-          --zone ${{ needs.test-result.outputs.instance_zone }} \
-          --ssh-flag="-o ServerAliveInterval=5" \
-          --ssh-flag="-o ConnectionAttempts=20" \
-          --ssh-flag="-o ConnectTimeout=5" \
-          --command="sudo docker logs ${CONTAINER_ID} | head -1000" \
-          ) || SSH_STATUS=$?
-
-          if [[ $SSH_STATUS -ne 0 ]] || [[ -z "$DOCKER_LOGS" ]]; then
-              echo "Failed to retrieve logs via SSH."
-              exit 1
-          fi
-
-          # either a semantic version or "creating new database"
-          INITIAL_DISK_DB_VERSION=$( \
-          echo "$DOCKER_LOGS" | \
-          grep --extended-regexp --only-matching 'initial disk state version: [0-9a-z\.]+' | \
-          grep --extended-regexp --only-matching '[0-9a-z\.]+' | \
-          tail -1 || \
-          [[ $? == 1 ]] \
-          )
-
-          if [[ -z "$INITIAL_DISK_DB_VERSION" ]]; then
-          # Check for new database creation
-          if echo "$DOCKER_LOGS" | grep -q "creating.new.database"; then
-              INITIAL_DISK_DB_VERSION="new"
-          else
-              echo "Checked logs:"
-              echo ""
-              echo "$DOCKER_LOGS"
-              echo ""
-              echo "Missing initial disk database version in logs"
-              # Fail the tests, because Zebra didn't log the initial disk database version,
-              # or the regex in this step is wrong.
-              exit 1
-          fi
-          else
-              INITIAL_DISK_DB_VERSION="v${INITIAL_DISK_DB_VERSION//./-}"
-          fi
-
-          echo "Found initial disk database version in logs: $INITIAL_DISK_DB_VERSION"
-          echo "INITIAL_DISK_DB_VERSION=$INITIAL_DISK_DB_VERSION" >> "$GITHUB_ENV"
-
-          RUNNING_DB_VERSION=$( \
-          echo "$DOCKER_LOGS" | \
-          grep --extended-regexp --only-matching 'running state version: [0-9\.]+' | \
-          grep --extended-regexp --only-matching '[0-9\.]+' | \
-          tail -1 || \
-          [[ $? == 1 ]] \
-          )
-
-          if [[ -z "$RUNNING_DB_VERSION" ]]; then
-              echo "Checked logs:"
-              echo ""
-              echo "$DOCKER_LOGS"
-              echo ""
-              echo "Missing running database version in logs: $RUNNING_DB_VERSION"
-              # Fail the tests, because Zebra didn't log the running database version,
-              # or the regex in this step is wrong.
-              exit 1
-          fi
-
-          RUNNING_DB_VERSION="v${RUNNING_DB_VERSION//./-}"
-          echo "Found running database version in logs: $RUNNING_DB_VERSION"
-          echo "RUNNING_DB_VERSION=$RUNNING_DB_VERSION" >> "$GITHUB_ENV"
-
-          if [[ "$INITIAL_DISK_DB_VERSION" = "$RUNNING_DB_VERSION" ]]; then
-              DB_VERSION_SUMMARY="$RUNNING_DB_VERSION"
-          elif [[ "$INITIAL_DISK_DB_VERSION" = "new" ]]; then
-              DB_VERSION_SUMMARY="$RUNNING_DB_VERSION in new database"
-          else
-              DB_VERSION_SUMMARY="$INITIAL_DISK_DB_VERSION changing to $RUNNING_DB_VERSION"
-          fi
-
-          echo "Summarised database versions from logs: $DB_VERSION_SUMMARY"
-          echo "DB_VERSION_SUMMARY=$DB_VERSION_SUMMARY" >> "$GITHUB_ENV"
-
-      # Get the sync height from the test logs, which is later used as part of the
-      # disk description and labels.
-      #
-      # The regex used to grep the sync height is provided by ${{ inputs.height_grep_text }},
-      # this allows to dynamically change the height as needed by different situations or
-      # based on the logs output from different tests.
-      #
-      # If the sync height is missing from the logs, the job fails.
-      #
-      # Passes the sync height to subsequent steps using the $SYNC_HEIGHT env variable.
-      - name: Get sync height from logs
-        env:
-          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
-        run: |
-          SYNC_HEIGHT=""
-
-          echo "Fetching last 200 log entries via SSH for instance ${INSTANCE_NAME} to find sync height..."
-          CONTAINER_ID="${{ needs.test-result.outputs.container_id }}"
-          # See the note in "Get database versions from logs": under `bash -e` the
-          # status has to be collected through `||` or the step aborts first.
-          SSH_STATUS=0
-          DOCKER_LOGS=$( \
-          gcloud compute ssh "${INSTANCE_NAME}" \
-          --zone ${{ needs.test-result.outputs.instance_zone }} \
-          --ssh-flag="-o ServerAliveInterval=5" \
-          --ssh-flag="-o ConnectionAttempts=20" \
-          --ssh-flag="-o ConnectTimeout=5" \
-          --command="sudo docker logs --tail 200 ${CONTAINER_ID}" \
-          ) || SSH_STATUS=$?
-
-          if [[ $SSH_STATUS -ne 0 ]] || [[ -z "$DOCKER_LOGS" ]]; then
-              echo "Failed to retrieve logs via SSH."
-              exit 1
-          fi
-
-          SYNC_HEIGHT=$( \
-          echo "$DOCKER_LOGS" | \
-          grep --extended-regexp --only-matching '${{ inputs.height_grep_text }}[0-9]+' | \
-          grep --extended-regexp --only-matching '[0-9]+' | \
-          tail -1 || \
-          [[ $? == 1 ]] \
-          )
-
-          if [[ -z "$SYNC_HEIGHT" ]]; then
-              echo "Checked logs:"
-              echo ""
-              echo "$DOCKER_LOGS"
-              echo ""
-              echo "Missing sync height in logs: $SYNC_HEIGHT"
-              # Fail the tests, because Zebra and lightwalletd didn't log their sync heights,
-              # or the CI workflow sync height regex is wrong.
-              false
-          fi
-
-          echo "Found sync height in logs: $SYNC_HEIGHT"
-          echo "SYNC_HEIGHT=$SYNC_HEIGHT" >> "$GITHUB_ENV"
-
-      # Get the original cached state height from google cloud.
-      #
-      # If the height is missing from the image labels, uses zero instead.
-      #
-      # TODO: fail the job if needs_zebra_state but the height is missing
-      #       we can make this change after all the old images have been deleted, this should happen around 15 September 2022
-      #       we'll also need to do a manual checkpoint rebuild before opening the PR for this change
-      #
-      # Passes the original height to subsequent steps using $ORIGINAL_HEIGHT env variable.
-      - name: Get original cached state height from google cloud
-        run: |
-          ORIGINAL_HEIGHT="0"
-          ORIGINAL_DISK_NAME="${{ format('{0}', env.CACHED_DISK_NAME) }}"
-
-          if [[ -n "$ORIGINAL_DISK_NAME" ]]; then
-              ORIGINAL_HEIGHT=$(gcloud compute images list --filter="status=READY AND name=$ORIGINAL_DISK_NAME" --format="value(labels.height)")
-              ORIGINAL_HEIGHT=${ORIGINAL_HEIGHT:-0}
-              echo "$ORIGINAL_DISK_NAME height: $ORIGINAL_HEIGHT"
-          else
-              ORIGINAL_DISK_NAME="new-disk"
-              echo "newly created disk, original height set to 0"
-          fi
-
-          echo "ORIGINAL_HEIGHT=$ORIGINAL_HEIGHT" >> "$GITHUB_ENV"
-          echo "ORIGINAL_DISK_NAME=$ORIGINAL_DISK_NAME" >> "$GITHUB_ENV"
-
-      # Create an image from the state disk, which will be used for any tests that start
-      # after it is created. These tests can be in the same workflow, or in a different PR.
-      #
-      # Using the newest image makes future jobs faster, because it is closer to the chain tip.
-      #
-      # Skips creating updated images if the original image is less than $CACHED_STATE_UPDATE_LIMIT behind the current tip.
-      # Full sync images, and images upgraded from an earlier database major version, are always created.
-      #
-      # The image can contain:
-      # - Zebra cached state, or
-      # - Zebra + lightwalletd cached state.
-      # Which cached state is being saved to the disk is defined by ${{ inputs.disk_prefix }}.
-      #
-      # Google Cloud doesn't have an atomic image replacement operation.
-      # We don't want to delete and re-create the image, because that causes a ~5 minute
-      # window where might be no recent image. So we add an extra image with a unique name,
-      # which gets selected because it has a later creation time.
-      # This also simplifies the process of deleting old images,
-      # because we don't have to worry about accidentally deleting all the images.
-      #
-      # The timestamp makes images from the same commit unique,
-      # as long as they don't finish in the same second.
-      # (This is unlikely, because each image created by a workflow has a different name.)
-      #
-      # The image name must also be 63 characters or less.
-      # More info: https://cloud.google.com/compute/docs/naming-resources#resource-name-format
-      #
-      # Force the image creation (--force) as the disk is still attached even though is not being
-      # used by the container.
+      # Bound here rather than expanded inline in the script: a `${{ }}` expansion is
+      # substituted before the shell parses the line, so a value containing shell
+      # metacharacters would escape its quoting context.
       - name: Create image from state disk
         env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.test-result.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.test-result.outputs.container_id }}
           DISK_NAME: ${{ needs.determine-environment.outputs.disk_name }}
-          # Bound here rather than expanded inline in the `--labels` argument below:
-          # a `${{ }}` expansion is substituted before the shell parses the line, so a
-          # value containing shell metacharacters would escape its quoting context.
+          NETWORK: ${{ inputs.network }}
           DISK_PREFIX: ${{ inputs.disk_prefix }}
           DISK_SUFFIX: ${{ inputs.disk_suffix }}
-          FORCE_SAVE_TO_DISK: ${{ inputs.force_save_to_disk }}
           TEST_ID: ${{ inputs.test_id }}
           APP_NAME: ${{ inputs.app_name }}
-        run: |
-          # GCP label values accept only `[a-z0-9_-]`, capped at 63 characters; anything
-          # else makes GCP reject the whole `images create` call, discarding the image at
-          # the very end of a multi-day sync. Replacing `/` alone is not enough: an owner
-          # is limited to alphanumerics and hyphens, but a repository name may also
-          # contain `.` (`next.js`, `socket.io`), and an owner of 39 plus a name of 100
-          # is well over the cap.
-          REPOSITORY_LABEL="${GITHUB_REPOSITORY,,}"
-          REPOSITORY_LABEL="${REPOSITORY_LABEL//[^a-z0-9_-]/-}"
-          REPOSITORY_LABEL="${REPOSITORY_LABEL:0:63}"
-
-          # Versions look like `v29-0-0`, so the text before the first dash is the major version.
-          MAJOR_UPGRADED=false
-          if [[ "$INITIAL_DISK_DB_VERSION" != "new" && "${INITIAL_DISK_DB_VERSION%%-*}" != "${RUNNING_DB_VERSION%%-*}" ]]; then
-            MAJOR_UPGRADED=true
-          fi
-
-          MINIMUM_UPDATE_HEIGHT=$((ORIGINAL_HEIGHT+CACHED_STATE_UPDATE_LIMIT))
-          if [[ -z "$UPDATE_SUFFIX" ]] || [[ "$SYNC_HEIGHT" -gt "$MINIMUM_UPDATE_HEIGHT" ]] || [[ "${FORCE_SAVE_TO_DISK}" == "true" ]] || [[ "$MAJOR_UPGRADED" == "true" ]]; then
-
-             # Use RUNNING_DB_VERSION for image naming (more reliable than STATE_VERSION)
-             # Extract just the major version number for the image name
-             IMAGE_VERSION_FOR_NAME=${RUNNING_DB_VERSION#v}  # Remove v prefix
-             IMAGE_VERSION_FOR_NAME=${IMAGE_VERSION_FOR_NAME%%-*}  # Keep only major version (before first dash)
-             
-             # Validate that we have a version number
-             if [[ -z $IMAGE_VERSION_FOR_NAME ]] || [[ ! $IMAGE_VERSION_FOR_NAME =~ ^[0-9]+$ ]]; then
-                 echo "ERROR: Invalid version extracted for image naming: $IMAGE_VERSION_FOR_NAME"
-                 echo "RUNNING_DB_VERSION was: $RUNNING_DB_VERSION"
-                 echo "STATE_VERSION was: ${STATE_VERSION}"
-                 exit 1
-             fi
-             
-             echo "Using version $IMAGE_VERSION_FOR_NAME for image naming (from RUNNING_DB_VERSION: $RUNNING_DB_VERSION)"
-
-             # Create image from the test disk
-             gcloud compute images create \
-              "${DISK_PREFIX}-${CACHE_SCOPE}-${GITHUB_SHA_SHORT}-v${IMAGE_VERSION_FOR_NAME}-${NETWORK}-${DISK_SUFFIX}${UPDATE_SUFFIX}-${TIME_SUFFIX}" \
-              --force \
-              --source-disk="${DISK_NAME}" \
-              --source-disk-zone=${{ needs.test-result.outputs.instance_zone }} \
-              --storage-location=us \
-              --description="Created from commit ${GITHUB_SHA_SHORT} with height ${SYNC_HEIGHT} and database format ${DB_VERSION_SUMMARY}" \
-              --labels="height=${SYNC_HEIGHT},purpose=${DISK_PREFIX},branch=${GITHUB_REF_SLUG_URL},commit=${GITHUB_SHA_SHORT},state-version=${IMAGE_VERSION_FOR_NAME},state-running-version=${RUNNING_DB_VERSION},initial-state-disk-version=${INITIAL_DISK_DB_VERSION},network=${NETWORK},target-height-kind=${DISK_SUFFIX},update-flag=${UPDATE_SUFFIX},force-save=${FORCE_SAVE_TO_DISK},updated-from-height=${ORIGINAL_HEIGHT},updated-from-disk=${ORIGINAL_DISK_NAME},test-id=${TEST_ID},app-name=${APP_NAME},repository=${REPOSITORY_LABEL}"
-          else
-              echo "Skipped cached state update because the new sync height $SYNC_HEIGHT was less than $CACHED_STATE_UPDATE_LIMIT blocks above the original height $ORIGINAL_HEIGHT of $ORIGINAL_DISK_NAME"
-          fi
+          NEEDS_ZEBRA_STATE: ${{ inputs.needs_zebra_state }}
+          NEEDS_LWD_STATE: ${{ inputs.needs_lwd_state || false }}
+          FORCE_SAVE_TO_DISK: ${{ inputs.force_save_to_disk }}
+          CACHED_DISK_NAME: ${{ needs.test-result.outputs.cached_disk_name }}
+          STATE_VERSION: ${{ needs.test-result.outputs.state_version }}
+          HEIGHT_GREP_TEXT: ${{ inputs.height_grep_text }}
+          SOURCE_SHA: ${{ github.sha }}
+          REF_SLUG_URL: ${{ env.GITHUB_REF_SLUG_URL }}
+          REF_POINT_SLUG_URL: ${{ env.GITHUB_REF_POINT_SLUG_URL }}
+        run: ./.github/workflows/scripts/gcp-create-state-image.sh
 
   # delete the Google Cloud instance for this test
   delete-instance:
     name: Delete ${{ inputs.test_id }} instance
     runs-on: ubuntu-26.04
-    needs: [ determine-environment, create-state-image, upload-checkpoint-artifact ]
+    needs: [ determine-environment, test-result, create-state-image, upload-checkpoint-artifact ]
     environment: ${{ needs.determine-environment.outputs.environment }}
     # If a disk generation step timeouts (+6 hours) the previous job (creating the image) will be skipped.
     # Even if the instance continues running, no image will be created, so it's better to delete it.
     # upload-checkpoint-artifact is included to prevent the instance from being deleted
     # before checkpoint data is extracted from the container logs.
-    if: always()
+    #
+    # A long test handed over to zfnd-e2e-long-test-finalize.yml keeps running after this run,
+    # and that workflow deletes its instance. A long test that failed to launch is deleted here.
+    if: ${{ always() && needs.test-result.outputs.handed_over != 'true' }}
     continue-on-error: true
     permissions:
       contents: read
@@ -1169,4 +1014,5 @@ jobs:
           jobs: ${{ toJSON(needs) }}
           allowed-skips: >-
             ${{ (inputs.saves_to_disk || inputs.force_save_to_disk) && '' || 'create-state-image' }},
-            ${{ startsWith(inputs.test_id, 'generate-checkpoints-') && '' || 'upload-checkpoint-artifact' }}
+            ${{ startsWith(inputs.test_id, 'generate-checkpoints-') && '' || 'upload-checkpoint-artifact' }},
+            ${{ inputs.is_long_test && 'delete-instance' || '' }}

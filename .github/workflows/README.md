@@ -62,6 +62,7 @@ graph TB
     DeployNodes[zfnd-deploy-nodes-gcp.yml]
     DeployPrebuilt[zfnd-deploy-prebuilt-nodes-gcp.yml]
     Cleanup[zfnd-delete-gcp-resources.yml]
+    Finalize[zfnd-e2e-long-test-finalize.yml]
   end
 
   %% Trigger wiring
@@ -69,7 +70,7 @@ graph TB
   Push --> Unit & Lint & Coverage & PRGate & Docs & Security & ReleaseWorkflow
   ReleaseWorkflow --> ReleaseEvent
   ReleaseEvent --> ReleaseBinaries & DeployNodes
-  Schedule --> IT & Live
+  Schedule --> IT & Live & Finalize
   Manual --> IT & Live & DeployNodes & Cleanup
 
   %% Build dependency
@@ -77,6 +78,7 @@ graph TB
   PrepareBinaries --> AttachBinaries
   BuildDocker --> IT
   IT --> FindDisks --> Deploy
+  Deploy -. long tests .-> Finalize
   DeployNodes --> BuildDocker
   DeployNodes --> DeployPrebuilt
 
@@ -87,7 +89,7 @@ graph TB
   class BuildDocker,PrepareBinaries,AttachBinaries primary
   class ReleaseWorkflow,ReleaseBinaries primary
   class Unit,Lint,Coverage,DockerCfg,CrateBuild,PRGate,Docs,Security,Live secondary
-  class IT,FindDisks,Deploy,DeployNodes,DeployPrebuilt,Cleanup secondary
+  class IT,FindDisks,Deploy,DeployNodes,DeployPrebuilt,Cleanup,Finalize secondary
   class PR,Push,ReleaseEvent,Schedule,Manual trigger
 ```
 
@@ -146,14 +148,18 @@ Set the repository variable `CI_FAST_RUNNER` (in **Settings > Secrets and variab
 
 External pull requests from forks and unconfigured forks always use `ubuntu-26.04`. Release and publishing workflows stay on explicit GitHub-hosted runner labels and do not read `CI_FAST_RUNNER`.
 
-#### Self-hosted Runners (GKE)
+#### GCP Test Instances
 
-- All Integration Tests jobs (deployed to GCP)
-- Support for tests exceeding 6 hours
-- Extended logging capabilities
-- Full GitHub Actions console integration
+End-to-end tests run on GCP instances that the jobs create, not on the runners. The jobs run on
+GitHub-hosted runners, authenticate with workload identity, and reach the instances over SSH with a
+key that each job generates and that expires after an hour, so no GCP secret is stored in GitHub.
 
-**Note**: Self-hosted Runners are just used to keep the logs running in the GitHub Actions UI for over 6 hours, the Integration Tests are not run in the Self-hosted Runner itself, but in the deployed VMs in GCP through GitHub Actions.
+- **Short tests** (readers) are followed by their job until they finish, which takes at most 3 hours.
+- **Long tests** (the builders' full syncs) run for hours or days. Their job only launches them and
+  hands them over with `e2e-*` instance metadata. [`zfnd-e2e-long-test-finalize.yml`](zfnd-e2e-long-test-finalize.yml)
+  checks them every 30 minutes, saves the disk image when one passes, reports a failure in the
+  `ci-fail/main` issue, and deletes the instance. An instance stops itself after 5 days.
+  Their logs are in Cloud Logging, linked from the launching job's summary and from any failure issue.
 
 ### 5. Rust build caching
 
@@ -274,6 +280,7 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Deploy nodes** (`zfnd-deploy-nodes-gcp.yml`): Build the event-specific image and orchestrate long-lived node deployment
 - **Deploy prebuilt nodes** (`zfnd-deploy-prebuilt-nodes-gcp.yml`): Deploy an explicit immutable GAR image identity
 - **Delete GCP resources** (`zfnd-delete-gcp-resources.yml`): Cleanup utilities
+- **Finalize long end-to-end tests** (`zfnd-e2e-long-test-finalize.yml`): Saves the disks of, reports, and deletes the long tests launched by the integration test deployments
 - Helper scripts in `.github/workflows/scripts/` used by the above
 
 Required-check workflows follow a `changes` (paths-filter) + gated workers + aggregator pattern. File-to-workflow mapping lives in [`.github/path-filters.yml`](../path-filters.yml). The aggregator job ID matches the workflow basename and the GitHub ruleset context (`lint`, `unit-tests`, `test-crates`, ...). See [`book/src/dev/continuous-integration.md`](../../book/src/dev/continuous-integration.md). Workflows that are not required checks filter with native `on.pull_request.paths` instead and have no aggregator.

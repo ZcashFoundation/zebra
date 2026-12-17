@@ -63,8 +63,8 @@ one.
 | `ci-fail/advisory` | `advisory.yml` — scheduled cargo-deny advisory checks on `main` |
 | `ci-fail/binaries` | `release-binaries.yml` |
 | `ci-fail/live` | `tests-live.yml` — a scheduled live network test failed |
-| `ci-fail/main` | `tests-e2e.yml` — an end-to-end test failed on `main` |
-| `ci-fail/main-infra` | `tests-e2e.yml` — the end-to-end test infrastructure failed on `main`, such as a GCP instance that could not be created |
+| `ci-fail/main` | `tests-e2e.yml` and `zfnd-e2e-long-test-finalize.yml` — an end-to-end test failed on `main` |
+| `ci-fail/main-infra` | `tests-e2e.yml` and `zfnd-e2e-long-test-finalize.yml` — the end-to-end test infrastructure failed on `main`, such as a GCP instance that could not be created |
 | `ci-fail/release` | `zfnd-deploy-nodes-gcp.yml` — node deployment and health verification |
 
 ## Adding or removing a label
