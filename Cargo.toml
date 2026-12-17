@@ -93,6 +93,9 @@ futures-core = "0.3.31"
 futures-util = "0.3.31"
 groth16 = "0.2.2"
 group = "0.14"
+# Older h2 versions disconnect under high HTTP/2 stream concurrency, which the indexer gRPC
+# server allows. This floor reaches downstream users of zebra-rpc, which don't use Cargo.lock.
+h2 = "0.4.21"
 halo2 = { package = "halo2_proofs", version = "0.4.2" }
 hex = "0.4.3"
 hex-literal = "0.4"

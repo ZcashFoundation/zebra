@@ -43,6 +43,8 @@ proptest-impl = [
 [dependencies]
 chrono = { workspace = true }
 futures = { workspace = true }
+# Only sets a minimum h2 version for hyper and tonic, see the workspace manifest.
+h2 = { workspace = true }
 
 jsonrpsee = { workspace = true, features = ["server"] }
 jsonrpsee-types = { workspace = true }
@@ -149,3 +151,7 @@ zebra-test = { path = "../zebra-test" }
 
 [lints]
 workspace = true
+
+[package.metadata.cargo-udeps.ignore]
+# Only sets a minimum version for the h2 that hyper and tonic use.
+normal = ["h2"]

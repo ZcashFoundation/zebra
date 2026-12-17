@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: Required h2 0.4.21 or later so higher indexer gRPC stream concurrency doesn't trigger HTTP/2 disconnects.
+time: 2026-12-07T09:00:40.937913618Z
