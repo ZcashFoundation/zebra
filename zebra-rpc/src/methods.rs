@@ -1184,6 +1184,7 @@ fn is_initial_block_download_complete(
 /// response then reports the genesis fallback as `blocks`.
 fn estimated_height_and_progress(
     initial_block_download_complete: bool,
+    debug_force_finished_sync: bool,
     tip_pool_values_found: bool,
     tip_height: Height,
     latest_tip: Option<(Height, chrono::DateTime<Utc>)>,
@@ -1196,13 +1197,14 @@ fn estimated_height_and_progress(
                 NetworkChainTipHeightEstimator::new(tip_block_time, chain_tip_height, network)
                     .estimate_height_at(now);
 
-            // Check if the estimated height is below Zebra's latest tip height, or if the
-            // latest tip's block time is later than the current time on the local clock.
-            let height = if tip_block_time > now || height < chain_tip_height {
-                chain_tip_height
-            } else {
-                height
-            };
+            // Use the tip if the estimate is below it, its block time is later than the local
+            // clock, or the node is told it has finished syncing.
+            let height =
+                if tip_block_time > now || height < chain_tip_height || debug_force_finished_sync {
+                    chain_tip_height
+                } else {
+                    height
+                };
 
             // Guard against `0.0 / 0.0 = NaN` at genesis (`Height(0)`) when no time has
             // elapsed or the block timestamp is ahead of the local clock.
@@ -1925,6 +1927,7 @@ where
             self.evaluate_initial_block_download_complete(tip_pool_values_found, latest_tip, now);
         let (estimated_height, verification_progress) = estimated_height_and_progress(
             initial_block_download_complete,
+            self.debug_force_finished_sync,
             tip_pool_values_found,
             tip_height,
             latest_tip,

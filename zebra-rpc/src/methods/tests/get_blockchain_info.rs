@@ -175,9 +175,9 @@ async fn rpc_getblockchaininfo_mainnet_ibd_transition_and_latching() {
     // Once latched, later syncer stalls or old tips do not revert IBD on `rpc` or clones,
     // but `verificationprogress` still tracks how far the tip has fallen behind.
     harness.sync_status.set_is_close_to_tip(false);
-    harness
-        .tip_sender
-        .send_best_tip_block_time(chrono::Utc::now() - chrono::Duration::hours(25));
+    harness.tip_sender.send_best_tip_block_time(
+        chrono::Utc::now() - MAX_IBD_TIP_AGE - chrono::Duration::hours(1),
+    );
 
     let info = harness.fetch_info(Some((max_checkpoint, tip_hash))).await;
     assert_ibd_complete(&info, max_checkpoint);
@@ -226,7 +226,7 @@ async fn rpc_getblockchaininfo_mainnet_ibd_stays_incomplete_for_stale_tip() {
 
     // Close to tip and at checkpoint, but Mainnet tip is older than 24 hours.
     harness.sync_status.set_is_close_to_tip(true);
-    let stale_tip = chrono::Utc::now() - chrono::Duration::hours(25);
+    let stale_tip = chrono::Utc::now() - MAX_IBD_TIP_AGE - chrono::Duration::hours(1);
     harness.send_tip(max_checkpoint, tip_hash, stale_tip);
     let info = harness.fetch_info(Some((max_checkpoint, tip_hash))).await;
     assert_ibd_incomplete(&info, max_checkpoint);
@@ -266,9 +266,9 @@ async fn rpc_getblockchaininfo_mainnet_ibd_latches_from_sync_without_prior_rpc_c
 
     // Tip then ages past 24 hours and syncer falls behind before the first RPC call.
     harness.sync_status.set_is_close_to_tip(false);
-    harness
-        .tip_sender
-        .send_best_tip_block_time(chrono::Utc::now() - chrono::Duration::hours(25));
+    harness.tip_sender.send_best_tip_block_time(
+        chrono::Utc::now() - MAX_IBD_TIP_AGE - chrono::Duration::hours(1),
+    );
     assert!(!harness.sync_status.is_close_to_tip());
 
     // The very first `getblockchaininfo` call still reports IBD complete without extrapolating.
@@ -315,7 +315,7 @@ async fn rpc_getblockchaininfo_testnet_ibd_respects_checkpoint_floor_and_tip_age
     stale_harness.send_tip(
         max_checkpoint,
         tip_hash,
-        chrono::Utc::now() - chrono::Duration::hours(23),
+        chrono::Utc::now() - MAX_IBD_TIP_AGE + chrono::Duration::hours(1),
     );
     let info = stale_harness
         .fetch_info(Some((max_checkpoint, tip_hash)))
@@ -473,4 +473,28 @@ async fn ibd_observer_is_aborted_when_last_latch_clone_drops() {
     drop(latch_clone);
     tokio::time::sleep(IBD_OBSERVER_POLL_INTERVAL * 2).await;
     assert_eq!(metrics.num_alive_tasks(), 0);
+}
+
+/// With `debug_force_finished_sync`, a stale tip still reports full verification progress.
+#[test]
+fn debug_force_finished_sync_reports_full_progress_on_a_stale_tip() {
+    let now = chrono::Utc::now();
+    let stale_tip = Some((Height(1_000_000), now - chrono::Duration::days(30)));
+    for (force, expected) in [(false, false), (true, true)] {
+        let (estimated_height, progress) = estimated_height_and_progress(
+            false,
+            force,
+            true,
+            Height(1_000_000),
+            stale_tip,
+            &Mainnet,
+            now,
+        );
+        assert_eq!(
+            progress == 1.0,
+            expected,
+            "debug_force_finished_sync: {force}"
+        );
+        assert_eq!(estimated_height == Height(1_000_000), expected);
+    }
 }
