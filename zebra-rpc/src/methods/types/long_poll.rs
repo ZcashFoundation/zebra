@@ -123,7 +123,17 @@ impl LongPollInput {
 /// `zcashd` IDs are currently 69 hex/decimal digits long.
 /// Since Zebra's IDs are only 46 hex/decimal digits, mining pools should be able to handle them.
 #[derive(
-    Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Getters, new, schemars::JsonSchema,
+    Copy,
+    Clone,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Getters,
+    new,
+    schemars::JsonSchema,
 )]
 #[serde(try_from = "String", into = "String")]
 pub struct LongPollId {
@@ -212,6 +222,13 @@ impl LongPollId {
         self.tip_height == old_long_poll_id.tip_height
             && self.tip_hash_checksum == old_long_poll_id.tip_hash_checksum
             && self.max_timestamp == old_long_poll_id.max_timestamp
+    }
+
+    /// Returns `true` if this long poll ID matches the supplied chain tip height and hash checksum.
+    pub(crate) fn matches_tip(&self, tip_height: Height, tip_hash: block::Hash) -> bool {
+        let mut tip_hash_checksum = 0;
+        update_checksum(&mut tip_hash_checksum, tip_hash.0);
+        self.tip_height == tip_height.0 && self.tip_hash_checksum == tip_hash_checksum
     }
 }
 
