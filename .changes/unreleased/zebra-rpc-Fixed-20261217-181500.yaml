@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Fixed
+body: Fixed `rpc.active_requests` staying raised after a JSON-RPC request is cancelled.
+time: 2026-12-17T18:15:00.520352408Z
