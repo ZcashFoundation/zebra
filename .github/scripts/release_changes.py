@@ -45,9 +45,10 @@ def collect(version):
         args.extend(["--header-path", Path(template.name).name])
         output = subprocess.check_output(args, text=True)
     previous, changes = json.loads(output.split("\n", 2)[1])
-    for change in changes or []:
+    changes = changes or []
+    for change in changes:
         change["Custom"] = {k: line(v) for k, v in (change["Custom"] or {}).items()}
-    return previous, changes or []
+    return previous, changes
 
 
 def support(version):
@@ -80,7 +81,9 @@ def impact_for(change):
     setup, action = meta.get("Setup"), meta.get("Action")
     if impact in IMPACTS:
         return impact if setup and action else "check"
-    if setup or action or change["Kind"] in BREAKING:
+    if setup or action:
+        return "check"
+    if change["Kind"] in BREAKING:
         return "check"
     return "none" if impact == "none" else None
 
