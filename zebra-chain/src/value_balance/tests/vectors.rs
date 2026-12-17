@@ -104,3 +104,25 @@ fn nsm_value_balance_is_not_part_of_the_issued_supply() {
         Amount::<NonNegative>::try_from(101).expect("valid amount")
     );
 }
+
+/// Check that a ZIP 233 NSM delta reduces the remaining transaction value (miner fee),
+/// and that removing more than the transaction's input balance errors.
+#[test]
+fn nsm_included_in_remaining_transaction_value() {
+    let _init_guard = zebra_test::init();
+
+    let transparent =
+        ValueBalance::<NegativeAllowed>::from_transparent_amount(Amount::try_from(1_000).unwrap());
+    let nsm = ValueBalance::<NegativeAllowed>::from_nsm_amount(Amount::try_from(-600).unwrap());
+    let balanced = (transparent + nsm).unwrap();
+
+    assert_eq!(
+        balanced.remaining_transaction_value().unwrap(),
+        Amount::<NonNegative>::try_from(400).unwrap(),
+    );
+
+    let excess_removal =
+        ValueBalance::<NegativeAllowed>::from_nsm_amount(Amount::try_from(-1_001).unwrap());
+    let negative = (transparent + excess_removal).unwrap();
+    assert!(negative.remaining_transaction_value().is_err());
+}

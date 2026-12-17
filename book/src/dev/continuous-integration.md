@@ -11,14 +11,17 @@ see the [CI/CD Architecture documentation](https://github.com/ZcashFoundation/ze
 
 ## Integration Tests
 
-On every PR change, Zebra runs [these Docker tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/zfnd-ci-integration-tests-gcp.yml):
+On PRs labeled `run-stateful-tests` and on `main` pushes, Zebra runs [these end-to-end tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/tests-e2e.yml):
 
 - Zebra update syncs from a cached state Google Cloud tip image
 - lightwalletd full syncs from a cached state Google Cloud tip image
 - lightwalletd update syncs from a cached state Google Cloud tip image
-- lightwalletd integration with Zebra JSON-RPC and Light Wallet gRPC calls
+- lightwalletd sends transactions through Zebra JSON-RPC
 
 When a PR is merged to the `main` branch, we also run a Zebra full sync test from genesis.
+
+Every PR also runs the lightwalletd Light Wallet gRPC test on a generated Regtest state, in the Tests workflow.
+
 Some of our builds and tests are repeated on the `main` branch, due to:
 
 - GitHub's cache sharing rules,
@@ -132,12 +135,18 @@ Adding a required check that pull requests do not already produce blocks every o
 one until each is pushed to or rebased, so land the workflow first and require it
 afterwards.
 
-Each required status check is produced by exactly one workflow. A `changes` job uses [`dorny/paths-filter`](https://github.com/dorny/paths-filter) against [`.github/path-filters.yml`](https://github.com/ZcashFoundation/zebra/blob/main/.github/path-filters.yml) to gate worker jobs via `if:`; an aggregator job named after the workflow basename (`lint`, `unit-tests`, `test-crates`, ...) runs with `if: always()` and `re-actors/alls-green`, and is the sole producer of the required-check context. The aggregator job ID, the workflow file basename, and the ruleset context name are kept identical so `grep -r '<context>:' .github/workflows/` finds the producer in one hop.
+Each required status check is produced by exactly one workflow. A `changes` job uses [`dorny/paths-filter`](https://github.com/dorny/paths-filter) against [`.github/path-filters.yml`](https://github.com/ZcashFoundation/zebra/blob/main/.github/path-filters.yml) to gate worker jobs via `if:`; an aggregator job named after the workflow basename (`lint`, `unit-tests`, `test-crates`, ...) runs with `if: ${{ !cancelled() }}` and `re-actors/alls-green`, and is the sole producer of the required-check context. It still runs, and fails, when a worker job fails or times out. When `cancel-in-progress` cancels a superseded run, the aggregator ends as `cancelled` instead of reporting a failure, and the replacement run reports the check. The aggregator job ID, the workflow file basename, and the ruleset context name are kept identical so `grep -r '<context>:' .github/workflows/` finds the producer in one hop.
 
 On `pull_request` and `merge_group` events, paths-filter v4 selects the event's base
 and head commits, so a queue entry costs what its changes cost rather than a full
 matrix. On `push` to `main` the filter step is skipped and every gated worker runs
 (the `|| 'true'` default on the `changes` job outputs makes this explicit).
+
+Workflows that are not required checks, such as `docs-check.yml` and `test-docker.yml`,
+filter with native `on.pull_request.paths` instead, and have no `changes` job or
+aggregator. A workflow skipped by `paths` reports no check at all, which only matters for
+a required check, so a non-required workflow can skip itself outright. To make one of these
+workflows a required check, convert it to the pattern above first.
 
 ### Branch Protection Rules
 
@@ -294,16 +303,16 @@ To fix a CI sync timeout, follow these steps until the timeouts are fixed:
 
    b. If it's an update sync test, [increase the update sync timeouts](https://github.com/ZcashFoundation/zebra/commit/9fb87425b76ba3747985ea2f22043ff0276a03bd#diff-92f93c26e696014d82c3dc1dbf385c669aa61aa292f44848f52167ab747cb6f6R51)
 
-### Fixing Duplicate Dependencies in `Check deny.toml bans`
+### Fixing Duplicate Dependencies in `Check deny`
 
 Zebra's CI checks for duplicate crate dependencies: multiple dependencies on different versions of the same crate.
-If a developer or dependabot adds a duplicate dependency, the `Check deny.toml bans` CI job will fail.
+If a developer or dependabot adds a duplicate dependency, the `Check deny` CI job will fail.
 
 You can view Zebra's entire dependency tree using `cargo tree`. It can also show the active features on each dependency.
 
 To fix duplicate dependencies, follow these steps until the duplicate dependencies are fixed:
 
-1. Check for updates to the crates mentioned in the `Check deny.toml bans` logs, and try doing them in the same PR.
+1. Check for updates to the crates mentioned in the `bans` errors in the `Check deny` logs, and try doing them in the same PR.
    For an example, see [PR #5009](https://github.com/ZcashFoundation/zebra/pull/5009#issuecomment-1232488943).
 
    a. Check for open dependabot PRs, and
@@ -328,9 +337,9 @@ To fix duplicate dependencies, follow these steps until the duplicate dependenci
 
 4. Repeat step 3 until the dependency warnings are fixed. Adding a single `skip-tree` exception can resolve multiple warnings.
 
-#### Fixing "unmatched skip root" warnings in `Check deny.toml bans`
+#### Fixing "unmatched skip root" warnings in `Check deny`
 
-1. Run `cargo deny --all-features check bans`, or look at the output of the latest "Check deny.toml bans --all-features" job on the `main` branch
+1. Run `cargo deny --all-features check bans`, or look at the output of the "Check bans, licenses, sources with all features" step in the latest `Check deny` job on the `main` branch
 
 2. If there are any "skip tree root was not found in the dependency graph" warnings, delete those versions from `deny.toml`
 

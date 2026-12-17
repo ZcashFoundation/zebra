@@ -5,6 +5,84 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [20.0.0] - 2026-12-15
+
+### Breaking Changes
+
+- Updated `zcash_primitives` to 0.32.0, `zcash_transparent` to 0.13.0, `zcash_protocol` to 0.12.0 and `zcash_address` to 0.15.0, whose types appear in the public API.
+
+### Added
+
+- Added `shielded_pool::ShieldedPool`, `Transaction::uses_shielded_pool`, and `parameters::ShieldedPoolFreezes` with `ShieldedPoolFreeze` and `FreezeHeightSource`, which hold the heights from which shielded pools are frozen under the draft ZIP "Emergency Freeze of Shielded Pools".
+- Added `parameters::ShieldedPoolFreezeHeights`, `parameters::ShieldedPoolFreezeError`, and `ShieldedPoolFreezes::new`, which checks configured shielded pool freeze heights against the heights built into the release and its last checkpoint. Added `Transaction::with_sapling_bundle` for tests, and `Display` for `FreezeHeightSource`.
+- Added transparent::CreatedOutput, transparent::created_output, and transparent::created_outputs for indexing legacy and post-quantum transaction outputs.
+
+### Changed
+
+- Added Mainnet NU8 activation at height 3,685,000. Funding queries return an addressless Future Dev and Legal Defense Fund share in place of ZCG from activation through block 6,132,389.
+- Documented that a post-quantum (PQ) lookup string is a valid miner address: from NU8, block templates pay its PQ receiver.
+- Counted one logical action per 800 post-quantum input bytes instead of 160 in `transaction::zip317::conventional_actions` (and the `conventional_fee` and `unpaid_actions` values derived from it), combining V7 legacy (`T`) and post-quantum (`P`) transparent input bytes before rounding as `ceiling((5 * T + P) / 800)` per [ZIP 273](https://zips.z.cash/zip-0273) and [ZIP 317](https://zips.z.cash/zip-0317) Revision 3 ([zcash/zips#1559](https://github.com/zcash/zips/pull/1559)). A single-key Bonsai spend now counts 10 logical actions (4,000 zatoshis conventional fee) instead of 50 (20,000 zatoshis).
+
+### Fixed
+
+- Rejected non-`SIGHASH_ALL` hash types in `Transaction::sighash` for V7 transactions instead of silently returning the `SIGHASH_ALL` digest ([ZIP 248](https://zips.z.cash/zip-0248)).
+
+### Security
+
+- Fixed `transparent::Address::from_str` taking time quadratic in the length of its input. It now rejects strings longer than the longest valid transparent address without decoding them ([GHSA-7vxv-9632-vrcj](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-7vxv-9632-vrcj)).
+
+## [19.0.0] - 2026-12-11
+
+### Breaking Changes
+
+- Updated `zcash_primitives` to 0.32.0-pre.1, `zcash_transparent` to 0.13.0-pre.1, `zcash_protocol` to 0.12.0-pre.1 and `zcash_address` to 0.15.0-pre.1, whose types appear in the public API.
+
+### Changed
+
+- Updated `transaction::zip317::conventional_actions` (and the `conventional_fee` and `unpaid_actions` values derived from it) for [ZIP 317](https://zips.z.cash/zip-0317) Revision 3 ([zcash/zips#1553](https://github.com/zcash/zips/pull/1553)): from NU8 activation, the standard P2PKH input size rises from 150 to 160 bytes for transactions of every version, and each legacy transparent input of a V7 transaction ([ZIP 248](https://zips.z.cash/zip-0248)) counts its 2-byte `TransparentSighashInfo`. A single-key Bonsai spend ([ZIP 273](https://zips.z.cash/zip-0273)) now counts 50 logical actions instead of 53.
+
+### Fixed
+
+- Fixed `Transaction::auth_digest` and `Transaction::unmined_id` for V7 transactions with transparent or post-quantum inputs: their transparent authorizing data is now hashed under the `ZTxAuthTransH_v7` personalization, as [ZIP 248](https://zips.z.cash/zip-0248) now specifies, so their `WtxId` and the authorizing data root of their block change. Transaction IDs and signature hashes do not change.
+
+## [18.0.0] - 2026-12-10
+
+### Breaking Changes
+
+- Updated `zcash_primitives` to 0.32.0-pre.0, `zcash_transparent` to 0.13.0-pre.0, `zcash_protocol` to 0.12.0-pre.0, `zcash_address` to 0.15.0-pre.0, `zcash_script` to 0.7.0-pre.0, `orchard` to 0.17.0-pre.0 and `sapling-crypto` to 0.10.0-pre.0, whose types appear in the public API. `zcash_transparent`'s `bundle::TxOut` takes its value type as a parameter, so a `transparent::Output` converts to a `TxOut<zcash_protocol::value::Zatoshis>`.
+- Added the `CoinbaseSubsidyMismatch`, `CoinbaseLockboxDepositsMismatch` and `CoinbaseFeesMismatch` variants to `parameters::subsidy::SubsidyError`, which is not `#[non_exhaustive]`, so exhaustive matches on it need arms for them. They are for a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)). `subsidy::subsidy_is_valid` returns the first one when the coinbase bundle states a block subsidy that is not the expected one, and the second one when its lockbox deposits are not the values of the block's funding streams to the deferred pool. `subsidy::miner_fees_are_valid` returns the third one when the coinbase transaction's fee entry is not the total fees of the block's other transactions. Coinbase transactions of earlier versions state none of these values, and are checked as before.
+- `transparent::Utxo` has a new public field, `pq_lock`, which is `None` for a legacy coin and holds the lock of a post-quantum (PQ) coin. Code that builds a `Utxo` with a struct literal must use `Utxo::new` or `Utxo::new_pq` instead. A V7 transaction numbers its PQ outputs after its legacy outputs, so `new_transaction_ordered_outputs` returns PQ coins at the indexes that follow the legacy outputs. `Transaction::spent_outpoints`, `has_transparent_inputs`, `has_transparent_outputs`, `lock_time`, `coinbase_spend_restriction`, `value_balance` and `transparent_value_balance_from_outputs` count PQ inputs and outputs as transparent ones.
+- `transaction::SigHasher::new`, `Transaction::sighash` and `Transaction::sighasher` take the outpoints and post-quantum (PQ) coins that the PQ inputs of a transaction spend, in PQ input order, and return an error if an outpoint is not the one its PQ input names. Every V7 signature hash commits to them ([ZIP 248](https://zips.z.cash/zip-0248)), and these functions return an error for a V7 transaction without one coin for each PQ input. Added `SigHasher::v7_pq_input_sighash`, which returns the signature hash of a PQ input.
+- Added the Future Dev and Legal Defense Fund (FDLDF) lockbox to `value_balance::ValueBalance` and issued supply. Its canonical byte array is now 64 bytes, and `ValueBalanceError` has a new `Fdldf` variant, so exhaustive matches on it need an arm for it.
+- Added `parameters::subsidy::FundingStreamReceiver::FutureDevAndLegalDefenseFund` for addressless funding streams in configured schedules. Update exhaustive receiver matches to handle the new lockbox.
+- Credited scheduled FDLDF deposits in `Block::chain_value_pool_change`, which returns the new `ValueBalanceError::BlockSubsidy` if it can't calculate the block subsidy. Exhaustive matches on `ValueBalanceError` need an arm for it.
+
+### Added
+
+- Added V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)): `Transaction` deserializes and serializes them, and `Transaction::version` returns 7. Their transparent bundle has the post-quantum input and output lists of [ZIP 273](https://zips.z.cash/zip-0273), which `Transaction::has_pq_transparent_data` reports and `Transaction::inputs` and `Transaction::outputs` leave out. They need the NU8 consensus branch ID.
+- Added the signature hashes of V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)): `SigHasher::sighash` returns the hash of a transparent input, and the new `SigHasher::v7_sapling_sighashes`, `v7_orchard_sighashes` and `v7_ironwood_sighashes` return the hash of each Sapling spend or action and of the binding signature. `SigHasher::sighash` panics if it is asked for a shielded sighash of a V7 transaction, which has no shared one. With the `proptest-impl` feature, `Transaction::signed_transparent_v7` builds and signs a V7 transaction.
+- Added `Transaction::coinbase_height`, the block height that a coinbase transaction states. A V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)) states it in its coinbase bundle, because it has no transparent input, so `Block::coinbase_height` now also returns the height of a block whose first transaction is a V7 coinbase, and `None` if that height is above `Height::MAX`. Added `transaction::MIN_TX_SIZE`, the size of the smallest transaction that can be valid in a block, which is the 53 bytes of the smallest V7 coinbase. A block's transactions fail to deserialize when they average less than `MIN_TX_SIZE`, and `Transaction::max_allocation` is the block size limit divided by it. With the `proptest-impl` feature, `Transaction::v7_coinbase` builds a V7 coinbase transaction from a `transaction::V7Coinbase`, and `Transaction::smallest_v7_coinbase` returns the smallest one.
+- Added the `transparent::pq_address` module, which parses and encodes post-quantum lookup strings: [ZIP 316](https://zips.z.cash/zip-0316) Revision 2 `tu` Unified Addresses whose only data item is one post-quantum P2SH receiver. `parse` returns the scheme byte, the commitment and the canonical lookup string of the receiver, and `encode` returns the canonical lookup string.
+- Added the `transparent::PqLock`, `PqOutput` and `PqInput` types for the post-quantum (PQ) transparent inputs and outputs of V7 transactions, with `Transaction::pq_inputs` and `Transaction::pq_outputs`, and `Transaction::pq_spent_outpoints`, `Transaction::pq_unlock_scripts` and `Transaction::pq_output_count`, which read the PQ inputs and outputs without copying their scripts. Added `transparent::pq_commitment`, which returns the format 0 commitment to a spending script ([ZIP 273](https://zips.z.cash/zip-0273)), `PqLock::is_defined`, and `transparent::UnsupportedPqFormat`, the error converting a PQ output in a format that transactions can't encode. Added `Utxo::new_pq`, `Utxo::is_pq`, `Utxo::pq_output`, `OrderedUtxo::new_pq`, `transparent::created_utxo` and `transparent::PQ_COIN_LEGACY_SCRIPT`. With the `proptest-impl` feature, `Transaction::test_v7` builds a V7 transaction with PQ entries, `Transaction::test_v7_coinbase_with_pq_outputs` builds a V7 coinbase transaction that pays PQ outputs, and `Arbitrary for Utxo` samples PQ coins.
+- Added `SigHasher::v7_pq_input_sighash`, which returns the sighash of a post-quantum (PQ) input: the message that each of its Bonsai signatures signs, with the context `ZcashT` ([ZIP 273](https://zips.z.cash/zip-0273)). With the `proptest-impl` feature, `transaction::PqSigningKey` signs PQ inputs with a Bonsai key, and the `transaction::test_signing_pq` module builds their unlock scripts.
+- With the `proptest-impl` feature, `TransparentSigningKey::p2pkh_unlock_script` signs a legacy input of a transaction that `Transaction::signed_transparent` cannot build, such as a V7 transaction with post-quantum inputs.
+- Added `parameters::subsidy::v7_lockbox_deposits`, the lockbox deposits that a V7 coinbase transaction must state.
+- Added `transparent::pq_address::PqLookup::lock`, which returns the post-quantum lock that a lookup string names, or `None` if consensus rules do not define its scheme; `transparent::pq_address::encode_lock`, which encodes the canonical lookup string of a lock; and `transparent::pq_address::has_lookup_prefix`, which recognizes the `tu1`, `tutest1` and `turegtest1` prefixes.
+- Included the FDLDF funding stream in coinbase subsidy and miner-fee checks on networks that configure it.
+- Exposed subsidy::lockbox_id for looking up the ZIP 248 identifier of a funding stream receiver.
+
+### Changed
+
+- `Transaction::sighash`, `Transaction::sighasher` and `transaction::SigHasher::new` return `Error::Conversion` for a V5 or later transaction with transparent inputs when the number of previous outputs differs from the number of inputs. They used to return a hasher for the outputs they were given.
+- A V4 transaction with a non-zero `valueBalanceSapling` and no Sapling spends or outputs fails to deserialize with `SerializationError::Io`, the error `zcash_primitives` returns for it, instead of `SerializationError::BadTransactionBalance`.
+- V5 and V6 transactions with the NU8 consensus branch ID now deserialize. They are only valid in blocks from the NU8 activation height.
+- `miner_fees_are_valid` counts the post-quantum (PQ) outputs of a coinbase transaction as transparent outputs. `Transaction::is_valid_non_coinbase` returns `false` for a transaction with a PQ input that spends the null outpoint ([ZIP 248](https://zips.z.cash/zip-0248)). `VerifiedUnminedTx::p2sh_sigop_count` includes the signature checks of PQ inputs.
+- `transaction::zip317::conventional_actions`, and the conventional fee that it sets, counts the post-quantum (PQ) inputs and outputs of a V7 transaction as transparent inputs and outputs. A PQ input counts its outpoint, sequence number, 2-byte `TransparentSighashInfo` and length-prefixed input script, and a PQ output counts 42 bytes. A single-key Bonsai spend counts 53 logical actions.
+- Raised the MSRV to 1.91.
+- Counted the value that a V7 transaction removes from circulation ([ZIP 233](https://zips.z.cash/zip-0233)): `Transaction::value_balance` and `ValueBalance::remaining_transaction_value` include its ZIP 233 value pool delta, so removed value is not a miner fee, and `Block::chain_value_pool_change` adds the block's removals to the NSM balance. `subsidy::miner_fees_are_valid` counts a V7 coinbase transaction's ZIP 233 amount in its total output value. Added `Transaction::nsm_value_balance`, `Transaction::zip233_amount` and `ValueBalance::from_nsm_amount`. With the `proptest-impl` feature, `Transaction::signed_transparent_v7_with_zip233` builds and signs a V7 transaction that removes value from circulation, and `V7Coinbase::build_transparent_with_zip233` builds a V7 coinbase transaction with only transparent outputs that does.
+- Scheduled NU8 at height 4,726,000 in the default Testnet parameters. From this block, consensus and transaction signing use branch ID `0x42e13092`.
+- Converting a Unified Address with a post-quantum (PQ) P2SH receiver ([ZIP 273](https://zips.z.cash/zip-0273)) to `primitives::Address` skips the PQ receiver instead of failing, so a PQ-only address converts to an `Address::Unified` without receivers.
+
 ## [17.0.0] - 2026-12-07
 
 ### Breaking Changes

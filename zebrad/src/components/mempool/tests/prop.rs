@@ -192,15 +192,15 @@ proptest! {
     }
 
 
-    /// Checks that other mismatched branch IDs retain their normal peer score.
+    /// Checks that other mismatched branch IDs of earlier upgrades retain their normal peer score.
+    /// Later upgrades have no height here, so their branch IDs have no score.
     #[test]
     fn other_branch_ids_keep_mempool_score(
         activation_height in 100u32..1_000_000,
         height_offset in -1i64..41,
         transaction_upgrade in any::<NetworkUpgrade>(),
     ) {
-        prop_assume!(transaction_upgrade != NetworkUpgrade::Nu6_2);
-        prop_assume!(transaction_upgrade != NetworkUpgrade::Nu6_3);
+        prop_assume!(transaction_upgrade < NetworkUpgrade::Nu6_2);
 
         let network = Parameters::build()
             .with_slow_start_interval(block::Height::MIN)
@@ -575,15 +575,15 @@ proptest! {
         prop_assert_eq!(branch_id_score(NetworkUpgrade::Nu7, height, &network), 0);
     }
 
-    /// Checks that non-adjacent branch IDs retain their normal peer score around NU7 activation.
+    /// Checks that earlier non-adjacent branch IDs retain their normal peer score around NU7
+    /// activation. Later upgrades have no height here, so their branch IDs have no score.
     #[test]
     fn non_adjacent_branch_ids_keep_mempool_score_at_nu7(
         activation_height in 100u32..1_000_000,
         height_offset in -1i64..121,
         transaction_upgrade in any::<NetworkUpgrade>(),
     ) {
-        prop_assume!(transaction_upgrade != NetworkUpgrade::Nu6_3);
-        prop_assume!(transaction_upgrade != NetworkUpgrade::Nu7);
+        prop_assume!(transaction_upgrade < NetworkUpgrade::Nu6_3);
 
         let network = configured_testnet(ConfiguredActivationHeights {
             nu6_3: Some(activation_height - 41),

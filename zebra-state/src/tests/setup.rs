@@ -12,6 +12,7 @@ use zebra_chain::{
     },
     serialization::ZcashDeserializeInto,
     transaction::{LockTime, Transaction},
+    transparent,
 };
 
 use crate::{
@@ -136,5 +137,59 @@ pub(crate) fn transaction_v4_from_coinbase(coinbase: &Transaction) -> Transactio
         coinbase.lock_time().unwrap_or_else(LockTime::unlocked),
         // `Height(0)` means that the expiry height is ignored
         coinbase.expiry_height().unwrap_or(Height(0)),
+    )
+}
+
+/// Returns a post-quantum (PQ) lock with format 0, the Bonsai scheme, and every commitment byte
+/// set to `byte`.
+pub(crate) fn pq_lock(byte: u8) -> transparent::PqLock {
+    let mut lookup_key = [byte; transparent::PQ_LOOKUP_KEY_BYTES];
+    lookup_key[..2].copy_from_slice(&[0, 1]);
+
+    transparent::PqLock::from_lookup_key(&lookup_key).expect("format 0 with Bonsai is defined")
+}
+
+/// Returns a PQ output of `zatoshis` with the lock [`pq_lock`] makes from `byte`.
+pub(crate) fn pq_output(zatoshis: i64, byte: u8) -> transparent::PqOutput {
+    transparent::PqOutput::new(
+        zatoshis.try_into().expect("test amounts are valid"),
+        pq_lock(byte),
+    )
+}
+
+/// Returns a PQ input that spends `outpoint`.
+///
+/// The state does not check input scripts, so the script is a placeholder.
+pub(crate) fn pq_input(outpoint: transparent::OutPoint) -> transparent::PqInput {
+    transparent::PqInput {
+        outpoint,
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[0x01]),
+    }
+}
+
+/// Returns a legacy input that spends `outpoint`, with an empty script.
+pub(crate) fn legacy_input(outpoint: transparent::OutPoint) -> transparent::Input {
+    transparent::Input::PrevOut {
+        outpoint,
+        unlock_script: transparent::Script::new(&[]),
+        sequence: u32::MAX,
+    }
+}
+
+/// Returns a V7 transaction with legacy and PQ inputs and outputs, and no expiry height.
+pub(crate) fn v7_transaction(
+    inputs: Vec<transparent::Input>,
+    outputs: Vec<transparent::Output>,
+    pq_inputs: Vec<transparent::PqInput>,
+    pq_outputs: Vec<transparent::PqOutput>,
+) -> Transaction {
+    Transaction::test_v7(
+        inputs,
+        outputs,
+        pq_inputs,
+        pq_outputs,
+        LockTime::unlocked(),
+        Height(0),
     )
 }

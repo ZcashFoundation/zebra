@@ -284,6 +284,11 @@ where
 /// so that out-of-order and invalid requests do not hang indefinitely.
 /// See the [`router`](`crate::router`) module documentation for details.
 ///
+/// # Panics
+///
+/// If [`Config::shielded_pool_freezes`] rejects the configured shielded pool freeze heights.
+/// Callers should check them before calling this function, as `zebrad start` does.
+///
 /// # Security
 ///
 /// The block verifier trusts the `mempool` service's responses to
@@ -441,13 +446,21 @@ where
         .instrument(Span::current()),
     );
 
+    // The block and transaction verifiers must apply the same shielded pool freeze heights.
+    let shielded_pool_freezes = config.shielded_pool_freezes(network).expect(
+        "zebrad refuses to start with configured shielded pool freeze heights that this release \
+         rejects, before it initializes the verifiers",
+    );
+
     // transaction verification
 
-    let block_transaction = transaction::BlockTxVerifier::new(network, state_service.clone());
+    let block_transaction = transaction::BlockTxVerifier::new(network, state_service.clone())
+        .with_shielded_pool_freezes(shielded_pool_freezes);
     let block_transaction = Buffer::new(BoxService::new(block_transaction), VERIFIER_BUFFER_BOUND);
 
     let mempool_transaction =
-        transaction::MempoolTxVerifier::new(network, state_service.clone(), transaction_mempool);
+        transaction::MempoolTxVerifier::new(network, state_service.clone(), transaction_mempool)
+            .with_shielded_pool_freezes(shielded_pool_freezes);
     let mempool_transaction =
         Buffer::new(BoxService::new(mempool_transaction), VERIFIER_BUFFER_BOUND);
 
@@ -473,6 +486,7 @@ where
 
     let block =
         SemanticBlockVerifier::new(network, state_service.clone(), block_transaction.clone())
+            .with_shielded_pool_freezes(shielded_pool_freezes)
             .with_mempool(block_mempool);
     let checkpoint = CheckpointVerifier::from_checkpoint_list(list, network, tip, state_service);
     let router = BlockVerifierRouter {

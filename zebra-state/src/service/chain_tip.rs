@@ -15,7 +15,7 @@ use tracing::{field, instrument};
 use zebra_chain::{
     block,
     chain_tip::ChainTip,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     transaction::{self, Transaction},
 };
 
@@ -454,6 +454,9 @@ pub struct ChainTipChange {
 
     /// The network for the chain tip.
     network: Network,
+
+    /// The shielded pool freeze heights, which reset the chain tip like activation heights.
+    shielded_pool_freezes: ShieldedPoolFreezes,
 }
 
 /// Actions that we can take in response to a [`ChainTipChange`].
@@ -608,9 +611,10 @@ impl ChainTipChange {
         // Fork changes can activate or deactivate a network upgrade.
         // So we must perform the same actions for network upgrades and skipped blocks.
         //
-        // The soft fork that temporarily disables Orchard actions is not a network upgrade, but
-        // it has the same memory-pool requirement and is verified against the next height in the
-        // same way, so we also reset when the next height is its activation height.
+        // The soft fork that temporarily disables Orchard actions and the shielded pool freezes
+        // are not network upgrades, but they have the same memory-pool requirement and are
+        // verified against the next height in the same way, so we also reset when the next
+        // height is the soft fork's activation height or a freeze height.
         //
         // The next height always exists because the chain tip height is far below `Height::MAX`.
         let next_height = block
@@ -622,6 +626,7 @@ impl ChainTipChange {
             || self
                 .network
                 .is_temporary_orchard_disabling_soft_fork_activation_height(next_height)
+            || self.shielded_pool_freezes.is_freeze_height(next_height)
         {
             TipAction::reset_with(block)
         } else {
@@ -629,13 +634,27 @@ impl ChainTipChange {
         }
     }
 
-    /// Create a new [`ChainTipChange`] from a [`LatestChainTip`] receiver and [`Network`].
+    /// Create a new [`ChainTipChange`] from a [`LatestChainTip`] receiver and [`Network`], with
+    /// the shielded pool freeze heights built into this release for `network`.
     fn new(latest_chain_tip: LatestChainTip, network: &Network) -> Self {
         Self {
             latest_chain_tip,
             last_change_hash: None,
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
         }
+    }
+
+    /// Returns this chain tip change monitor, resetting at `shielded_pool_freezes` instead of the
+    /// built-in freeze heights.
+    ///
+    /// Clones made before this call keep the freeze heights they had.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 
     /// Wait until the next chain tip change, then return the corresponding [`ChainTipBlock`].
@@ -690,6 +709,7 @@ impl Clone for ChainTipChange {
             last_change_hash: None,
 
             network: self.network.clone(),
+            shielded_pool_freezes: self.shielded_pool_freezes,
         }
     }
 }

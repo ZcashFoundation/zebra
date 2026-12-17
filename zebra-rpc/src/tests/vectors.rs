@@ -17,6 +17,8 @@ pub fn test_transaction_serialization() {
         fee: None,
         inputs: Vec::new(),
         outputs: Vec::new(),
+        pq_inputs: Vec::new(),
+        pq_outputs: Vec::new(),
         shielded_spends: Vec::new(),
         shielded_outputs: Vec::new(),
         joinsplits: Vec::new(),
@@ -40,6 +42,8 @@ pub fn test_transaction_serialization() {
         expiry_height: None,
         block_hash: None,
         block_time: None,
+        value_pool_deltas: None,
+        coinbase: None,
     }));
 
     assert_eq!(
@@ -54,6 +58,8 @@ pub fn test_transaction_serialization() {
         fee: None,
         inputs: Vec::new(),
         outputs: Vec::new(),
+        pq_inputs: Vec::new(),
+        pq_outputs: Vec::new(),
         shielded_spends: Vec::new(),
         shielded_outputs: Vec::new(),
         joinsplits: Vec::new(),
@@ -77,6 +83,8 @@ pub fn test_transaction_serialization() {
         expiry_height: None,
         block_hash: None,
         block_time: None,
+        value_pool_deltas: None,
+        coinbase: None,
     }));
 
     assert_eq!(

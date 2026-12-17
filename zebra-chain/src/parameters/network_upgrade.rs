@@ -120,6 +120,7 @@ pub(super) const MAINNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] 
         (NU6_2, Nu6_2),
         (NU6_3, Nu6_3),
         (NU7, Nu7),
+        (NU8, Nu8),
     ]
 };
 /// Testnet network upgrade activation heights.
@@ -148,6 +149,7 @@ pub(super) const TESTNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] 
         (NU6_2, Nu6_2),
         (NU6_3, Nu6_3),
         (NU7, Nu7),
+        (NU8, Nu8),
     ]
 };
 
@@ -246,8 +248,7 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     (Nu6_3, ConsensusBranchId(0x37a5165b)),
     // ZIP 259, matching zcash_protocol's `BranchId::Nu7`.
     (Nu7, ConsensusBranchId(0x77190ad9)),
-    // TODO(NU8): cite the ZIP that assigns this id once it is published. `zcash_protocol` has
-    // no `BranchId::Nu8` yet, so converting this id to a `zcash_protocol` branch id fails.
+    // ZIP 280, matching zcash_protocol's `BranchId::Nu8`.
     (Nu8, ConsensusBranchId(0x42e13092)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
@@ -645,6 +646,7 @@ impl From<zcash_protocol::consensus::NetworkUpgrade> for NetworkUpgrade {
             zcash_protocol::consensus::NetworkUpgrade::Nu6_2 => Self::Nu6_2,
             zcash_protocol::consensus::NetworkUpgrade::Nu6_3 => Self::Nu6_3,
             zcash_protocol::consensus::NetworkUpgrade::Nu7 => Self::Nu7,
+            zcash_protocol::consensus::NetworkUpgrade::Nu8 => Self::Nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zcash_protocol::consensus::NetworkUpgrade::ZFuture => Self::ZFuture,
         }

@@ -39,12 +39,14 @@ use crate::{
         disk_db::{DiskDb, DiskWriteBatch, ReadDisk, WriteDisk},
         disk_format::{
             block::TransactionLocation,
-            transparent::{AddressBalanceLocationUpdates, OutputLocation},
+            transparent::{
+                AddressBalanceLocationUpdates, OutputLocation, PqKeyBalanceLocationUpdates,
+            },
         },
         zebra_db::{metrics::block_precommit_metrics, ZebraDb},
         FromDisk, IntoDisk, RawBytes,
     },
-    HashOrHeight,
+    HashOrHeight, ValidateContextError,
 };
 
 #[cfg(feature = "indexer")]
@@ -623,34 +625,54 @@ impl ZebraDb {
             })
             .collect();
 
-        // Get a list of the spent UTXOs, before we delete any from the database
-        let spent_utxos: Vec<(transparent::OutPoint, OutputLocation, transparent::Utxo)> =
-            finalized
-                .block
-                .transactions
-                .iter()
-                .flat_map(|tx| tx.inputs().into_iter())
-                .flat_map(|input| input.outpoint())
-                .map(|outpoint| {
-                    (
+        // Get a list of the spent UTXOs, before we delete any from the database.
+        // Legacy and post-quantum inputs spend from the one UTXO set.
+        let mut spent_utxos: Vec<(transparent::OutPoint, OutputLocation, transparent::Utxo)> =
+            Vec::new();
+        for tx in &finalized.block.transactions {
+            // Pair each spend with `true` if a post-quantum input makes it.
+            let spends = tx
+                .inputs()
+                .into_iter()
+                .filter_map(|input| input.outpoint())
+                .map(|outpoint| (outpoint, false))
+                .chain(tx.pq_spent_outpoints().map(|outpoint| (outpoint, true)));
+
+            for (outpoint, pq_input) in spends {
+                let utxo = self
+                    .utxo(&outpoint)
+                    .map(|ordered_utxo| ordered_utxo.utxo)
+                    .or_else(|| {
+                        finalized
+                            .new_outputs
+                            .get(&outpoint)
+                            .map(|ordered_utxo| ordered_utxo.utxo.clone())
+                    })
+                    .expect("already checked UTXO was in state or block");
+
+                // A legacy input may spend only a legacy coin, and a PQ input only a PQ coin.
+                // The contextual checks refuse a mismatch in a semantically verified block, but
+                // a checkpointed block skips them. The address and PQ key indexes need every
+                // spend to match its coin's kind.
+                if utxo.is_pq() != pq_input {
+                    return Err(ValidateContextError::TransparentSpendKindMismatch {
                         outpoint,
-                        // Some utxos are spent in the same block, so they will be in
-                        // `tx_hash_indexes` and `new_outputs`
-                        self.output_location(&outpoint).unwrap_or_else(|| {
-                            lookup_out_loc(finalized.height, &outpoint, &tx_hash_indexes)
-                        }),
-                        self.utxo(&outpoint)
-                            .map(|ordered_utxo| ordered_utxo.utxo)
-                            .or_else(|| {
-                                finalized
-                                    .new_outputs
-                                    .get(&outpoint)
-                                    .map(|ordered_utxo| ordered_utxo.utxo.clone())
-                            })
-                            .expect("already checked UTXO was in state or block"),
-                    )
-                })
-                .collect();
+                        pq_input,
+                    }
+                    .into());
+                }
+
+                spent_utxos.push((
+                    outpoint,
+                    // Some utxos are spent in the same block, so they will be in
+                    // `tx_hash_indexes` and `new_outputs`
+                    self.output_location(&outpoint).unwrap_or_else(|| {
+                        lookup_out_loc(finalized.height, &outpoint, &tx_hash_indexes)
+                    }),
+                    utxo,
+                ));
+            }
+        }
 
         let spent_utxos_by_outpoint: HashMap<transparent::OutPoint, transparent::Utxo> =
             spent_utxos
@@ -714,6 +736,13 @@ impl ZebraDb {
                 Some(self.address_balance_location(addr)?.into_new_change())
             }))
         };
+
+        // Get the current balances of the post-quantum (PQ) keys with changed balances/UTXOs,
+        // before the transactions in this block
+        let pq_key_balances = self.pq_key_balances_before_block(
+            new_outputs_by_out_loc.values(),
+            spent_utxos_by_out_loc.values(),
+        );
         record_phase!(phase_timer, "checkpoint_address_balances");
 
         let mut batch = DiskWriteBatch::new();
@@ -729,6 +758,7 @@ impl ZebraDb {
             #[cfg(feature = "indexer")]
             out_loc_by_outpoint,
             address_balances,
+            pq_key_balances,
             self.finalized_value_pool(),
             prev_note_commitment_trees,
         )?;
@@ -798,6 +828,7 @@ impl DiskWriteBatch {
             OutputLocation,
         >,
         address_balances: AddressBalanceLocationUpdates,
+        pq_key_balances: PqKeyBalanceLocationUpdates,
         value_pool: ValueBalance<NonNegative>,
         prev_note_commitment_trees: Option<NoteCommitmentTrees>,
     ) -> Result<(), CommitCheckpointVerifiedError> {
@@ -836,6 +867,7 @@ impl DiskWriteBatch {
                 #[cfg(feature = "indexer")]
                 &out_loc_by_outpoint,
                 address_balances,
+                pq_key_balances,
             );
         }
 

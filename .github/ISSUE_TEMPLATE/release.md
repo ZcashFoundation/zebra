@@ -17,9 +17,9 @@ They can be skipped for urgent releases.
 To check consensus correctness, we want to test that the state format is valid after a full sync. (Format upgrades are tested in CI on each PR.)
 
 - [ ] Make sure there has been [at least one successful full sync
-  test](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-ci-integration-tests-gcp.yml?query=event%3Aschedule)
+  test](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-e2e.yml?query=event%3Aschedule)
   since the last state change, or start a manual workflow run of
-  [`zfnd-ci-integration-tests-gcp.yml`](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-ci-integration-tests-gcp.yml)
+  [`tests-e2e.yml`](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-e2e.yml)
   with "Just run a Zebra full sync on `network`, and update tip disks"
 
 ## Checkpoints
@@ -30,15 +30,17 @@ For performance and security, we want to update the Zebra checkpoints in every r
 
 ## Update end of service (EoS) height
 
-- [ ] Double-check if the current service length is appropriate and change it
-  (`EOS_PANIC_AFTER` in `end_of_support.rs`) if required. Consider:
+- [ ] Set `EOS_HEIGHT` in `end_of_support.rs` to the last Mainnet block this
+  release supports. Estimate it from the height of the chain at the predicted
+  release time plus the support length (3,456 blocks a day with 25-second
+  blocks). Consider:
   - If there is an upcoming network upgrade and the EoS would happen _after_ the
     rough planned mainnet activation, then reduce the length so EoS happens before
     it.
   - If the length was reduced for the previous reason and you're now releasing a
     NU mainnet-supporting release, then restore the previous length being used.
-- [ ] Change `ESTIMATED_RELEASE_HEIGHT` in `end_of_support.rs` to the
-  approximate height of the chain at the predicted release time
+- [ ] Double-check `EOS_WARN_DAYS` in `end_of_support.rs`, the number of days
+  before `EOS_HEIGHT` when Zebra starts warning about the end of support.
 
 # Network Upgrade checks
 
@@ -101,7 +103,7 @@ privileges is around.
 Follow the [release process](https://github.com/ZcashFoundation/zebra/blob/main/book/src/dev/release-process.md#release-candidate--release-process) for detailed instructions and recovery guidance.
 
 - [ ] Wait for `PR Gate / Release readiness` and every other required check to pass on the latest Release PR commit.
-- [ ] If the release includes `zebrad`, `Zebra tip update / Run sync-update-mainnet test`
+- [ ] If the release includes `zebrad`, `e2e::mainnet::tip::sync_update / Run sync-update-mainnet test`
   passed on the latest Release PR commit, after the `run-stateful-tests` label was
   added with `main` frozen, or on the `main` commit the Release PR is based on.
 - [ ] Double-check the correctness of the version bumps and changelogs. Common pitfalls:

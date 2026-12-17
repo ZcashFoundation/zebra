@@ -21,7 +21,7 @@ use crate::{
         CompactSizeMessage, ReadZcashExt, SerializationError, TrustedPreallocate, ZcashDeserialize,
         ZcashDeserializeInto, ZcashSerialize,
     },
-    transaction::{Transaction, MIN_TRANSPARENT_TX_SIZE},
+    transaction::{Transaction, MIN_TX_SIZE},
     work::{difficulty::CompactDifficulty, equihash},
 };
 
@@ -178,7 +178,7 @@ impl ZcashDeserialize for Block {
 }
 
 /// Deserializes a block's transactions, rejecting them once they average fewer than
-/// [`MIN_TRANSPARENT_TX_SIZE`] bytes, so a small message can't parse into many transactions.
+/// [`MIN_TX_SIZE`] bytes, so a small message can't parse into many transactions.
 fn zcash_deserialize_block_transactions<R: io::Read>(
     reader: &mut io::Take<R>,
 ) -> Result<Vec<Arc<Transaction>>, SerializationError> {
@@ -205,7 +205,7 @@ fn zcash_deserialize_block_transactions<R: io::Read>(
 /// Returns an error if the first `parsed` transactions of a block, which take up `bytes` bytes,
 /// average fewer bytes than the smallest valid transaction.
 fn check_transactions_size(parsed: u64, bytes: u64) -> Result<(), SerializationError> {
-    if bytes < parsed * MIN_TRANSPARENT_TX_SIZE {
+    if bytes < parsed * MIN_TX_SIZE {
         return Err(SerializationError::Parse(
             "block transactions are smaller than the smallest valid transaction",
         ));
@@ -438,6 +438,9 @@ fn scan_fixed_vector(bytes: &mut &[u8], item_size: usize) -> Option<usize> {
 /// to `Transaction::zcash_deserialize`, never this scanner.
 pub(super) fn scan_transaction(bytes: &mut &[u8]) -> Option<()> {
     let version = TxVersion::read(&mut *bytes).ok()?;
+    if version == TxVersion::V7 {
+        return scan_v7_transaction_body(bytes);
+    }
     if version.has_orchard() {
         // nConsensusBranchId, nLockTime, nExpiryHeight (V5 and V6).
         skip(bytes, 12)?;
@@ -496,6 +499,33 @@ pub(super) fn scan_transaction(bytes: &mut &[u8]) -> Option<()> {
                 skip(bytes, actions.checked_mul(64)?)?;
                 skip(bytes, 64)?; // bindingSig
             }
+        }
+    }
+    Some(())
+}
+
+/// Scans a V7 transaction after its version fields, using the layout in [ZIP 248].
+///
+/// Every bundle is an entry of a map and carries its own length, so the scan steps over the
+/// bundles without reading them.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+fn scan_v7_transaction_body(bytes: &mut &[u8]) -> Option<()> {
+    skip(bytes, 8)?; // nConsensusBranchId, nExpiryHeight
+    for _ in 0..scan_count(bytes)? {
+        // An mValuePoolDeltas entry: bundleType, bundleVariant, value.
+        scan_count(bytes)?;
+        scan_count(bytes)?;
+        skip(bytes, 8)?;
+    }
+    // mEffectBundles, then mAuthBundles.
+    for _ in 0..2 {
+        for _ in 0..scan_count(bytes)? {
+            // An entry: bundleType, bundleVariant, then the bundle's length and its bytes.
+            scan_count(bytes)?;
+            scan_count(bytes)?;
+            let bundle_len = scan_count(bytes)?;
+            skip(bytes, bundle_len)?;
         }
     }
     Some(())

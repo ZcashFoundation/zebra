@@ -145,7 +145,7 @@ fn ephemeral_database_reads_back_its_format_version() {
     db.shutdown(true);
 }
 
-/// A pre-NU7 v28 cache is reused without rewriting legacy records, then accepts new v29 blocks.
+/// A v28 cache survives the v29 upgrade and accepts new blocks under the current writer.
 #[tokio::test]
 async fn v28_cache_is_reused_with_legacy_value_pools() {
     use std::{sync::Arc, time::Duration};
@@ -168,6 +168,7 @@ async fn v28_cache_is_reused_with_legacy_value_pools() {
     };
 
     let _init_guard = zebra_test::init();
+
     let network = Network::Mainnet;
     let cache = tempfile::tempdir().unwrap();
     let mut config = Config {
@@ -255,7 +256,22 @@ async fn v28_cache_is_reused_with_legacy_value_pools() {
 
     // Disabling cleanup is not a rollback backup: startup moves the v28 directory to v29.
     config.delete_old_database = false;
-    let mut state = FinalizedState::new(&config, &network).unwrap();
+
+    let mut state = FinalizedState {
+        db: ZebraDb::new(
+            &config,
+            STATE_DATABASE_KIND,
+            &Version::new(29, 0, 0),
+            &network,
+            false,
+            STATE_COLUMN_FAMILIES_IN_CODE
+                .iter()
+                .map(ToString::to_string),
+            false,
+        )
+        .unwrap(),
+        debug_stop_at_height: None,
+    };
     timeout(Duration::from_secs(30), async {
         while !state.db.finished_format_upgrades() {
             state.db.check_for_panics();
@@ -264,6 +280,7 @@ async fn v28_cache_is_reused_with_legacy_value_pools() {
     })
     .await
     .unwrap();
+
     assert_eq!(
         state.db.format_version_on_disk().unwrap().unwrap().major,
         29,
@@ -295,22 +312,32 @@ async fn v28_cache_is_reused_with_legacy_value_pools() {
         assert_eq!(raw.as_ref(), expected);
     }
 
+    state.db.shutdown(true);
+    drop(state);
+
+    let mut state = FinalizedState::new(&config, &network).unwrap();
+    assert!(state
+        .db
+        .wait_for_format_change_exit(Duration::from_secs(30)));
+
     let next_block = zebra_test::vectors::BLOCK_MAINNET_2_BYTES
         .zcash_deserialize_into::<Arc<Block>>()
         .unwrap();
     let next_hash = next_block.hash();
+
     state
         .commit_finalized_direct(
             CheckpointVerifiedBlock::from(next_block).into(),
             None,
-            "v29 cache reuse test",
+            "upgraded cache reuse test",
         )
         .unwrap();
+
     assert_eq!(state.db.finalized_tip_hash(), next_hash);
     // Continuing the existing chain writes the wider layout, even while NSM is zero.
     for (column, key, width) in [
-        (CHAIN_VALUE_POOLS, [].as_slice(), 56),
-        (BLOCK_INFO, Height(2).as_bytes().as_slice(), 60),
+        (CHAIN_VALUE_POOLS, [].as_slice(), 64),
+        (BLOCK_INFO, Height(2).as_bytes().as_slice(), 68),
     ] {
         let cf = state.db.cf_handle(column).unwrap();
         let raw = state.db.get_pinned_cf(&cf, key).unwrap().unwrap();

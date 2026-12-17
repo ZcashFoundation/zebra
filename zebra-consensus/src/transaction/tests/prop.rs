@@ -9,7 +9,7 @@ use tower::{buffer::Buffer, ServiceExt};
 use zebra_chain::{
     amount::Amount,
     block,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     serialization::{
         arbitrary::{datetime_full, datetime_u32},
         DateTime32,
@@ -330,7 +330,7 @@ proptest! {
             network_upgrade: NetworkUpgrade::current(&network, block_height),
         };
         prop_assume!(
-            transaction::check_block_context_rules(&transaction, &block, &network).is_ok(),
+            transaction::check_block_context_rules(&transaction, &block, &network, &ShieldedPoolFreezes::builtin(&network)).is_ok(),
             "the block context rules reject the transaction at the block"
         );
         let verified = mempool_response.transaction;
@@ -400,7 +400,7 @@ proptest! {
                 network_upgrade,
             };
             prop_assert!(
-                transaction::check_block_context_rules(&transaction, &block, &network).is_ok(),
+                transaction::check_block_context_rules(&transaction, &block, &network, &ShieldedPoolFreezes::builtin(&network)).is_ok(),
                 "the transaction passes the block context rules at {height:?}",
             );
         }
@@ -464,7 +464,12 @@ fn sapling_onwards_strategy() -> impl Strategy<Value = (Network, block::Height)>
 /// transactions for the height after its tip, which is the height of a block on that tip.
 fn same_epoch_heights_strategy() -> impl Strategy<Value = (Network, block::Height, block::Height)> {
     sapling_onwards_strategy().prop_flat_map(|(network, block_height)| {
-        let start = transaction::VerificationRulesEpoch::containing(&network, block_height).start();
+        let start = transaction::VerificationRulesEpoch::containing(
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+            block_height,
+        )
+        .start();
         prop_oneof![
             1 => Just(block_height.0),
             3 => start.0..=block_height.0,
@@ -485,8 +490,12 @@ fn epoch_heights_strategy() -> impl Strategy<Value = (Network, block::Height, bl
                 .activation_height(&network)
                 .expect("Sapling has an activation height");
             let mut starts = vec![start];
-            while let Some(last) =
-                transaction::VerificationRulesEpoch::containing(&network, start).last()
+            while let Some(last) = transaction::VerificationRulesEpoch::containing(
+                &network,
+                &ShieldedPoolFreezes::builtin(&network),
+                start,
+            )
+            .last()
             {
                 start = last
                     .next()
@@ -496,7 +505,11 @@ fn epoch_heights_strategy() -> impl Strategy<Value = (Network, block::Height, bl
             (Just(network), proptest::sample::select(starts))
         })
         .prop_map(|(network, start)| {
-            let epoch = transaction::VerificationRulesEpoch::containing(&network, start);
+            let epoch = transaction::VerificationRulesEpoch::containing(
+                &network,
+                &ShieldedPoolFreezes::builtin(&network),
+                start,
+            );
             let last = epoch.last().unwrap_or_else(|| {
                 block::Height(
                     epoch

@@ -15,13 +15,8 @@ use super::zec::Zec;
     Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, Getters, new,
 )]
 pub struct GetBlockSubsidyResponse {
-    /// An array of funding stream descriptions.
-    /// Empty arrays are omitted on the wire and deserialize as empty.
-    #[serde(
-        default,
-        rename = "fundingstreams",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    /// Direct funding streams. Mining pools iterate this array even when it is empty.
+    #[serde(default, rename = "fundingstreams")]
     pub(crate) funding_streams: Vec<FundingStream>,
 
     /// An array of lockbox stream descriptions.

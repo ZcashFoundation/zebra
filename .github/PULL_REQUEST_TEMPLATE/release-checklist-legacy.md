@@ -8,7 +8,7 @@ assignees: ""
 
 # Prepare for the Release
 
-- [ ] Make sure there has been [at least one successful full sync test in the main branch](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-ci-integration-tests-gcp.yml?query=branch%3Amain) since the last state change, or start a manual full sync.
+- [ ] Make sure there has been [at least one successful full sync test in the main branch](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-e2e.yml?query=branch%3Amain) since the last state change, or start a manual full sync.
 
 # Checkpoints
 
@@ -149,18 +149,18 @@ advisory, so run the manual check below as a backstop:
 
 ## Update End of Support
 
-The end of support height is calculated from the current blockchain height:
+The end of support height is the last Mainnet block the release supports:
 
 - [ ] Find where the Zcash blockchain tip is now by using a [Zcash Block Explorer](https://mainnet.zcashexplorer.app/) or other tool.
-- [ ] Replace `ESTIMATED_RELEASE_HEIGHT` in [`end_of_support.rs`](https://github.com/ZcashFoundation/zebra/blob/main/zebrad/src/components/sync/end_of_support.rs) with the height you estimate the release will be tagged.
+- [ ] Set `EOS_HEIGHT` in [`end_of_support.rs`](https://github.com/ZcashFoundation/zebra/blob/main/zebrad/src/components/sync/end_of_support.rs) to the height you estimate the release will be tagged, plus the support length.
 
 <details>
 
-<summary>Optional: calculate the release tagging height</summary>
+<summary>Optional: calculate the end of support height</summary>
 
 - Find where the Zcash blockchain tip is now by using a [Zcash Block Explorer](https://mainnet.zcashexplorer.app/) or other tool.
-- Add `1152` blocks for each day until the release
-- For example, if the release is in 3 days, add `1152 * 3` to the current Mainnet block height
+- Add `3456` blocks for each day until the release, and for each day of support
+- For example, if the release is in 3 days and is supported for 28 days, add `3456 * 31` to the current Mainnet block height
 
 </details>
 
@@ -188,7 +188,7 @@ The end of support height is calculated from the current blockchain height:
 ## Test the Pre-Release
 
 - [ ] Wait until the Docker binaries have been built on `main`, and the quick tests have passed:
-  - [ ] [zfnd-ci-integration-tests-gcp.yml](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-ci-integration-tests-gcp.yml?query=branch%3Amain)
+  - [ ] [tests-e2e.yml](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-e2e.yml?query=branch%3Amain)
 - [ ] Wait until the [pre-release deployment machines have successfully launched](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-deploy-nodes-gcp.yml?query=event%3Arelease)
 
 ## Publish Release

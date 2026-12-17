@@ -16,8 +16,7 @@ use zebra_chain::{
     parameters::{Network, NetworkUpgrade},
     serialization::{CompactSizeMessage, ZcashDeserializeInto, ZcashSerialize},
     transaction::{
-        self, zip317::BLOCK_UNPAID_ACTION_LIMIT, Transaction, VerifiedUnminedTx,
-        MIN_TRANSPARENT_TX_SIZE,
+        self, zip317::BLOCK_UNPAID_ACTION_LIMIT, Transaction, VerifiedUnminedTx, MIN_TX_SIZE,
     },
 };
 use zebra_consensus::{error::TransactionError, ShieldedActionCounts, MAX_BLOCK_SIGOPS};
@@ -42,12 +41,22 @@ type SelectedMempoolTx = (InBlockTxDependenciesDepth, VerifiedUnminedTx);
 #[cfg(not(test))]
 type SelectedMempoolTx = VerifiedUnminedTx;
 
+/// The most bytes that the fees of a block add to its V7 coinbase transaction ([ZIP 248]).
+///
+/// A V7 transaction has a 10-byte entry for each nonzero value pool delta. The fees add the fee
+/// entry and, if the block subsidy is zero, the entries of the coinbase bundle and of the pool
+/// that pays the miner.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+const V7_COINBASE_FEE_BYTES: usize = 30;
+
 /// Selects mempool transactions for block production according to [ZIP-317],
 /// using a fake coinbase transaction and the mempool.
 ///
 /// The sizing coinbase must have at least the bytes, sigops, and shielded components of the
 /// fee-bearing coinbase. Both use the same subsidy and miner parameters; changing only the
-/// reward amount does not change these costs.
+/// reward amount does not change these costs, except for the [`V7_COINBASE_FEE_BYTES`] that are
+/// reserved separately.
 ///
 /// Returns selected transactions from `mempool_txs`.
 ///
@@ -65,6 +74,17 @@ pub fn select_mempool_transactions(
     if let Some(cache) = coinbase_cache {
         cache.select(height, parent_nsm_value_balance);
     }
+
+    // The mempool drops the transactions in a frozen pool before the freeze height, but a template
+    // is built from a mempool snapshot that can be older than the tip. Dropping a transaction
+    // also leaves out the transactions that depend on it.
+    let freezes = &miner_params.shielded_pool_freezes;
+    let mut mempool_txs = mempool_txs;
+    mempool_txs.retain(|tx| {
+        freezes
+            .frozen_pool_used_by(&tx.transaction.transaction, height)
+            .is_none()
+    });
 
     // Use a fake coinbase transaction to break the dependency between transaction
     // selection, the miner fee, and the fee payment in the coinbase transaction.
@@ -133,6 +153,13 @@ pub fn select_mempool_transactions(
     if !remaining_shielded.try_add(&coinbase) {
         return Ok(selected_txs);
     }
+    let fee_bytes = match coinbase.coinbase_bundle() {
+        Some(_) => V7_COINBASE_FEE_BYTES,
+        None => 0,
+    };
+    let Some(block_bytes) = block_bytes.checked_sub(fee_bytes) else {
+        return Ok(selected_txs);
+    };
     remaining_block_bytes = block_bytes;
     remaining_block_sigops = block_sigops;
 
@@ -179,10 +206,10 @@ pub fn select_mempool_transactions(
 /// Returns the maximum possible serialized size of a block's transaction count, in bytes.
 ///
 /// The transaction count is a CompactSize whose width grows with the count. A serialized
-/// transaction takes at least [`MIN_TRANSPARENT_TX_SIZE`] bytes, so a block can never contain
-/// more than `MAX_BLOCK_BYTES / MIN_TRANSPARENT_TX_SIZE` transactions, which bounds the width.
+/// transaction takes at least [`MIN_TX_SIZE`] bytes, so a block can never contain
+/// more than `MAX_BLOCK_BYTES / MIN_TX_SIZE` transactions, which bounds the width.
 fn max_transaction_count_size() -> usize {
-    let max_transaction_count: usize = (MAX_BLOCK_BYTES / MIN_TRANSPARENT_TX_SIZE)
+    let max_transaction_count: usize = (MAX_BLOCK_BYTES / MIN_TX_SIZE)
         .try_into()
         .expect("fits in memory");
 

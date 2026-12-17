@@ -43,24 +43,24 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/ZcashFoundation/zebra"
 homepage = "https://zfnd.org/zebra/"
 keywords = ["zebra", "zcash"]
-rust-version = "1.89"
+rust-version = "1.91"
 edition = "2021"
 
 # `cargo release` settings
 
 [workspace.dependencies]
 incrementalmerkletree = { version = "0.9", features = ["legacy-api"] }
-orchard = "0.16.0"
+orchard = "0.17.0"
 # Used to build Orchard/Ironwood bundles in test helpers; must match orchard's version.
 nonempty = "0.11"
-sapling-crypto = "0.9"
-zcash_address = "0.14.0"
+sapling-crypto = "0.10.0"
+zcash_address = "0.15.0"
 zcash_history = "0.6.0"
-zcash_keys = "0.17.0"
-zcash_primitives = "0.31.1"
-zcash_proofs = "0.31.0"
-zcash_transparent = "0.11.1"
-zcash_protocol = "0.11.0"
+zcash_keys = "0.18.0"
+zcash_primitives = "0.32.0"
+zcash_proofs = "0.32.0"
+zcash_transparent = "0.13.0"
+zcash_protocol = "0.12.0"
 abscissa_core = "0.7"
 base64 = "0.22.1"
 bech32 = "0.11.0"
@@ -87,11 +87,15 @@ derive-new = "0.5"
 dirs = "6.0"
 ed25519-zebra = "5.0.0"
 equihash = { version = "0.3.1", features = ["unsafe-verifier"] }
+f4jumble = "0.1.2"
 futures = "0.3.32"
 futures-core = "0.3.31"
 futures-util = "0.3.31"
 groth16 = "0.2.2"
 group = "0.14"
+# Older h2 versions disconnect under high HTTP/2 stream concurrency, which the indexer gRPC
+# server allows. This floor reaches downstream users of zebra-rpc, which don't use Cargo.lock.
+h2 = "0.4.21"
 halo2 = { package = "halo2_proofs", version = "0.4.2" }
 hex = "0.4.3"
 hex-literal = "0.4"
@@ -114,7 +118,6 @@ jsonrpsee-proc-macros = "0.24.9"
 jsonrpsee-types = "0.24.9"
 jubjub = "0.11"
 lazy_static = "1.4"
-libzcash_script = "0.2"
 log = "0.4.27"
 memchr = "2.8"
 metrics = "0.24"
@@ -191,7 +194,10 @@ uint = "0.10"
 vergen-git2 = { version = "9", default-features = false }
 x25519-dalek = "3.0.0"
 zcash_note_encryption = "0.5.1"
-zcash_script = "0.6.1"
+zcash_script = "0.7.0"
+# The Bonsai signature scheme of post-quantum transparent inputs. The exact pin keeps a later
+# release from changing which signatures verify.
+zpq-blake2-160 = { version = "=0.4.0", default-features = false }
 config = { version = "0.15.14", default-features = false, features = ["toml"] }
 which = "8.0.0"
 
@@ -303,6 +309,20 @@ incremental = false
 codegen-units = 16
 
 [profile.dev.package.bitvec]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+incremental = false
+codegen-units = 16
+
+[profile.dev.package.zpq-blake2-160]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+incremental = false
+codegen-units = 16
+
+[profile.dev.package.blake2]
 opt-level = 3
 debug-assertions = false
 overflow-checks = false

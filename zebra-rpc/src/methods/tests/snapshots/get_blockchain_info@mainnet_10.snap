@@ -55,6 +55,12 @@ expression: info
       "chainValue": 0.0,
       "chainValueZat": 0,
       "monitored": false
+    },
+    {
+      "id": "fdldf",
+      "chainValue": 0.0,
+      "chainValueZat": 0,
+      "monitored": false
     }
   ],
   "nsmValueBalance": {
@@ -117,6 +123,11 @@ expression: info
     "77190ad9": {
       "name": "NU7",
       "activationheight": 3543405,
+      "status": "pending"
+    },
+    "42e13092": {
+      "name": "NU8",
+      "activationheight": 3685000,
       "status": "pending"
     }
   },

@@ -29,6 +29,8 @@ pub mod metrics;
 pub mod arbitrary;
 
 mod error;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub mod mock;
 mod request;
 mod response;
 mod service;
@@ -48,7 +50,7 @@ pub use constants::{
 pub use error::{
     AwaitUtxoError, BlockReadError, BoxError, CloneError, CommitBlockError,
     CommitCheckpointVerifiedError, CommitSemanticallyVerifiedError, DuplicateNullifierError,
-    StateInitError, ValidateContextError,
+    PreciousError, StateInitError, ValidateContextError,
 };
 pub use request::{
     AwaitUtxoRequest, CheckpointVerifiedBlock, CommitSemanticallyVerifiedBlockRequest,
@@ -68,6 +70,7 @@ pub use service::{
     finalized_state::FinalizedState,
     init, init_read_only,
     non_finalized_state::NonFinalizedState,
+    read::{AddressUtxos, PqKeyUtxos},
     spawn_init_read_only,
     watch_receiver::WatchReceiver,
     OutputLocation, ReadState, State, TransactionIndex, TransactionLocation,
@@ -83,6 +86,7 @@ pub use request::{FinalizedBlock, Treestate};
 
 pub use service::{
     finalized_state::{DiskWriteBatch, FromDisk, IntoDisk, WriteDisk, ZebraDb},
+    shielded_pool_freeze::FrozenShieldedPoolBlockError,
     ReadStateService,
 };
 

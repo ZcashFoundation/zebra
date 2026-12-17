@@ -1,4 +1,4 @@
-name: Unit Tests
+name: Tests
 
 on:
   pull_request:
@@ -45,6 +45,19 @@ jobs:
     timeout-minutes: 5
     outputs:
       unit_tests: ${{ steps.filter.outputs.unit_tests || 'true' }}
+      # Adding a label that is not `release`, or editing the pull request, cannot change
+      # the result of a test run on a head commit that did not move, and the unit tests are
+      # the longest job in CI, so they must not re-run for one. `allowed-skips` tolerates
+      # the skip; the tests still have to pass on the merge group before anything reaches
+      # main. `next` has no merge queue, so its pull requests always run the tests: a skip
+      # would replace a failed run's result.
+      run_tests: >-
+        ${{
+          (steps.filter.outputs.unit_tests || 'true') == 'true' &&
+          (github.base_ref == 'next' ||
+          (github.event.action != 'labeled' && github.event.action != 'edited') ||
+          github.event.label.name == 'release')
+        }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
@@ -59,33 +72,25 @@ jobs:
   run-unit-tests:
     name: stable 1.100.0
     needs: changes
-    # Adding a label that is not `release`, or editing the pull request, cannot change the
-    # result of a test run on a head commit that did not move, and this is the longest
-    # job in CI, so it must not re-run for one. `allowed-skips` tolerates the skip; the
-    # tests still have to pass on the merge group before anything reaches main. `next`
-    # has no merge queue, so its pull requests always run the tests: a skip would
-    # replace a failed run's result.
-    if: >-
-      needs.changes.outputs.unit_tests == 'true' &&
-      (github.base_ref == 'next' ||
-      (github.event.action != 'labeled' && github.event.action != 'edited') ||
-      github.event.label.name == 'release')
+    # Skips label and edit events: see the `run_tests` output.
+    if: needs.changes.outputs.run_tests == 'true'
     permissions:
       contents: read
       statuses: write
     # Most of this job is building the workspace crates, which a 4-CPU runner limits.
-    # The organisation's larger runner is billed, so only the merge queue and pushes to `main` use
-    # it. Pull requests and forks use the standard runner, which is free for this public repository.
+    # Only the merge queue, pushes to `main`, and pull requests from branches in this
+    # repository use `CI_FAST_RUNNER` (or `ubuntu-latest-xl` on ZcashFoundation).
+    # External fork pull requests and unconfigured forks use the standard runner.
     runs-on: >-
-      ${{ github.repository_owner == 'ZcashFoundation' && github.event_name != 'pull_request'
-      && 'ubuntu-latest-xl' || 'ubuntu-26.04' }}
+      ${{ (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+          && (vars.CI_FAST_RUNNER || (github.repository_owner == 'ZcashFoundation' && 'ubuntu-latest-xl'))
+          || 'ubuntu-26.04' }}
     timeout-minutes: 120
     env:
       JUNIT_REPORT: target/nextest/ci/junit.xml
       JUNIT_UNIT_REPORT: target/nextest/ci/junit-unit.xml
-      JUNIT_INDEXER_REPORT: target/nextest/ci/junit-indexer.xml
-      # Compile feature-gated tests so their selectors can be checked too.
-      TEST_FEATURES: default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload
+      JUNIT_LIGHTWALLETD_REPORT: target/nextest/ci/junit-lightwalletd.xml
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -116,7 +121,7 @@ jobs:
           echo "Running the tests on $cpus CPUs"
           rm -f "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
           status=0
-          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked --features "$TEST_FEATURES" --run-ignored=all || status=$?
+          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo test-integration --profile ci --cargo-profile ci-test || status=$?
           if [ -f "$JUNIT_REPORT" ]; then
             mv "$JUNIT_REPORT" "$JUNIT_UNIT_REPORT"
           fi
@@ -127,7 +132,6 @@ jobs:
         run: |
           python3 - <<'PY'
           import json
-          import os
           import re
           import subprocess
           import tomllib
@@ -142,9 +146,13 @@ jobs:
               for expression in filters:
                   selectors.update(re.findall(r"\btest\(\s*=\s*([^\s)]+)\s*\)", expression))
 
+          # List with the features of the tier aliases, so the listing reuses the test build.
+          with open(".cargo/config.toml", "rb") as config_file:
+              alias = tomllib.load(config_file)["alias"]["test-tier"]
+          features = alias[alias.index("--features") + 1]
           inventory = json.loads(subprocess.check_output([
               "cargo", "nextest", "list", "--profile", "ci", "--cargo-profile", "ci-test",
-              "--locked", "--features", os.environ["TEST_FEATURES"], "--run-ignored=all",
+              "--locked", "--features", features, "--run-ignored=all",
               "--ignore-default-filter", "--message-format", "json",
           ]))
           tests = {name for suite in inventory["rust-suites"].values() for name in suite["testcases"]}
@@ -154,15 +162,19 @@ jobs:
           print(f"Checked {len(selectors)} exact Nextest selectors.")
           PY
 
-      - name: Run zebra-state indexer tests
+      - name: Install lightwalletd
+        id: lightwalletd
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: ./.github/actions/install-lightwalletd
+
+      - name: Run lightwalletd tests
+        if: ${{ !cancelled() && steps.lightwalletd.outcome == 'success' }}
         run: |
-          cpus=$(nproc)
-          rm -f "$JUNIT_REPORT" "$JUNIT_INDEXER_REPORT"
+          rm -f "$JUNIT_REPORT" "$JUNIT_LIGHTWALLETD_REPORT"
           status=0
-          NEXTEST_TEST_THREADS=$((2 * cpus)) cargo nextest run --profile ci --cargo-profile ci-test --locked -p zebra-state --features indexer -E 'test(/indexer|intra_block_self_spend_chain/)' || status=$?
+          cargo test-integration --profile ci --cargo-profile ci-test --run-ignored only -E 'test(/^integration::lightwalletd::/)' || status=$?
           if [ -f "$JUNIT_REPORT" ]; then
-            mv "$JUNIT_REPORT" "$JUNIT_INDEXER_REPORT"
+            mv "$JUNIT_REPORT" "$JUNIT_LIGHTWALLETD_REPORT"
           fi
           exit "$status"
 
@@ -176,7 +188,7 @@ jobs:
 
           reports = [
               ("unit", os.environ["JUNIT_UNIT_REPORT"]),
-              ("indexer", os.environ["JUNIT_INDEXER_REPORT"]),
+              ("lightwalletd", os.environ["JUNIT_LIGHTWALLETD_REPORT"]),
           ]
           found_reports = 0
           rows = []
@@ -207,6 +219,40 @@ jobs:
           else:
               print("No flaky or failed tests.")
           PY
+
+  # The indexer tests need `zebra-state` built with its `indexer` feature, and the
+  # non-indexer tests in `run-unit-tests` need it built without. A `-p zebra-state` build
+  # resolves features over `zebra-state` alone, so it cannot reuse the workspace build's
+  # dependency artifacts and recompiles about 140 crates. Building it in this separate
+  # job keeps that compilation off the longest job.
+  run-indexer-tests:
+    name: zebra-state indexer
+    needs: changes
+    # Run whenever `run-unit-tests` runs.
+    if: needs.changes.outputs.run_tests == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
+        with:
+          toolchain: 1.100.0
+          cache-key: unit-tests-indexer-1.100.0-ci-test
+          cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        with:
+          tool: cargo-nextest
+      - uses: ./.github/actions/setup-zebra-build
+
+      - name: Run zebra-state indexer tests
+        # These tests are all unit tests, so `--lib` skips the integration test binaries.
+        run: |
+          NEXTEST_TEST_THREADS=$((2 * $(nproc))) cargo nextest run --profile ci --cargo-profile ci-test --locked -p zebra-state --lib --features indexer -E 'test(/indexer|intra_block_self_spend_chain/)'
 
   check-no-git-dependencies:
     name: Check no git dependencies
@@ -240,10 +286,11 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-26.04
-    if: always()
+    if: ${{ !cancelled() }}
     needs:
       - changes
       - run-unit-tests
+      - run-indexer-tests
       - check-no-git-dependencies
     timeout-minutes: 30
     steps:
@@ -251,4 +298,4 @@ jobs:
         uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: run-unit-tests, check-no-git-dependencies
+          allowed-skips: run-unit-tests, run-indexer-tests, check-no-git-dependencies

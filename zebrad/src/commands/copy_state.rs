@@ -145,7 +145,14 @@ impl CopyStateCmd {
             _target_read_only_state_service,
             _target_latest_chain_tip,
             _target_chain_tip_change,
-        ) = new_zs::init(target_config.clone(), network, Height::MAX, 0).await;
+        ) = new_zs::init(
+            target_config.clone(),
+            network,
+            Height::MAX,
+            zebra_chain::parameters::ShieldedPoolFreezes::builtin(network),
+            0,
+        )
+        .await;
 
         let elapsed = target_start_time.elapsed();
         info!(?elapsed, "finished initializing target state service");

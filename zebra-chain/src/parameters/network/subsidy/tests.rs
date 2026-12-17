@@ -37,9 +37,9 @@ fn test_funding_stream_values() -> Result<(), Report> {
     let nu6_1_fund_height_range = network.all_funding_streams()[2].height_range();
 
     let nu6_fund_end = Height(3_146_400);
-    // NU7's 25-second target spacing moves the third halving from 4,406,400 to
-    // 3,543,405 + 3 * (4,406,400 - 3,543,405).
-    let nu6_1_fund_end = Height(6_132_390);
+    let nu6_1_fund_end = Height(3_685_000);
+    // NU7's 25-second spacing moves the third halving to 3,543,405 + 3 * (4,406,400 - 3,543,405).
+    let nu8_fund_end = Height(6_132_390);
 
     assert_eq!(canopy_activation_height, Height(1_046_400));
     assert_eq!(nu6_activation_height, Height(2_726_400));
@@ -114,7 +114,9 @@ fn test_funding_stream_values() -> Result<(), Report> {
         nu7_activation_height.next().unwrap(),
         nu6_1_fund_height_range.end.previous().unwrap(),
         nu6_1_fund_height_range.end,
-        nu6_1_fund_height_range.end.next().unwrap(),
+        nu8_fund_end.previous().unwrap(),
+        nu8_fund_end,
+        nu8_fund_end.next().unwrap(),
     ] {
         let fsv = funding_stream_values(
             height,
@@ -136,6 +138,21 @@ fn test_funding_stream_values() -> Result<(), Report> {
             assert_eq!(fsv, expected_nu6_fund);
         } else if height < nu6_1_fund_end {
             assert_eq!(fsv, expected_nu7_fund);
+        } else if height < nu8_fund_end {
+            assert_eq!(
+                fsv,
+                [
+                    (
+                        FundingStreamReceiver::FutureDevAndLegalDefenseFund,
+                        Amount::try_from(4_166_666)?
+                    ),
+                    (
+                        FundingStreamReceiver::Deferred,
+                        Amount::try_from(6_249_999)?
+                    ),
+                ]
+                .into()
+            );
         } else {
             assert!(fsv.is_empty());
         }
@@ -411,7 +428,7 @@ fn nsm_reissuance_starts_at_the_first_reference_crossing() -> Result<(), Report>
     let no_crossing = Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu7: Some(20_000_001),
-            ..Network::new_default_testnet().activation_list().into()
+            ..default_testnet_heights_before(Nu7)
         })?
         .clear_funding_streams()
         .with_lockbox_disbursements(Vec::new())
@@ -551,14 +568,21 @@ fn public_nsm_seeds_match_historical_unclaimed_issuance() -> Result<(), Report> 
     Ok(())
 }
 
+/// Returns the default Testnet activation heights of the upgrades before `upgrade`.
+fn default_testnet_heights_before(upgrade: NetworkUpgrade) -> ConfiguredActivationHeights {
+    Network::new_default_testnet()
+        .activation_list()
+        .into_iter()
+        .filter(|(_, scheduled)| *scheduled < upgrade)
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into()
+}
+
 #[test]
 fn reissuance_height_requires_nu7_and_a_valid_height() {
     assert_eq!(
         Parameters::build()
-            .with_activation_heights(ConfiguredActivationHeights {
-                nu7: None,
-                ..Network::new_default_testnet().activation_list().into()
-            })
+            .with_activation_heights(default_testnet_heights_before(Nu7))
             .unwrap()
             .with_funding_streams(Vec::new())
             .with_nsm_reissuance_height(Height(1))

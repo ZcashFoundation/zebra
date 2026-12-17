@@ -80,31 +80,6 @@ env:
   CARGO_INCREMENTAL: ${{ vars.CARGO_INCREMENTAL }}
 
 jobs:
-  # Resolve the workflow environment once so build/merge jobs and downstream
-  # consumers route to the same dev/stage/prod GitHub environment.
-  determine-environment:
-    name: Determine environment
-    runs-on: ubuntu-26.04
-    timeout-minutes: 1
-    outputs:
-      environment: ${{ steps.set.outputs.environment }}
-    steps:
-      - id: set
-        env:
-          INPUT_ENVIRONMENT: ${{ inputs.environment }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [ -n "$INPUT_ENVIRONMENT" ]; then
-            ENV="$INPUT_ENVIRONMENT"
-          else
-            case "$EVENT_NAME" in
-              release)      ENV="prod" ;;
-              pull_request) ENV="dev" ;;
-              *)            ENV="stage" ;;
-            esac
-          fi
-          echo "environment=$ENV" >> "$GITHUB_OUTPUT"
-
   prepare-matrix:
     name: Prepare build matrix
     runs-on: ubuntu-26.04
@@ -133,10 +108,11 @@ jobs:
 
   build:
     name: Build images (${{ matrix.platform }})
-    needs: [determine-environment, prepare-matrix]
+    needs: prepare-matrix
     timeout-minutes: 210
     runs-on: ${{ matrix.runner }}
-    environment: ${{ needs.determine-environment.outputs.environment }}
+    # Keep in sync with `merge` so both jobs route to the same dev/stage/prod environment.
+    environment: ${{ inputs.environment || (github.event_name == 'release' && 'prod' || github.event_name == 'pull_request' && 'dev' || 'stage') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
@@ -290,8 +266,9 @@ jobs:
   merge:
     name: Create multi-arch manifest
     runs-on: ubuntu-26.04
-    needs: [determine-environment, prepare-matrix, build]
-    environment: ${{ needs.determine-environment.outputs.environment }}
+    needs: build
+    # Keep in sync with `build`.
+    environment: ${{ inputs.environment || (github.event_name == 'release' && 'prod' || github.event_name == 'pull_request' && 'dev' || 'stage') }}
     permissions:
       contents: read
       id-token: write

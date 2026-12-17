@@ -467,6 +467,55 @@ pub fn create_cached_database_height(
     Ok(())
 }
 
+/// Sync `network` to its mandatory checkpoint height using checkpoints, and save the state.
+#[tracing::instrument]
+pub fn sync_to_mandatory_checkpoint(network: Network) -> Result<()> {
+    let checkpoint_stop_regex =
+        format!("{STOP_AT_HEIGHT_REGEX}.*commit checkpoint-verified request");
+
+    create_cached_database_height(
+        &network,
+        network.mandatory_checkpoint_height(),
+        // Use checkpoints to increase sync performance while caching the database
+        true,
+        // Check that we're still using checkpoints when we finish the cached sync
+        &checkpoint_stop_regex,
+    )
+}
+
+/// Sync 33,457 blocks past the mandatory checkpoint with full validation.
+///
+/// The state must start at or near the mandatory checkpoint.
+#[tracing::instrument]
+pub fn sync_past_mandatory_checkpoint(network: Network) -> Result<()> {
+    let height = network.mandatory_checkpoint_height() + (32_257 + 1200);
+    let full_validation_stop_regex =
+        format!("{STOP_AT_HEIGHT_REGEX}.*commit contextually-verified request");
+
+    create_cached_database_height(
+        &network,
+        height.expect("the mandatory checkpoint is far below the maximum height"),
+        // Test full validation by turning checkpoints off
+        false,
+        // Check that we're doing full validation when we finish the cached sync
+        &full_validation_stop_regex,
+    )
+}
+
+/// Sync `network` until the chain tip, using checkpoints then full validation, and save the state.
+#[tracing::instrument]
+pub fn sync_full(network: Network) -> Result<()> {
+    create_cached_database_height(
+        &network,
+        // Just keep going until we reach the chain tip
+        Height::MAX,
+        // Use the checkpoints to sync quickly, then do full validation until the chain tip
+        true,
+        // Finish when we reach the chain tip
+        SYNC_FINISHED_REGEX,
+    )
+}
+
 /// The maximum number of connections a [`GenesisPeer`] accepts from each IP address.
 const GENESIS_PEER_MAX_CONNECTIONS_PER_IP: usize = 8;
 

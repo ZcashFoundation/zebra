@@ -14,7 +14,7 @@ use tower::buffer::Buffer;
 use zcash_address::{ToAddress, ZcashAddress};
 use zcash_keys::address::Address;
 use zcash_protocol::consensus::NetworkType;
-use zcash_transparent::address::TransparentAddress;
+use zcash_transparent::{address::TransparentAddress, builder::NoPqKeys};
 
 use zebra_chain::{
     amount::{Amount, NonNegative},
@@ -24,6 +24,7 @@ use zebra_chain::{
     chain_tip::{mock::MockChainTip, NoChainTip},
     history_tree::HistoryTree,
     parameters::{
+        subsidy::FundingStreamReceiver,
         test_networks,
         testnet::{self, Parameters},
         Network::*,
@@ -1328,7 +1329,7 @@ fn value_pool<'a>(obj: &'a BlockObject, id: &str) -> &'a GetBlockchainInfoBalanc
 /// Calls verbose `getblock` for `block` on Mainnet, with a mock state that reports the block at
 /// `height` in the best chain, and the parent and block balances as `prev_block_info` and
 /// `block_info`.
-async fn getblock_with_block_info(
+pub(super) async fn getblock_with_block_info(
     block: Arc<Block>,
     verbosity: u8,
     height: Height,
@@ -5271,6 +5272,25 @@ async fn rpc_z_validateaddress() {
         z_validate_address.is_valid,
         "Unified address should be valid on Mainnet"
     );
+
+    // ZIP 273 Unified Addresses with a post-quantum (PQ) receiver, beside an Orchard receiver
+    // and alone: valid
+    for address in [
+        "tu1kjsmnuw0fw36t0ngxqv8jnskcp6dqk3tgc8ky9ss3zgztxk36m3auxcm9ttuddqjjeg7p5mwst8az8seq8p40d50j308t7vf8aqlpnky4phf7hf4wjzyadty3f3pjmylzrsqgmazasf5pf29qvfu3vc0qcklt8se",
+        "tu1hnmn9q9pe082wu2r7d68ku52rgt5z72w9nqk0fh66xslchlzmurtegc9pta7k3h3shyncqeh04qs563e9vx077ay",
+    ] {
+        let z_validate_address = rpc
+            .z_validate_address(address.to_string())
+            .await
+            .expect("We should have a validate_address::Response");
+
+        assert!(z_validate_address.is_valid, "{address}");
+        assert_eq!(
+            z_validate_address.address_type,
+            Some(crate::client::ZValidateAddressType::Unified),
+            "{address}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5382,7 +5402,7 @@ fn tex_addresses_are_rejected_by_the_address_index() {
 
     // The underlying P2PKH address is still accepted, including alongside other addresses.
     GetAddressBalanceRequest::new(vec![P2PKH.to_string()])
-        .valid_addresses()
+        .valid_addresses(NetworkKind::Mainnet)
         .expect("a P2PKH address should be accepted");
 
     for addresses in [
@@ -5391,7 +5411,7 @@ fn tex_addresses_are_rejected_by_the_address_index() {
         vec![P2PKH.to_string(), TEX.to_string()],
     ] {
         let error = GetAddressBalanceRequest::new(addresses.clone())
-            .valid_addresses()
+            .valid_addresses(NetworkKind::Mainnet)
             .expect_err("a TEX address must be rejected");
 
         assert_eq!(
@@ -6637,4 +6657,956 @@ async fn rejected_shielded_pools_change_block_templates_not_block_validity() {
     let bytes = HexData(block.zcash_serialize_to_vec().unwrap());
     let response = rpc(unified, vec![Sapling]).submit_block(bytes, None).await;
     assert_eq!(response, Ok(SubmitBlockResponse::Accepted));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn generate_propagates_inner_rpc_errors() {
+    #[derive(Clone)]
+    struct FailingVerifier;
+
+    impl tower::Service<zebra_consensus::Request> for FailingVerifier {
+        type Response = block::Hash;
+        type Error = BoxError;
+        type Future = std::future::Ready<std::result::Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Err("verifier unavailable".into()))
+        }
+
+        fn call(&mut self, _req: zebra_consensus::Request) -> Self::Future {
+            unreachable!("submit_block fails in poll_ready before calling the verifier")
+        }
+    }
+
+    let _init_guard = zebra_test::init();
+    let network = test_networks::with_activations(testnet::ConfiguredActivationHeights {
+        nu5: Some(1),
+        ..Default::default()
+    });
+    let genesis = zebra_chain::block::genesis::regtest_genesis_block();
+    let genesis_hash = genesis.hash();
+    let (state, read_state, tip, _) = zebra_state::populated_state([genesis], &network).await;
+    let mined_blocks = crate::SubmitBlockChannel::new();
+    let mempool = tower::service_fn(move |_: mempool::Request| async move {
+        Ok::<_, BoxError>(mempool::Response::FullTransactions {
+            transactions: vec![],
+            transaction_dependencies: Default::default(),
+            last_seen_tip_hash: genesis_hash,
+        })
+    });
+    let rpc_with = |miner_address: Option<&str>, pools| {
+        RpcImpl::new_with_options(
+            network.clone(),
+            mining::Config {
+                miner_address: miner_address.map(|address| address.parse().unwrap()),
+                ..Default::default()
+            },
+            false,
+            "0.0.1",
+            "RPC test",
+            mempool,
+            state.clone(),
+            read_state.clone(),
+            FailingVerifier,
+            MockSyncStatus::default(),
+            tip.clone(),
+            MockAddressBookPeers::default(),
+            tokio::sync::watch::channel(None).1,
+            Some(mined_blocks.sender()),
+            pools,
+        )
+        .0
+    };
+
+    // `generate` propagates non-`-1` `getblocktemplate` errors unchanged.
+    let unconfigured = rpc_with(None, vec![]);
+    let expected_template_err = unconfigured.get_block_template(None).await.unwrap_err();
+    let generate_err = unconfigured.generate(1).await.unwrap_err();
+    assert_eq!(generate_err, expected_template_err);
+    assert_eq!(generate_err.code(), 0);
+
+    // `generatetoaddress` propagates `getblocktemplate` errors unchanged.
+    let orchard = "uregtest1pszqlgxaf5w8mu2yd9uygg8cswp0ec4f7eejqnqc35tztw4tk0sxnt3pym2f3s2872cy2ruuc5n8y9cen5q6ngzlmzu8ztrjesv8zm9j";
+    let expected_coinbase_err = rpc_with(Some(orchard), vec![ShieldedPool::Orchard])
+        .get_block_template(None)
+        .await
+        .unwrap_err();
+    let generate_to_address_err = rpc_with(None, vec![ShieldedPool::Orchard])
+        .generate_to_address(1, orchard.to_string())
+        .await
+        .unwrap_err();
+    assert_eq!(generate_to_address_err, expected_coinbase_err);
+
+    // `generate` propagates `submitblock` errors unchanged.
+    let unified = mining::default_miner_address(network.kind(), &mining::MinerAddressType::Unified);
+    let submit_err = rpc_with(Some(unified), vec![])
+        .generate(1)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        submit_err,
+        ErrorObject::owned(0, "verifier unavailable", None::<()>)
+    );
+}
+
+/// From NU8, block templates have a V7 coinbase ([ZIP 248]), and are valid proposals and accepted
+/// blocks: for a miner that is paid in the Ironwood pool or transparently, until after the end of the
+/// lockbox funding stream. A miner that is paid in the Sapling pool before NU8 is paid at its
+/// transparent receiver from NU8 ([ZIP 219]).
+///
+/// A block that pays a lockbox disbursement keeps a coinbase of an earlier version. From the NSM
+/// reissuance height, the state checks the block subsidy instead of the block verifier.
+///
+/// [ZIP 219]: https://zips.z.cash/zip-0219
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+#[tokio::test(flavor = "multi_thread")]
+async fn block_templates_have_a_v7_coinbase_from_nu8() {
+    for nsm_reissuance in [false, true] {
+        for miner_pool in ["ironwood", "sapling", "transparent"] {
+            mine_block_templates_across_nu8(miner_pool, false, nsm_reissuance).await;
+        }
+        mine_block_templates_across_nu8("transparent", true, nsm_reissuance).await;
+    }
+}
+
+/// Mines block templates on a Regtest chain, and checks them as
+/// [`block_templates_have_a_v7_coinbase_from_nu8`] describes.
+///
+/// With a `lockbox_disbursement`, NU6.1 activates at the NU8 height and its block pays one.
+async fn mine_block_templates_across_nu8(
+    miner_pool: &str,
+    lockbox_disbursement: bool,
+    nsm_reissuance: bool,
+) {
+    use zebra_chain::{
+        block::genesis::regtest_genesis_block,
+        parameters::{
+            subsidy::FundingStreamReceiver::Deferred,
+            testnet::{
+                ConfiguredFundingStreamRecipient, ConfiguredFundingStreams,
+                ConfiguredLockboxDisbursement,
+            },
+        },
+    };
+
+    use crate::{
+        config::mining::ZEBRA_COINBASE_MARKER,
+        methods::types::get_block_template::BlockProposalResponse,
+    };
+
+    /// The NU8 activation height.
+    const NU8: u32 = 2;
+    /// The height after the last block of the lockbox funding stream.
+    const STREAM_END: u32 = 4;
+
+    let _init_guard = zebra_test::init();
+
+    let (activation_heights, nu7) = if lockbox_disbursement {
+        let heights = testnet::ConfiguredActivationHeights {
+            nu6: Some(1),
+            nu6_1: Some(NU8),
+            nu8: Some(NU8),
+            ..Default::default()
+        };
+        (heights, NU8)
+    } else {
+        let heights = testnet::ConfiguredActivationHeights {
+            nu7: Some(1),
+            nu8: Some(NU8),
+            ..Default::default()
+        };
+        (heights, 1)
+    };
+    let disbursement = ConfiguredLockboxDisbursement {
+        address: ZcashAddress::from_transparent_p2pkh(NetworkType::Regtest, [9; 20]).to_string(),
+        amount: Amount::try_from(1_000).unwrap(),
+    };
+    let net = Network::new_regtest(testnet::RegtestParameters {
+        activation_heights,
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(Height(1)..Height(STREAM_END)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                numerator: 12,
+                ..ConfiguredFundingStreamRecipient::new_for(Deferred)
+            }]),
+        }]),
+        lockbox_disbursements: Some(
+            lockbox_disbursement
+                .then_some(disbursement)
+                .into_iter()
+                .collect(),
+        ),
+        initial_nsm_value_balance: nsm_reissuance.then(|| Amount::try_from(2_000_000_000).unwrap()),
+        nsm_reissuance_height: nsm_reissuance.then_some(Height(nu7)),
+        ..Default::default()
+    });
+
+    let unified = mining::default_miner_address(net.kind(), &mining::MinerAddressType::Unified);
+    let Some(Address::Unified(unified)) = Address::decode(&net, unified) else {
+        panic!("the hard-coded unified address is valid");
+    };
+    let miner = match miner_pool {
+        "ironwood" => Address::Unified(unified),
+        "sapling" => {
+            let (sapling, transparent) = (
+                unified.sapling(),
+                unified
+                    .transparent()
+                    .and_then(zcash_keys::address::TransparentReceiver::legacy),
+            );
+            let receivers = zcash_keys::address::UnifiedAddress::from_receivers(
+                None,
+                sapling.cloned(),
+                transparent.cloned(),
+                None,
+                None,
+            );
+            Address::Unified(Box::new(receivers.unwrap()))
+        }
+        _ => Address::from(
+            *unified
+                .transparent()
+                .and_then(zcash_keys::address::TransparentReceiver::legacy)
+                .unwrap(),
+        ),
+    };
+
+    let (state, read_state, tip, _) =
+        zebra_state::populated_state([regtest_genesis_block()], &net).await;
+    let (verifier, _, _, _) =
+        zebra_consensus::router::init_test(Default::default(), &net, state.clone()).await;
+    // A mempool that isn't on the chain tip gives a template without mempool transactions.
+    let mempool = tower::service_fn(|_request| async {
+        Ok::<_, BoxError>(mempool::Response::FullTransactions {
+            transactions: vec![],
+            transaction_dependencies: Default::default(),
+            last_seen_tip_hash: Hash([0; 32]),
+        })
+    });
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let submit_block_channel = crate::SubmitBlockChannel::new();
+    let (rpc, _) = RpcImpl::new(
+        net.clone(),
+        mining::Config {
+            miner_address: Some(miner.to_zcash_address(&net)),
+            extra_coinbase_data: Some("x".repeat(86).try_into().unwrap()),
+            ..Default::default()
+        },
+        false,
+        "0.0.1",
+        "RPC test",
+        mempool,
+        state,
+        read_state.clone(),
+        verifier,
+        MockSyncStatus::default(),
+        tip,
+        MockAddressBookPeers::default(),
+        rx,
+        Some(submit_block_channel.sender()),
+    );
+
+    for height in 1..=STREAM_END + 1 {
+        let case = format!("{miner_pool} {lockbox_disbursement} {nsm_reissuance} {height}");
+        let template = rpc.get_block_template(None).await.expect(&case);
+        let template = template.try_into_template().unwrap();
+        let block = proposal_block_from_template(&template, None, &net).unwrap();
+        let coinbase = &block.transactions[0];
+        assert_eq!(block.coinbase_height(), Some(Height(height)), "{case}");
+
+        let pays_disbursement = lockbox_disbursement && height == NU8;
+        let is_v7 = height >= NU8 && !pays_disbursement;
+        assert_eq!(coinbase.version() == 7, is_v7, "{case}");
+        assert_eq!(coinbase.inputs().is_empty(), is_v7, "{case}");
+        let pays_sapling = miner_pool == "sapling" && height < NU8;
+        let transparent = usize::from(miner_pool != "ironwood" && !pays_sapling);
+        assert_eq!(
+            (
+                coinbase.has_ironwood_shielded_data(),
+                coinbase.sapling_outputs().count(),
+                coinbase.outputs().len()
+            ),
+            (
+                miner_pool == "ironwood",
+                usize::from(pays_sapling),
+                transparent + usize::from(pays_disbursement)
+            ),
+            "{case}"
+        );
+
+        let data = HexData(block.zcash_serialize_to_vec().unwrap());
+        let proposal = GetBlockTemplateParameters {
+            mode: GetBlockTemplateRequestMode::Proposal,
+            data: Some(data.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            rpc.get_block_template(Some(proposal)).await,
+            Ok(GetBlockTemplateResponse::ProposalMode(
+                BlockProposalResponse::Valid
+            )),
+            "{case}"
+        );
+        let response = rpc.submit_block(data, None).await;
+        assert_eq!(response, Ok(SubmitBlockResponse::Accepted), "{case}");
+
+        // The coinbase bundle states the subsidy, 12% of it as the deposit, and the miner data,
+        // which is as long as the configuration allows.
+        if let Some(bundle) = coinbase.coinbase_bundle() {
+            let subsidy = rpc.get_block_subsidy(Some(height)).await.unwrap();
+            let subsidy = subsidy.total_block_subsidy().zatoshis().unsigned_abs();
+            let deposits = bundle.lockbox_deposits().iter();
+            let deposits: Vec<_> = deposits
+                .map(|(id, v)| (id.to_u64(), u64::from(*v)))
+                .collect();
+            let deposit = (height < STREAM_END).then_some((0, subsidy * 12 / 100));
+            assert_eq!(deposits, Vec::from_iter(deposit), "{case}");
+            assert_eq!(u64::from(bundle.block_subsidy()), subsidy, "{case}");
+            let data = format!("{ZEBRA_COINBASE_MARKER}: {}", "x".repeat(86));
+            assert_eq!(bundle.coinbase_data(), data.as_bytes(), "{case}");
+            assert!(bundle.miner_signals().is_none(), "{case}");
+        }
+    }
+
+    // `generate` and `generatetoaddress` mine their own templates.
+    let address = Address::from(TransparentAddress::PublicKeyHash([7; 20]));
+    let address = address.to_zcash_address(&net).to_string();
+    let mut hashes = rpc.generate(1).await.expect("`generate` mines a block");
+    let to_address = rpc.generate_to_address(1, address).await;
+    hashes.extend(to_address.expect("`generatetoaddress` mines a block"));
+    for (height, hash) in (STREAM_END + 2..).zip(hashes) {
+        let request = ReadRequest::Block(hash.hash().into());
+        let ReadResponse::Block(Some(block)) = read_state.clone().oneshot(request).await.unwrap()
+        else {
+            panic!("the state has the block that was mined");
+        };
+        assert_eq!(block.coinbase_height(), Some(Height(height)));
+        assert_eq!(block.transactions[0].version(), 7);
+    }
+}
+
+/// From NU8, block templates are also valid blocks where the block subsidy is zero. The V7
+/// coinbase ([ZIP 248]) then states no subsidy and no lockbox deposit, and pays the miner an
+/// output without value: an Ironwood output, or a transparent one.
+///
+/// Regtest fixes its halving interval, so the network is a configured Testnet like Regtest
+/// whose block subsidy halves every two blocks. A network with that interval can't have funding
+/// streams. The block verifier checks the subsidy of its blocks, or the state does from the NSM
+/// reissuance height.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+#[tokio::test(flavor = "multi_thread")]
+async fn block_templates_are_valid_without_a_block_subsidy_from_nu8() {
+    use zebra_chain::{
+        block::genesis::regtest_genesis_block,
+        parameters::{
+            subsidy::{nsm_reissuance_is_active, scheduled_block_subsidy},
+            Magic,
+        },
+    };
+
+    use crate::methods::types::get_block_template::BlockProposalResponse;
+
+    /// The NU7 activation height. The block subsidy is zero from an earlier height.
+    const NU7: u32 = 70;
+
+    /// The NU8 activation height.
+    const NU8: u32 = 72;
+
+    let _init_guard = zebra_test::init();
+
+    for nsm_reissuance in [false, true] {
+        let mut parameters = testnet::Parameters::build()
+            .with_network_name("ShortHalvingTestnet")
+            .and_then(|parameters| parameters.with_network_magic(Magic([0x5a; 4])))
+            .and_then(|parameters| parameters.with_genesis_hash(regtest_genesis_block().hash()))
+            .and_then(|parameters| parameters.clear_checkpoints())
+            .and_then(|parameters| {
+                parameters.with_target_difficulty_limit(U256::from_big_endian(&[0x0f; 32]))
+            })
+            .and_then(|parameters| {
+                parameters.with_activation_heights(testnet::ConfiguredActivationHeights {
+                    overwinter: Some(1),
+                    sapling: Some(1),
+                    blossom: Some(1),
+                    heartwood: Some(1),
+                    canopy: Some(1),
+                    nu7: Some(NU7),
+                    nu8: Some(NU8),
+                    ..Default::default()
+                })
+            })
+            .and_then(|parameters| parameters.with_halving_interval(1))
+            .expect("the network parameters are valid")
+            .with_disable_pow(true)
+            .with_slow_start_interval(Height::MIN)
+            .with_lockbox_disbursements(vec![])
+            .with_funding_streams(vec![]);
+        if nsm_reissuance {
+            parameters = parameters.with_nsm_reissuance_height(Height(NU7));
+        }
+        let net = parameters
+            .to_network()
+            .expect("the network parameters are valid");
+        assert_eq!(
+            scheduled_block_subsidy(Height(NU7 - 1), &net),
+            Ok(Amount::zero())
+        );
+        assert_eq!(nsm_reissuance_is_active(Height(NU8), &net), nsm_reissuance);
+
+        // The configured miner is paid at the Orchard receiver of its address.
+        let miner = mining::default_miner_address(net.kind(), &mining::MinerAddressType::Unified);
+        let (state, read_state, tip, _) =
+            zebra_state::populated_state([regtest_genesis_block()], &net).await;
+        let (verifier, _, _, _) =
+            zebra_consensus::router::init_test(Default::default(), &net, state.clone()).await;
+        let mempool = tower::service_fn(|_request| async {
+            Ok::<_, BoxError>(mempool::Response::FullTransactions {
+                transactions: vec![],
+                transaction_dependencies: Default::default(),
+                last_seen_tip_hash: Hash([0; 32]),
+            })
+        });
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let submit_block_channel = crate::SubmitBlockChannel::new();
+        let (rpc, _) = RpcImpl::new(
+            net.clone(),
+            mining::Config {
+                miner_address: Some(miner.parse().expect("the hard-coded address is valid")),
+                ..Default::default()
+            },
+            false,
+            "0.0.1",
+            "RPC test",
+            mempool,
+            state,
+            read_state.clone(),
+            verifier,
+            MockSyncStatus::default(),
+            tip,
+            MockAddressBookPeers::default(),
+            rx,
+            Some(submit_block_channel.sender()),
+        );
+
+        // The blocks before NU8 pay a transparent address, which needs no proof.
+        let transparent = Address::from(TransparentAddress::PublicKeyHash([7; 20]))
+            .to_zcash_address(&net)
+            .to_string();
+        let hashes = rpc.generate_to_address(NU8 - 1, transparent.clone()).await;
+        assert_eq!(hashes.map(|hashes| hashes.len()), Ok(71));
+
+        // The first two blocks from NU8 pay the configured miner.
+        for height in [NU8, NU8 + 1] {
+            let GetBlockTemplateResponse::TemplateMode(template) = rpc
+                .get_block_template(None)
+                .await
+                .expect("a block template is built at each height")
+            else {
+                panic!("a request without parameters returns a block template");
+            };
+            let block = proposal_block_from_template(&template, None, &net).unwrap();
+            let coinbase = &block.transactions[0];
+            assert_eq!(block.coinbase_height(), Some(Height(height)));
+            assert_eq!(coinbase.version(), 7, "{height}");
+            assert!(coinbase.has_ironwood_shielded_data(), "{height}");
+            assert!(coinbase.outputs().is_empty(), "{height}");
+            let bundle = coinbase
+                .coinbase_bundle()
+                .expect("a V7 coinbase has a coinbase bundle");
+            assert_eq!(u64::from(bundle.block_subsidy()), 0, "{height}");
+            assert!(bundle.lockbox_deposits().is_empty(), "{height}");
+
+            let data = HexData(block.zcash_serialize_to_vec().unwrap());
+            let proposal = rpc
+                .get_block_template(Some(GetBlockTemplateParameters {
+                    mode: GetBlockTemplateRequestMode::Proposal,
+                    data: Some(data.clone()),
+                    ..Default::default()
+                }))
+                .await;
+            assert_eq!(
+                proposal,
+                Ok(GetBlockTemplateResponse::ProposalMode(
+                    BlockProposalResponse::Valid
+                )),
+                "{height}"
+            );
+            let response = rpc.submit_block(data, None).await;
+            assert_eq!(response, Ok(SubmitBlockResponse::Accepted), "{height}");
+        }
+
+        // The next block pays the transparent address one output without value.
+        let hashes = rpc.generate_to_address(1, transparent).await;
+        let [hash] = hashes.expect("`generatetoaddress` mines a block")[..] else {
+            panic!("`generatetoaddress` mines one block");
+        };
+        let request = ReadRequest::Block(hash.hash().into());
+        let ReadResponse::Block(Some(block)) = read_state.oneshot(request).await.unwrap() else {
+            panic!("the state has the block that was mined");
+        };
+        let coinbase = &block.transactions[0];
+        assert_eq!(block.coinbase_height(), Some(Height(NU8 + 2)));
+        assert_eq!(coinbase.version(), 7);
+        assert!(!coinbase.has_ironwood_shielded_data());
+        let outputs = coinbase.outputs();
+        let values: Vec<_> = outputs
+            .iter()
+            .map(|output| output.value().zatoshis())
+            .collect();
+        assert_eq!(values, [0]);
+    }
+}
+
+/// On a Regtest chain, a V7 transaction ([ZIP 248]) that spends a Sapling note is refused by the
+/// mempool transaction verifier before NU8, and accepted from NU8. The next block template then
+/// has it, and the block is accepted and committed: the state has the transaction and its
+/// nullifier.
+///
+/// The transaction spends the note that the coinbase transaction of block 1 pays, at that
+/// block's Sapling anchor. `zcash_primitives` builds, proves and signs it. Both verifiers and
+/// the state are the real ones. The mempool is a stand-in that offers the transaction which the
+/// verifier accepted: zebrad's Regtest tests cover the real mempool.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_v7_transaction_is_refused_before_nu8_and_mined_from_nu8() {
+    use std::convert::Infallible;
+
+    use rand::{rand_core::UnwrapErr, rngs::SysRng};
+    use sapling_crypto::{
+        keys::PreparedIncomingViewingKey,
+        note_encryption::{try_sapling_note_decryption, Zip212Enforcement},
+        zip32::ExtendedSpendingKey,
+        CommitmentTree, IncrementalWitness, Node,
+    };
+    use zcash_keys::address::UnifiedAddress;
+    use zcash_primitives::transaction::{
+        builder::{BuildConfig, Builder, BundlePadding},
+        fees::fixed::FeeRule,
+        TxVersion,
+    };
+    use zcash_protocol::value::Zatoshis;
+    use zebra_chain::block::genesis::regtest_genesis_block;
+    use zebra_consensus::{error::TransactionError, transaction::MempoolRequest};
+
+    /// The NU8 activation height.
+    const NU8: u32 = 3;
+
+    /// The fee of the V7 transaction, in zatoshis.
+    const FEE: u64 = 10_000;
+
+    /// Mines the next block template of `rpc`, and returns its block.
+    async fn mine(rpc: &impl RpcServer, net: &Network) -> Block {
+        let GetBlockTemplateResponse::TemplateMode(template) = rpc
+            .get_block_template(None)
+            .await
+            .expect("a block template is built at each height")
+        else {
+            panic!("a request without parameters returns a block template");
+        };
+        let block = proposal_block_from_template(&template, None, net).unwrap();
+        let data = HexData(block.zcash_serialize_to_vec().unwrap());
+        let response = rpc.submit_block(data, None).await;
+        assert_eq!(response, Ok(SubmitBlockResponse::Accepted));
+
+        block
+    }
+
+    let _init_guard = zebra_test::init();
+
+    let net = Network::new_regtest(
+        testnet::ConfiguredActivationHeights {
+            nu7: Some(1),
+            nu8: Some(NU8),
+            ..Default::default()
+        }
+        .into(),
+    );
+
+    // Without an Orchard receiver, the coinbase pays the Sapling receiver.
+    let key = ExtendedSpendingKey::master(&[]).expect("the empty seed gives a valid key");
+    let viewing_key = key.to_diversifiable_full_viewing_key();
+    let (_, sapling) = viewing_key.default_address();
+    let transparent = TransparentAddress::PublicKeyHash([7; 20]);
+    let miner = UnifiedAddress::from_receivers(None, Some(sapling), Some(transparent), None, None)
+        .expect("a unified address is valid with only Sapling and transparent receivers");
+
+    let (state, read_state, tip, _) =
+        zebra_state::populated_state([regtest_genesis_block()], &net).await;
+    let (block_verifier, transaction_verifier, _, _) =
+        zebra_consensus::router::init_test(Default::default(), &net, state.clone()).await;
+
+    // The mempool stand-in: the transactions that it offers for block templates, and the chain
+    // tip that they are verified on. A template only takes them when that is its own tip.
+    let (mempool_sender, mempool_receiver) =
+        tokio::sync::watch::channel((Vec::<VerifiedUnminedTx>::new(), Hash([0; 32])));
+    let mempool = tower::service_fn(move |_request| {
+        let (transactions, last_seen_tip_hash) = mempool_receiver.borrow().clone();
+
+        async move {
+            Ok::<_, BoxError>(mempool::Response::FullTransactions {
+                transactions,
+                transaction_dependencies: Default::default(),
+                last_seen_tip_hash,
+            })
+        }
+    });
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let submit_block_channel = crate::SubmitBlockChannel::new();
+    let (rpc, _) = RpcImpl::new(
+        net.clone(),
+        mining::Config {
+            miner_address: Some(Address::from(miner).to_zcash_address(&net)),
+            ..Default::default()
+        },
+        false,
+        "0.0.1",
+        "RPC test",
+        mempool,
+        state,
+        read_state.clone(),
+        block_verifier,
+        MockSyncStatus::default(),
+        tip,
+        MockAddressBookPeers::default(),
+        rx,
+        Some(submit_block_channel.sender()),
+    );
+
+    // The coinbase transaction of block 1 pays one Sapling note to the key. It is the only note
+    // in the Sapling note commitment tree, so its path and the tree's root are known.
+    let block_1 = mine(&rpc, &net).await;
+    let bundle = block_1.transactions[0].sapling_bundle();
+    let [output] = bundle
+        .expect("the coinbase pays the key")
+        .shielded_outputs()
+    else {
+        panic!("the coinbase has one Sapling output");
+    };
+    let incoming_viewing_key = PreparedIncomingViewingKey::new(&viewing_key.fvk().vk.ivk());
+    let (note, _, _) =
+        try_sapling_note_decryption(&incoming_viewing_key, output, Zip212Enforcement::On)
+            .expect("the key decrypts the note that pays it");
+    let mut tree = CommitmentTree::empty();
+    tree.append(Node::from_cmu(output.cmu()))
+        .expect("the tree has room for a note");
+    let witness = IncrementalWitness::from_tree(tree).expect("the tree has a note");
+
+    // The transaction pays the note's value, less the fee, to a transparent address.
+    let mut builder = Builder::new(
+        &net,
+        NU8.into(),
+        BuildConfig::Standard {
+            sapling_anchor: Some(witness.root().into()),
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    );
+    builder
+        .propose_version::<Infallible>(TxVersion::V7)
+        .expect("V7 is a valid version from NU8");
+    builder
+        .add_sapling_spend::<Infallible>(
+            viewing_key.fvk().clone(),
+            note.clone(),
+            witness.path().expect("the witness has the note's path"),
+        )
+        .expect("the note is in the tree of the anchor");
+    builder
+        .add_transparent_output(
+            &transparent,
+            Zatoshis::from_u64(note.value().inner() - FEE).unwrap(),
+        )
+        .unwrap();
+    let prover = zebra_consensus::sapling_prover();
+    let built = builder
+        .build(
+            &Default::default(),
+            &NoPqKeys,
+            &[key],
+            Default::default(),
+            UnwrapErr(SysRng),
+            prover,
+            prover,
+            &FeeRule::non_standard(Zatoshis::from_u64(FEE).unwrap()),
+        )
+        .expect("the library builds a V7 transaction that spends the note");
+    let mut data = vec![];
+    built.transaction().write(&mut data).unwrap();
+    let v7: Arc<Transaction> = data.zcash_deserialize_into().unwrap();
+    assert_eq!(v7.version(), 7);
+    assert_eq!(v7.network_upgrade(), Some(NetworkUpgrade::Nu8));
+    assert_eq!(v7.sapling_spends().count(), 1);
+
+    let verify = |height| {
+        transaction_verifier.clone().oneshot(MempoolRequest {
+            transaction: v7.clone().into(),
+            height: Height(height),
+        })
+    };
+
+    // Before NU8, the transaction is refused for its NU8 branch ID.
+    let error = verify(NU8 - 1)
+        .await
+        .expect_err("a V7 transaction is invalid before NU8");
+    assert_eq!(
+        error.downcast_ref::<TransactionError>(),
+        Some(&TransactionError::WrongConsensusBranchId),
+        "{error:?}"
+    );
+    let block_2 = mine(&rpc, &net).await;
+    assert_eq!(block_2.coinbase_height(), Some(Height(NU8 - 1)));
+    assert_eq!(block_2.transactions.len(), 1);
+
+    // From NU8, the same transaction is accepted: the state has its anchor, and not its
+    // nullifier. The mempool stand-in then offers it on the chain tip.
+    let verified = verify(NU8)
+        .await
+        .expect("a V7 transaction is valid from NU8")
+        .transaction;
+    assert_eq!(u64::from(verified.miner_fee), FEE);
+    mempool_sender
+        .send((vec![verified], block_2.hash()))
+        .expect("the mempool stand-in has a receiver");
+
+    let block_3 = mine(&rpc, &net).await;
+    assert_eq!(block_3.coinbase_height(), Some(Height(NU8)));
+    let transactions: Vec<_> = block_3.transactions[1..]
+        .iter()
+        .map(|tx| tx.hash())
+        .collect();
+    assert_eq!(transactions, [v7.hash()]);
+    // The V7 coinbase states the fee before the part that ZIP 235 removes from circulation.
+    let deltas = block_3.transactions[0].value_pool_deltas();
+    let fees = deltas.value_delta(zcash_primitives::transaction::zip248::BundleType::FEE);
+    assert_eq!(fees.map(i64::from), i64::try_from(FEE).ok());
+
+    let response = read_state
+        .clone()
+        .oneshot(ReadRequest::Transaction(v7.hash()))
+        .await
+        .unwrap();
+    let ReadResponse::Transaction(Some(mined)) = response else {
+        panic!("the state has the transaction: {response:?}");
+    };
+    assert_eq!(mined.height, Height(NU8));
+    assert_eq!(
+        mined.tx.zcash_serialize_to_vec().unwrap(),
+        v7.zcash_serialize_to_vec().unwrap()
+    );
+
+    // `getrawtransaction` and `getblock` report both V7 transactions of the block.
+    let coinbase = &block_3.transactions[0];
+    let block = serde_json::to_value(rpc.get_block(NU8.to_string(), Some(3)).await.unwrap());
+    let block = block.unwrap();
+    assert_eq!(block["height"], NU8);
+    for (tx, json) in [coinbase, &v7]
+        .into_iter()
+        .zip(block["tx"].as_array().unwrap())
+    {
+        let block_hash = Some(block_3.hash().to_string());
+        let raw = rpc.get_raw_transaction(tx.hash().encode_hex(), Some(1), block_hash);
+        let raw = serde_json::to_value(raw.await.unwrap()).unwrap();
+        for field in ["txid", "valuePoolDeltas", "coinbase", "vin", "size"] {
+            assert_eq!(raw[field], json[field], "{field}");
+        }
+        assert!(raw["valuePoolDeltas"].is_array());
+        assert_eq!(raw["vin"], serde_json::json!([]));
+    }
+    assert_eq!(block["tx"][0]["coinbase"]["blockHeight"], NU8);
+    assert!(block["tx"][1].get("coinbase").is_none());
+    assert_eq!(block["tx"][1]["fee"], 0.0001);
+
+    // The verifier now refuses the transaction: the state has its nullifier.
+    let error = verify(NU8 + 1)
+        .await
+        .expect_err("a transaction that spends a spent note is invalid");
+    let error = format!("{error:?}");
+    assert!(error.contains("DuplicateSaplingNullifier"), "{error}");
+}
+
+/// The default chain-info response reports every issued pool with zero balance.
+#[test]
+fn default_chain_info_reports_zero_pools() {
+    let _test_guard = zebra_test::init();
+
+    let response = serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap();
+    let pools = response["valuePools"].as_array().unwrap();
+
+    let ids = pools
+        .iter()
+        .map(|pool| pool["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        ids,
+        [
+            "transparent",
+            "sprout",
+            "sapling",
+            "orchard",
+            "lockbox",
+            "ironwood",
+            "fdldf"
+        ]
+    );
+
+    for pool in pools {
+        assert_eq!(pool["chainValueZat"], 0);
+        assert_eq!(pool["chainValue"].as_f64(), Some(0.0));
+        assert_eq!(pool["monitored"], false);
+    }
+}
+
+#[tokio::test]
+async fn send_raw_transaction_rejects_trailing_bytes() {
+    let _init_guard = zebra_test::init();
+
+    let mut mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, rpc_tx_queue) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state, 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let v5_block: Block = zebra_test::vectors::BLOCK_MAINNET_1687106_BYTES
+        .zcash_deserialize_into()
+        .expect("NU5 block vector should deserialize");
+    let v5_tx = v5_block
+        .transactions
+        .iter()
+        .find(|tx| tx.version() == 5)
+        .expect("NU5 block vector should contain a V5 transaction")
+        .clone();
+    let v5_bytes = v5_tx
+        .zcash_serialize_to_vec()
+        .expect("V5 transaction should serialize");
+
+    // ZIP 248 `transparent_1in_1out` test vector.
+    let v7_bytes: &[u8] = &[
+        0x07, 0x00, 0x00, 0x80, 0x20, 0xa3, 0x87, 0x87, 0x92, 0x30, 0xe1, 0x42, 0x8d, 0x61, 0x99,
+        0x05, 0x02, 0x00, 0x00, 0x10, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0xf0,
+        0xd8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x40, 0x01, 0x5b, 0x0c, 0xe1,
+        0x52, 0xa8, 0x04, 0x9e, 0x29, 0x4c, 0x4d, 0x6e, 0x66, 0xb1, 0x64, 0x93, 0x9d, 0xaf, 0xfa,
+        0x2e, 0xf6, 0xee, 0x69, 0x21, 0x48, 0x1c, 0xdd, 0x86, 0xb3, 0xcc, 0x43, 0x18, 0xd9, 0x61,
+        0x4f, 0xc8, 0x20, 0x90, 0x5d, 0x04, 0x2b, 0x01, 0x5d, 0x1a, 0x24, 0x18, 0x51, 0x58, 0x00,
+        0x00, 0x07, 0x52, 0x51, 0x00, 0x6a, 0x53, 0x53, 0x52, 0x00, 0x00, 0x01, 0xcf, 0xb1, 0xcd,
+        0x01, 0x00, 0x00, 0x04, 0x01, 0x00, 0x01, 0x6a,
+    ];
+    let v7_tx: Arc<Transaction> = v7_bytes
+        .zcash_deserialize_into()
+        .expect("V7 transaction vector should deserialize");
+    assert_eq!(v7_tx.version(), 7);
+
+    for (tx, tx_bytes) in [(v5_tx, v5_bytes.as_slice()), (v7_tx, v7_bytes)] {
+        let with_trailing = format!("{}00", hex::encode(tx_bytes));
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            rpc.send_raw_transaction(with_trailing, None),
+        )
+        .await
+        .expect("trailing-byte rejection must not stall waiting on the mempool")
+        .expect_err("trailing bytes after transaction must be rejected");
+
+        assert_eq!(error.code(), ErrorCode::ServerError(-22).code());
+        assert_eq!(
+            error.message(),
+            "parse error: trailing bytes after transaction"
+        );
+
+        mempool.expect_no_requests().await;
+        state.expect_no_requests().await;
+
+        let rpc_clone = rpc.clone();
+        let exact_hex = hex::encode(tx_bytes);
+        let send_task =
+            tokio::spawn(async move { rpc_clone.send_raw_transaction(exact_hex, None).await });
+
+        let expected_request = mempool::Request::Queue(vec![UnminedTx::from(tx.clone()).into()]);
+        let (rsp_tx, rsp_rx) = tokio::sync::oneshot::channel();
+        let _ = rsp_tx.send(Ok(()));
+        mempool
+            .expect_request(expected_request)
+            .await
+            .respond(mempool::Response::Queued(vec![Ok(rsp_rx)]));
+
+        state.expect_no_requests().await;
+
+        let result = send_task
+            .await
+            .expect("send_raw_transaction task should not panic");
+        assert_eq!(result, Ok(SendRawTransactionResponse(tx.hash())));
+    }
+
+    assert!(rpc_tx_queue.now_or_never().is_none());
+}
+
+/// `preciousblock` reports an unknown block with code -5, as `bitcoind` does, and other state
+/// errors with code -1.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_preciousblock_error_codes() {
+    let _init_guard = zebra_test::init();
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _rpc_tx_queue) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(mempool, 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state, 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let hash = block::Hash([1; 32]);
+    for (error, code) in [
+        (zebra_state::PreciousError::MissingBlock(hash), -5),
+        (zebra_state::PreciousError::PreciousRequestDropped, -1),
+    ] {
+        let rpc = rpc.clone();
+        let call = tokio::spawn(async move { rpc.precious_block(hash.to_string()).await });
+
+        state
+            .expect_request(zebra_state::Request::PreciousBlock(hash))
+            .await
+            .respond_error(error.into());
+
+        let error = call
+            .await
+            .expect("preciousblock doesn't panic")
+            .expect_err("the state returned an error");
+        assert_eq!(error.code(), ErrorCode::ServerError(code).code());
+    }
 }

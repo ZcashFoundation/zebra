@@ -5,6 +5,41 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [21.0.1] - 2026-12-16
+
+### Fixed
+
+- Fixed initial peer selection to prioritize custom seed entries over built-in DNS results and cached peers. Zebra prefers the network's default P2P port within each group.
+- Fixed `AddressBook::cacheable` to return only recent outbound responders and prefer distinct IPv4 addresses and IPv6 /64s when the cache would overflow.
+
+## [21.0.0] - 2026-12-15
+
+### Changed
+
+- Raised the advertised peer protocol version from `170200` to `170210` so peers can negotiate the Mainnet NU8 minimum.
+
+## [20.0.0] - 2026-12-11
+
+### Changed
+
+- Updated the following local packages: zebra-chain
+
+## [19.0.0] - 2026-12-10
+
+### Breaking Changes
+
+- Updated to the new major version of `zebra-chain`, whose types appear in the public API.
+
+### Changed
+
+- The transactions of a compact block announcement and of a `BlockTransactions` response fail to deserialize when they average less than `zebra_chain::transaction::MIN_TX_SIZE`, the 53 bytes of the smallest V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)), instead of the 54 bytes of the smallest transparent transaction.
+- Raised the MSRV to 1.91.
+- Zebra advertises network protocol version `170200`, and from NU8 it disconnects peers below `170200` on Testnet and `170210` on Mainnet, as [ZIP 280](https://zips.z.cash/zip-0280) specifies.
+
+### Fixed
+
+- Re-added initial peers when a node stays without established outbound connections for the recovery interval, even if unreachable gossiped peers are still ready or being dialed.
+
 ## [18.0.0] - 2026-12-07
 
 ### Breaking Changes

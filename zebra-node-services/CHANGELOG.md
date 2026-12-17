@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [19.0.0] - 2026-12-15
+
+### Breaking Changes
+
+- Changed mempool::Response::UnspentOutput to carry transparent::CreatedOutput instead of transparent::Output.
+
+## [18.0.0] - 2026-12-11
+
+### Changed
+
+- Updated the following local packages: zebra-chain
+
+## [17.0.0] - 2026-12-10
+
+### Breaking Changes
+
+- Updated to the new major version of `zebra-chain`, whose types appear in the public API.
+
+### Changed
+
+- Raised the MSRV to 1.91.
+
 ## [16.0.0] - 2026-12-07
 
 ### Changed

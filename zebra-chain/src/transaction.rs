@@ -22,6 +22,8 @@ mod unmined;
 pub mod arbitrary;
 #[cfg(any(test, feature = "proptest-impl"))]
 mod test_signing;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub mod test_signing_pq;
 #[cfg(test)]
 mod test_signing_tests;
 #[cfg(test)]
@@ -36,11 +38,15 @@ pub use lock_time::LockTime;
 pub use memo::Memo;
 pub use serialize::{
     SerializedTransaction, MIN_TRANSPARENT_TX_SIZE, MIN_TRANSPARENT_TX_V4_SIZE,
-    MIN_TRANSPARENT_TX_V5_SIZE,
+    MIN_TRANSPARENT_TX_V5_SIZE, MIN_TX_SIZE,
 };
 pub use sighash::{HashType, SigHash, SigHasher};
 #[cfg(any(test, feature = "proptest-impl"))]
 pub use test_signing::TransparentSigningKey;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub use test_signing::V7Coinbase;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub use test_signing_pq::PqSigningKey;
 pub use unmined::{
     zip317, UnminedTx, UnminedTxId, VerifiedUnminedTx, MEMPOOL_TRANSACTION_COST_THRESHOLD,
 };
@@ -86,6 +92,7 @@ impl Transaction {
             TxVersion::V4 => 4,
             TxVersion::V5 => 5,
             TxVersion::V6 => 6,
+            TxVersion::V7 => 7,
             _ => panic!("unsupported transaction version"),
         }
     }
@@ -107,27 +114,66 @@ impl Transaction {
 
     /// Compute the sighash for this transaction.
     ///
-    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID.
+    /// `pq_spent_outputs` holds the outpoint and post-quantum (PQ) coin that each PQ input spends,
+    /// in PQ input order, see [`SigHasher::new`].
+    ///
+    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
+    /// or if a V5 or later transaction isn't given one previous output for each transparent input
+    /// and one PQ coin for each PQ input. Also returns an error for the shielded sighash of a V7
+    /// transaction, which has no shared one, or if `hash_type` is not [`sighash::HashType::ALL`]
+    /// on a V7 transaction ([ZIP 248]).
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
     pub fn sighash(
         &self,
         network_upgrade: NetworkUpgrade,
         hash_type: sighash::HashType,
         all_previous_outputs: std::sync::Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: std::sync::Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> Result<sighash::SigHash, Error> {
-        let hasher = sighash::SigHasher::new(self, network_upgrade, all_previous_outputs)?;
+        if self.tx_version() == TxVersion::V7 {
+            if input_index_script_code.is_none() {
+                return Err(Error::Conversion(
+                    "a V7 transaction has no shared shielded sighash".into(),
+                ));
+            }
+            if hash_type != sighash::HashType::ALL {
+                return Err(Error::Conversion(
+                    "V7 transparent inputs only support SIGHASH_ALL".into(),
+                ));
+            }
+        }
+
+        let hasher = sighash::SigHasher::new(
+            self,
+            network_upgrade,
+            all_previous_outputs,
+            pq_spent_outputs,
+        )?;
         Ok(hasher.sighash(hash_type, input_index_script_code))
     }
 
     /// Returns a [`SigHasher`] for this transaction.
     ///
-    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID.
+    /// `pq_spent_outputs` holds the outpoint and post-quantum (PQ) coin that each PQ input spends,
+    /// in PQ input order, see [`SigHasher::new`].
+    ///
+    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
+    /// or if a V5 or later transaction isn't given one previous output for each transparent input
+    /// and one PQ coin for each PQ input.
     pub fn sighasher(
         &self,
         network_upgrade: NetworkUpgrade,
         all_previous_outputs: std::sync::Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: std::sync::Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
     ) -> Result<sighash::SigHasher, Error> {
-        sighash::SigHasher::new(self, network_upgrade, all_previous_outputs)
+        sighash::SigHasher::new(
+            self,
+            network_upgrade,
+            all_previous_outputs,
+            pq_spent_outputs,
+        )
     }
 
     /// Get this transaction's lock time.
@@ -138,10 +184,20 @@ impl Transaction {
             return None;
         }
 
+        // The lock time applies to the whole transaction, so a post-quantum input's sequence
+        // number turns it on, as a legacy input's does. This lets a transaction with only
+        // post-quantum inputs use a lock time.
         let has_sequence_number_enabling_lock_time = self
             .inputs()
             .iter()
             .map(transparent::Input::sequence)
+            .chain(
+                self.0
+                    .transparent_bundle()
+                    .into_iter()
+                    .flat_map(|bundle| bundle.pq_inputs())
+                    .map(|input| input.sequence()),
+            )
             .any(|seq| seq != u32::MAX);
 
         if has_sequence_number_enabling_lock_time {
@@ -192,7 +248,7 @@ impl Transaction {
         let bundle = self.0.transparent_bundle();
         match bundle {
             Some(b) => b
-                .vin
+                .vin()
                 .iter()
                 .map(|txin| {
                     compat::txin_to_input(txin)
@@ -207,29 +263,107 @@ impl Transaction {
     pub fn outputs(&self) -> Vec<transparent::Output> {
         let bundle = self.0.transparent_bundle();
         match bundle {
-            Some(b) => b.vout.iter().map(compat::txout_to_output).collect(),
+            Some(b) => b.vout().iter().map(compat::txout_to_output).collect(),
             None => Vec::new(),
         }
     }
 
-    /// Returns `true` if this transaction has transparent inputs.
+    /// Get the post-quantum inputs of a V7 transparent bundle, converted to Zebra types.
     ///
-    /// Reads the bundle's input count directly: `inputs()` rebuilds and converts the whole
+    /// Other transactions have no post-quantum inputs.
+    pub fn pq_inputs(&self) -> Vec<transparent::PqInput> {
+        self.0
+            .transparent_bundle()
+            .map(|bundle| {
+                bundle
+                    .pq_inputs()
+                    .iter()
+                    .map(transparent::PqInput::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns the outpoints spent by the post-quantum inputs of a V7 transparent bundle.
+    ///
+    /// Unlike [`Self::pq_inputs`], this doesn't copy the input scripts, which can each be
+    /// 174,080 bytes.
+    pub fn pq_spent_outpoints(&self) -> impl Iterator<Item = transparent::OutPoint> + '_ {
+        self.0
+            .transparent_bundle()
+            .into_iter()
+            .flat_map(|bundle| bundle.pq_inputs())
+            .map(|input| transparent::OutPoint {
+                hash: Hash(*input.prevout().hash()),
+                index: input.prevout().n(),
+            })
+    }
+
+    /// Returns the unlock scripts of the post-quantum inputs of a V7 transparent bundle, in PQ
+    /// input order.
+    ///
+    /// Unlike [`Self::pq_inputs`], this doesn't copy the scripts, which can each be 174,080
+    /// bytes.
+    pub fn pq_unlock_scripts(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.0
+            .transparent_bundle()
+            .into_iter()
+            .flat_map(|bundle| bundle.pq_inputs())
+            .map(|input| input.script_sig().0 .0.as_slice())
+    }
+
+    /// Returns the number of post-quantum outputs of a V7 transparent bundle.
+    ///
+    /// Unlike [`Self::pq_outputs`], this doesn't convert the outputs.
+    pub fn pq_output_count(&self) -> usize {
+        self.0
+            .transparent_bundle()
+            .map_or(0, |bundle| bundle.pq_outputs().len())
+    }
+
+    /// Get the post-quantum outputs of a V7 transparent bundle, converted to Zebra types.
+    ///
+    /// Post-quantum output `j` has the output index `self.outputs().len() + j`. Other
+    /// transactions have no post-quantum outputs.
+    pub fn pq_outputs(&self) -> Vec<transparent::PqOutput> {
+        self.0
+            .transparent_bundle()
+            .map(|bundle| {
+                bundle
+                    .pq_outputs()
+                    .iter()
+                    .map(transparent::PqOutput::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if this transaction has legacy or post-quantum transparent inputs.
+    ///
+    /// Reads the bundle's input counts directly: `inputs()` rebuilds and converts the whole
     /// input vector, which is wasteful when only the count is needed.
     pub fn has_transparent_inputs(&self) -> bool {
         self.0
             .transparent_bundle()
-            .is_some_and(|bundle| !bundle.vin.is_empty())
+            .is_some_and(|bundle| bundle.has_inputs())
     }
 
-    /// Returns `true` if this transaction has transparent outputs.
+    /// Returns `true` if this transaction has legacy or post-quantum transparent outputs.
     ///
-    /// Reads the bundle's output count directly: `outputs()` rebuilds and converts the whole
+    /// Reads the bundle's output counts directly: `outputs()` rebuilds and converts the whole
     /// output vector, which is wasteful when only the count is needed.
     pub fn has_transparent_outputs(&self) -> bool {
         self.0
             .transparent_bundle()
-            .is_some_and(|bundle| !bundle.vout.is_empty())
+            .is_some_and(|bundle| !bundle.vout().is_empty() || !bundle.pq_outputs().is_empty())
+    }
+
+    /// Returns `true` if this transaction has post-quantum transparent inputs or outputs, which
+    /// [`Self::inputs`], [`Self::outputs`] and the methods based on them leave out.
+    pub fn has_pq_transparent_data(&self) -> bool {
+        self.0
+            .transparent_bundle()
+            .is_some_and(|bundle| bundle.has_pq())
     }
 
     /// Returns `true` if this transaction has transparent inputs or outputs.
@@ -239,11 +373,47 @@ impl Transaction {
 
     /// Returns `true` if this is a coinbase transaction.
     pub fn is_coinbase(&self) -> bool {
-        self.transparent_bundle().is_some_and(|b| b.is_coinbase())
+        zp_tx::coinbase::is_coinbase(&*self.0)
     }
 
-    /// Returns `true` if this transaction has valid inputs for a non-coinbase
-    /// transaction, that is, none of its transparent inputs has a null prevout.
+    /// Returns the block height that this transaction states as a coinbase transaction, if any.
+    ///
+    /// Before V7, the height is in the script of the first input, which has a null prevout. A V7
+    /// coinbase transaction has no input, and states its height in its coinbase bundle:
+    ///
+    /// > A v7 coinbase transaction has no coinbase script. Its block height and miner-chosen data
+    /// > are encoded in the coinbase bundle.
+    ///
+    /// <https://zips.z.cash/zip-0248#coinbase-identification-and-metadata>
+    ///
+    /// A V7 transaction is only a coinbase transaction if it has a coinbase bundle, so this
+    /// never reads the height of a V7 transaction from an input. It returns `None` for a height
+    /// above [`block::Height::MAX`], which a coinbase bundle can state.
+    ///
+    /// This does not check that the transaction is a valid coinbase transaction. It converts only
+    /// the first input, because `inputs()` converts and copies them all.
+    pub fn coinbase_height(&self) -> Option<block::Height> {
+        if self.tx_version() == TxVersion::V7 {
+            return self
+                .coinbase_bundle()
+                .and_then(|bundle| block::Height::try_from(bundle.block_height()).ok());
+        }
+
+        let first = self.0.transparent_bundle()?.vin().first()?;
+
+        match compat::txin_to_input(first)
+            .expect("parsing checks the height of every null-prevout input")
+        {
+            transparent::Input::Coinbase { height, .. } => Some(height),
+            transparent::Input::PrevOut { .. } => None,
+        }
+    }
+
+    /// Returns `true` if this is not a coinbase transaction, and has valid inputs for a
+    /// non-coinbase transaction, that is, none of its legacy or post-quantum transparent inputs
+    /// has a null prevout.
+    ///
+    /// A V7 coinbase transaction has a coinbase bundle, and no null prevout.
     ///
     /// # Consensus
     ///
@@ -251,23 +421,34 @@ impl Transaction {
     ///
     /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
     ///
+    /// > A PQ input MUST NOT reference the null outpoint.
+    ///
+    /// <https://zips.z.cash/zip-0248>
+    ///
     /// Note that a transaction can return `false` from both [`Transaction::is_coinbase`] and
     /// this method, for example a transaction with a null-prevout input alongside other
     /// inputs. Such transactions are rejected by the verifier.
     pub fn is_valid_non_coinbase(&self) -> bool {
-        self.transparent_bundle().is_none_or(|bundle| {
-            bundle
-                .vin
-                .iter()
-                .all(|txin| *txin.prevout() != zcash_transparent::bundle::OutPoint::NULL)
-        })
+        !self.is_coinbase()
+            && self.transparent_bundle().is_none_or(|bundle| {
+                bundle
+                    .vin()
+                    .iter()
+                    .map(|txin| txin.prevout())
+                    .chain(bundle.pq_inputs().iter().map(|txin| txin.prevout()))
+                    .all(|prevout| *prevout != zcash_transparent::bundle::OutPoint::NULL)
+            })
     }
 
-    /// Returns the outpoints spent by this transaction's transparent inputs.
+    /// Returns the outpoints spent by this transaction's transparent inputs: those of its legacy
+    /// inputs, then those of its post-quantum inputs.
+    ///
+    /// Both kinds of coin share one UTXO set, so every check that looks for spends must see both.
     pub fn spent_outpoints(&self) -> impl Iterator<Item = transparent::OutPoint> + '_ {
         self.inputs()
             .into_iter()
             .filter_map(|input| input.outpoint())
+            .chain(self.pq_spent_outpoints())
     }
 
     /// Compute the hash (txid) of this transaction.
@@ -283,7 +464,10 @@ impl Transaction {
         match self.tx_version() {
             TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => None,
             _ => {
-                let hash = self.0.auth_commitment();
+                let hash = self.0.auth_commitment(&()).expect(
+                    "only the digests of unrecognized bundles can be missing, and Zebra \
+                     does not parse or build transactions that have them",
+                );
                 let bytes: &[u8] = hash.as_ref();
                 let digest_bytes: [u8; 32] = bytes.try_into().ok()?;
                 Some(AuthDigest(digest_bytes))
@@ -595,6 +779,45 @@ impl Transaction {
         ValueBalance::from_ironwood_amount(amount)
     }
 
+    /// Get the ZIP 233 NSM value balance (`mValuePoolDeltas[NSMBundleId]`).
+    ///
+    /// Returns the raw signed NSM value pool delta for a V7 transaction, or zero if absent or
+    /// before V7. Valid removals from circulation have a negative delta (`-zip233_amount`): value
+    /// leaves the transparent transaction value pool and enters the NSM reserve (leaves
+    /// circulation).
+    ///
+    /// [ZIP 233]: https://zips.z.cash/zip-0233
+    pub fn nsm_value_balance(&self) -> ValueBalance<NegativeAllowed> {
+        let balance = self
+            .0
+            .value_pool_deltas()
+            .value_delta(zp_tx::zip248::BundleType::ZIP233_NSM)
+            .unwrap_or(ZatBalance::zero());
+
+        let amount: Amount<NegativeAllowed> = Amount::try_from(i64::from(balance))
+            .expect("NSM value balance should be a valid Amount");
+
+        ValueBalance::from_nsm_amount(amount)
+    }
+
+    /// Returns the value this transaction removes from circulation ([ZIP 233]).
+    ///
+    /// For a V7 transaction with a nonpositive NSM value pool delta (`bundleType = 6`), this is
+    /// the negated delta. Returns zero if the delta is absent, positive (invalid under consensus),
+    /// or if this is a pre-V7 transaction.
+    ///
+    /// [ZIP 233]: https://zips.z.cash/zip-0233
+    pub fn zip233_amount(&self) -> Amount<NonNegative> {
+        self.0
+            .value_pool_deltas()
+            .zip233_amount()
+            .map(|amount| {
+                Amount::try_from(u64::from(amount))
+                    .expect("ZIP 233 amount from valid Zatoshis is a valid Amount")
+            })
+            .unwrap_or_else(Amount::zero)
+    }
+
     /// Returns `true` if the Orchard bundle's Halo2 proof has the canonical size for its
     /// action count, or if there is no Orchard bundle.
     ///
@@ -655,6 +878,54 @@ impl Transaction {
         self.has_shielded_inputs() || self.has_shielded_outputs()
     }
 
+    /// Returns `true` if this transaction has a component in `pool`, which a frozen pool forbids.
+    ///
+    /// # Consensus
+    ///
+    /// This is the rule of the draft ZIP "Emergency Freeze of Shielded Pools"
+    /// (<https://github.com/zcash/zips/pull/1540>), for a pool that is frozen:
+    ///
+    /// > * If P is the Sapling pool: nSpendsSapling MUST be 0 and nOutputsSapling MUST be 0.
+    /// > * If P is the Orchard pool: nActionsOrchard MUST be 0.
+    /// > * If P is the Ironwood pool: nActionsIronwood MUST be 0.
+    /// > * If ZIP 248 is deployed: in a version 7 transaction, `mValuePoolDeltas`,
+    /// >   `mEffectBundles` and `mAuthBundles` MUST NOT contain an entry whose `bundleType` is that
+    /// >   of P (`SaplingBundleId`, `OrchardBundleId` or `IronwoodBundleId` respectively), for any
+    /// >   `bundleVariant`.
+    ///
+    /// The counts apply to every transaction version, and are zero when the bundle is absent.
+    ///
+    /// In a version 7 transaction, a bundle of variant 0 is the pool's bundle here, and parsing
+    /// rejects any other variant, so an entry in `mEffectBundles` is a present bundle. An entry in
+    /// `mAuthBundles` needs an entry in `mEffectBundles`. Parsing also rejects a zero value pool
+    /// delta, so every entry of `mValuePoolDeltas` is in [`Self::value_pool_deltas`]. Earlier
+    /// versions don't encode value pool deltas, so they aren't checked for them.
+    pub fn uses_shielded_pool(&self, pool: crate::shielded_pool::ShieldedPool) -> bool {
+        use crate::shielded_pool::ShieldedPool::*;
+
+        let has_components = match pool {
+            Sapling => self.sapling_spends_count() > 0 || self.sapling_outputs().next().is_some(),
+            Orchard => self.orchard_actions().next().is_some(),
+            Ironwood => self.ironwood_actions().next().is_some(),
+        };
+
+        let has_v7_entry = || {
+            let has_bundle = match pool {
+                Sapling => self.has_sapling_shielded_data(),
+                Orchard => self.has_orchard_shielded_data(),
+                Ironwood => self.has_ironwood_shielded_data(),
+            };
+
+            has_bundle
+                || self
+                    .value_pool_deltas()
+                    .iter()
+                    .any(|(bundle_type, _)| *bundle_type == pool.bundle_type())
+        };
+
+        has_components || (self.tx_version() == TxVersion::V7 && has_v7_entry())
+    }
+
     /// Returns `true` if this transaction has transparent or shielded inputs.
     pub fn has_transparent_or_shielded_inputs(&self) -> bool {
         self.has_transparent_inputs() || self.has_shielded_inputs()
@@ -678,18 +949,35 @@ impl Transaction {
 
     /// Return the transparent value balance,
     /// the change in the transaction value pool due to transparent inputs and outputs.
+    ///
+    /// # Panics
+    ///
+    /// If `outputs` doesn't have the output that a legacy or post-quantum input spends.
     pub fn transparent_value_balance_from_outputs(
         &self,
         outputs: &std::collections::HashMap<transparent::OutPoint, transparent::Output>,
     ) -> Result<ValueBalance<NegativeAllowed>, crate::value_balance::ValueBalanceError> {
-        self.transparent_value_balance_with(|input| input.value_from_outputs(outputs))
+        self.transparent_value_balance_with(
+            |input| input.value_from_outputs(outputs),
+            |outpoint| {
+                outputs
+                    .get(outpoint)
+                    .unwrap_or_else(|| panic!("provided Outputs don't have spent {outpoint:?}"))
+                    .value
+            },
+        )
     }
 
-    /// Computes the transparent balance using borrowed input values.
+    /// Computes the transparent balance using borrowed input values: `input_value` for legacy
+    /// inputs, and `pq_input_value` for the coin that a post-quantum input spends.
+    ///
+    /// Post-quantum coins have no value pool of their own. Their inputs and outputs count in the
+    /// transparent pool, beside the legacy ones.
     #[allow(clippy::unwrap_in_result)]
     fn transparent_value_balance_with(
         &self,
         input_value: impl Fn(&transparent::Input) -> Amount<NonNegative>,
+        pq_input_value: impl Fn(&transparent::OutPoint) -> Amount<NonNegative>,
     ) -> Result<ValueBalance<NegativeAllowed>, crate::value_balance::ValueBalanceError> {
         use crate::amount::Error as AmountError;
 
@@ -697,6 +985,10 @@ impl Transaction {
             .inputs()
             .iter()
             .map(input_value)
+            .chain(
+                self.pq_spent_outpoints()
+                    .map(|outpoint| pq_input_value(&outpoint)),
+            )
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(crate::value_balance::ValueBalanceError::Transparent)?
             .constrain()
@@ -706,6 +998,7 @@ impl Transaction {
             .outputs()
             .iter()
             .map(|o| o.value())
+            .chain(self.pq_outputs().iter().map(transparent::PqOutput::value))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(crate::value_balance::ValueBalanceError::Transparent)?
             .constrain()
@@ -743,18 +1036,29 @@ impl Transaction {
     ///
     /// # Panics
     ///
-    /// Panics if `utxos` omits a transparent input's UTXO.
+    /// Panics if `utxos` omits the UTXO of a legacy or post-quantum transparent input.
     pub fn value_balance<U: AsRef<transparent::Utxo>>(
         &self,
         utxos: &std::collections::HashMap<transparent::OutPoint, U>,
     ) -> Result<ValueBalance<NegativeAllowed>, crate::value_balance::ValueBalanceError> {
-        let transparent = self.transparent_value_balance_with(|input| input.value(utxos))?;
+        let transparent = self.transparent_value_balance_with(
+            |input| input.value(utxos),
+            |outpoint| {
+                utxos
+                    .get(outpoint)
+                    .unwrap_or_else(|| panic!("provided Utxos don't have spent {outpoint:?}"))
+                    .as_ref()
+                    .output
+                    .value()
+            },
+        )?;
         let sprout = self.sprout_value_balance()?;
         let sapling = self.sapling_value_balance();
         let orchard = self.orchard_value_balance();
         let ironwood = self.ironwood_value_balance();
+        let nsm = self.nsm_value_balance();
 
-        transparent + sprout + sapling + orchard + ironwood
+        transparent + sprout + sapling + orchard + ironwood + nsm
     }
 
     /// Returns the [`transparent::CoinbaseSpendRestriction`] for this transaction,
@@ -764,6 +1068,8 @@ impl Transaction {
         network: &crate::parameters::Network,
         spend_height: block::Height,
     ) -> transparent::CoinbaseSpendRestriction {
+        // A post-quantum output is a transparent output, so a coinbase spend into only
+        // post-quantum outputs is unshielded.
         if !self.has_transparent_outputs() || network.should_allow_unshielded_coinbase_spends() {
             transparent::CoinbaseSpendRestriction::CheckCoinbaseMaturity { spend_height }
         } else {
@@ -896,6 +1202,67 @@ impl crate::serialization::ZcashDeserialize for Transaction {
     }
 }
 
+/// Reads the bytes of a V7 transaction ([ZIP 248]) that follow its `header`, and returns all of
+/// its bytes.
+///
+/// A map with more entries than there are registered bundle types can't be valid, and parsing
+/// many unregistered bundles is slow, so such a map is rejected before its entries are read.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+fn read_v7_bytes<R: std::io::Read>(
+    header: [u8; 4],
+    mut reader: R,
+) -> Result<Vec<u8>, crate::serialization::SerializationError> {
+    use std::io::Read as _;
+
+    use crate::serialization::{
+        CompactSizeMessage, SerializationError, ZcashDeserialize as _, ZcashSerialize as _,
+    };
+
+    /// The number of bundle types in the ZIP 248 registry.
+    const BUNDLE_TYPES: usize = 7;
+
+    let mut bytes = header.to_vec();
+
+    // `read_to_end` grows the buffer as bytes arrive, so a claimed length allocates nothing.
+    let copy = |reader: &mut R, bytes: &mut Vec<u8>, len: usize| {
+        let copied = reader.by_ref().take(len as u64).read_to_end(bytes)?;
+        if copied < len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        Ok(())
+    };
+    let copy_compact_size = |reader: &mut R, bytes: &mut Vec<u8>| {
+        let size = CompactSizeMessage::zcash_deserialize(reader)?;
+        size.zcash_serialize(bytes)?;
+        Ok::<usize, SerializationError>(size.into())
+    };
+
+    // nVersionGroupId, nConsensusBranchId, nExpiryHeight
+    copy(&mut reader, &mut bytes, 12)?;
+
+    for is_delta_map in [true, false, false] {
+        let entries = copy_compact_size(&mut reader, &mut bytes)?;
+        if entries > BUNDLE_TYPES {
+            return Err(SerializationError::Parse(
+                "v7 transaction has too many bundles",
+            ));
+        }
+        for _ in 0..entries {
+            copy_compact_size(&mut reader, &mut bytes)?; // bundleType
+            copy_compact_size(&mut reader, &mut bytes)?; // bundleVariant
+            let len = if is_delta_map {
+                8
+            } else {
+                copy_compact_size(&mut reader, &mut bytes)?
+            };
+            copy(&mut reader, &mut bytes, len)?;
+        }
+    }
+
+    Ok(bytes)
+}
+
 /// Parses a transaction and runs the parse-time consensus checks that `zcash_primitives`
 /// does not enforce. Both deserialization impls go through this function, so a transaction
 /// cannot reach a [`Transaction`] value without passing the checks.
@@ -905,31 +1272,18 @@ fn deserialize_and_check<R: std::io::Read>(
 ) -> Result<Transaction, crate::serialization::SerializationError> {
     use std::io::Read as _;
 
+    /// The header of a V7 transaction: version 7 with the `fOverwintered` bit set.
+    const V7_HEADER: [u8; 4] = 0x8000_0007_u32.to_le_bytes();
+
     // Limit to MAX_BLOCK_BYTES: a transaction larger than a block is always invalid.
     let mut limited = reader.take(crate::block::MAX_BLOCK_BYTES);
 
-    // Only V4 transactions need their bytes recorded, for the `valueBalanceSapling` check
-    // below. Reading the 4-byte header up front and putting it back lets every other
-    // version parse without copying the transaction a second time, which matters during
-    // the initial block download.
     let mut header = [0u8; 4];
     limited.read_exact(&mut header)?;
-    let is_v4 = {
-        let header = u32::from_le_bytes(header);
-        let overwintered = header & 0x8000_0000 != 0;
-        overwintered && (header & 0x7FFF_FFFF) == 4
-    };
-    let with_header = std::io::Read::chain(&header[..], limited);
-
-    let (inner, raw_bytes) = if is_v4 {
-        let mut recording = RecordingReader::new(with_header);
-        let inner = zp_tx::Transaction::read(&mut recording, branch_id)?;
-        (inner, recording.into_recorded())
+    let inner = if header == V7_HEADER {
+        zp_tx::Transaction::read(&read_v7_bytes(header, limited)?[..], branch_id)?
     } else {
-        (
-            zp_tx::Transaction::read(with_header, branch_id)?,
-            Vec::new(),
-        )
+        zp_tx::Transaction::read((&header[..]).chain(limited), branch_id)?
     };
 
     // # Consensus
@@ -962,12 +1316,30 @@ fn deserialize_and_check<R: std::io::Read>(
         ));
     }
 
+    // V7 is introduced at NU8, so the same rules exclude earlier branch IDs.
+    if inner.version() == TxVersion::V7
+        && compat::branch_id_to_network_upgrade(inner.consensus_branch_id())
+            .is_none_or(|network_upgrade| network_upgrade < NetworkUpgrade::Nu8)
+    {
+        return Err(crate::serialization::SerializationError::Parse(
+            "v7 transaction must have a NU8 or later consensus branch ID",
+        ));
+    }
+
+    // `zcash_primitives` reads signatures with an unknown sighash version, but can't write them.
+    // They are invalid, and every successfully parsed transaction must be serializable.
+    if !inner.uninterpreted_bundles().is_empty() {
+        return Err(crate::serialization::SerializationError::Parse(
+            "v7 transaction has an unsupported bundle or sighash version",
+        ));
+    }
+
     // Validate coinbase inputs: the script length must be in bounds and the height
     // encoding must parse correctly. zcash_primitives accepts raw bytes without
     // validating either, so we validate explicitly here to preserve Zebra's
     // parse-time checks.
     if let Some(bundle) = inner.transparent_bundle() {
-        for txin in &bundle.vin {
+        for txin in bundle.vin() {
             if *txin.prevout() == zcash_transparent::bundle::OutPoint::NULL {
                 let script_bytes = &txin.script_sig().0 .0;
                 // The genesis coinbase predates BIP-34: its 77-byte script has no height
@@ -989,9 +1361,7 @@ fn deserialize_and_check<R: std::io::Read>(
     // Zebra's parse-time rejection (GHSA-rgwx-8r98-p34c). Upstream decodes spend descriptions
     // one at a time rather than pre-allocating from the claimed count, so a rejected
     // transaction cannot force an outsized allocation before reaching this check.
-    if inner
-        .transparent_bundle()
-        .is_some_and(|bundle| bundle.is_coinbase())
+    if zp_tx::coinbase::is_coinbase(&*inner)
         && inner
             .sapling_bundle()
             .is_some_and(|bundle| !bundle.shielded_spends().is_empty())
@@ -1001,114 +1371,7 @@ fn deserialize_and_check<R: std::io::Read>(
         ));
     }
 
-    // # Consensus
-    //
-    // > [Sapling onward] If effectiveVersion < 5 and nSpendsSapling + nOutputsSapling > 0,
-    // > then valueBalanceSapling MUST be 0.
-    //
-    // <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
-    //
-    // `zcash_primitives` reads `valueBalanceSapling` but discards it when there are no
-    // Sapling spends or outputs, so the value is not recoverable from the parsed
-    // transaction and has to be read back out of the bytes that were consumed.
-    if inner.version() == TxVersion::V4 && inner.sapling_bundle().is_none() {
-        if let Some(value_balance) = v4_empty_sapling_value_balance(&raw_bytes, &inner) {
-            if value_balance != 0 {
-                return Err(crate::serialization::SerializationError::BadTransactionBalance);
-            }
-        }
-    }
-
     Ok(Transaction(inner))
-}
-
-/// Reads the `valueBalanceSapling` field of a V4 transaction that has no Sapling spends or
-/// outputs, from the bytes that were consumed while parsing it.
-///
-/// Returns `None` if the bytes do not have the expected shape, in which case the caller should
-/// not treat the transaction as having a bad balance — a malformed encoding would already have
-/// failed to parse.
-///
-/// # Layout
-///
-/// The caller has established that the Sapling bundle is empty, which on the wire means
-/// `nSpendsSapling` and `nOutputsSapling` are both the single byte `0x00`, and that no
-/// `bindingSigSapling` follows. So the tail of a V4 transaction is:
-///
-/// ```text
-/// .. | valueBalanceSapling (8) | 0x00 | 0x00 | nJoinSplit | vJoinSplit.. | [pubkey | sig]
-/// ```
-///
-/// Locating the field from the end of the transaction avoids re-parsing the variable-length
-/// transparent inputs and outputs that precede it.
-fn v4_empty_sapling_value_balance(raw_bytes: &[u8], inner: &zp_tx::Transaction) -> Option<i64> {
-    /// The serialized size of one V4 JoinSplit description, which always carries a Groth16
-    /// proof: two 8-byte values, nine 32-byte fields, the proof, and two note ciphertexts.
-    const V4_JOINSPLIT_SIZE: usize = (2 * 8) + (9 * 32) + 192 + (2 * 601);
-
-    /// `joinSplitPubKey` and `joinSplitSig`, present only when there is at least one JoinSplit.
-    const JOINSPLIT_AUTH_SIZE: usize = 32 + 64;
-
-    let joinsplit_count = inner
-        .sprout_bundle()
-        .map_or(0, |bundle| bundle.joinsplits.len());
-
-    // The CompactSize encoding of the JoinSplit count.
-    let count_size: usize = match joinsplit_count {
-        0..=252 => 1,
-        253..=0xFFFF => 3,
-        0x1_0000..=0xFFFF_FFFF => 5,
-        _ => 9,
-    };
-
-    let mut sprout_size =
-        count_size.checked_add(joinsplit_count.checked_mul(V4_JOINSPLIT_SIZE)?)?;
-    if joinsplit_count > 0 {
-        sprout_size = sprout_size.checked_add(JOINSPLIT_AUTH_SIZE)?;
-    }
-
-    // Step back over the Sprout section and the two zero Sapling counts.
-    let counts_start = raw_bytes.len().checked_sub(sprout_size)?.checked_sub(2)?;
-    let value_balance_start = counts_start.checked_sub(8)?;
-
-    // Confirm the offsets landed where expected before trusting the field.
-    if raw_bytes.get(counts_start..counts_start + 2)? != [0x00, 0x00] {
-        return None;
-    }
-
-    let field: [u8; 8] = raw_bytes
-        .get(value_balance_start..counts_start)?
-        .try_into()
-        .ok()?;
-
-    Some(i64::from_le_bytes(field))
-}
-
-/// An `io::Read` wrapper that records every byte consumed, for post-parse validation.
-struct RecordingReader<R> {
-    inner: R,
-    recorded: Vec<u8>,
-}
-
-impl<R: std::io::Read> RecordingReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            recorded: Vec::new(),
-        }
-    }
-
-    fn into_recorded(self) -> Vec<u8> {
-        self.recorded
-    }
-}
-
-impl<R: std::io::Read> std::io::Read for RecordingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.recorded.extend_from_slice(&buf[..n]);
-        Ok(n)
-    }
 }
 
 impl Clone for Transaction {
@@ -1312,6 +1575,54 @@ impl Transaction {
         )
     }
 
+    /// Build a transparent-only V7 transaction with legacy and post-quantum inputs and outputs,
+    /// for tests.
+    ///
+    /// The transaction states no value pool deltas, so it is well formed but not balanced.
+    pub fn test_v7(
+        inputs: Vec<transparent::Input>,
+        outputs: Vec<transparent::Output>,
+        pq_inputs: Vec<transparent::PqInput>,
+        pq_outputs: Vec<transparent::PqOutput>,
+        lock_time: LockTime,
+        expiry_height: block::Height,
+    ) -> Self {
+        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+            inputs.iter().map(compat::input_to_txin).collect(),
+            outputs.iter().map(compat::output_to_txout).collect(),
+            pq_inputs
+                .iter()
+                .map(|input| {
+                    input
+                        .try_into()
+                        .expect("test inputs never spend the null outpoint")
+                })
+                .collect(),
+            pq_outputs
+                .into_iter()
+                .map(|output| output.try_into().expect("test outputs have a defined lock"))
+                .collect(),
+            zcash_transparent::bundle::Authorized,
+        );
+        let tx_data = zp_tx::TransactionData::from_parts_with_value_pool_deltas(
+            zp_tx::TxVersion::V7,
+            zcash_protocol::consensus::BranchId::Nu8,
+            compat::lock_time_to_u32(&lock_time),
+            compat::height_to_block_height(expiry_height),
+            Default::default(),
+            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .expect("a transparent-only V7 transaction has no conflicting bundles");
+
+        Transaction(tx_data.freeze().expect("built from valid components"))
+    }
+
     fn build_transparent(
         version: zcash_primitives::transaction::TxVersion,
         branch_id: zcash_protocol::consensus::BranchId,
@@ -1325,11 +1636,11 @@ impl Transaction {
         let transparent_bundle = if vin.is_empty() && vout.is_empty() {
             None
         } else {
-            Some(zcash_transparent::bundle::Bundle {
+            Some(zcash_transparent::bundle::Bundle::from_legacy_parts(
                 vin,
                 vout,
-                authorization: zcash_transparent::bundle::Authorized,
-            })
+                zcash_transparent::bundle::Authorized,
+            ))
         };
         let tx_data = zp_tx::TransactionData::from_parts(
             version,
@@ -1340,7 +1651,8 @@ impl Transaction {
             None,
             None,
             None,
-        );
+        )
+        .expect("not a v7 transaction");
         Transaction(tx_data.freeze().expect("built from valid components"))
     }
 
@@ -1371,7 +1683,8 @@ impl Transaction {
             None,
             None,
             orchard_bundle,
-        );
+        )
+        .expect("not a v7 transaction");
 
         Transaction(tx_data.freeze().expect("built from valid components"))
     }
@@ -1415,18 +1728,22 @@ impl Transaction {
     fn transparent_bundle_from(
         inputs: Vec<transparent::Input>,
         outputs: Vec<transparent::Output>,
-    ) -> Option<zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized>> {
+    ) -> Option<compat::TransparentBundle> {
         let vin: Vec<_> = inputs.iter().map(compat::input_to_txin).collect();
         let vout: Vec<_> = outputs.iter().map(compat::output_to_txout).collect();
 
-        (!vin.is_empty() || !vout.is_empty()).then_some(zcash_transparent::bundle::Bundle {
-            vin,
-            vout,
-            authorization: zcash_transparent::bundle::Authorized,
-        })
+        (!vin.is_empty() || !vout.is_empty()).then_some(
+            zcash_transparent::bundle::Bundle::from_legacy_parts(
+                vin,
+                vout,
+                zcash_transparent::bundle::Authorized,
+            ),
+        )
     }
 
     /// Rebuild this transaction with new transparent inputs.
+    ///
+    /// Keeps the post-quantum inputs and outputs.
     ///
     /// Drops the transparent bundle if it ends up with no inputs and no outputs, because
     /// librustzcash hashes an empty bundle differently from an absent one, and the
@@ -1437,77 +1754,84 @@ impl Transaction {
             .iter()
             .map(crate::transaction::compat::input_to_txin)
             .collect();
-        let vout = self
+        let (vout, pq_inputs, pq_outputs) = self
             .0
             .transparent_bundle()
-            .map(|b| b.vout.clone())
+            .map(|b| {
+                (
+                    b.vout().to_vec(),
+                    b.pq_inputs().to_vec(),
+                    b.pq_outputs().to_vec(),
+                )
+            })
             .unwrap_or_default();
-        let transparent_bundle =
-            (!vin.is_empty() || !vout.is_empty()).then_some(zcash_transparent::bundle::Bundle {
-                vin,
-                vout,
-                authorization: zcash_transparent::bundle::Authorized,
-            });
-        self.rebuild_with_transparent(transparent_bundle)
+        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+            vin,
+            vout,
+            pq_inputs,
+            pq_outputs,
+            zcash_transparent::bundle::Authorized,
+        );
+        self.rebuild_with_transparent(
+            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
+        )
     }
 
     /// Rebuild this transaction with new transparent outputs.
+    ///
+    /// Keeps the post-quantum inputs and outputs.
     pub fn with_transparent_outputs(self, outputs: Vec<transparent::Output>) -> Self {
-        let vin = self
+        let (vin, pq_inputs, pq_outputs) = self
             .0
             .transparent_bundle()
-            .map(|b| b.vin.clone())
+            .map(|b| {
+                (
+                    b.vin().to_vec(),
+                    b.pq_inputs().to_vec(),
+                    b.pq_outputs().to_vec(),
+                )
+            })
             .unwrap_or_default();
         let vout: Vec<_> = outputs
             .iter()
             .map(crate::transaction::compat::output_to_txout)
             .collect();
-        let transparent_bundle = if vin.is_empty() && vout.is_empty() {
-            None
-        } else {
-            Some(zcash_transparent::bundle::Bundle {
-                vin,
-                vout,
-                authorization: zcash_transparent::bundle::Authorized,
-            })
-        };
-        self.rebuild_with_transparent(transparent_bundle)
+        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+            vin,
+            vout,
+            pq_inputs,
+            pq_outputs,
+            zcash_transparent::bundle::Authorized,
+        );
+        self.rebuild_with_transparent(
+            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
+        )
     }
 
     fn rebuild_with_transparent(
         self,
-        transparent_bundle: Option<
-            zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized>,
-        >,
+        transparent_bundle: Option<compat::TransparentBundle>,
     ) -> Self {
         let data = &*self.0;
-        let tx_data = compat::transaction_data_from_parts(
-            data.version(),
+        let tx_data = compat::rebuild_transaction_data(
+            data,
             data.consensus_branch_id(),
-            data.lock_time(),
             data.expiry_height(),
             transparent_bundle,
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
             data.orchard_bundle().cloned(),
-            data.ironwood_bundle().cloned(),
         );
         Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
     }
 
     /// Rebuild this transaction with a different expiry height (recomputes txid).
     pub fn set_expiry_height(&mut self, height: block::Height) {
-        let data = self.0.clone().into_data();
-        let new_data = compat::transaction_data_from_parts(
-            data.version(),
+        let data = &*self.0;
+        let new_data = compat::rebuild_transaction_data(
+            data,
             data.consensus_branch_id(),
-            data.lock_time(),
             compat::height_to_block_height(height),
             data.transparent_bundle().cloned(),
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
             data.orchard_bundle().cloned(),
-            data.ironwood_bundle().cloned(),
         );
         self.0 = new_data.freeze().expect("rebuilt from valid transaction");
     }
@@ -1518,17 +1842,13 @@ impl Transaction {
             .branch_id()
             .and_then(|cbid| zcash_protocol::consensus::BranchId::try_from(cbid).ok())
             .expect("network upgrade must have a valid branch ID");
-        let data = self.0.clone().into_data();
-        let new_data = compat::transaction_data_from_parts(
-            data.version(),
+        let data = &*self.0;
+        let new_data = compat::rebuild_transaction_data(
+            data,
             branch_id,
-            data.lock_time(),
             data.expiry_height(),
             data.transparent_bundle().cloned(),
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
             data.orchard_bundle().cloned(),
-            data.ironwood_bundle().cloned(),
         );
         self.0 = new_data.freeze().expect("rebuilt from valid transaction");
     }
@@ -1549,6 +1869,26 @@ impl Transaction {
         bundle: Option<::orchard::Bundle<::orchard::bundle::Authorized, ZatBalance>>,
     ) -> Self {
         let data = &*self.0;
+        let tx_data = compat::rebuild_transaction_data(
+            data,
+            data.consensus_branch_id(),
+            data.expiry_height(),
+            data.transparent_bundle().cloned(),
+            bundle,
+        );
+        Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
+    }
+
+    /// Rebuild this transaction with a replaced Sapling bundle (recomputes txid).
+    ///
+    /// Test helper for synthesizing transactions with Sapling components that the test vectors
+    /// don't have.
+    #[cfg(any(test, feature = "proptest-impl"))]
+    pub fn with_sapling_bundle(
+        self,
+        bundle: Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>>,
+    ) -> Self {
+        let data = &*self.0;
         let tx_data = compat::transaction_data_from_parts(
             data.version(),
             data.consensus_branch_id(),
@@ -1556,8 +1896,8 @@ impl Transaction {
             data.expiry_height(),
             data.transparent_bundle().cloned(),
             data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
             bundle,
+            data.orchard_bundle().cloned(),
             data.ironwood_bundle().cloned(),
         );
         Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))

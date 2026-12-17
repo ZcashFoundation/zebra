@@ -992,7 +992,7 @@ fn address_tx_ids_limit_spans_finalized_and_non_finalized_blocks() -> Result<()>
 
     let query = |max_entries| {
         transparent_tx_ids(
-            non_finalized_state.best_chain(),
+            || non_finalized_state.best_chain(),
             &finalized_state.db,
             addresses.clone(),
             ADDRESS_HEIGHTS_FULL_RANGE,

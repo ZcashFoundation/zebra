@@ -10,11 +10,9 @@ use std::{
 
 use indexmap::IndexSet;
 use serde::{de, Deserialize, Deserializer};
-use tokio::fs;
 
 use tracing::Span;
 use zebra_chain::{
-    common::atomic_write,
     parameters::{
         constants::magics,
         subsidy::TESTNET_INITIAL_NSM_VALUE_BALANCE,
@@ -31,18 +29,20 @@ use crate::{
     constants::{
         DEFAULT_CRAWL_NEW_PEER_INTERVAL, DEFAULT_MAX_CONNS_PER_IP,
         DEFAULT_PEERSET_INITIAL_TARGET_SIZE, DNS_LOOKUP_TIMEOUT, INBOUND_PEER_LIMIT_MULTIPLIER,
-        MAX_PEER_DISK_CACHE_SIZE, OUTBOUND_PEER_LIMIT_MULTIPLIER,
+        OUTBOUND_PEER_LIMIT_MULTIPLIER,
     },
     protocol::external::{canonical_peer_addr, canonical_socket_addr},
     BoxError, PeerSocketAddr,
 };
 
 mod cache_dir;
+mod peer_cache;
 
 #[cfg(test)]
 mod tests;
 
 pub use cache_dir::CacheDir;
+use peer_cache::PeerCache;
 
 /// The number of times Zebra will retry each initial peer's DNS resolution,
 /// before checking if any other initial peers have returned addresses.
@@ -74,6 +74,31 @@ const DEFAULT_TESTNET_PEERS: [&str; 3] = [
 /// The z.cash seeders are aliases of the Zodl seeders, so they are no longer
 /// defaults, but configured networks must still be isolated from them.
 const RETIRED_PUBLIC_PEERS: [&str; 2] = ["dnsseed.testnet.z.cash:18233", "dnsseed.z.cash:8233"];
+
+/// Initial addresses and their sources, including overlaps between seeds and the cache.
+#[derive(Debug, Default)]
+pub(crate) struct InitialPeers {
+    pub(crate) all: HashSet<PeerSocketAddr>,
+    pub(crate) configured: HashSet<PeerSocketAddr>,
+    pub(crate) fallback: HashSet<PeerSocketAddr>,
+    /// Cached addresses, including peers also returned by DNS.
+    pub(crate) cached: HashSet<PeerSocketAddr>,
+}
+
+impl InitialPeers {
+    fn add_seed(&mut self, seed: &str, addresses: HashSet<PeerSocketAddr>) {
+        if default_seed_endpoint(seed).is_none() {
+            self.configured.extend(&addresses);
+        }
+        self.all.extend(addresses);
+    }
+
+    fn add_cache(&mut self, cache: PeerCache) {
+        self.fallback = cache.fallback.difference(&self.all).copied().collect();
+        self.cached = cache.into_all();
+        self.all.extend(&self.cached);
+    }
+}
 
 /// Configuration for networking code.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -157,16 +182,18 @@ pub struct Config {
     ///
     /// # Functionality
     ///
-    /// The peer cache is a list of the addresses of some recently useful peers.
+    /// The cache holds up to 75 addresses. Zebra adds outbound peers that
+    /// responded directly in the last three hours. Older addresses fill spare
+    /// slots as fallbacks. If no peers qualify, Zebra keeps the previous cache.
     ///
-    /// For privacy reasons, the cache does *not* include any other information about peers,
-    /// such as when they were connected to the node.
+    /// The cache distinguishes fallback addresses but stores no timestamps
+    /// or connection order.
     ///
     /// Deleting or modifying the peer cache can impact your node's:
     /// - reliability: if DNS or the Zcash DNS seeders are unavailable or broken
     /// - security: if DNS is compromised with malicious peers
     ///
-    /// If you delete it, Zebra will replace it with a fresh set of peers from the DNS seeders.
+    /// If you delete it, Zebra uses its configured seeds to find peers again.
     ///
     /// # Defaults
     ///
@@ -192,15 +219,11 @@ pub struct Config {
     /// Each network has a separate peer list, which is updated regularly from the current
     /// address book. These lists are stored in `network/mainnet.peers` and
     /// `network/testnet.peers` files, underneath the `cache_dir` path.
-    ///
-    /// Previous peer lists are automatically loaded at startup, and used to populate the
-    /// initial peer set and address book.
     pub cache_dir: CacheDir,
 
     /// The initial target size for the peer set.
     ///
-    /// Also used to limit the number of inbound and outbound connections made by Zebra,
-    /// and the size of the cached peer list.
+    /// Also used to limit inbound and outbound connections.
     ///
     /// If you have a slow network connection, and Zebra is having trouble
     /// syncing, try reducing the peer set size. You can also reduce the peer
@@ -312,24 +335,27 @@ impl Config {
     ///
     /// If a configured address is an invalid [`SocketAddr`] or DNS name.
     pub async fn initial_peers(&self) -> HashSet<PeerSocketAddr> {
-        let hostnames = self.initial_peer_hostnames().iter().cloned().collect();
+        self.initial_peers_with_sources().await.all
+    }
+
+    /// Keep configured peers identifiable even when the cache or a public seed also lists them.
+    pub(crate) async fn initial_peers_with_sources(&self) -> InitialPeers {
+        let hostnames = self.initial_peer_hostnames();
 
         if self.network.local_initial_peers_only() {
             // Only return localhost seed peer addresses and skip loading the disk peer cache.
-            return Config::resolve_peers(&hostnames, true)
-                .await
-                .into_iter()
-                .filter(PeerSocketAddr::is_localhost)
-                .collect();
+            let mut peers = Config::resolve_peers(&hostnames, true).await;
+            peers.all.retain(PeerSocketAddr::is_localhost);
+            peers.configured.retain(PeerSocketAddr::is_localhost);
+            return peers;
         }
 
         // Load the disk cache first, so that failing DNS can't stop Zebra using cached peers.
         // Ignore disk errors because the cache is optional and the method already logs them.
-        let disk_peers = self.load_peer_cache().await.unwrap_or_default();
-
-        let dns_peers = Config::resolve_peers(&hostnames, disk_peers.is_empty()).await;
-
-        dns_peers.into_iter().chain(disk_peers).collect()
+        let cached = self.load_cached_peers().await.unwrap_or_default();
+        let mut peers = Config::resolve_peers(&hostnames, cached.len() == 0).await;
+        peers.add_cache(cached);
+        peers
     }
 
     /// Concurrently resolves `peers` into zero or more IP addresses, with a
@@ -337,10 +363,7 @@ impl Config {
     ///
     /// If DNS resolution fails or times out for all peers, and `retry_until_found` is true,
     /// continues retrying until at least one peer is found.
-    async fn resolve_peers(
-        peers: &HashSet<String>,
-        retry_until_found: bool,
-    ) -> HashSet<PeerSocketAddr> {
+    async fn resolve_peers(peers: &IndexSet<String>, retry_until_found: bool) -> InitialPeers {
         use futures::stream::StreamExt;
 
         if peers.is_empty() {
@@ -350,7 +373,7 @@ impl Config {
                  give it some previously cached peer IP addresses on disk, \
                  or make sure Zebra's listener port gets inbound connections."
             );
-            return HashSet::new();
+            return InitialPeers::default();
         }
 
         loop {
@@ -358,14 +381,20 @@ impl Config {
             // no peers in the combined list. DNS failures are correlated, so all
             // peers can fail DNS, leaving Zebra with a small list of custom IP
             // address peers. Individual retries avoid this issue.
-            let peer_addresses = peers
+            let mut resolutions = peers
                 .iter()
-                .map(|s| Config::resolve_host(s, MAX_SINGLE_SEED_PEER_DNS_RETRIES))
-                .collect::<futures::stream::FuturesUnordered<_>>()
-                .concat()
-                .await;
+                .map(|seed| async move {
+                    let addresses =
+                        Config::resolve_host(seed, MAX_SINGLE_SEED_PEER_DNS_RETRIES).await;
+                    (seed, addresses)
+                })
+                .collect::<futures::stream::FuturesUnordered<_>>();
+            let mut peer_addresses = InitialPeers::default();
+            while let Some((seed, addresses)) = resolutions.next().await {
+                peer_addresses.add_seed(seed, addresses);
+            }
 
-            if !peer_addresses.is_empty() {
+            if !peer_addresses.all.is_empty() {
                 return peer_addresses;
             }
 
@@ -470,44 +499,31 @@ impl Config {
         }
     }
 
-    /// Returns the addresses in the peer list cache file, if available.
+    /// Returns the addresses in the peer cache, including older fallback addresses.
     pub async fn load_peer_cache(&self) -> io::Result<HashSet<PeerSocketAddr>> {
+        Ok(self.load_cached_peers().await?.into_all())
+    }
+
+    async fn load_cached_peers(&self) -> io::Result<PeerCache> {
         let Some(peer_cache_file) = self.cache_dir.peer_cache_file_path(&self.network) else {
-            return Ok(HashSet::new());
+            return Ok(PeerCache::default());
         };
 
-        let peer_list = match fs::read_to_string(&peer_cache_file).await {
-            Ok(peer_list) => peer_list,
-            Err(peer_list_error) => {
-                // We expect that the cache will be missing for new Zebra installs
-                if peer_list_error.kind() == ErrorKind::NotFound {
-                    return Ok(HashSet::new());
-                } else {
-                    info!(
-                        ?peer_list_error,
-                        "could not load cached peer list, using default seed peers"
-                    );
-                    return Err(peer_list_error);
-                }
+        let file = peer_cache_file.clone();
+        let peer_list = match tokio::task::spawn_blocking(move || PeerCache::read(&file))
+            .await
+            .map_err(io::Error::other)?
+        {
+            Ok(peers) => peers,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(PeerCache::default()),
+            Err(error) => {
+                info!(
+                    ?error,
+                    "could not load cached peer list, using default seed peers"
+                );
+                return Err(error);
             }
         };
-
-        // Skip and log addresses that don't parse, and automatically deduplicate using the HashSet.
-        // (These issues shouldn't happen unless users modify the file.)
-        let peer_list: HashSet<PeerSocketAddr> = peer_list
-            .lines()
-            .filter_map(|peer| {
-                peer.parse()
-                    .map_err(|peer_parse_error| {
-                        info!(
-                            ?peer_parse_error,
-                            "invalid peer address in cached peer list, skipping"
-                        );
-                        peer_parse_error
-                    })
-                    .ok()
-            })
-            .collect();
 
         // This log is needed for user debugging, but it's annoying during tests.
         #[cfg(not(test))]
@@ -540,6 +556,17 @@ impl Config {
     /// Atomic writes avoid corrupting the cache if Zebra panics or crashes, or if multiple Zebra
     /// instances try to read and write the same cache file.
     pub async fn update_peer_cache(&self, peer_list: HashSet<PeerSocketAddr>) -> io::Result<()> {
+        let canonical = peer_list.into_iter().map(canonical_peer_addr).collect();
+        self.write_peer_cache(canonical, None).await
+    }
+
+    /// Automatic refreshes carry forward unbanned addresses into unused slots.
+    /// Explicit replacements through `update_peer_cache` supply no fallback.
+    pub(crate) async fn write_peer_cache(
+        &self,
+        peer_list: HashSet<PeerSocketAddr>,
+        fallback_bans: Option<crate::BanList>,
+    ) -> io::Result<()> {
         let Some(peer_cache_file) = self.cache_dir.peer_cache_file_path(&self.network) else {
             return Ok(());
         };
@@ -552,45 +579,18 @@ impl Config {
             return Ok(());
         }
 
-        // Turn IP addresses into strings
-        let mut peer_list: Vec<String> = peer_list
-            .iter()
-            .take(MAX_PEER_DISK_CACHE_SIZE)
-            .map(|redacted_peer| redacted_peer.remove_socket_addr_privacy().to_string())
-            .collect();
-        // # Privacy
-        //
-        // Sort to destroy any peer order, which could leak peer connection times.
-        // (Currently the HashSet argument does this as well.)
-        peer_list.sort();
-        // Make a newline-separated list
-        let peer_data = peer_list.join("\n");
-
-        // Write the peer cache file atomically so the cache is not corrupted if Zebra shuts down
-        // or crashes.
         let span = Span::current();
-        let write_result = tokio::task::spawn_blocking(move || {
-            span.in_scope(move || atomic_write(peer_cache_file, peer_data.as_bytes()))
+        let (peer_cache_file, count) = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| PeerCache::persist(peer_cache_file, peer_list, fallback_bans))
         })
         .await
-        .expect("could not write the peer cache file")?;
+        .map_err(io::Error::other)??;
 
-        match write_result {
-            Ok(peer_cache_file) => {
-                info!(
-                    cached_ip_count = ?peer_list.len(),
-                    ?peer_cache_file,
-                    "updated cached peer IP addresses"
-                );
+        info!(cached_ip_count = ?count, ?peer_cache_file, "updated cached peer IP addresses");
+        metrics::counter!("zcash.net.peers.cache")
+            .increment(u64::try_from(count).expect("a peer address count fits in u64"));
 
-                metrics::counter!("zcash.net.peers.cache").increment(
-                    u64::try_from(peer_list.len()).expect("a peer address count fits in u64"),
-                );
-
-                Ok(())
-            }
-            Err(error) => Err(error.error),
-        }
+        Ok(())
     }
 }
 
@@ -943,16 +943,18 @@ fn is_default_initial_peer(peer: &str) -> bool {
         .any(|default| peer_host.eq_ignore_ascii_case(hostname(default)))
 }
 
-/// Returns `host` if it is exactly one of the default DNS seeders, and `custom` otherwise.
-///
-/// Operators can configure private peer addresses, which must not reach metrics backends.
-fn seed_metric_label(host: &str) -> &'static str {
+/// Match the whole endpoint so an explicitly configured port keeps its priority.
+fn default_seed_endpoint(host: &str) -> Option<&'static str> {
     DEFAULT_MAINNET_PEERS
         .iter()
         .chain(&DEFAULT_TESTNET_PEERS)
         .find(|default| **default == host)
         .copied()
-        .unwrap_or("custom")
+}
+
+/// Operators can configure private peer addresses, which must not reach metrics backends.
+fn seed_metric_label(host: &str) -> &'static str {
+    default_seed_endpoint(host).unwrap_or("custom")
 }
 
 fn build_configured_testnet<'de, D>(
@@ -1100,7 +1102,7 @@ where
             return Err(de::Error::custom(
                 "cannot use default initial peers with incompatible testnet; \
                  for public Testnet, remove explicit consensus overrides from \
-                 [network.testnet_parameters] to use the updated public defaults, including NU7; \
+                 [network.testnet_parameters] to use the updated public defaults; \
                  for a custom network, configure its own initial_testnet_peers and \
                  network_magic distinct from public Testnet",
             ));
@@ -1113,7 +1115,7 @@ where
                 "incompatible testnet parameters require network_magic distinct from public Testnet; \
                  for public Testnet, remove explicit consensus overrides from \
                  [network.testnet_parameters] (including activation_heights and funding_streams) \
-                 to use the updated public defaults, including NU7; for a custom network, configure its own \
+                 to use the updated public defaults; for a custom network, configure its own \
                  network_magic and initial_testnet_peers",
             ));
         }

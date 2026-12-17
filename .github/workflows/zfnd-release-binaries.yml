@@ -10,7 +10,7 @@ on:
   workflow_call:
     inputs:
       version:
-        description: "Version used in asset filenames"
+        description: "Version used in asset filenames; a leading `v` (from a release tag) is removed"
         required: true
         type: string
       features:
@@ -66,6 +66,7 @@ jobs:
         run: |
           set -euo pipefail
 
+          VERSION="${VERSION#v}"
           if [ -z "${VERSION}" ]; then
             echo "::error::version must not be empty"
             exit 1

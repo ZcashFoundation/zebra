@@ -74,6 +74,8 @@ pub mod activation_heights {
         pub const NU6_3: Height = Height(4_134_000);
         /// The block height at which `NU7` activates on Testnet, as specified in ZIP 259.
         pub const NU7: Height = Height(4_465_026);
+        /// The block height at which `NU8` activates on Testnet.
+        pub const NU8: Height = Height(4_726_000);
     }
 
     /// Network upgrade activation heights for Mainnet.
@@ -104,5 +106,9 @@ pub mod activation_heights {
         pub const NU6_3: Height = Height(3_428_143);
         /// The block height at which `NU7` activates on Mainnet.
         pub const NU7: Height = Height(3_543_405);
+        /// The NU8 activation height on Mainnet, set by [ZIP 280, revision 770ef54].
+        ///
+        /// [ZIP 280, revision 770ef54]: https://github.com/zcash/zips/blob/770ef5430d617ad78e7fca80e83a396a0445bc5f/zips/zip-0280.md#L104-L110
+        pub const NU8: Height = Height(3_685_000);
     }
 }

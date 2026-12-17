@@ -2492,7 +2492,10 @@ async fn canonical_header_modified_body_is_retried(checkpoint_sync: bool) {
         })
     });
     let (router, _mempool, tasks, max_checkpoint_height) = zebra_consensus::router::init_test(
-        ConsensusConfig { checkpoint_sync },
+        ConsensusConfig {
+            checkpoint_sync,
+            ..ConsensusConfig::default()
+        },
         &Network::Mainnet,
         state,
     )

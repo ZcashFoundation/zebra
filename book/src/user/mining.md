@@ -46,8 +46,8 @@ Tweak the following options in order to prepare for mining.
 A miner address is required. Zebra accepts:
 
 - a transparent `p2pkh` or `p2sh` address,
-- a Sapling shielded address, or
-- a Unified Address.
+- a Unified Address, including one with a post-quantum (PQ) receiver (see [Post-quantum payouts](#post-quantum-payouts)), or
+- a Sapling shielded address, on a network with no NU8 activation height (see [Sapling payouts](#sapling-payouts)).
 
 ```toml
 [mining]
@@ -56,13 +56,41 @@ miner_address = 't3dvVE3SQEi7kqNzwrfNePxZ1d4hUyztBA1'
 
 The above address is the ZF Mainnet funding stream address. It is used here purely as an example.
 
-If `miner_address` is a Unified Address with more than one receiver, Zebra sends the block reward (and the [miner memo](#miner-memo), if set) to a single receiver, preferring Orchard, then Sapling, then transparent — whichever is the first of those present in the address.
+If `miner_address` is a Unified Address with more than one receiver, Zebra sends the block reward (and the [miner memo](#miner-memo), if set) to a single receiver, preferring Orchard, then Sapling, then transparent or post-quantum — whichever is the first of those present in the address. From NU8, Zebra skips the Sapling receiver. Before NU8, Zebra skips the post-quantum receiver.
+
+For a shielded payout, use a Unified Address with an Orchard receiver: from NU6.3, Zebra pays an Orchard receiver into the Ironwood pool. Otherwise, use a transparent address, or a Unified Address with a transparent receiver.
+
+#### Sapling payouts
+
+[#sapling-payouts]: #sapling-payouts
+
+The draft [ZIP 219](https://zips.z.cash/zip-0219), [Disabling Sapling Pool Deposits](https://github.com/zcash/zips/blob/main/zips/draft-valargroup-sapling-disable-deposits.md), closes the Sapling pool to new value from NU8: from then on, coinbase transactions can't have Sapling outputs, and no transaction can move value into the Sapling pool.
+
+Mainnet activates NU8 at block 3,685,000. If your Mainnet miner address has only a Sapling receiver, configure a transparent or Orchard receiver before restarting with this release.
+
+Once the configured network has an NU8 activation height, Zebra refuses to start when `miner_address` has only a Sapling receiver, because it couldn't pay that address from NU8. Before NU8, a Sapling address and the Sapling receiver of a Unified Address are still paid. On Regtest, `generatetoaddress` returns an error that names ZIP 219 for such an address from the NU8 height.
+
+#### Post-quantum payouts
+
+[#post-quantum-payouts]: #post-quantum-payouts
+
+From NU8, a v7 coinbase transaction can pay a post-quantum (PQ) P2SH receiver ([ZIP 273](https://zips.z.cash/zip-0273)), such as a Bonsai key ([ZIP 274](https://zips.z.cash/zip-0274)), with a PQ output. A Unified Address can hold a PQ receiver, alone or beside an Orchard receiver. Zebra pays the Orchard receiver if the address has one that the coinbase can pay, and otherwise the PQ receiver.
+
+Before NU8, no coinbase transaction can pay a PQ receiver, so `getblocktemplate` returns an error that names ZIP 273 when `miner_address` has no other receiver. Zebra refuses to start with such an address on a network with no NU8 activation height. Zebra also refuses a PQ receiver whose signature scheme isn't Bonsai, the only scheme that the consensus rules define.
+
+Like a transparent coinbase output, a coinbase PQ output can only be spent 100 blocks after its block, and only by a transaction that has no transparent or PQ outputs ([ZIP 248](https://zips.z.cash/zip-0248#pq-transparent-coinbase-outputs)), so the reward must be shielded. Spending it needs a wallet that signs with the Bonsai key.
+
+#### Shielded pool freezes
+
+[#shielded-pool-freezes]: #shielded-pool-freezes
+
+From the freeze height of a [shielded pool freeze](shielded-pool-freeze.md), coinbase transactions can't pay into the frozen pool. The coinbase transaction of a block template skips each `miner_address` receiver in a pool that is frozen at its height, like a receiver in a [rejected pool][#rejected-shielded-pools]. When the frozen pools, alone or with the rejected pools, leave no receiver to pay, `getblocktemplate` returns an error that names them, and Zebra logs a warning at startup with the first height where that happens. A Unified Address with a transparent receiver can always be paid.
 
 ### Extra coinbase data
 
 [#extra-coinbase-data]: #extra-coinbase-data
 
-Zebra prepends a `🦓` marker to the coinbase input of every block it builds. Setting `extra_coinbase_data` adds your own tag (such as a pool name) after it, separated by `": "`:
+Zebra prepends a `🦓` marker to the coinbase data of every block it builds. Setting `extra_coinbase_data` adds your own tag (such as a pool name) after it, separated by `": "`:
 
 ```toml
 [mining]
@@ -72,11 +100,11 @@ extra_coinbase_data = "/MyPoolName/"
 
 How it's used:
 
-- Inserted into the coinbase input script, after the block height, `🦓` marker, and `": "` separator.
+- Inserted into the coinbase input script, after the block height, `🦓` marker, and `": "` separator. From NU8, the coinbase is a v7 transaction ([ZIP 248](https://zips.z.cash/zip-0248)) without an input, and its coinbase bundle has the marker, separator, and your data instead.
 - Limited to 86 bytes. If exceeded, Zebra refuses to start.
 - Optional. If unset, the block still carries the `🦓` marker, just no extra data.
 
-You can confirm the marker is applied by calling `getblocktemplate` and checking the `coinbasetxn.data` field (see [Testing the setup](#testing-the-setup)): after the height bytes you'll see the `🦓` marker (`f0 9f a6 93`), then — if `extra_coinbase_data` is set — the `": "` separator (`3a 20`) and your text.
+You can confirm the marker is applied by calling `getblocktemplate` and checking the `coinbasetxn.data` field (see [Testing the setup](#testing-the-setup)): after the height bytes (and, from NU8, the block subsidy and the lockbox deposits) you'll see the `🦓` marker (`f0 9f a6 93`), then — if `extra_coinbase_data` is set — the `": "` separator (`3a 20`) and your text.
 
 ### Miner memo
 
@@ -91,7 +119,7 @@ miner_memo = "Mined by MyPoolName"
 ```
 
 - Like `extra_coinbase_data`, the value is always encoded as raw UTF-8 bytes (no hex-decoding), and is limited to 512 bytes.
-- It only takes effect if the block reward is actually paid to a shielded receiver. That means `miner_address` must be a Sapling address, or a Unified Address whose preferred receiver (per the [miner address](#miner-address) rules above) is Orchard or Sapling. If `miner_address` resolves to a transparent receiver, `miner_memo` is configured but silently has no effect, since there is no shielded output to attach it to.
+- It only takes effect if the block reward is actually paid to a shielded receiver. That means `miner_address` must be a Unified Address whose preferred receiver (per the [miner address](#miner-address) rules above) is Orchard or, before NU8, Sapling, or a Sapling address before NU8. If `miner_address` resolves to a transparent receiver, `miner_memo` is configured but silently has no effect, since there is no shielded output to attach it to.
 
 ### Rejected shielded pools
 

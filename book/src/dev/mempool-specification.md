@@ -178,7 +178,7 @@ The mempool interacts with several other Zebra components:
    - Transactions must be re-verified when the chain tip is reset: when the best chain switches to
      another fork, when more than one block was added since the mempool last checked the tip, or
      when the next block's height activates a network upgrade or the soft fork that temporarily
-     disables Orchard actions. A reset empties the mempool and its rejection lists, and queues the
+     disables Orchard actions, or is the freeze height of a shielded pool. A reset empties the mempool and its rejection lists, and queues the
      transactions that were stored or being verified to be verified again. Any other new block
      extends the tip without a reset: the mempool removes the transactions that the block mined,
      the transactions that conflict with them, and expired transactions, and keeps its other
@@ -193,7 +193,8 @@ The mempool interacts with several other Zebra components:
      one network upgrade, because it resets when the next block would activate a network upgrade,
      and the block verifier only reuses a transaction that the mempool verified in the block's
      verification rules epoch: the network upgrade of the block's height, on the same side of the
-     activation of the soft fork that temporarily disables Orchard actions
+     activation of the soft fork that temporarily disables Orchard actions and of each shielded
+     pool freeze height
 
 2. **Performance**:
    - Transaction processing should be asynchronous

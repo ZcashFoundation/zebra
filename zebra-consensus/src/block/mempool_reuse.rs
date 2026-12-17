@@ -7,7 +7,7 @@ use tower::{util::BoxCloneService, ServiceExt};
 
 use zebra_chain::{
     block::{self, Block},
-    parameters::Network,
+    parameters::{Network, ShieldedPoolFreezes},
     transaction::{self, Transaction, VerifiedUnminedTx},
 };
 use zebra_node_services::mempool;
@@ -99,12 +99,20 @@ pub(super) struct ReuseRules {
     pub(super) block: tx::BlockContext,
     /// The network the block is on.
     pub(super) network: Network,
+    /// The shielded pool freeze heights that the block verifier applies.
+    pub(super) shielded_pool_freezes: ShieldedPoolFreezes,
 }
 
 impl ReuseRules {
-    /// Returns the rules for a block at `height` with the header time `time` on `network`.
-    pub(super) fn new(network: &Network, height: block::Height, time: DateTime<Utc>) -> Self {
-        let epoch = tx::VerificationRulesEpoch::containing(network, height);
+    /// Returns the rules for a block at `height` with the header time `time` on `network`, with
+    /// `shielded_pool_freezes`.
+    pub(super) fn new(
+        network: &Network,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+        height: block::Height,
+        time: DateTime<Utc>,
+    ) -> Self {
+        let epoch = tx::VerificationRulesEpoch::containing(network, &shielded_pool_freezes, height);
         Self {
             block: tx::BlockContext {
                 height,
@@ -113,6 +121,7 @@ impl ReuseRules {
             },
             epoch,
             network: network.clone(),
+            shielded_pool_freezes,
         }
     }
 }
@@ -208,7 +217,12 @@ pub(super) fn check_candidate(
         return Ok(false);
     }
     // Cached proofs and scripts do not establish expiry or block lock time.
-    tx::check_block_context_rules(transaction, &rules.block, &rules.network)?;
+    tx::check_block_context_rules(
+        transaction,
+        &rules.block,
+        &rules.network,
+        &rules.shielded_pool_freezes,
+    )?;
     Ok(true)
 }
 

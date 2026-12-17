@@ -27,8 +27,9 @@ use zebra_chain::work::difficulty::CompactDifficulty;
 use crate::{ReadRequest, Request};
 
 use crate::{
-    service::read::AddressUtxos, ContextuallyVerifiedBlock, NonFinalizedState, TransactionLocation,
-    WatchReceiver, MAX_BLOCK_REORG_HEIGHT,
+    service::read::{AddressUtxos, PqKeyUtxos},
+    ContextuallyVerifiedBlock, NonFinalizedState, TransactionLocation, WatchReceiver,
+    MAX_BLOCK_REORG_HEIGHT,
 };
 
 #[cfg(test)]
@@ -148,6 +149,13 @@ pub enum Response {
     /// block was reconsidered and re-committed to the non-finalized state. Contains a list
     /// of block hashes that were reconsidered in the state and successfully re-committed.
     Reconsidered(Vec<block::Hash>),
+
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    /// Response to [`Request::PreciousBlock`] with the hash whose preference was processed.
+    /// Finalized blocks and known non-tip blocks succeed without changing the state.
+    Precious(block::Hash),
 
     /// Response to [`Request::Depth`] with the depth of the specified block.
     Depth(Option<u32>),
@@ -426,6 +434,11 @@ impl NonFinalizedBlocksListener {
             //
             // See the `NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE` documentation for more details.
             loop {
+                if sender.is_closed() {
+                    tracing::debug!("non-finalized blocks receiver closed, ending task");
+                    break;
+                }
+
                 let non_finalized_state = non_finalized_state_receiver.cloned_watch_data();
 
                 // Send blocks that weren't in the last seen copy of the non-finalized state. The
@@ -442,13 +455,23 @@ impl NonFinalizedBlocksListener {
 
                 prev_non_finalized_state = non_finalized_state;
 
-                // Wait for the next update to the non-finalized state.
-                if let Err(error) = non_finalized_state_receiver.changed().await {
-                    warn!(
-                        ?error,
-                        "non-finalized state receiver closed, is Zebra shutting down?"
-                    );
-                    break;
+                // Wait for the next update to the non-finalized state, or exit promptly if the
+                // receiver has been dropped.
+                tokio::select! {
+                    biased;
+                    () = sender.closed() => {
+                        tracing::debug!("non-finalized blocks receiver closed, ending task");
+                        break;
+                    }
+                    result = non_finalized_state_receiver.changed() => {
+                        if let Err(error) = result {
+                            warn!(
+                                ?error,
+                                "non-finalized state receiver closed, is Zebra shutting down?"
+                            );
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -516,7 +539,7 @@ pub enum ReadResponse {
     RawBlock(Option<SerializedBlock>),
 
     /// Response to [`ReadRequest::SpentOutputs`] with the outputs spent by the
-    /// non-coinbase inputs of the specified block, keyed by the spending
+    /// non-coinbase legacy and post-quantum inputs of the specified block, keyed by the spending
     /// [`OutPoint`](transparent::OutPoint), or `None` if the block was not found.
     ///
     /// An outpoint whose spent output could not be found in the best chain is
@@ -627,6 +650,23 @@ pub enum ReadResponse {
 
     /// Response to [`ReadRequest::UtxosByAddresses`] with found utxos and transaction data.
     AddressUtxos(AddressUtxos),
+
+    /// Response to [`ReadRequest::PqKeyBalance`] with the total balance of the PQ keys, and
+    /// the total received funds, including change.
+    PqKeyBalance {
+        /// The total balance of the PQ keys.
+        balance: Amount<NonNegative>,
+        /// The total received funds in zatoshis, including change.
+        received: u64,
+    },
+
+    /// Response to [`ReadRequest::TransactionIdsByPqKeys`] with the transaction IDs, in the
+    /// order they appear in blocks.
+    PqKeysTransactionIds(BTreeMap<TransactionLocation, transaction::Hash>),
+
+    /// Response to [`ReadRequest::UtxosByPqKeys`] with the unspent PQ coins and the IDs of
+    /// the transactions that create them.
+    PqKeyUtxos(PqKeyUtxos),
 
     /// Response to [`ReadRequest::CheckBestChainTipNullifiersAndAnchors`].
     ///
@@ -780,6 +820,9 @@ impl TryFrom<ReadResponse> for Response {
             | ReadResponse::AddressBalance { .. }
             | ReadResponse::AddressesTransactionIds(_)
             | ReadResponse::AddressUtxos(_)
+            | ReadResponse::PqKeyBalance { .. }
+            | ReadResponse::PqKeysTransactionIds(_)
+            | ReadResponse::PqKeyUtxos(_)
             | ReadResponse::ChainInfo(_)
             | ReadResponse::MiningCandidate(_)
             | ReadResponse::MiningCandidateChanges(_)

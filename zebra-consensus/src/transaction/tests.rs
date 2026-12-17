@@ -19,7 +19,7 @@ use zebra_chain::{
     parameters::{
         test_networks,
         testnet::{ConfiguredActivationHeights, Parameters},
-        Network, NetworkUpgrade,
+        Network, NetworkUpgrade, ShieldedPoolFreezes,
     },
     primitives::{ed25519, x25519, Groth16Proof},
     sapling,
@@ -47,6 +47,8 @@ use super::{check, BlockRequest, BlockTxVerifier, MempoolRequest, MempoolTxVerif
 #[cfg(test)]
 mod epoch;
 #[cfg(test)]
+pub(crate) mod pq;
+#[cfg(test)]
 mod prop;
 #[cfg(test)]
 mod sigops;
@@ -54,6 +56,7 @@ mod sigops;
 mod state_before_crypto;
 #[cfg(test)]
 mod transparent_scripts;
+pub(crate) mod v7;
 
 /// Returns the timeout duration for tests, extended when running under coverage
 /// instrumentation to account for the performance overhead.
@@ -419,6 +422,513 @@ fn coinbase_orchard_component_empty_at_nu6_3() {
     .is_ok());
 }
 
+/// The NU6.3 Orchard pool-closure rules run after the consensus branch ID check, so an Orchard
+/// deposit or coinbase signed for NU6.2 by a peer that has not reached NU6.3 yet fails with
+/// `WrongConsensusBranchId`, which the mempool exempts during the activation grace period.
+#[tokio::test]
+async fn orchard_nu6_3_rules_apply_after_consensus_branch_id() {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            canopy: Some(1),
+            nu5: Some(2),
+            nu6: Some(3),
+            nu6_1: Some(4),
+            nu6_2: Some(5),
+            nu6_3: Some(10),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let nu6_3_height = NetworkUpgrade::Nu6_3
+        .activation_height(&network)
+        .expect("NU6.3 activation height is configured");
+    let pre_nu6_3_height = nu6_3_height
+        .previous()
+        .expect("NU6.3 activates above genesis");
+
+    let mut v5_deposit = v5_transactions(Network::Mainnet.block_iter())
+        .find(|tx| !tx.is_coinbase() && tx.has_orchard_shielded_data())
+        .expect("a V5 non-coinbase transaction with an Orchard bundle");
+    v5_deposit = with_orchard_value_balance(v5_deposit, -1);
+
+    // Signed for NU6.2: rejected at NU6.3 with `WrongConsensusBranchId` before the Orchard balance check.
+    v5_deposit.set_network_upgrade(NetworkUpgrade::Nu6_2);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &v5_deposit,
+            nu6_3_height,
+            NetworkUpgrade::Nu6_3,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Err(TransactionError::WrongConsensusBranchId),
+    );
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &v5_deposit,
+            pre_nu6_3_height,
+            NetworkUpgrade::Nu6_2,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Ok(()),
+    );
+
+    let mut state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
+    let mempool_result = timeout(
+        test_timeout(),
+        MempoolTxVerifier::new_for_tests(&network, state.clone()).oneshot(MempoolRequest {
+            transaction: Arc::new(v5_deposit.clone()).into(),
+            height: nu6_3_height,
+        }),
+    )
+    .await
+    .expect("the verifier rejects the transaction without waiting");
+    assert_eq!(
+        mempool_result,
+        Err(TransactionError::WrongConsensusBranchId)
+    );
+    state.expect_no_requests().await;
+
+    // Signed for NU6.3: passes the branch ID check and fails the NU6.3 Orchard balance rule.
+    v5_deposit.set_network_upgrade(NetworkUpgrade::Nu6_3);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &v5_deposit,
+            nu6_3_height,
+            NetworkUpgrade::Nu6_3,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Err(TransactionError::NegativeOrchardValueBalance),
+    );
+
+    // Likewise for a V5 coinbase carrying Orchard actions at NU6.3.
+    let v5_coinbase = v5_transactions(Network::Mainnet.block_iter())
+        .find(|tx| tx.is_coinbase())
+        .expect("a V5 coinbase transaction");
+    let mut orchard_coinbase = insert_fake_orchard_shielded_data(v5_coinbase);
+
+    orchard_coinbase.set_network_upgrade(NetworkUpgrade::Nu6_2);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &orchard_coinbase,
+            nu6_3_height,
+            NetworkUpgrade::Nu6_3,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Err(TransactionError::WrongConsensusBranchId),
+    );
+
+    orchard_coinbase.set_network_upgrade(NetworkUpgrade::Nu6_3);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &orchard_coinbase,
+            nu6_3_height,
+            NetworkUpgrade::Nu6_3,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network),
+        ),
+        Err(TransactionError::CoinbaseHasOrchardActions),
+    );
+}
+
+/// Returns a Regtest network that activates NU7 at height 5 and NU8 at height 10, and NU8's
+/// activation height.
+fn nu8_test_network() -> (Network, Height) {
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(5),
+        nu8: Some(10),
+        ..Default::default()
+    });
+    let nu8_height = NetworkUpgrade::Nu8
+        .activation_height(&network)
+        .expect("NU8 activation height is configured");
+
+    (network, nu8_height)
+}
+
+/// Returns a copy of the v4 or v5 transaction `tx` with `sapling_bundle`, rebuilt through its
+/// serialization like a transaction from a peer.
+fn with_sapling_bundle(
+    tx: &Transaction,
+    sapling_bundle: Option<
+        sapling_crypto::Bundle<
+            sapling_crypto::bundle::Authorized,
+            zcash_protocol::value::ZatBalance,
+        >,
+    >,
+) -> Transaction {
+    let parts: &zcash_primitives::transaction::TransactionData<
+        zcash_primitives::transaction::Authorized,
+    > = tx;
+    let data = zcash_primitives::transaction::TransactionData::from_parts(
+        parts.version(),
+        parts.consensus_branch_id(),
+        parts.lock_time(),
+        parts.expiry_height(),
+        parts.transparent_bundle().cloned(),
+        parts.sprout_bundle().cloned(),
+        sapling_bundle,
+        parts.orchard_bundle().cloned(),
+    )
+    .expect("the version supports the components");
+
+    let mut bytes = Vec::new();
+    data.freeze()
+        .expect("the components come from a valid transaction")
+        .write(&mut bytes)
+        .expect("the transaction serializes");
+    Transaction::zcash_deserialize(bytes.as_slice()).expect("the rebuilt transaction parses")
+}
+
+/// Returns a copy of `tx` whose Sapling bundle carries `value_balance`. Panics if `tx` has no
+/// Sapling bundle.
+fn with_sapling_value_balance(tx: &Transaction, value_balance: i64) -> Transaction {
+    let bundle = tx
+        .sapling_bundle()
+        .expect("the transaction has a Sapling bundle");
+
+    with_sapling_bundle(
+        tx,
+        sapling_crypto::Bundle::from_parts(
+            bundle.shielded_spends().to_vec(),
+            bundle.shielded_outputs().to_vec(),
+            zcash_protocol::value::ZatBalance::from_i64(value_balance)
+                .expect("the test uses a valid balance"),
+            *bundle.authorization(),
+        ),
+    )
+}
+
+/// Returns a copy of `tx` with a Sapling bundle that has one output, from a Mainnet transaction, and
+/// a zero value balance. The bundle is structurally valid, but its signatures and proofs are not.
+fn with_sapling_output(tx: &Transaction) -> Transaction {
+    let fixture = v5_transactions(Network::Mainnet.block_iter())
+        .find(|tx| tx.sapling_outputs().next().is_some())
+        .expect("Mainnet fixtures contain a V5 Sapling output");
+    let bundle = fixture.sapling_bundle().expect("fixture has Sapling data");
+
+    with_sapling_bundle(
+        tx,
+        sapling_crypto::Bundle::from_parts(
+            Vec::new(),
+            bundle.shielded_outputs()[..1].to_vec(),
+            zcash_protocol::value::ZatBalance::zero(),
+            *bundle.authorization(),
+        ),
+    )
+}
+
+/// Tests the ZIP 219 rule that the Sapling value balance MUST be nonnegative from NU8 onward, for
+/// every transaction version, at the activation boundary.
+#[test]
+fn sapling_value_balance_frozen_at_nu8() {
+    let _init_guard = zebra_test::init();
+
+    let (network, nu8_height) = nu8_test_network();
+    let pre_nu8_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let nu8 = NetworkUpgrade::current(&network, nu8_height);
+    let pre_nu8 = NetworkUpgrade::current(&network, pre_nu8_height);
+    assert_eq!((pre_nu8, nu8), (NetworkUpgrade::Nu7, NetworkUpgrade::Nu8));
+
+    for version in [4, 5] {
+        let tx = transactions_from_blocks(Network::Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .find(|tx| {
+                tx.version() == version && tx.has_sapling_shielded_data() && !tx.is_coinbase()
+            })
+            .expect("Mainnet fixtures contain V4 and V5 transactions with a Sapling bundle");
+
+        // A negative balance shields new value into the Sapling pool: rejected from NU8,
+        let deposit = with_sapling_value_balance(&tx, -1);
+        assert_eq!(
+            check::sapling_value_balance_non_negative(&deposit, nu8),
+            Err(TransactionError::NegativeSaplingValueBalance),
+            "v{}",
+            tx.version(),
+        );
+        // but allowed before NU8.
+        assert_eq!(
+            check::sapling_value_balance_non_negative(&deposit, pre_nu8),
+            Ok(())
+        );
+
+        // A zero balance (Sapling-to-Sapling transfers) and a positive balance (withdrawals) are
+        // allowed from NU8.
+        for value_balance in [0, 1] {
+            assert_eq!(
+                check::sapling_value_balance_non_negative(
+                    &with_sapling_value_balance(&tx, value_balance),
+                    nu8,
+                ),
+                Ok(()),
+                "v{}, balance {value_balance}",
+                tx.version(),
+            );
+        }
+    }
+
+    let v6 = with_sapling_output(&zebra_chain::transaction::arbitrary::fake_v6_transaction(
+        NetworkUpgrade::Nu7,
+        None,
+        None,
+    ));
+    assert_eq!(v6.version(), 6);
+    for (value_balance, result) in [
+        (-1, Err(TransactionError::NegativeSaplingValueBalance)),
+        (0, Ok(())),
+        (1, Ok(())),
+    ] {
+        let tx = with_sapling_value_balance(&v6, value_balance);
+        assert_eq!(check::sapling_value_balance_non_negative(&tx, nu8), result);
+    }
+
+    // A transaction with no Sapling bundle is unaffected.
+    let no_sapling_tx = Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        Vec::new(),
+        Vec::new(),
+        LockTime::Height(Height(0)),
+        Height(0),
+    );
+    assert_eq!(
+        check::sapling_value_balance_non_negative(&no_sapling_tx, nu8),
+        Ok(())
+    );
+}
+
+/// Tests the ZIP 219 rule that a coinbase transaction MUST NOT contain Sapling outputs from NU8
+/// onward, at the activation boundary.
+#[test]
+fn coinbase_sapling_outputs_empty_at_nu8() {
+    let _init_guard = zebra_test::init();
+
+    let (network, nu8_height) = nu8_test_network();
+    let pre_nu8_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let nu8 = NetworkUpgrade::current(&network, nu8_height);
+    let pre_nu8 = NetworkUpgrade::current(&network, pre_nu8_height);
+
+    let transactions = || {
+        transactions_from_blocks(Network::Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .filter(|tx| matches!(tx.version(), 4 | 5) && !tx.has_sapling_shielded_data())
+    };
+    for version in [4, 5] {
+        let coinbase = transactions()
+            .find(|tx| tx.is_coinbase() && tx.version() == version)
+            .expect("Mainnet fixtures contain V4 and V5 coinbase transactions");
+
+        // A coinbase with no Sapling outputs is accepted.
+        assert_eq!(
+            check::coinbase_sapling_outputs_empty(&coinbase, nu8),
+            Ok(())
+        );
+
+        // A Sapling output with a zero value balance passes the value balance rule, so this rule
+        // is what rejects it from NU8,
+        let with_output = with_sapling_output(&coinbase);
+        assert!(with_output.is_coinbase());
+        assert_eq!(
+            check::sapling_value_balance_non_negative(&with_output, nu8),
+            Ok(())
+        );
+        assert_eq!(
+            check::coinbase_sapling_outputs_empty(&with_output, nu8),
+            Err(TransactionError::CoinbaseHasSaplingOutputs),
+            "v{}",
+            coinbase.version(),
+        );
+        // but it's allowed before NU8.
+        assert_eq!(
+            check::coinbase_sapling_outputs_empty(&with_output, pre_nu8),
+            Ok(())
+        );
+    }
+
+    // The rule only constrains coinbase transactions.
+    let non_coinbase = transactions()
+        .find(|tx| !tx.is_coinbase())
+        .expect("a non-coinbase transaction without Sapling data");
+    assert_eq!(
+        check::coinbase_sapling_outputs_empty(&with_sapling_output(&non_coinbase), nu8),
+        Ok(())
+    );
+}
+
+/// Tests the ZIP 219 rules on real transactions from the block test vectors: a Sapling deposit, a
+/// transaction without Sapling data, a Sapling transfer that withdraws value, and a coinbase
+/// transaction that pays a Sapling output.
+#[test]
+fn sapling_rules_on_block_test_vectors() {
+    use NetworkUpgrade::{Nu7, Nu8};
+    use TransactionError::{CoinbaseHasSaplingOutputs, NegativeSaplingValueBalance};
+
+    let _init_guard = zebra_test::init();
+
+    let balance = |tx: &Transaction| i64::from(tx.sapling_value_balance().sapling_amount());
+    let has_outputs = |tx: &Transaction| tx.sapling_outputs().next().is_some();
+    let find = |kind: &dyn Fn(&Transaction) -> bool| {
+        test_networks::public()
+            .iter()
+            .flat_map(test_transactions)
+            .map(|(_, tx)| tx)
+            .find(|tx| kind(tx))
+            .expect("the block test vectors have a transaction of each kind")
+    };
+
+    let deposit = find(&|tx| !tx.is_coinbase() && balance(tx) < 0);
+    let no_sapling = find(&|tx| !tx.has_sapling_shielded_data());
+    let withdrawal =
+        find(&|tx| tx.sapling_spends_count() > 0 && has_outputs(tx) && balance(tx) > 0);
+    let coinbase = find(&|tx| tx.is_coinbase() && has_outputs(tx));
+    // A coinbase transaction has no Sapling spends, so its outputs make its balance negative.
+    assert!(balance(&coinbase) < 0);
+
+    // Each transaction, and the results of the balance rule and the coinbase rule from NU8. Both
+    // rules accept every transaction before NU8.
+    let cases = [
+        (&deposit, Err(NegativeSaplingValueBalance), Ok(())),
+        (&no_sapling, Ok(()), Ok(())),
+        (&withdrawal, Ok(()), Ok(())),
+        (
+            &coinbase,
+            Err(NegativeSaplingValueBalance),
+            Err(CoinbaseHasSaplingOutputs),
+        ),
+    ];
+    for (case, (tx, balance_from_nu8, coinbase_from_nu8)) in cases.into_iter().enumerate() {
+        for (upgrade, balance_rule, coinbase_rule) in [
+            (Nu7, Ok(()), Ok(())),
+            (Nu8, balance_from_nu8, coinbase_from_nu8),
+        ] {
+            assert_eq!(
+                check::sapling_value_balance_non_negative(tx, upgrade),
+                balance_rule,
+                "case {case} at {upgrade:?}",
+            );
+            assert_eq!(
+                check::coinbase_sapling_outputs_empty(tx, upgrade),
+                coinbase_rule,
+                "case {case} at {upgrade:?}",
+            );
+        }
+    }
+
+    // The rules that blocks and the mempool share check the balance first, like the Orchard
+    // rules, so they reject the coinbase transaction for its balance. These transactions are v4,
+    // which NU7 doesn't accept, so this calls the shared rules, which run before the version check.
+    let (network, nu8_height) = nu8_test_network();
+    let pre_nu8_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let shared_rules = |tx: &Transaction, height| {
+        let upgrade = NetworkUpgrade::current(&network, height);
+        super::check_structure_and_network_rules(tx, height, upgrade, &network)
+    };
+    for tx in [&deposit, &coinbase] {
+        assert_eq!(shared_rules(tx, pre_nu8_height), Ok(()));
+        assert_eq!(
+            shared_rules(tx, nu8_height),
+            Err(NegativeSaplingValueBalance)
+        );
+    }
+}
+
+/// The ZIP 219 rules run in both the block and the mempool transaction verifiers, after the
+/// consensus branch ID check.
+#[tokio::test]
+async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
+    let _init_guard = zebra_test::init();
+
+    let (network, nu8_height) = nu8_test_network();
+    let pre_nu8_height = nu8_height.previous().expect("NU8 activates above genesis");
+    let block_at = |height| super::BlockContext {
+        height,
+        time: Utc::now(),
+        network_upgrade: NetworkUpgrade::current(&network, height),
+    };
+
+    // A v4 transaction carries no consensus branch ID, so it reaches these rules at NU8 without
+    // one, and they run before the version check that rejects v4 from NU7.
+    let v4 = transactions_from_blocks(Network::Mainnet.block_iter())
+        .map(|(_, tx)| tx)
+        .find(|tx| tx.version() == 4 && tx.has_sapling_shielded_data() && !tx.is_coinbase())
+        .expect("a V4 transaction with a Sapling bundle");
+    let deposit = with_sapling_value_balance(&v4, -1);
+    assert_eq!(
+        super::check_block_context_rules(
+            &deposit,
+            &block_at(nu8_height),
+            &network,
+            &ShieldedPoolFreezes::builtin(&network)
+        ),
+        Err(TransactionError::NegativeSaplingValueBalance),
+    );
+
+    let mut state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
+    let mempool_result = timeout(
+        test_timeout(),
+        MempoolTxVerifier::new_for_tests(&network, state.clone()).oneshot(MempoolRequest {
+            transaction: Arc::new(deposit).into(),
+            height: nu8_height,
+        }),
+    )
+    .await
+    .expect("the verifier rejects the transaction without waiting");
+    assert_eq!(
+        mempool_result,
+        Err(TransactionError::NegativeSaplingValueBalance)
+    );
+    state.expect_no_requests().await;
+
+    let v4_coinbase = transactions_from_blocks(Network::Mainnet.block_iter())
+        .map(|(_, tx)| tx)
+        .find(|tx| tx.version() == 4 && tx.is_coinbase() && !tx.has_sapling_shielded_data())
+        .expect("a V4 coinbase transaction");
+    assert_eq!(
+        super::check_block_context_rules(
+            &with_sapling_output(&v4_coinbase),
+            &block_at(nu8_height),
+            &network,
+            &ShieldedPoolFreezes::builtin(&network)
+        ),
+        Err(TransactionError::CoinbaseHasSaplingOutputs),
+    );
+
+    // A deposit signed for NU7, from a peer that hasn't reached NU8 yet, fails the branch ID
+    // check, which the mempool doesn't score during the activation grace period, instead of a
+    // rule that it scores.
+    let mut v5 = v5_transactions(Network::Mainnet.block_iter())
+        .find(|tx| {
+            tx.version() == 5 && tx.has_sapling_shielded_data() && !tx.has_orchard_shielded_data()
+        })
+        .expect("a V5 transaction with only a Sapling bundle");
+    v5.set_network_upgrade(NetworkUpgrade::Nu7);
+    let nu7_deposit = with_sapling_value_balance(&v5, -1);
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &nu7_deposit,
+            nu8_height,
+            NetworkUpgrade::Nu8,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network)
+        ),
+        Err(TransactionError::WrongConsensusBranchId),
+    );
+    assert_eq!(
+        super::check_common_consensus_rules(
+            &nu7_deposit,
+            pre_nu8_height,
+            NetworkUpgrade::Nu7,
+            &network,
+            &ShieldedPoolFreezes::builtin(&network)
+        ),
+        Ok(()),
+    );
+}
+
 /// Tests that a transaction revealing the same Ironwood nullifier twice is rejected as a
 /// double-spend, and that the Ironwood and Orchard nullifier sets are checked separately.
 #[test]
@@ -511,7 +1021,12 @@ async fn mempool_request_with_missing_input_is_rejected() {
         let verifier = MempoolTxVerifier::new_for_tests(&net, state.clone());
 
         let (height, tx) = transactions_from_blocks(net.block_iter())
-            .find(|(_, tx)| !(tx.is_coinbase() || tx.inputs().is_empty()))
+            .find(|(height, tx)| {
+                let nu = NetworkUpgrade::current(&net, *height);
+                super::verify_transaction_network_upgrade(tx, nu).is_ok()
+                    && !tx.lock_time_is_time()
+                    && !(tx.is_coinbase() || tx.inputs().is_empty())
+            })
             .expect(
                 "At least one non-coinbase transaction with transparent inputs in test vectors",
             );
@@ -609,7 +1124,8 @@ async fn mempool_zip218_sapling_limit_precedes_state_and_proofs() {
             None,
         );
         let mut bytes = Vec::new();
-        data.freeze()
+        data.expect("not a v7 transaction")
+            .freeze()
             .expect("test transaction has well-formed components")
             .write(&mut bytes)
             .expect("test transaction serializes");
@@ -714,6 +1230,50 @@ async fn mempool_request_with_present_input_is_accepted() {
     assert!(
         verifier_response.is_ok(),
         "expected successful verification, got: {verifier_response:?}"
+    );
+}
+
+/// The mempool verifier rejects a transaction whose outputs are worth more than the output it
+/// spends. For mempool transactions, the fee calculation is the only check of this rule.
+#[tokio::test]
+async fn mempool_request_with_outputs_above_inputs_is_rejected() {
+    let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+    let verifier = MempoolTxVerifier::new_for_tests(&Network::Mainnet, state.clone());
+
+    let height = NetworkUpgrade::Canopy
+        .activation_height(&Network::Mainnet)
+        .expect("Canopy activation height is specified");
+    let fund_height = (height - 1).expect("fake source fund block height is too small");
+    let (input, mut output, known_utxos) = mock_transparent_transfer(
+        fund_height,
+        true,
+        0,
+        Amount::try_from(10_000).expect("valid value"),
+    );
+    output.value = Amount::try_from(10_001).expect("valid value");
+
+    let tx = Transaction::test_v4(vec![input], vec![output], LockTime::unlocked(), height);
+
+    tokio::spawn(async move {
+        for (outpoint, utxo) in known_utxos {
+            state
+                .expect_request(zebra_state::Request::UnspentBestChainUtxo(outpoint))
+                .await
+                .expect("verifier should call mock state service with correct request")
+                .respond(zebra_state::Response::UnspentBestChainUtxo(Some(utxo.utxo)));
+        }
+    });
+
+    let verifier_response = verifier
+        .oneshot(MempoolRequest {
+            transaction: std::sync::Arc::new(tx).into(),
+            height,
+        })
+        .await;
+
+    assert_eq!(
+        verifier_response.expect_err("the outputs are worth more than the input"),
+        TransactionError::IncorrectFee
     );
 }
 
@@ -1064,12 +1624,14 @@ async fn mempool_request_with_unmined_output_spends_is_accepted() {
             .await
             .expect("verifier should call mock state service with correct request")
             .respond(mempool::Response::UnspentOutput(
-                known_utxos
-                    .get(&input_outpoint)
-                    .expect("input outpoint should exist in known_utxos")
-                    .utxo
-                    .output
-                    .clone(),
+                zebra_chain::transparent::CreatedOutput::Legacy(
+                    known_utxos
+                        .get(&input_outpoint)
+                        .expect("input outpoint should exist in known_utxos")
+                        .utxo
+                        .output
+                        .clone(),
+                ),
             ));
     });
 
@@ -1199,7 +1761,9 @@ async fn block_tx_verifier_does_not_use_mempool_verified_state() {
             .expect_request(mempool::Request::AwaitOutput(input_outpoint))
             .await
             .expect("verifier should call mock state service with correct request")
-            .respond(mempool::Response::UnspentOutput(output));
+            .respond(mempool::Response::UnspentOutput(
+                zebra_chain::transparent::CreatedOutput::Legacy(output),
+            ));
     });
 
     let verifier_response = mempool_verifier
@@ -3790,6 +4354,371 @@ async fn orchard_disabling_soft_fork_accepts_orchard_actions_below_activation_he
     );
 }
 
+/// Returns the verdicts of the block and the mempool transaction verifiers on `tx` at `height`,
+/// when they apply `freezes`. Their state service panics if they call it.
+async fn verdicts_with_freezes(
+    network: &Network,
+    freezes: ShieldedPoolFreezes,
+    tx: &Arc<Transaction>,
+    height: Height,
+) -> [Result<(), TransactionError>; 2] {
+    let block = BlockTxVerifier::new(
+        network,
+        service_fn(|_| async { unreachable!("the state service should not be called") }),
+    )
+    .with_shielded_pool_freezes(freezes)
+    .oneshot(BlockRequest {
+        transaction_hash: tx.hash(),
+        transaction: tx.clone(),
+        known_utxos: Arc::new(HashMap::new()),
+        height,
+        time: DateTime::<Utc>::MAX_UTC,
+    })
+    .await
+    .map(|_response| ());
+    let mempool = MempoolTxVerifier::new_for_tests(
+        network,
+        service_fn(|_| async { unreachable!("the state service should not be called") }),
+    )
+    .with_shielded_pool_freezes(freezes)
+    .oneshot(MempoolRequest {
+        transaction: tx.clone().into(),
+        height,
+    })
+    .await
+    .map(|_response| ());
+
+    [block, mempool]
+}
+
+/// From a pool's freeze height, the block and the mempool transaction verifiers reject a
+/// transaction with a component in that pool, coinbase transactions included, before they query
+/// the state, and without penalizing the peer that sent it. Below the freeze height, and when only
+/// the other pools are frozen, the rules that blocks and the mempool share accept it.
+#[tokio::test]
+async fn shielded_pool_freeze_rejects_pool_components_in_blocks_and_mempool() {
+    use ::orchard::{bundle::Flags, ValuePool};
+    use zebra_chain::{
+        shielded_pool::ShieldedPool::{self, *},
+        transaction::arbitrary::{fake_orchard_bundle, fake_v6_transaction},
+    };
+
+    use crate::error::BlockError;
+
+    let _init_guard = zebra_test::init();
+
+    // Returns a transaction of a kind from the block test vectors, with its network and height.
+    let find = |kind: &dyn Fn(&Transaction) -> bool| {
+        test_networks::public()
+            .into_iter()
+            .find_map(|network| {
+                let found = transactions_from_blocks(network.block_iter()).find(|(_, tx)| kind(tx));
+                found.map(|(height, tx)| (network.clone(), height, tx))
+            })
+            .expect("the block test vectors have a transaction of each kind")
+    };
+    let has_sapling_outputs = |tx: &Transaction| tx.sapling_outputs().next().is_some();
+
+    // A Regtest network with NU6.3 active from height 5, and an Ironwood bundle for it.
+    let ironwood_network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu6_3: Some(5),
+        ..Default::default()
+    });
+    let ironwood_height = Height(10);
+    let ironwood_bundle = |flags| {
+        let version =
+            zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
+                zcash_protocol::consensus::BranchId::Nu6_3,
+                ValuePool::Ironwood,
+            )
+            .expect("the Ironwood pool is defined at NU6.3");
+        fake_orchard_bundle(
+            flags,
+            zcash_protocol::value::ZatBalance::zero(),
+            2,
+            1,
+            version,
+        )
+    };
+    let ironwood_spend = Arc::new(fake_v6_transaction(
+        NetworkUpgrade::Nu6_3,
+        None,
+        Some(ironwood_bundle(Flags::ENABLED)),
+    ));
+    let ironwood_coinbase = Arc::new(Transaction::test_v6_with_bundles(
+        NetworkUpgrade::Nu6_3,
+        vec![transparent::Input::Coinbase {
+            height: ironwood_height,
+            data: vec![0],
+            sequence: u32::MAX,
+        }],
+        Vec::new(),
+        LockTime::unlocked(),
+        ironwood_height,
+        None,
+        Some(ironwood_bundle(Flags::SPENDS_DISABLED)),
+    ));
+
+    // The name of the case, the pool it has a component in, and the transaction with its network
+    // and the height it is verified at.
+    let cases = [
+        (
+            "a Sapling spend",
+            Sapling,
+            find(&|tx| {
+                !tx.is_coinbase()
+                    && tx.sapling_spends_count() > 0
+                    && !tx.has_orchard_shielded_data()
+            }),
+        ),
+        (
+            "a Sapling output",
+            Sapling,
+            find(&|tx| {
+                !tx.is_coinbase()
+                    && tx.sapling_spends_count() == 0
+                    && has_sapling_outputs(tx)
+                    && !tx.has_orchard_shielded_data()
+            }),
+        ),
+        (
+            "a coinbase with a Sapling output",
+            Sapling,
+            find(&|tx| tx.is_coinbase() && has_sapling_outputs(tx)),
+        ),
+        (
+            "Orchard actions",
+            Orchard,
+            find(&|tx| {
+                !tx.is_coinbase()
+                    && tx.has_orchard_shielded_data()
+                    && !tx.has_sapling_shielded_data()
+            }),
+        ),
+        (
+            "Ironwood actions",
+            Ironwood,
+            (ironwood_network.clone(), ironwood_height, ironwood_spend),
+        ),
+        (
+            "a coinbase with Ironwood actions",
+            Ironwood,
+            (ironwood_network, ironwood_height, ironwood_coinbase),
+        ),
+    ];
+
+    for (name, pool, (network, height, tx)) in cases {
+        let frozen_from =
+            |height| ShieldedPoolFreezes::default().with_configured_height(pool, height);
+        let block = super::BlockContext {
+            height,
+            time: DateTime::<Utc>::MAX_UTC,
+            network_upgrade: NetworkUpgrade::current(&network, height),
+        };
+        let shared_rules =
+            |freezes| super::check_block_context_rules(&tx, &block, &network, &freezes);
+
+        // Frozen below, then at, the transaction's height.
+        let below = height
+            .previous()
+            .expect("the test transactions are above genesis");
+        for freeze_height in [below, height] {
+            let frozen = TransactionError::FrozenShieldedPool {
+                pool,
+                freeze_height,
+            };
+            assert_eq!(frozen.mempool_misbehavior_score(), 0, "{name}");
+            assert_eq!(
+                BlockError::Transaction(frozen.clone()).misbehavior_score(),
+                0,
+                "{name}"
+            );
+
+            let expected_mempool_verdict = if tx.is_coinbase() {
+                Err(TransactionError::CoinbaseInMempool)
+            } else {
+                Err(frozen.clone())
+            };
+            assert_eq!(
+                verdicts_with_freezes(&network, frozen_from(freeze_height), &tx, height).await,
+                [Err(frozen.clone()), expected_mempool_verdict],
+                "{name}, frozen from {freeze_height:?}",
+            );
+            assert_eq!(
+                shared_rules(frozen_from(freeze_height)),
+                Err(frozen),
+                "{name}, frozen from {freeze_height:?}",
+            );
+        }
+
+        // Frozen above the transaction's height, or not frozen.
+        let above = (height + 1).expect("the test heights are small");
+        assert_eq!(shared_rules(frozen_from(above)), Ok(()), "{name}");
+        assert_eq!(
+            shared_rules(ShieldedPoolFreezes::default()),
+            Ok(()),
+            "{name}"
+        );
+
+        // Every other pool frozen.
+        let others_frozen = ShieldedPool::ALL
+            .into_iter()
+            .filter(|other| *other != pool)
+            .fold(ShieldedPoolFreezes::default(), |freezes, other| {
+                freezes.with_configured_height(other, below)
+            });
+        assert_eq!(shared_rules(others_frozen), Ok(()), "{name}");
+    }
+}
+
+/// A transaction with no shielded component is unaffected by the freeze, and the mempool still
+/// accepts it while every pool is frozen.
+#[tokio::test]
+async fn shielded_pool_freeze_accepts_transactions_without_shielded_components() {
+    use zebra_chain::shielded_pool::ShieldedPool;
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::new_default_testnet();
+    let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+
+    let canopy_activation_height = NetworkUpgrade::Canopy
+        .activation_height(&network)
+        .expect("Canopy activation height is specified");
+    let transaction_block_height =
+        (canopy_activation_height + 10).expect("transaction block height is too large");
+    let fake_source_fund_height =
+        (transaction_block_height - 1).expect("fake source fund block height is too small");
+
+    let all_frozen = ShieldedPool::ALL
+        .into_iter()
+        .fold(ShieldedPoolFreezes::default(), |freezes, pool| {
+            freezes.with_configured_height(pool, Height(1))
+        });
+
+    // The input must exceed the output by enough to pay the ZIP-317 conventional fee, so the
+    // transaction is otherwise valid.
+    let (input, output, known_utxos) = mock_transparent_transfer(
+        fake_source_fund_height,
+        true,
+        0,
+        Amount::try_from(10001).expect("valid amount"),
+    );
+    let transaction = Transaction::test_v4(
+        vec![input],
+        vec![output],
+        LockTime::Height(block::Height(0)),
+        (transaction_block_height + 1).expect("expiry height is too large"),
+    );
+    let input_outpoint = match transaction.inputs()[0] {
+        transparent::Input::PrevOut { outpoint, .. } => outpoint,
+        transparent::Input::Coinbase { .. } => panic!("requires a non-coinbase transaction"),
+    };
+
+    let verifier = MempoolTxVerifier::new_for_tests(&network, state.clone())
+        .with_shielded_pool_freezes(all_frozen);
+
+    tokio::spawn(async move {
+        state
+            .expect_request(zebra_state::Request::UnspentBestChainUtxo(input_outpoint))
+            .await
+            .expect("verifier should call mock state service with correct request")
+            .respond(zebra_state::Response::UnspentBestChainUtxo(
+                known_utxos
+                    .get(&input_outpoint)
+                    .map(|utxo| utxo.utxo.clone()),
+            ));
+
+        state
+            .expect_request_that(|req| {
+                matches!(
+                    req,
+                    zebra_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
+                )
+            })
+            .await
+            .expect("verifier should call mock state service with correct request")
+            .respond(zebra_state::Response::ValidBestChainTipNullifiersAndAnchors);
+    });
+
+    let response = verifier
+        .oneshot(MempoolRequest {
+            transaction: Arc::new(transaction).into(),
+            height: transaction_block_height,
+        })
+        .await;
+
+    assert!(
+        response.is_ok(),
+        "a transaction without shielded components must be accepted while every pool is frozen, \
+         got: {response:?}",
+    );
+}
+
+/// The block transaction verifier fully verifies, and accepts, an Orchard transaction one block
+/// below the Orchard freeze height.
+#[tokio::test]
+async fn shielded_pool_freeze_accepts_pool_components_below_the_freeze_height() {
+    use zebra_chain::shielded_pool::ShieldedPool;
+
+    let _init_guard = zebra_test::init();
+
+    // An unmodified Orchard-only V5 transaction from the test vectors, so that its proofs are
+    // valid.
+    let network = Network::new_default_testnet();
+    let tx = v5_transactions(network.block_iter())
+        .rev()
+        .find(|transaction| {
+            transaction.inputs().is_empty()
+                && transaction.outputs().is_empty()
+                && transaction.sapling_spends().next().is_none()
+                && transaction.sapling_outputs().next().is_none()
+                && transaction.joinsplit_count() == 0
+        })
+        .expect("V5 tx with only Orchard actions");
+    let height = tx.expiry_height().expect("V5 tx has an expiry height");
+    let freezes = ShieldedPoolFreezes::default().with_configured_height(
+        ShieldedPool::Orchard,
+        (height + 1).expect("height is too large"),
+    );
+
+    // The only state request for an Orchard-only transaction verified as part of a block is the
+    // nullifier and anchor check.
+    let mut state: MockService<zebra_state::Request, zebra_state::Response, _, _> =
+        MockService::build().for_prop_tests();
+    let verifier =
+        BlockTxVerifier::new(&network, state.clone()).with_shielded_pool_freezes(freezes);
+
+    tokio::spawn(async move {
+        state
+            .expect_request_that(|req| {
+                matches!(
+                    req,
+                    zebra_state::Request::CheckBestChainTipNullifiersAndAnchors(_)
+                )
+            })
+            .await
+            .expect("verifier should call mock state service with correct request")
+            .respond(zebra_state::Response::ValidBestChainTipNullifiersAndAnchors);
+    });
+
+    let response = verifier
+        .oneshot(BlockRequest {
+            transaction_hash: tx.hash(),
+            transaction: Arc::new(tx),
+            known_utxos: Arc::new(HashMap::new()),
+            height,
+            time: DateTime::<Utc>::MAX_UTC,
+        })
+        .await;
+
+    assert!(
+        response.is_ok(),
+        "an Orchard transaction must be accepted below the Orchard freeze height, got: \
+         {response:?}",
+    );
+}
+
 /// Checks that the tx verifier handles consensus branch ids in V5 txs correctly.
 #[tokio::test]
 async fn v5_consensus_branch_ids() {
@@ -4065,40 +4994,116 @@ async fn v4_transaction_is_rejected_at_nu7_activation() {
         );
     }
 
-    // Mempool admission also rejects V4 when the next block height reaches NU7.
-    let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+    // Mempool admission also rejects V4 when the next block height reaches NU7, without loading
+    // spent UTXOs from state.
+    let mut state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
     let mempool_verifier = MempoolTxVerifier::new_for_tests(&network, state.clone());
-    let input_outpoint = match tx.inputs()[0] {
-        transparent::Input::PrevOut { outpoint, .. } => outpoint,
-        transparent::Input::Coinbase { .. } => panic!("requires a non-coinbase transaction"),
-    };
-
-    // The verifier loads the spent UTXO before dispatching on the transaction version.
-    tokio::spawn(async move {
-        state
-            .expect_request(zebra_state::Request::UnspentBestChainUtxo(input_outpoint))
-            .await
-            .expect("verifier should call mock state service with correct request")
-            .respond(zebra_state::Response::UnspentBestChainUtxo(
-                known_utxos
-                    .get(&input_outpoint)
-                    .map(|utxo| utxo.utxo.clone()),
-            ));
-    });
 
     assert_eq!(
-        mempool_verifier
-            .oneshot(MempoolRequest {
+        timeout(
+            test_timeout(),
+            mempool_verifier.oneshot(MempoolRequest {
                 transaction: tx.into(),
                 height: nu7_height,
-            })
-            .await
-            .map(|_| ()),
+            }),
+        )
+        .await
+        .expect("the verifier rejects V4 without waiting on state")
+        .map(|_| ()),
         Err(TransactionError::UnsupportedByNetworkUpgrade(
             4,
             NetworkUpgrade::Nu7
         ))
     );
+    state.expect_no_requests().await;
+}
+
+/// The mempool rejects unsupported V4 transactions at NU7 and NU8 during the shared quick checks,
+/// before querying best-chain UTXOs, waiting up to 60 seconds in `AwaitOutput`, or precomputing
+/// script sighashes.
+#[tokio::test(start_paused = true)]
+async fn mempool_rejects_unsupported_v4_before_utxo_lookup_and_await_output() {
+    use crate::BoxError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::util::BoxService;
+
+    let _init_guard = zebra_test::init();
+
+    let (network, nu8_height) = nu8_test_network();
+    let nu7_height = NetworkUpgrade::Nu7
+        .activation_height(&network)
+        .expect("NU7 activation height is configured");
+
+    for (height, expected_nu) in [
+        (nu7_height, NetworkUpgrade::Nu7),
+        (nu8_height, NetworkUpgrade::Nu8),
+    ] {
+        let (input, output, _) = mock_transparent_transfer(
+            Height(1),
+            true,
+            0,
+            Amount::try_from(10_001).expect("valid amount"),
+        );
+        let tx = Arc::new(Transaction::test_v4(
+            vec![input],
+            vec![output],
+            LockTime::unlocked(),
+            (height + 10).expect("valid expiry height"),
+        ));
+
+        let state_queries = Arc::new(AtomicUsize::new(0));
+        let state_queries_cl = state_queries.clone();
+        let state = service_fn(move |_request: zebra_state::Request| {
+            state_queries_cl.fetch_add(1, Ordering::SeqCst);
+            async { Ok::<_, BoxError>(zebra_state::Response::UnspentBestChainUtxo(None)) }
+        });
+
+        let await_output_queries = Arc::new(AtomicUsize::new(0));
+        let await_output_queries_cl = await_output_queries.clone();
+        let mempool_svc = Buffer::new(
+            BoxService::new(service_fn(move |request: mempool::Request| {
+                if matches!(request, mempool::Request::AwaitOutput(_)) {
+                    await_output_queries_cl.fetch_add(1, Ordering::SeqCst);
+                }
+                std::future::pending::<Result<mempool::Response, BoxError>>()
+            })),
+            1,
+        );
+        let (mempool_tx, mempool_rx) = tokio::sync::oneshot::channel();
+        mempool_tx
+            .send(mempool_svc)
+            .ok()
+            .expect("mempool receiver is open");
+
+        let start = tokio::time::Instant::now();
+        let result = MempoolTxVerifier::new(&network, state, mempool_rx)
+            .oneshot(MempoolRequest {
+                transaction: tx.into(),
+                height,
+            })
+            .await
+            .map(|_| ());
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            (
+                result,
+                state_queries.load(Ordering::SeqCst),
+                await_output_queries.load(Ordering::SeqCst),
+                elapsed >= super::MEMPOOL_OUTPUT_LOOKUP_TIMEOUT,
+            ),
+            (
+                Err(TransactionError::UnsupportedByNetworkUpgrade(
+                    4,
+                    expected_nu
+                )),
+                0,
+                0,
+                false,
+            ),
+            "{expected_nu:?}",
+        );
+    }
 }
 
 /// Create a mock transparent transfer to be included in a transaction.
@@ -4249,7 +5254,13 @@ fn build_signed_v4_tx_with_joinsplit_data(
 
     // Compute the sighash
     let sighash = tx
-        .sighash(network_upgrade, HashType::ALL, Arc::new(Vec::new()), None)
+        .sighash(
+            network_upgrade,
+            HashType::ALL,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            None,
+        )
         .expect("sighash computation should succeed");
 
     // Sign the sighash
@@ -4394,7 +5405,13 @@ fn modify_joinsplit_bytes_and_resign(
         .expect("modified transaction should deserialize");
     let nu = NetworkUpgrade::current(network, height);
     let sighash = modified
-        .sighash(nu, HashType::ALL, Arc::new(Vec::new()), None)
+        .sighash(
+            nu,
+            HashType::ALL,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            None,
+        )
         .expect("network upgrade should be valid for tx");
     let sig = signing_key.sign(sighash.as_ref());
     let sig_offset = tx_bytes.len() - 64;
@@ -5834,7 +6851,7 @@ fn orchard_item(
     network_upgrade: NetworkUpgrade,
 ) -> crate::primitives::halo2::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), Arc::new(Vec::new()))
         .expect("a mainnet Orchard transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .orchard_bundle()
@@ -5878,6 +6895,9 @@ tokio::task_local! {
     pub(super) static HALO2_CACHE_VERIFIER: crate::primitives::halo2::CachedVerifierService;
     /// Private Sapling cache for the current transaction-verification test.
     pub(super) static SAPLING_CACHE_VERIFIER: crate::primitives::sapling::VerifierService;
+    /// Receives `(ThreadId, rayon::current_thread_index())` from each Rayon job spawned by
+    /// `spawn_fifo_tx` during the current transaction-verification test.
+    pub(super) static PQ_OFFLOAD_THREADS: std::sync::mpsc::Sender<(std::thread::ThreadId, Option<usize>)>;
 }
 
 /// Returns a block request that mines `tx` at `height`.
@@ -6079,7 +7099,7 @@ fn sapling_item(
     network_upgrade: NetworkUpgrade,
 ) -> crate::primitives::sapling::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), Arc::new(Vec::new()))
         .expect("a mainnet Sapling transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .sapling_bundle()
@@ -6275,9 +7295,10 @@ async fn tx_with_pre_activation_branch_id_is_rejected() {
 async fn null_prevout_hash_with_other_index_is_not_coinbase() {
     let network = Network::Mainnet;
 
-    // A raw V1 transaction with one input: null prevout hash, index 5.
+    // A raw V4 transaction with one input: null prevout hash, index 5.
     let mut raw_tx = Vec::new();
-    raw_tx.extend_from_slice(&1_u32.to_le_bytes()); // version
+    raw_tx.extend_from_slice(&0x8000_0004_u32.to_le_bytes()); // overwintered V4 header
+    raw_tx.extend_from_slice(&0x892F_2085_u32.to_le_bytes()); // Sapling version group ID
     raw_tx.push(1); // input count
     raw_tx.extend_from_slice(&[0; 32]); // null prevout hash
     raw_tx.extend_from_slice(&5_u32.to_le_bytes()); // prevout index != 0xFFFFFFFF
@@ -6287,6 +7308,11 @@ async fn null_prevout_hash_with_other_index_is_not_coinbase() {
     raw_tx.extend_from_slice(&1_u64.to_le_bytes()); // value
     raw_tx.push(0); // empty lock script
     raw_tx.extend_from_slice(&0_u32.to_le_bytes()); // lock time
+    raw_tx.extend_from_slice(&0_u32.to_le_bytes()); // expiry height
+    raw_tx.extend_from_slice(&0_i64.to_le_bytes()); // valueBalanceSapling
+    raw_tx.push(0); // nSpendsSapling
+    raw_tx.push(0); // nOutputsSapling
+    raw_tx.push(0); // nJoinSplit
 
     let tx: Transaction = raw_tx
         .zcash_deserialize_into()

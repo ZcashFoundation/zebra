@@ -1,4 +1,9 @@
+pub mod cli;
+pub mod config;
 pub mod database;
+pub mod end_of_support;
+#[cfg(feature = "lightwalletd-grpc-tests")]
+pub mod lightwalletd;
 pub mod network;
 pub mod regtest;
 pub mod rpc;

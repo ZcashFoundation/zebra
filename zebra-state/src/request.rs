@@ -663,7 +663,10 @@ impl SemanticallyVerifiedBlock {
         for transaction in transactions {
             bytes += size_of_val(transaction.as_ref());
             if let Some(bundle) = transaction.transparent_bundle() {
-                bytes += size_of_val(bundle.vin.as_slice()) + size_of_val(bundle.vout.as_slice());
+                bytes += size_of_val(bundle.vin())
+                    + size_of_val(bundle.vout())
+                    + size_of_val(bundle.pq_inputs())
+                    + size_of_val(bundle.pq_outputs());
             }
         }
 
@@ -1192,6 +1195,21 @@ pub enum Request {
     /// [0]: (crate::error::ReconsiderError)
     ReconsiderBlock(block::Hash),
 
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    /// Prefers the given block over equal-work chain tips in the non-finalized state.
+    ///
+    /// Finalized blocks, known non-tip blocks, invalidated blocks, and lower-work tips succeed
+    /// without changing state. A call on the best tip keeps it ahead of equal-work tips that are
+    /// committed later. The latest call wins; the preference lasts until the preferred tip is
+    /// extended or invalidated, another call replaces it, or the node restarts.
+    ///
+    /// Returns [`Response::Precious`] with the requested hash, or a
+    /// [`PreciousError`](crate::error::PreciousError) if the block was not found or the request
+    /// could not be processed.
+    PreciousBlock(block::Hash),
+
     /// Performs contextual validation of the given block, but does not commit it to the state.
     ///
     /// Returns [`Response::ValidBlockProposal`] when successful.
@@ -1263,6 +1281,7 @@ impl Request {
             Request::KnownBlock(_) => "known_block",
             Request::InvalidateBlock(_) => "invalidate_block",
             Request::ReconsiderBlock(_) => "reconsider_block",
+            Request::PreciousBlock(_) => "precious_block",
             Request::CheckBlockProposalValidity(_) => "check_block_proposal_validity",
             Request::MiningCandidate(_) => "mining_candidate",
         }
@@ -1373,8 +1392,9 @@ pub enum ReadRequest {
     /// [`block::Height`] using `.into()`.
     BlockHeader(HashOrHeight),
 
-    /// Looks up the transparent outputs spent by the non-coinbase inputs of a
-    /// block, using a block hash or height, in the current best chain.
+    /// Looks up the transparent outputs spent by the non-coinbase legacy and
+    /// post-quantum inputs of a block, using a block hash or height, in the current
+    /// best chain.
     ///
     /// Returns
     ///
@@ -1719,6 +1739,46 @@ pub enum ReadRequest {
         max_entries: Option<usize>,
     },
 
+    /// Looks up the total balance of the post-quantum (PQ) coins locked to the provided PQ
+    /// keys, in the best chain.
+    ///
+    /// Returns [`ReadResponse::PqKeyBalance`] with the balance and the total received funds.
+    PqKeyBalance(HashSet<transparent::PqLock>),
+
+    /// Looks up the IDs of the best chain transactions that send to or spend from the
+    /// provided PQ keys, in an inclusive height range, returning at most `max_entries` of them.
+    ///
+    /// Returns [`ReadResponse::PqKeysTransactionIds`] with the transaction IDs in chain order.
+    TransactionIdsByPqKeys {
+        /// The requested PQ keys.
+        keys: HashSet<transparent::PqLock>,
+
+        /// The blocks to be queried for transactions.
+        height_range: RangeInclusive<block::Height>,
+
+        /// The maximum number of transaction IDs to return, the first ones in chain order,
+        /// or `None` for no limit. The limit bounds the finalized index scan, not just the response.
+        max_entries: Option<usize>,
+    },
+
+    /// Looks up the unspent PQ coins locked to the provided PQ keys, in the provided height
+    /// range, returning at most `max_entries` of them.
+    ///
+    /// Returns [`ReadResponse::PqKeyUtxos`] with the coins in chain order, and the IDs of the
+    /// transactions that create them.
+    UtxosByPqKeys {
+        /// The PQ keys to look up coins for.
+        keys: HashSet<transparent::PqLock>,
+
+        /// The blocks to be queried for coins.
+        height_range: RangeInclusive<block::Height>,
+
+        /// The maximum number of coins to return, or `None` for no limit.
+        ///
+        /// The limit bounds the finalized index scan, not just the response.
+        max_entries: Option<usize>,
+    },
+
     /// Contextually validates anchors and nullifiers of a transaction on the best chain
     ///
     /// Returns [`ReadResponse::ValidBestChainTipNullifiersAndAnchors`].
@@ -1857,6 +1917,9 @@ impl ReadRequest {
             ReadRequest::AddressBalance { .. } => "address_balance",
             ReadRequest::TransactionIdsByAddresses { .. } => "transaction_ids_by_addresses",
             ReadRequest::UtxosByAddresses { .. } => "utxos_by_addresses",
+            ReadRequest::PqKeyBalance(_) => "pq_key_balance",
+            ReadRequest::TransactionIdsByPqKeys { .. } => "transaction_ids_by_pq_keys",
+            ReadRequest::UtxosByPqKeys { .. } => "utxos_by_pq_keys",
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
                 "best_chain_tip_nullifiers_anchors"
             }
@@ -1929,6 +1992,7 @@ impl TryFrom<Request> for ReadRequest {
             | Request::CommitContextuallyVerifiedBlock(_)
             | Request::CommitCheckpointVerifiedBlock(_)
             | Request::InvalidateBlock(_)
+            | Request::PreciousBlock(_)
             | Request::ReconsiderBlock(_)
             | Request::MiningCandidate(_) => Err("ReadService does not write blocks"),
 

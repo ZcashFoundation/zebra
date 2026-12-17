@@ -258,7 +258,7 @@ fn nu7_semantic_block_ironwood_proof_and_signatures() {
                             .unwrap(),
                     );
                     let sighash = provisional
-                        .sighasher(nu, Arc::new(vec![output(10_000)]))
+                        .sighasher(nu, Arc::new(vec![output(10_000)]), Arc::new(Vec::new()))
                         .unwrap()
                         .sighash(HashType::ALL, None);
                     ironwood_transaction(
@@ -290,12 +290,20 @@ fn nu7_semantic_block_ironwood_proof_and_signatures() {
         }
 
         let bundle = activation_tx
-            .sighasher(NetworkUpgrade::Nu7, Arc::new(vec![output(10_000)]))
+            .sighasher(
+                NetworkUpgrade::Nu7,
+                Arc::new(vec![output(10_000)]),
+                Arc::new(Vec::new()),
+            )
             .unwrap()
             .ironwood_bundle()
             .unwrap();
         let stale_bundle = before_tx
-            .sighasher(NetworkUpgrade::Nu6_3, Arc::new(vec![output(10_000)]))
+            .sighasher(
+                NetworkUpgrade::Nu6_3,
+                Arc::new(vec![output(10_000)]),
+                Arc::new(Vec::new()),
+            )
             .unwrap()
             .ironwood_bundle()
             .unwrap();

@@ -522,3 +522,41 @@ fn compact_transactions_have_a_minimum_size() {
     response.extend_from_slice(&empty_v1);
     assert_too_small(BlockTransactions::zcash_deserialize(response.as_slice()));
 }
+
+/// The smallest V7 coinbase transaction ([ZIP 248]) is smaller than every transaction of an
+/// earlier version. A compact announcement and a recovery response that hold it are not rejected
+/// for the size of their transactions.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+#[test]
+fn compact_messages_accept_the_smallest_v7_coinbase() {
+    use zebra_chain::{
+        parameters::{testnet::ConfiguredActivationHeights, Network},
+        transaction::{MIN_TRANSPARENT_TX_SIZE, MIN_TX_SIZE},
+    };
+
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu8: Some(10),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let coinbase = Transaction::smallest_v7_coinbase(&network, block::Height(10)).unwrap();
+    let size = u64::try_from(coinbase.zcash_serialized_size()).unwrap();
+    assert_eq!(size, MIN_TX_SIZE);
+    assert!(size < MIN_TRANSPARENT_TX_SIZE);
+
+    let mut block = fixture();
+    block.transactions = vec![Arc::new(coinbase)];
+    Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+
+    let compact = CompactBlock::from_block(&block, 15).unwrap();
+    let announcement = compact.zcash_serialize_to_vec().unwrap();
+    let parsed = CompactBlock::zcash_deserialize(announcement.as_slice()).unwrap();
+    assert_eq!(parsed.prefilled, compact.prefilled);
+
+    let recovery = response(&block, &[0]).zcash_serialize_to_vec().unwrap();
+    let parsed = BlockTransactions::zcash_deserialize(recovery.as_slice()).unwrap();
+    assert_eq!(parsed.transactions, block.transactions);
+}

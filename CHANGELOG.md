@@ -5,6 +5,97 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [Zebra 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) - 2026-12-16
+
+### Fixed
+
+- Fixed initial peer selection to prioritize custom seed entries over built-in DNS results and cached peers. Zebra prefers the network's default P2P port within each group.
+- Fixed the end of support warning and halt messages to give the last supported Mainnet block instead of the estimated release height.
+- Fixed a startup issue where addresses Zebra had never reached could displace responsive peers in the cache.
+
+## [Zebra 8.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0) - 2026-12-15
+
+### Network Upgrade
+
+- Scheduled Mainnet NU8 at block 3,685,000. Upgrade before that block to follow Mainnet. The 8% ZCG funding stream moves to the Future Dev and Legal Defense Fund Lockbox, and the Deferred lockbox continues receiving 12%. If your miner address has only a Sapling receiver, configure a transparent or Orchard receiver before restarting.
+
+### Added
+
+- Added `preciousblock` to prefer a known non-finalized tip among equal-work chains, with the last call winning and preferences lost on restart.
+- Added the `consensus.shielded_pool_freeze_heights` config, which adopts a shielded pool freeze from a freeze announcement under the draft ZIP "Emergency Freeze of Shielded Pools". Zebra checks its stored blocks against the freeze heights at startup, and `getblockchaininfo` reports them. See the [Shielded Pool Freezes](https://zebra.zfnd.org/user/shielded-pool-freeze.html) page.
+- Allowed post-quantum transparent inputs in the mempool to spend unmined post-quantum outputs per ZIP 273.
+- Added mining to a post-quantum (PQ) receiver, such as a Bonsai key: from NU8, block templates pay the PQ receiver of `mining.miner_address` with a PQ output in the V7 coinbase transaction when the address has no Orchard receiver that the coinbase can pay. Zebra refuses to start with an address whose only payable receiver is a PQ receiver on a network with no NU8 activation height.
+
+### Changed
+
+- Rejected unsupported transaction versions in the mempool before UTXO lookups or output waits, avoided penalizing lagging pre-NU6.3 peers during the activation grace window, and scored peer misbehaviour for internal double-spends, oversized expiry heights, miner fee overflows, and unsupported transaction versions in blocks. An early-relayed compact block that fails one of these checks uses up the relaying peer's one unscored failure for its parent block, as other transaction failures do.
+- Rejected unmined transactions above 320,000 serialized bytes from the mempool as non-standard ([ZIP 273](https://zips.z.cash/zip-0273)), without penalizing peers. Blocks up to 2,000,000 bytes remain valid.
+- Counted one ZIP 317 logical action per 800 post-quantum input bytes instead of 160 in mempool relay, mempool eviction, and `getblocktemplate` transaction selection, from NU8 ([ZIP 273](https://zips.z.cash/zip-0273), [ZIP 317](https://zips.z.cash/zip-0317) Revision 3, [zcash/zips#1559](https://github.com/zcash/zips/pull/1559)). A single-key post-quantum spend now needs a fee of 4,000 zatoshis instead of 20,000, so wallet spends that pay 10,000 zatoshis are no longer rejected as unpaid.
+- Updated the pinned zcashd-compat sidecar to [`zebra-compat-v1.4.0`](https://github.com/ZcashFoundation/zcashd/releases/tag/zebra-compat-v1.4.0), which follows the NU8 network upgrade. Earlier sidecar builds cannot follow Testnet past NU8 at height 4,726,000, or Mainnet past NU8 at height 3,685,000. `zcashd_source = "embedded"` and the installer's `split-binary` mode now download this build.
+- This release stops around 12 January 2027, 19:00 UTC, after Mainnet block 3,777,123, which is after NU8 activates at block 3,685,000. It logs an end of support warning for the last 7 days, from about 5 January 2027 (after block 3,752,931). Upgrade to the next release before it stops.
+
+### Fixed
+
+- Fixed `getblocksubsidy` to return `"fundingstreams": []` when no direct funding streams are active, so mining pools can always iterate the field.
+- Fixed address parsing to reject Sapling, TEX and unified addresses whose Bech32 or Bech32m encoding has invalid padding, as ZIP 173, ZIP 316 and ZIP 320 require. This applies to `mining.miner_address` and to RPCs such as `z_validateaddress`.
+
+### Security
+
+- Fixed a denial of service where one request with a very long address string could keep a node thread busy for minutes or hours. It affected the built-in lightwalletd gRPC server, which needs no authentication, and the `validateaddress`, `z_validateaddress`, `z_converttex`, `generatetoaddress`, `getaddressbalance`, `getaddresstxids` and `getaddressutxos` RPCs ([GHSA-7vxv-9632-vrcj](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-7vxv-9632-vrcj)).
+
+## [Zebra 8.0.0-rc.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) - 2026-12-11
+
+### Changed
+
+- From NU8 activation, mempool relay, mempool eviction, and `getblocktemplate` transaction selection apply [ZIP 317](https://zips.z.cash/zip-0317) Revision 3 ([zcash/zips#1553](https://github.com/zcash/zips/pull/1553)): transparent input logical actions divide by 160 bytes instead of 150 across all transaction versions, and V7 legacy transparent inputs ([ZIP 248](https://zips.z.cash/zip-0248)) include their 2-byte `TransparentSighashInfo`. A single-key post-quantum spend ([ZIP 273](https://zips.z.cash/zip-0273)) now counts 50 logical actions instead of 53.
+- Accepted the all-uppercase form of the Bech32 and Bech32m Sapling, TEX and Unified Address strings that `validateaddress`, `z_validateaddress` and the `mining.miner_address` setting already accept. Mixed-case strings are still rejected. These also now parse a Revision 0 Unified Address that holds a post-quantum P2SH receiver beside an Orchard receiver.
+
+### Fixed
+
+- Rejected trailing bytes after a transaction in `sendrawtransaction` and lightwalletd `SendTransaction` with deserialization error code `-22` instead of silently dropping them.
+- Fixed the authorizing data commitment of V7 transactions that spend transparent or post-quantum inputs, which [ZIP 248](https://zips.z.cash/zip-0248) now hashes under the `ZTxAuthTransH_v7` personalization. Their `authdigest` changes in `getrawtransaction`, `getblock` and `getblocktemplate`, and so do the block commitments of the NU8 blocks that contain them. NU8 is already active on Testnet, and Zebra 8.0.0-rc.0 rejects the first NU8 block that holds such a transaction and follows a separate chain from there, so upgrade from 8.0.0-rc.0. Testnet nodes that ran Zebra 7.x or 8.0.0-rc.0 past NU8 activation may need to delete their Testnet state and resync. This release still stops running on Mainnet after block 3,680,355, about 15 December.
+- Fixed a node abort when `invalidateblock` removes a block at or below the height where its chain last forked.
+
+## [Zebra 8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) - 2026-12-10
+
+### Network Upgrade
+
+- Scheduled NU8 ([ZIP 280](https://zips.z.cash/zip-0280)) on public Testnet at block 4,726,000. Upgrade before this height to follow Testnet. NU8 activates V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) with explicit fees ([ZIP 2002](https://zips.z.cash/zip-2002)), post-quantum transparent spends ([ZIP 273](https://zips.z.cash/zip-0273) and [ZIP 274](https://zips.z.cash/zip-0274)), the removal of value from circulation ([ZIP 233](https://zips.z.cash/zip-0233)), and the closing of the Sapling pool to new value ([ZIP 219](https://zips.z.cash/zip-0219)). If your public Testnet configuration pins the previous activation schedule, remove the explicit activation table to inherit the updated defaults. If your mining address has only a Sapling receiver, configure a transparent or Orchard receiver before restarting. The zcashd-compat sidecar does not support NU8, so its `zcashd` stops following Testnet at this height ([#12819](https://github.com/ZcashFoundation/zebra/issues/12819)).
+
+### Breaking Changes
+
+- On a network with an NU8 activation height, Zebra refuses to start if `mining.miner_address` is a Sapling address, or a Unified Address with no Orchard or transparent receiver, even before NU8 activates. From NU8, the draft [ZIP 219](https://zips.z.cash/zip-0219) closes the Sapling pool to coinbase outputs, so block templates no longer pay a Sapling receiver. A Unified Address is paid at its Orchard receiver, into the Ironwood pool, or else at its transparent receiver, where `mining.miner_memo` has no effect. Use a Unified Address with an Orchard receiver to keep mining to a shielded address.
+- Changed block templates to have a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8. It has no transparent input: its coinbase bundle has the block height and the miner data. Update mining software that reads `coinbasetxn.data` to parse V7 transactions from NU8, and software that finds coinbase transactions by `vin[0].coinbase` in `getblock` or `getrawtransaction` to use the new `coinbase` object of the transaction.
+
+### Added
+
+- Added the draft [ZIP 219](https://zips.z.cash/zip-0219) consensus rules, which close the Sapling pool to new value: from NU8, Zebra rejects transactions with a negative Sapling value balance, and coinbase transactions with Sapling outputs, in blocks and in the mempool.
+- Added `valuePoolDeltas` and `coinbase` to the V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) in `getrawtransaction` and verbose `getblock`. A V7 coinbase transaction has an empty `vin`, and its `coinbase` object has the block height, block subsidy, lockbox deposits and miner data.
+- Added the Future Dev and Legal Defense Fund (FDLDF) lockbox ([ZIP 1018](https://zips.z.cash/zip-1018)) to custom networks. Their funding streams accept a `FutureDevAndLegalDefenseFund` receiver without addresses, Zebra tracks the lockbox balance, and V7 coinbase templates include the deposits.
+- Reported the FDLDF lockbox balance in getblockchaininfo and verbose getblock, and its per-block contribution in getblocksubsidy.
+- Added verification of post-quantum (PQ) transparent spends ([ZIP 273](https://zips.z.cash/zip-0273)) with Bonsai signatures ([ZIP 274](https://zips.z.cash/zip-0274)) from NU8, in blocks and in the mempool. Verbose `getrawtransaction` and `getblock` list PQ inputs and outputs in `pqvin` and `pqvout`, and `getaddressbalance`, `getaddresstxids` and `getaddressutxos` accept PQ lookup strings beside transparent addresses. `z_validateaddress` reports a Unified Address with a PQ receiver as valid. Two parts of the ZIP 273 relay policy are not applied yet: the mempool does not accept a PQ input that spends an output of an unmined transaction, so a wallet has to wait for the first PQ payment to be mined before it spends its output, and it has no 320,000-byte limit on the size of a transaction.
+- Added V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8, in blocks and in the mempool, including transactions that remove value from circulation ([ZIP 233](https://zips.z.cash/zip-0233)).
+
+### Changed
+
+- The mempool applies relay policy to post-quantum (PQ) transparent spends from NU8: it rejects a PQ input script above 166,912 bytes and a PQ output below 57 zatoshis as non-standard, and counts the signature checks of PQ inputs in the 4,000-sigop limit, also for a transaction without legacy inputs. The legacy scriptSig size and push-only limits do not apply to PQ inputs. The ZIP 317 conventional fee counts PQ inputs and outputs, so a single-key PQ spend pays for 53 logical actions.
+- Upgraded the state database format to v30, which stores the Future Dev and Legal Defense Fund (FDLDF) lockbox balance and post-quantum transparent coins. Zebra moves an existing v29 state to `state/v30` on first start, without a resync. Downgrading is not supported: earlier releases can't use the v30 state, so we advise backing up the v29 state before upgrading. Upgrading directly from Zebra 6.x needs a full resync. Upgrade programs that read the database directly, such as Zaino and Zallet, together with Zebra.
+- The mempool no longer penalizes a peer that relays a transaction with the consensus branch ID of a later network upgrade that has no activation height on this network, such as NU8 on Mainnet, because another node can activate it before this release does.
+- This release stops around 15 December 2026, 19:00 UTC, after Mainnet block 3,680,355, about a day after 7.3.0. It logs an end of support warning for the last day, from about 14 December (after block 3,676,899). Upgrade to the next release before it stops.
+- Zebra advertises network protocol version 170200, and from NU8 it disconnects peers below 170200 on Testnet and 170210 on Mainnet, as [ZIP 280](https://zips.z.cash/zip-0280) specifies.
+
+### Fixed
+
+- Re-added and dialed initial peers when a node stays without established outbound connections for the recovery interval, even if unreachable gossiped peers are still ready or being dialed.
+- Preserved the original error code and message when `generate` or `generatetoaddress` fails in its internal `getblocktemplate` or `submitblock` call, instead of returning code -1 with a formatted `ErrorObject` string.
+- Reported the finalized FD-LDF lockbox balance in `state.finalized.value_pool.fdldf` and included it in `state.finalized.chain_supply.total`.
+- Fixed `getaddressbalance`, `getaddresstxids` and `getaddressutxos` returning balances, transactions or outputs of a fork that Zebra dropped during the request ([#12788](https://github.com/ZcashFoundation/zebra/pull/12788)).
+- `invalidateblock` and `reconsiderblock` no longer reply before other RPC methods can see the new chain tip and balances ([#12802](https://github.com/ZcashFoundation/zebra/pull/12802)).
+
+### Security
+
+- Updated `serde_json` to 1.0.157 to fix RUSTSEC-2026-0649 and RUSTSEC-2026-0650. The second one let a client that is allowed to call the JSON-RPC server crash Zebra with a crafted request ([#12768](https://github.com/ZcashFoundation/zebra/pull/12768)).
+
 ## [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0) - 2026-12-07
 
 ### Added

@@ -13,7 +13,7 @@ use tower::util::ServiceExt;
 use zebra_chain::{
     block,
     chain_tip::ChainTip,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkKind, NetworkUpgrade},
     serialization::{BytesInDisplayOrder, ZcashSerialize},
     subtree::NoteCommitmentSubtreeIndex,
     transaction, transparent,
@@ -911,7 +911,12 @@ where
             )));
         }
 
-        if address.address.parse::<transparent::Address>().is_err() {
+        // A lookup string for any network passes through: `getaddressbalance` checks its
+        // network, as it does for `GetTaddressBalance`. Parsing it here bounds its length, so
+        // the buffered strings stay bounded too.
+        if address.address.parse::<transparent::Address>().is_err()
+            && !is_lookup_string(&address.address)
+        {
             return Err(Status::invalid_argument("invalid transparent address"));
         }
 
@@ -919,6 +924,17 @@ where
     }
 
     Ok(addresses)
+}
+
+/// Returns `true` if `address` is a valid post-quantum lookup string for any network.
+fn is_lookup_string(address: &str) -> bool {
+    [
+        NetworkKind::Mainnet,
+        NetworkKind::Testnet,
+        NetworkKind::Regtest,
+    ]
+    .into_iter()
+    .any(|network| transparent::pq_address::parse(address, network).is_ok())
 }
 
 /// Returns an error if there are too many addresses in a single request.
@@ -1212,6 +1228,56 @@ mod tests {
             2,
             "the server must stop reading at the first invalid address",
         );
+    }
+
+    /// A streamed lookup string reaches `getaddressbalance`, as it does through
+    /// `GetTaddressBalance`.
+    #[tokio::test]
+    async fn streamed_addresses_accept_lookup_strings() {
+        let _init_guard = zebra_test::init();
+
+        let lookup = transparent::pq_address::encode(
+            zebra_chain::parameters::NetworkKind::Regtest,
+            1,
+            &[7; 32],
+        );
+        let valid = "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd".to_string();
+        let addresses = futures::stream::iter(
+            [valid.clone(), lookup.clone()].map(|address| Ok(Address { address })),
+        );
+
+        let collected = collect_streamed_addresses(Box::pin(addresses))
+            .await
+            .expect("a lookup string must reach the address RPC");
+
+        assert_eq!(collected, vec![valid, lookup]);
+    }
+
+    /// A streamed string with a lookup prefix must parse as a lookup string, so a client can't
+    /// make the server buffer long strings.
+    #[tokio::test]
+    async fn streamed_addresses_reject_invalid_lookup_strings() {
+        let _init_guard = zebra_test::init();
+
+        let lookup = transparent::pq_address::encode(
+            zebra_chain::parameters::NetworkKind::Regtest,
+            1,
+            &[7; 32],
+        );
+        let too_long = format!(
+            "{lookup}{}",
+            "q".repeat(transparent::pq_address::MAX_LENGTH)
+        );
+        let bad_checksum = format!("{}q", &lookup[..lookup.len() - 1]);
+
+        for address in [too_long, bad_checksum] {
+            let addresses = futures::stream::iter([Ok(Address { address })]);
+            let status = collect_streamed_addresses(Box::pin(addresses))
+                .await
+                .expect_err("an invalid lookup string must be rejected");
+
+            assert_eq!(status.code(), Code::InvalidArgument);
+        }
     }
 
     /// The streamed address count is bounded, so a client can't buffer without limit.

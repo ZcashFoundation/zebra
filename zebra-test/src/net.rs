@@ -16,7 +16,7 @@ const SKIP_IPV6_TESTS: &str = "SKIP_IPV6_TESTS";
 /// Should we skip Zebra tests which need reliable, fast network connectivity?
 #[deprecated(
     note = "Zebra's default tests only use localhost. Tests that need public peers belong in \
-            the `e2e::` tier, which the default Nextest profile doesn't run."
+            the `live::` tier, which the default Nextest profile doesn't run."
 )]
 #[allow(clippy::print_stderr)]
 pub fn zebra_skip_network_tests() -> bool {

@@ -99,8 +99,14 @@ proptest! {
     fn transparent_presence_matches_accessors(tx in any::<Transaction>()) {
         let _init_guard = zebra_test::init();
 
-        prop_assert_eq!(tx.has_transparent_inputs(), !tx.inputs().is_empty());
-        prop_assert_eq!(tx.has_transparent_outputs(), !tx.outputs().is_empty());
+        prop_assert_eq!(
+            tx.has_transparent_inputs(),
+            !tx.inputs().is_empty() || !tx.pq_inputs().is_empty()
+        );
+        prop_assert_eq!(
+            tx.has_transparent_outputs(),
+            !tx.outputs().is_empty() || !tx.pq_outputs().is_empty()
+        );
     }
 
     #[test]

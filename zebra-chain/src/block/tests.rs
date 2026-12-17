@@ -10,4 +10,6 @@ mod preallocate;
 #[cfg(test)]
 mod prop;
 #[cfg(test)]
-mod vectors;
+mod v7_coinbase;
+#[cfg(test)]
+pub(crate) mod vectors;

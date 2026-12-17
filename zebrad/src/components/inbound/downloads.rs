@@ -307,9 +307,12 @@ pub(crate) fn is_later_validation_failure(
             VerifyBlockError::Block { source } => matches!(
                 source,
                 BlockError::TooManyTransparentSignatureOperations { .. }
+                    | BlockError::SummingMinerFees { .. }
                     // Only the miner fee check returns these subsidy errors as block errors.
                     | BlockError::Transaction(TransactionError::Subsidy(
-                        SubsidyError::InvalidMinerFees | SubsidyError::Overflow
+                        SubsidyError::InvalidMinerFees
+                            | SubsidyError::Overflow
+                            | SubsidyError::CoinbaseFeesMismatch
                     ))
             ),
             VerifyBlockError::Commit(error) => !error.is_auth_commitment_mismatch(),

@@ -214,7 +214,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-find-cached-disks.yml
-    if: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) || (inputs.saves_to_disk || inputs.force_save_to_disk) }}
+    if: ${{ inputs.needs_zebra_state || inputs.needs_lwd_state || inputs.saves_to_disk || inputs.force_save_to_disk }}
     with:
       environment: ${{ needs.determine-environment.outputs.environment }}
       network: ${{ inputs.network || vars.ZCASH_NETWORK }}
@@ -483,7 +483,7 @@ jobs:
       # with that status.
       # (`docker wait` can also wait for multiple containers, but we only ever wait for a single container.)
       #
-      # The `failure-issue` job in zfnd-ci-integration-tests-gcp.yml finds this step by its
+      # The `failure-issue` job in tests-e2e.yml finds this step by its
       # `Result of ` name prefix to tell a failed test from a failed setup step.
       #
       # `ssh` exits 255 when it cannot connect or loses the connection, and the remote command
@@ -630,7 +630,7 @@ jobs:
     runs-on: ubuntu-26.04
     needs: [ determine-environment, test-result ]
     environment: ${{ needs.determine-environment.outputs.environment }}
-    if: ${{ needs.test-result.result == 'success' && startsWith(inputs.test_id, 'generate-checkpoints-') }}
+    if: ${{ startsWith(inputs.test_id, 'generate-checkpoints-') }}
     env:
       TEST_ID: ${{ inputs.test_id }}
       GCP_ZONE: ${{ needs.test-result.outputs.instance_zone }}
@@ -693,11 +693,8 @@ jobs:
     runs-on: ubuntu-26.04
     needs: [ determine-environment, test-result ]
     environment: ${{ needs.determine-environment.outputs.environment }}
-    # We run exactly one of without-cached-state or with-cached-state, and we always skip the other one.
-    # Normally, if a job is skipped, all the jobs that depend on it are also skipped.
-    # So we need to override the default success() check to make this job run.
-    #! Only create disk images when the test-result job succeeded
-    if: ${{ needs.test-result.result == 'success' && (inputs.saves_to_disk || inputs.force_save_to_disk) }}
+    # The implicit success() check only creates disk images when the test-result job succeeded.
+    if: ${{ inputs.saves_to_disk || inputs.force_save_to_disk }}
     env:
       STATE_VERSION: ${{ needs.test-result.outputs.state_version }}
       CACHED_DISK_NAME: ${{ needs.test-result.outputs.cached_disk_name }}
@@ -1153,8 +1150,8 @@ jobs:
   deployment-success:
     name: Integration test deployment success
     runs-on: ubuntu-26.04
-    # Always run this job to check the status of dependent jobs
-    if: always()
+    # Run this job even when a dependent job fails, to report its status
+    if: ${{ !cancelled() }}
     needs:
       # determine-environment resolves the resource names and can fail on its own
       # guards, so it is reported directly rather than through the jobs it skips.

@@ -19,6 +19,7 @@ use zebra_test::prelude::*;
 
 use crate::{
     arbitrary::Prepare,
+    error::PreciousError,
     service::{
         finalized_state::{calculate_deferred_pool_balance_change, FinalizedState},
         non_finalized_state::{Chain, NonFinalizedState, MIN_DURATION_BETWEEN_BACKUP_UPDATES},
@@ -494,6 +495,55 @@ fn invalidating_same_height_fork_tips_is_idempotent() {
     assert!(best_chain.contains_block_hash(block1.hash()));
     assert!(!best_chain.contains_block_hash(block2a.hash()));
     assert!(!best_chain.contains_block_hash(block2b.hash()));
+}
+
+/// Regression test: invalidating a block at or below the height where its chain last forked must
+/// keep `last_fork_height` at or below the shortened chain's tip instead of leaving it one block
+/// above the tip and panicking during progress-bar updates.
+#[test]
+fn invalidating_block_at_fork_height_keeps_fork_height_in_chain() {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let block1: Arc<Block> = Arc::new(network.test_block(653599, 583999).unwrap());
+    let block2 = block1.make_fake_child().set_work(10);
+    let block3a = block2.make_fake_child().set_work(10);
+    // The fork has more work, so it is the best chain, which `invalidate_block` shortens.
+    let block3b = block2.make_fake_child().set_work(11);
+
+    let (mut state, finalized_state) = new_invalidate_test_state(&network);
+    for block in [&block1, &block2, &block3a, &block3b] {
+        if state.chain_count() == 0 {
+            state
+                .commit_new_chain(block.clone().prepare(), &finalized_state)
+                .expect("fake root block should commit");
+        } else {
+            state
+                .commit_block(block.clone().prepare(), &finalized_state)
+                .expect("fake block should extend or fork the chain");
+        }
+    }
+
+    let best_chain = state.best_chain().expect("two chains were committed");
+    assert_eq!(best_chain.non_finalized_tip_hash(), block3b.hash());
+    assert_eq!(
+        best_chain.recent_fork_height(),
+        block2.coinbase_height(),
+        "the best chain forked from the first chain at block2"
+    );
+
+    state
+        .invalidate_block(block2.hash())
+        .expect("block2 is in a non-finalized chain and is not its root");
+
+    let best_chain = state.best_chain().expect("block1 remains");
+    assert_eq!(best_chain.non_finalized_tip_hash(), block1.hash());
+    assert_eq!(
+        best_chain.recent_fork_height(),
+        block1.coinbase_height(),
+        "the shortened chain's fork height should be its new tip, not the removed block"
+    );
+    assert_eq!(best_chain.recent_fork_length(), Some(0));
 }
 
 /// Regression test for https://github.com/ZcashFoundation/zebra/issues/10586.
@@ -1738,6 +1788,252 @@ fn nsm_subsidy_tracks_the_nsm_value_balance() -> Result<()> {
     Ok(())
 }
 
+/// Builds a state with two equal-work tips, `first` received before `second`.
+fn precious_test_forks() -> (NonFinalizedState, FinalizedState, [Arc<Block>; 3]) {
+    let network = Network::Mainnet;
+    let root: Arc<Block> = Arc::new(network.test_block(653599, 583999).unwrap());
+    let first = root
+        .make_fake_child()
+        .set_work(10)
+        .set_block_commitment([1; 32]);
+    let second = root
+        .make_fake_child()
+        .set_work(10)
+        .set_block_commitment([2; 32]);
+    let (mut state, finalized_state) = new_invalidate_test_state(&network);
+    state
+        .commit_new_chain(root.clone().prepare(), &finalized_state)
+        .unwrap();
+    let received = std::time::Instant::now();
+    for (block, delay) in [(&first, 0), (&second, 1)] {
+        let mut prepared = block.clone().prepare();
+        prepared.received_time = Some(received + Duration::from_secs(delay));
+        state.commit_block(prepared, &finalized_state).unwrap();
+    }
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+    (state, finalized_state, [root, first, second])
+}
+
+/// `preciousblock` switches between equal-work tips and the latest call wins. A repeated call
+/// changes nothing, and a snapshot taken before the calls keeps its best tip.
+#[test]
+fn precious_block_switches_equal_work_tips() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    let snapshot = state.clone();
+
+    for tip in [&first, &second, &first, &second] {
+        assert_eq!(
+            state
+                .precious_block(tip.hash(), &finalized_state.db)
+                .unwrap(),
+            tip.hash()
+        );
+        assert_eq!(state.best_tip().unwrap().1, tip.hash());
+        assert_eq!(state.chain_count(), 2);
+    }
+    assert_eq!(snapshot.best_tip().unwrap().1, first.hash());
+
+    let before = state.clone();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    assert!(
+        state.eq_internal_state(&before),
+        "repeating the latest call must not change the state"
+    );
+}
+
+/// A preference loses to a chain with more work, and a call on a tip with less work than the
+/// best tip changes nothing.
+#[test]
+fn precious_block_never_overrides_more_work() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    let child = first.make_fake_child().set_work(10).prepare();
+
+    let mut preferred = state.clone();
+    preferred
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    preferred
+        .commit_block(child.clone(), &finalized_state)
+        .unwrap();
+    assert_eq!(preferred.best_tip().unwrap().1, child.hash);
+
+    state.commit_block(child.clone(), &finalized_state).unwrap();
+    let before = state.clone();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    assert!(
+        state.eq_internal_state(&before),
+        "a lower-work call must not store a preference"
+    );
+}
+
+/// Extending or forking a preferred chain drops its preference.
+#[test]
+fn precious_block_preference_drops_on_push_and_fork() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [root, first, second]) = precious_test_forks();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    let precious = state.best_chain().unwrap();
+    assert!(precious.is_precious);
+    for hash in [root.hash(), second.hash()] {
+        assert!(!precious.fork(hash).unwrap().is_precious);
+    }
+
+    let first_child = first.make_fake_child().set_work(10);
+    let second_child = second.make_fake_child().set_work(10);
+    let received = std::time::Instant::now();
+    for (block, delay) in [(&first_child, 0), (&second_child, 1)] {
+        let mut prepared = block.clone().prepare();
+        prepared.received_time = Some(received + Duration::from_secs(delay));
+        state.commit_block(prepared, &finalized_state).unwrap();
+    }
+    assert!(state.chain_iter().all(|chain| !chain.is_precious));
+    assert_eq!(state.best_tip().unwrap().1, first_child.hash());
+}
+
+/// A later call drops the earlier preference, so it can't come back when the latest preferred
+/// tip is extended and rolled back. A call on the invalidated block then changes nothing.
+#[test]
+fn precious_block_drops_superseded_preferences() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    for tip in [&second, &first] {
+        state
+            .precious_block(tip.hash(), &finalized_state.db)
+            .unwrap();
+    }
+    assert_eq!(
+        state.chain_iter().filter(|chain| chain.is_precious).count(),
+        1,
+        "only the latest preference is kept"
+    );
+
+    let child = first.make_fake_child().set_work(10);
+    state
+        .commit_block(child.clone().prepare(), &finalized_state)
+        .unwrap();
+    state.invalidate_block(child.hash()).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+
+    let before = state.clone();
+    assert_eq!(
+        state
+            .precious_block(child.hash(), &finalized_state.db)
+            .unwrap(),
+        child.hash()
+    );
+    assert!(state.eq_internal_state(&before));
+}
+
+/// A call on the best tip drops an earlier preference for another tip, so that preference can't
+/// win once the best tip is rolled back to an equal-work tip.
+#[test]
+fn precious_block_on_best_tip_drops_earlier_preference() {
+    let _init_guard = zebra_test::init();
+    let (mut state, finalized_state, [_, first, second]) = precious_test_forks();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+
+    let child = first.make_fake_child().set_work(10);
+    state
+        .commit_block(child.clone().prepare(), &finalized_state)
+        .unwrap();
+    assert_eq!(state.best_tip().unwrap().1, child.hash());
+    state
+        .precious_block(child.hash(), &finalized_state.db)
+        .unwrap();
+    let precious_tips: Vec<_> = state
+        .chain_iter()
+        .filter(|chain| chain.is_precious)
+        .map(|chain| chain.non_finalized_tip_hash())
+        .collect();
+    assert_eq!(precious_tips, [child.hash()]);
+
+    state.invalidate_block(child.hash()).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, first.hash());
+}
+
+/// A call on the best tip keeps it ahead of equal-work tips that were received earlier, but are
+/// committed or reconsidered after the call.
+#[test]
+fn precious_block_on_best_tip_beats_later_commits_and_reconsiders() {
+    let _init_guard = zebra_test::init();
+    let received_first = std::time::Instant::now();
+    let (mut state, finalized_state, [root, first, second]) = precious_test_forks();
+
+    let mut committed_late = root
+        .make_fake_child()
+        .set_work(10)
+        .set_block_commitment([3; 32])
+        .prepare();
+    committed_late.received_time = Some(received_first);
+    let mut late_commit = state.clone();
+    late_commit
+        .precious_block(first.hash(), &finalized_state.db)
+        .unwrap();
+    late_commit
+        .commit_block(committed_late, &finalized_state)
+        .unwrap();
+    assert_eq!(late_commit.best_tip().unwrap().1, first.hash());
+
+    state.invalidate_block(first.hash()).unwrap();
+    assert_eq!(state.best_tip().unwrap().1, second.hash());
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    state
+        .reconsider_block(first.hash(), &finalized_state.db)
+        .unwrap();
+    assert_eq!(state.chain_count(), 2);
+    assert_eq!(state.best_tip().unwrap().1, second.hash());
+}
+
+/// A call on a known block that isn't a tip, or on a finalized block, changes nothing, and a
+/// call on an unknown block returns `Block not found`.
+#[test]
+fn precious_block_ignores_non_tips_and_rejects_unknown_blocks() {
+    let _init_guard = zebra_test::init();
+    let (mut state, mut finalized_state, [root, _, second]) = precious_test_forks();
+    let genesis: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    finalized_state
+        .commit_finalized_direct(
+            crate::CheckpointVerifiedBlock::from(genesis.clone()).into(),
+            None,
+            "precious finalized no-op test",
+        )
+        .unwrap();
+    state
+        .precious_block(second.hash(), &finalized_state.db)
+        .unwrap();
+    let before = state.clone();
+
+    for hash in [root.hash(), genesis.hash()] {
+        assert_eq!(
+            state.precious_block(hash, &finalized_state.db).unwrap(),
+            hash
+        );
+        assert!(state.eq_internal_state(&before));
+    }
+
+    let unknown = block::Hash([0; 32]);
+    let error = state
+        .precious_block(unknown, &finalized_state.db)
+        .unwrap_err();
+    assert!(matches!(error, PreciousError::MissingBlock(hash) if hash == unknown));
+    assert_eq!(error.to_string(), "Block not found");
+    assert!(state.eq_internal_state(&before));
+}
+
 /// Regression test for the equal-work tie-break in `Chain::cmp`.
 ///
 /// Sibling blocks always have equal work on Zcash (`nBits` is fully determined by their
@@ -1915,6 +2211,7 @@ fn fork_limit_keeps_live_sibling_after_backup_restore() -> Result<()> {
         NonFinalizedState::new(&network),
         backup_dir.path(),
         &finalized_state.db,
+        &Default::default(),
     );
     assert_eq!(
         crate::constants::MAX_NON_FINALIZED_CHAIN_FORKS,
@@ -2045,8 +2342,12 @@ fn backup_restore_stops_at_the_index_entry_limit() -> Result<()> {
 
     let mut limited = NonFinalizedState::new(&network);
     limited.max_index_entries = Some(1);
-    let restored =
-        super::super::backup::restore_backup(limited, backup_dir.path(), &finalized_state.db);
+    let restored = super::super::backup::restore_backup(
+        limited,
+        backup_dir.path(),
+        &finalized_state.db,
+        &Default::default(),
+    );
     assert_eq!(Some(min_blocks + 1), restored.best_chain_len());
     assert!(restored.should_finalize_root());
 
@@ -2055,6 +2356,7 @@ fn backup_restore_stops_at_the_index_entry_limit() -> Result<()> {
         NonFinalizedState::new(&network),
         backup_dir.path(),
         &finalized_state.db,
+        &Default::default(),
     );
     assert_eq!(Some(min_blocks + 20), restored.best_chain_len());
 
@@ -2576,7 +2878,8 @@ fn resident_set_size() -> u64 {
 
 /// Returns whether to run a memory measurement test.
 ///
-/// CI also runs ignored tests, so the measurements need `ZEBRA_TEST_MEASURE_MEMORY` as well.
+/// A run of every ignored test, such as `--run-ignored=all`, would otherwise start these slow
+/// measurements, so they also need `ZEBRA_TEST_MEASURE_MEMORY`.
 #[allow(clippy::print_stderr)]
 fn memory_measurement_requested() -> bool {
     let requested = std::env::var_os("ZEBRA_TEST_MEASURE_MEMORY").is_some();
@@ -2593,7 +2896,7 @@ fn memory_measurement_requested() -> bool {
 /// `ZEBRA_TEST_BUSY_OUTPUTS` sets the outputs in the busy block, and `ZEBRA_TEST_BUSY_FORKS` sets
 /// the sibling forks committed on top of it.
 #[test]
-#[ignore]
+#[ignore = "memory measurement, not a correctness test"]
 #[allow(clippy::print_stdout)]
 fn measure_fork_memory_over_busy_block() -> Result<()> {
     let _init_guard = zebra_test::init();
@@ -3017,7 +3320,7 @@ fn address_balance_from_a_height_skips_lower_blocks() -> Result<()> {
 /// Run with `ZEBRA_TEST_MEASURE_MEMORY=1` and `--run-ignored=only --no-capture`.
 /// `ZEBRA_TEST_TX_ENTRIES` sets the transactions, and spent outputs, in the window.
 #[test]
-#[ignore]
+#[ignore = "memory measurement, not a correctness test"]
 #[allow(clippy::print_stdout)]
 fn measure_plain_index_clone_cost() {
     let _init_guard = zebra_test::init();
@@ -3533,6 +3836,107 @@ fn transparent_address_queries_are_limited_to_max_entries() -> Result<()> {
                 );
             }
         }
+    }
+
+    Ok(())
+}
+
+/// Restoring the non-finalized backup doesn't restore a block with a component in a frozen
+/// shielded pool, in the best chain or in a side chain, or the blocks after it in its chain, and
+/// restores the blocks below the freeze height.
+#[test]
+fn backup_restore_drops_blocks_in_frozen_shielded_pools() -> Result<()> {
+    use zebra_chain::{
+        parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool,
+        transaction::arbitrary::v5_transactions,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let block1: Arc<Block> = Arc::new(network.test_block(653599, 583999).unwrap());
+    let height1 = block1
+        .coinbase_height()
+        .expect("the test block has a height");
+
+    // A Sapling bundle with one output from a Mainnet transaction. A Sapling output needs no
+    // anchor, so the state accepts it in a coinbase transaction, which doesn't verify its proof.
+    let fixture = v5_transactions(network.block_iter())
+        .find(|tx| tx.sapling_outputs().next().is_some())
+        .expect("the Mainnet test vectors have a V5 Sapling output");
+    let fixture_bundle = fixture
+        .sapling_bundle()
+        .expect("the fixture has a Sapling bundle");
+    let sapling_bundle = sapling_crypto::Bundle::from_parts(
+        Vec::new(),
+        fixture_bundle.shielded_outputs()[..1].to_vec(),
+        zebra_chain::amount::Amount::<zebra_chain::amount::NegativeAllowed>::zero()
+            .try_into()
+            .expect("zero is a valid balance"),
+        *fixture_bundle.authorization(),
+    );
+
+    // Returns a fake child of `parent` with `work`, whose coinbase transaction has a Sapling
+    // output only if `sapling` is true. A fake child copies its parent's coinbase transaction, so
+    // the child of a block with the output has it removed.
+    let child = |parent: &Arc<Block>, work, sapling: bool| {
+        let mut child = Block::clone(&parent.make_fake_child().set_work(work));
+        let coinbase = zebra_chain::transaction::Transaction::clone(&child.transactions[0])
+            .with_sapling_bundle(sapling.then(|| sapling_bundle.clone()).flatten());
+        child.transactions[0] = Arc::new(coinbase);
+        Arc::new(child)
+    };
+
+    // Each chain gets a Sapling output in its second block only. The third block of the best
+    // chain has no component in the pool, so it is only dropped for coming after the second.
+    let best1 = child(&block1, 10, false);
+    let best2 = child(&best1, 10, true);
+    let best3 = child(&best2, 10, false);
+    let side1 = child(&block1, 5, false);
+    let side2 = child(&side1, 5, true);
+    assert!(!best1.transactions[0].uses_shielded_pool(ShieldedPool::Sapling));
+    assert!(best2.transactions[0].uses_shielded_pool(ShieldedPool::Sapling));
+    assert!(!best3.transactions[0].uses_shielded_pool(ShieldedPool::Sapling));
+
+    let (mut state, finalized_state) = new_invalidate_test_state(&network);
+    state.commit_new_chain(block1.clone().prepare(), &finalized_state)?;
+    for block in [&best1, &best2, &best3, &side1, &side2] {
+        state.commit_block(block.clone().prepare(), &finalized_state)?;
+    }
+    let backup_dir = tempfile::tempdir()?;
+    state.write_to_backup(backup_dir.path());
+
+    let restore = |freezes: &ShieldedPoolFreezes| {
+        super::super::backup::restore_backup(
+            NonFinalizedState::new(&network),
+            backup_dir.path(),
+            &finalized_state.db,
+            freezes,
+        )
+    };
+
+    // Without a freeze, every block is restored.
+    let restored = restore(&ShieldedPoolFreezes::default());
+    assert_eq!(restored.chain_count(), 2);
+    assert_eq!(
+        restored.best_tip().map(|(_, hash)| hash),
+        Some(best3.hash())
+    );
+
+    // With the Sapling pool frozen from the height of the second blocks, the blocks from that
+    // height aren't restored.
+    let freeze_height = (height1 + 2).expect("the height is valid");
+    let frozen =
+        ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Sapling, freeze_height);
+    let restored = restore(&frozen);
+    assert_eq!(restored.chain_count(), 2);
+    assert_eq!(
+        restored.best_tip().map(|(_, hash)| hash),
+        Some(best1.hash())
+    );
+    assert!(restored.any_chain_contains(&side1.hash()));
+    for dropped in [&best2, &best3, &side2] {
+        assert!(!restored.any_chain_contains(&dropped.hash()));
     }
 
     Ok(())

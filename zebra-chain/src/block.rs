@@ -78,14 +78,7 @@ impl Block {
     pub fn coinbase_height(&self) -> Option<Height> {
         self.transactions
             .first()
-            .and_then(|tx| {
-                let inputs = tx.inputs();
-                inputs.into_iter().next()
-            })
-            .and_then(|input| match input {
-                transparent::Input::Coinbase { height, .. } => Some(height),
-                _ => None,
-            })
+            .and_then(|tx| tx.coinbase_height())
     }
 
     /// Compute the hash of this block.
@@ -119,14 +112,17 @@ impl Block {
     ///
     /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
     ///
+    /// Also returns an error if the block has no coinbase height.
+    ///
     /// [ZIP-244]: https://zips.z.cash/zip-0244
-    #[allow(clippy::unwrap_in_result)]
     pub fn check_transaction_network_upgrade_consistency(
         &self,
         network: &Network,
     ) -> Result<(), error::BlockError> {
-        let block_nu =
-            NetworkUpgrade::current(network, self.coinbase_height().expect("a valid height"));
+        let height = self
+            .coinbase_height()
+            .ok_or(error::BlockError::WrongTransactionConsensusBranchId)?;
+        let block_nu = NetworkUpgrade::current(network, height);
 
         if self
             .transactions
@@ -354,15 +350,26 @@ impl Block {
         }
 
         if let Some(height) = height {
-            chain_value_pool_change.set_nsm_amount(
-                subsidy::nsm_value_balance_change(
-                    height,
-                    network,
-                    previous_value_pools,
-                    transaction_fees,
-                )
-                .map_err(ValueBalanceError::Nsm)?,
-            );
+            chain_value_pool_change.set_fdldf_amount(subsidy::fdldf_value_balance_change(
+                height,
+                network,
+                previous_value_pools,
+            )?);
+
+            let nsm_change = subsidy::nsm_value_balance_change(
+                height,
+                network,
+                previous_value_pools,
+                transaction_fees,
+            )
+            .map_err(ValueBalanceError::Nsm)?;
+
+            // Each transaction's value balance includes its NSM delta, so the negated sum's NSM
+            // field is already the block's total ZIP 233 removal, `NSMFields(height)`.
+            let zip233_removed = chain_value_pool_change.nsm_amount();
+
+            chain_value_pool_change
+                .set_nsm_amount((nsm_change + zip233_removed).map_err(ValueBalanceError::Nsm)?);
         }
 
         Ok((

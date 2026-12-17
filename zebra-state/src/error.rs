@@ -309,6 +309,31 @@ pub enum ReconsiderError {
     ReplayFailed(#[source] ValidateContextError),
 }
 
+// Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+// Apache License, Version 2.0, at your option.
+// Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+/// An error describing why a `PreciousBlock` request failed.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum PreciousError {
+    /// The block hash was not found in the finalized or non-finalized state.
+    #[error("Block not found")]
+    MissingBlock(block::Hash),
+
+    /// Sending the precious block request to the block write task failed.
+    #[error("failed to send precious block request to block write task")]
+    SendPreciousRequestFailed,
+
+    /// The precious block request was dropped before processing.
+    #[error("precious block request was unexpectedly dropped")]
+    PreciousRequestDropped,
+
+    /// The block write task did not answer the precious block request in time. The task skips
+    /// the abandoned request, unless it was already processing it when the wait ended.
+    #[error("timed out waiting for the block write task to process the precious block request")]
+    PreciousRequestTimedOut,
+}
+
 /// An error describing why an `AwaitUtxo` request failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -408,6 +433,22 @@ pub enum ValidateContextError {
     #[error("out-of-order transparent spend: {outpoint:?} is created by a later transaction in the same block")]
     #[non_exhaustive]
     EarlyTransparentSpend { outpoint: transparent::OutPoint },
+
+    /// A legacy transparent input spends a post-quantum coin, or a post-quantum input spends a
+    /// legacy coin.
+    #[error(
+        "transparent spend of the wrong coin kind: a {} input spends {outpoint:?}, \
+         which is not a {} coin",
+        if *pq_input { "post-quantum" } else { "legacy" },
+        if *pq_input { "post-quantum" } else { "legacy" },
+    )]
+    #[non_exhaustive]
+    TransparentSpendKindMismatch {
+        /// The spent outpoint.
+        outpoint: transparent::OutPoint,
+        /// `true` if a post-quantum input spends the coin, and `false` if a legacy input does.
+        pq_input: bool,
+    },
 
     #[error(
         "unshielded transparent coinbase spend: {outpoint:?} \
@@ -670,6 +711,10 @@ impl ValidateContextError {
             ValidateContextError::InvalidSubsidy { .. } => 100,
             // The parent's height is known, so the block is invalid on its own.
             ValidateContextError::NonSequentialFinalizedChild { .. } => 100,
+            // The txid of the transaction that created a coin commits to its legacy output count
+            // and its post-quantum outputs, so no chain can change the kind of the coin at an
+            // outpoint. A spend of the wrong kind is invalid on every chain.
+            ValidateContextError::TransparentSpendKindMismatch { .. } => 100,
             _other => 0,
         }
     }

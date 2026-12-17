@@ -77,8 +77,7 @@ impl ContextuallyVerifiedBlock {
             .transactions
             .iter()
             .map(AsRef::as_ref)
-            .flat_map(Transaction::inputs)
-            .flat_map(|input| input.outpoint())
+            .flat_map(Transaction::spent_outpoints)
             .map(|outpoint| {
                 let utxo = block.new_outputs.get(&outpoint).unwrap_or(&zero_utxo);
                 (outpoint, utxo.clone())

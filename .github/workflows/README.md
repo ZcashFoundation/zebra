@@ -44,6 +44,7 @@ graph TB
   %% CI workflows
   subgraph CI
     Unit[tests-unit.yml]
+    Live[tests-live.yml]
     Lint[lint.yml]
     Coverage[coverage.yml]
     DockerCfg[test-docker.yml]
@@ -55,7 +56,7 @@ graph TB
 
   %% Integration tests on GCP
   subgraph GCP Integration
-    IT[zfnd-ci-integration-tests-gcp.yml]
+    IT[tests-e2e.yml]
     FindDisks[zfnd-find-cached-disks.yml]
     Deploy[zfnd-deploy-integration-tests-gcp.yml]
     DeployNodes[zfnd-deploy-nodes-gcp.yml]
@@ -64,12 +65,12 @@ graph TB
   end
 
   %% Trigger wiring
-  PR --> Unit & Lint & DockerCfg & CrateBuild & PRGate & IT & Security
+  PR --> Unit & Lint & DockerCfg & CrateBuild & PRGate & IT & Security & Live
   Push --> Unit & Lint & Coverage & PRGate & Docs & Security & ReleaseWorkflow
   ReleaseWorkflow --> ReleaseEvent
   ReleaseEvent --> ReleaseBinaries & DeployNodes
-  Schedule --> IT
-  Manual --> IT & DeployNodes & Cleanup
+  Schedule --> IT & Live
+  Manual --> IT & Live & DeployNodes & Cleanup
 
   %% Build dependency
   ReleaseBinaries --> BuildDocker & PrepareBinaries
@@ -85,7 +86,7 @@ graph TB
   classDef trigger fill:#95a5a6,stroke:#95a5a6,color:white
   class BuildDocker,PrepareBinaries,AttachBinaries primary
   class ReleaseWorkflow,ReleaseBinaries primary
-  class Unit,Lint,Coverage,DockerCfg,CrateBuild,PRGate,Docs,Security secondary
+  class Unit,Lint,Coverage,DockerCfg,CrateBuild,PRGate,Docs,Security,Live secondary
   class IT,FindDisks,Deploy,DeployNodes,DeployPrebuilt,Cleanup secondary
   class PR,Push,ReleaseEvent,Schedule,Manual trigger
 ```
@@ -132,9 +133,18 @@ _The diagram above illustrates the parallel execution patterns in our CI/CD syst
 
 #### GitHub-hosted Runners
 
-- All Unit Tests jobs
+- All Tests and Live Network Tests jobs
 - Standard CI/CD operations
 - Limited to 6-hour runtime
+
+#### Configurable Fast CI Runner
+
+Set the repository variable `CI_FAST_RUNNER` (in **Settings > Secrets and variables > Actions > Variables**) to a Linux runner label to accelerate the slowest CI jobs on pushes, the merge queue, and internal pull requests:
+
+- `run-unit-tests` in `tests-unit.yml` (defaults to `ubuntu-latest-xl` on `ZcashFoundation`, `ubuntu-26.04` on forks)
+- `Clippy` part `2/2` and `Check library crates with MSRV` in `test-crates.yml` (default to `ubuntu-26.04`)
+
+External pull requests from forks and unconfigured forks always use `ubuntu-26.04`. Release and publishing workflows stay on explicit GitHub-hosted runner labels and do not read `CI_FAST_RUNNER`.
 
 #### Self-hosted Runners (GKE)
 
@@ -165,8 +175,10 @@ Three rules keep the quota usable:
 2. **Jobs that run the same build share keys.** The `test-crates.yml` clippy
    jobs use `cache-shared-key`: one key for each feature set. Each feature set
    is split into two partitions, and only the first, which checks `zebrad` and
-   so compiles nearly every dependency, writes the key. The link jobs and the
-   MSRV job have keys of their own.
+   so compiles nearly every dependency, writes the key by default. When
+   `CI_FAST_RUNNER` is set, the second partition writes its own `-part2` key on
+   `main` so it can populate a separate cache service if needed. The link jobs
+   and the MSRV job have keys of their own.
 3. **Jobs that don't build don't cache.** `fmt` and `no-test-deps` set `cache: false`.
 
 Release jobs never cache. The `zebrad` binary build in `zfnd-release-binaries.yml` and the crate
@@ -224,13 +236,18 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 
 ### Main Workflows
 
-- **Unit Tests** (`tests-unit.yml`): Linux unit tests via nextest
+- **Tests** (`tests-unit.yml`): the unit and integration test tiers, via `cargo test-integration`
   Pull requests, merge queue runs, and pushes to `main` all use Cargo's `ci-test` profile.
   It builds workspace crates at optimisation level 1 and dependencies at level 3, with
   cross-crate LTO disabled and build scripts and proc-macros kept at optimisation level 0.
   Nextest runs at most two of the grouped proof-heavy tests at a time. The `zebrad` build
   script tracks Git HEAD for version diagnostics, so a new revision can rebuild `zebrad` while
-  reusing dependency artifacts.
+  reusing dependency artifacts. A parallel job runs the `zebra-state` tests that need the
+  `indexer` feature: that build resolves features differently and shares few artifacts with
+  the workspace build.
+- **Live Network Tests** (`tests-live.yml`): the `live` test tier, via `cargo test-live`. Runs weekly,
+  on request, and on PRs that change `zebrad/tests/live/`. It never blocks a merge, because the result
+  depends on public peers. A scheduled failure opens a `ci-fail/live` issue.
 - **Lint** (`lint.yml`): Clippy, fmt, deny, features, docs build checks
 - **Coverage** (`coverage.yml`): llvm-cov with nextest, uploads to Codecov
 - **Test Docker Config** (`test-docker.yml`): Validates zebrad configs against built test image
@@ -243,7 +260,7 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Security Analysis** (`zizmor.yml`): GitHub Actions security lint (SARIF)
 - **Release** (`release.yml`): Creates or updates Release PRs with release-plz, then uses `ZcashFoundation/cargo-release` and native Cargo to reconcile crates, tags, and one `zebrad` GitHub Release. See the [release process](../../book/src/dev/release-process.md#release-candidate--release-process) for operational instructions.
 - **Release Binaries** (`release-binaries.yml`): Orchestrates release images, prepares and attaches downloadable binaries, and supports manual preparation validation without release attachment
-- **Integration Tests on GCP** (`zfnd-ci-integration-tests-gcp.yml`): Stateful tests, E2E tests, cached disks, lwd flows
+- **End-to-End Tests** (`tests-e2e.yml`): the `e2e` tier, with one job for each test that builds or reads a chain disk. The `E2E_BACKEND` variable chooses where the jobs run.
 - **Sync main to next** (`sync-next.yml`): Keeps the `sync/main-to-next` branch at `main` and opens its pull request into the [`next` branch](../../book/src/dev/next-branch.md)
 
 ### Supporting/Reusable Workflows
@@ -259,7 +276,7 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Delete GCP resources** (`zfnd-delete-gcp-resources.yml`): Cleanup utilities
 - Helper scripts in `.github/workflows/scripts/` used by the above
 
-Required-check workflows follow a `changes` (paths-filter) + gated workers + aggregator pattern. File-to-workflow mapping lives in [`.github/path-filters.yml`](../path-filters.yml). The aggregator job ID matches the workflow basename and the GitHub ruleset context (`lint`, `unit-tests`, `test-crates`, ...). See [`book/src/dev/continuous-integration.md`](../../book/src/dev/continuous-integration.md).
+Required-check workflows follow a `changes` (paths-filter) + gated workers + aggregator pattern. File-to-workflow mapping lives in [`.github/path-filters.yml`](../path-filters.yml). The aggregator job ID matches the workflow basename and the GitHub ruleset context (`lint`, `unit-tests`, `test-crates`, ...). See [`book/src/dev/continuous-integration.md`](../../book/src/dev/continuous-integration.md). Workflows that are not required checks filter with native `on.pull_request.paths` instead and have no aggregator.
 
 ## Test Execution Strategy
 
@@ -275,11 +292,11 @@ We use `nextest` profiles defined in [`.config/nextest.toml`](../../.config/next
 # Run unit + integration tests using the 'ci' profile
 docker run --rm -e NEXTEST_PROFILE=ci zebra-tests
 
-# Run a specific stateful test on GCP
-docker run --rm -e NEXTEST_PROFILE=ci-stateful -e "NEXTEST_FILTER=test(=stateful::sync::sync_update_mainnet)" zebra-tests
+# Run a test that starts from the Mainnet tip disk
+docker run --rm -e NEXTEST_PROFILE=e2e -e "NEXTEST_FILTER=test(=e2e::mainnet::tip::sync_update)" zebra-tests
 
-# Run a specific E2E test on GCP
-docker run --rm -e NEXTEST_PROFILE=ci-e2e -e "NEXTEST_FILTER=test(=e2e::sync::sync_full_mainnet)" zebra-tests
+# Run a test that builds the Mainnet tip disk
+docker run --rm -e NEXTEST_PROFILE=e2e -e "NEXTEST_FILTER=test(=e2e::mainnet::build::tip::sync_full)" zebra-tests
 ```
 
 #### Test Categories
@@ -288,8 +305,9 @@ The canonical test tier definitions and local nextest examples live in
 [`zebrad/tests/main.rs`](../../zebrad/tests/main.rs). The nextest profile filters
 live in [`.config/nextest.toml`](../../.config/nextest.toml).
 
-The `ci` profile runs the fast PR test set. The `ci-stateful` and `ci-e2e`
-profiles are used on GCP VMs with `NEXTEST_FILTER` selecting specific tests.
+The `ci` profile runs the fast PR test set. The `live` profile runs the tests
+that need public peers. The `e2e` profile runs on GCP VMs, with `NEXTEST_FILTER`
+selecting the tests for one chain disk.
 
 ### Pull Request Testing
 
@@ -319,7 +337,7 @@ profiles are used on GCP VMs with `NEXTEST_FILTER` selecting specific tests.
 Weekly runs include:
 
 - Full Mainnet synchronization
-- Go lightwalletd cached-state tests (`lwd-sync-update`, `lwd-rpc-send-tx`, `lwd-grpc-wallet`), which also run in manual runs and on PRs labeled `run-stateful-tests`, but not on `main` pushes
+- Go lightwalletd cached-state tests (the `e2e::mainnet::tip_lwd` module), which also run in manual runs and on PRs labeled `run-stateful-tests`, but not on `main` pushes
 - Extended integration suites
 - Resource cleanup
 

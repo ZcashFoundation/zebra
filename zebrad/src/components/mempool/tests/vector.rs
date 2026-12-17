@@ -17,7 +17,7 @@ use zebra_chain::{
     fmt::humantime_seconds,
     parameters::{
         testnet::{ConfiguredActivationHeights, ParametersBuilder},
-        Network, NetworkUpgrade,
+        Network, NetworkUpgrade, ShieldedPoolFreezes,
     },
     serialization::{TrustedPreallocate, ZcashDeserializeInto},
     transaction::{Transaction, VerifiedUnminedTx},
@@ -59,6 +59,65 @@ fn stale_branch_id_at_nu6_3_has_no_mempool_score() {
         ),
         0,
     );
+}
+
+/// An NU6.2 V5 Orchard deposit relayed at NU6.3 activation is rejected by the mempool verifier
+/// with `WrongConsensusBranchId` rather than `NegativeOrchardValueBalance`, so a lagging pre-NU6.3
+/// peer gets a zero mempool misbehaviour score during the activation grace period.
+#[tokio::test]
+async fn nu6_2_orchard_deposit_at_nu6_3_has_no_mempool_score() {
+    use zebra_chain::transaction::arbitrary::with_orchard_value_balance;
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let nu6_3_height = NetworkUpgrade::Nu6_3
+        .activation_height(&network)
+        .expect("NU6.3 has a mainnet activation height");
+
+    let v5_orchard = Network::Mainnet
+        .block_iter()
+        .filter_map(|(_, bytes)| bytes.zcash_deserialize_into::<Block>().ok())
+        .flat_map(|block| block.transactions)
+        .find(|tx| !tx.is_coinbase() && tx.version() == 5 && tx.has_orchard_shielded_data())
+        .expect("mainnet test vectors contain a V5 Orchard transaction");
+    let mut deposit_tx = with_orchard_value_balance((*v5_orchard).clone(), -1);
+    deposit_tx.set_network_upgrade(NetworkUpgrade::Nu6_2);
+
+    let mut state: MockService<zs::Request, zs::Response, PanicAssertion> =
+        MockService::build().for_unit_tests();
+    let (_, mempool_rx) = tokio::sync::oneshot::channel::<
+        MockService<
+            zebra_node_services::mempool::Request,
+            zebra_node_services::mempool::Response,
+            PanicAssertion,
+        >,
+    >();
+    let verifier = tx::MempoolTxVerifier::new(&network, state.clone(), mempool_rx);
+    // The verifier rejects the deposit in its quick checks, long before the 60-second wait for a
+    // missing output.
+    let error = timeout(
+        Duration::from_secs(10),
+        verifier.oneshot(tx::MempoolRequest {
+            transaction: Arc::new(deposit_tx.clone()).into(),
+            height: nu6_3_height,
+        }),
+    )
+    .await
+    .expect("the mempool verifier rejects the deposit without waiting")
+    .expect_err("NU6.2 Orchard deposit must be rejected at NU6.3");
+    state.expect_no_requests().await;
+
+    assert_eq!(
+        adjusted_mempool_misbehavior_score(
+            &error,
+            deposit_tx.network_upgrade(),
+            nu6_3_height,
+            &network,
+        ),
+        0,
+    );
+    assert_eq!(error, TransactionError::WrongConsensusBranchId);
 }
 
 /// An early NU6.3 branch ID has no peer score just before NU6.3 activation.
@@ -105,9 +164,11 @@ fn nu7_branch_id_has_no_mempool_score_while_syncing_below_nu7() {
     );
 }
 
-/// A branch ID for an upgrade without an activation height keeps its peer score.
+/// A branch ID for a later upgrade without an activation height has no peer score, because
+/// another node can set a height for it before this release does. A branch ID for an earlier
+/// upgrade keeps its score.
 #[test]
-fn unscheduled_branch_id_keeps_mempool_score() {
+fn unscheduled_later_branch_id_has_no_mempool_score() {
     let network = ParametersBuilder::default()
         .with_slow_start_interval(zebra_chain::block::Height::MIN)
         .with_activation_heights(ConfiguredActivationHeights {
@@ -119,16 +180,143 @@ fn unscheduled_branch_id_keeps_mempool_score() {
         .clear_funding_streams()
         .to_network()
         .expect("configured network is valid");
+    assert_eq!(NetworkUpgrade::Nu7.activation_height(&network), None);
 
-    assert_eq!(
+    let score = |upgrade| {
         adjusted_mempool_misbehavior_score(
             &TransactionError::WrongConsensusBranchId,
-            Some(NetworkUpgrade::Nu7),
+            Some(upgrade),
             Height(1_000),
+            &network,
+        )
+    };
+    assert_eq!(score(NetworkUpgrade::Nu7), 0);
+    assert_eq!(score(NetworkUpgrade::Nu8), 0);
+    assert_eq!(score(NetworkUpgrade::Nu6_2), 100);
+}
+
+/// A V7 transaction with a post-quantum (PQ) output, relayed one block before NU8, fails with
+/// `WrongConsensusBranchId`, which scores 100, but the mempool gives its peer no score: the
+/// transaction becomes valid at NU8. At NU8 a stale NU7 branch ID outside the grace period keeps
+/// its score.
+#[test]
+fn v7_pq_transaction_one_block_before_nu8_has_no_mempool_score() {
+    let nu8 = Height(1_000);
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu7: Some(1),
+            nu8: Some(nu8.0),
+            ..Default::default()
+        });
+    let pq_output = transparent::PqOutput::new(
+        Amount::try_from(1_000).expect("valid amount"),
+        transparent::PqLock {
+            format: transparent::PqFormat::ZERO,
+            scheme: transparent::PqScheme::BONSAI,
+            commitment: [7; transparent::PQ_COMMITMENT_LEN],
+        },
+    );
+    let transaction = Transaction::test_v7(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![pq_output],
+        zebra_chain::transaction::LockTime::unlocked(),
+        Height(nu8.0 + 20),
+    );
+    let transaction_upgrade = transaction.network_upgrade();
+    assert_eq!(transaction_upgrade, Some(NetworkUpgrade::Nu8));
+
+    let error = TransactionError::WrongConsensusBranchId;
+    assert_eq!(error.mempool_misbehavior_score(), 100);
+
+    let before_nu8 = nu8.previous().expect("NU8 activates above Height::MIN");
+    assert_eq!(
+        adjusted_mempool_misbehavior_score(&error, transaction_upgrade, before_nu8, &network),
+        0,
+    );
+    assert_eq!(
+        adjusted_mempool_misbehavior_score(
+            &error,
+            Some(NetworkUpgrade::Nu7),
+            Height(nu8.0 + 1_000),
             &network,
         ),
         100,
     );
+}
+
+/// A v4 Sapling deposit has no peer score from NU8, like any other v4 transaction from NU7, so a
+/// peer that hasn't reached NU7 can relay one. A deposit with a branch ID keeps its score.
+#[test]
+fn v4_sapling_deposit_from_nu8_has_no_mempool_score() {
+    // NU7 has no height of its own, so it activates with NU8, and a peer one block behind is at
+    // NU6.3, which accepts v4 transactions.
+    let network = ParametersBuilder::default()
+        .with_slow_start_interval(zebra_chain::block::Height::MIN)
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu6_3: Some(5),
+            nu8: Some(10),
+            ..Default::default()
+        })
+        .expect("activation heights are valid")
+        .clear_funding_streams()
+        .to_network()
+        .expect("configured network is valid");
+    let nu8 = NetworkUpgrade::Nu8
+        .activation_height(&network)
+        .expect("NU8 has an activation height");
+    let before_nu8 = nu8.previous().expect("NU8 activates above Height::MIN");
+    assert_eq!(
+        NetworkUpgrade::current(&network, before_nu8),
+        NetworkUpgrade::Nu6_3
+    );
+
+    let score = |error: &TransactionError, transaction_upgrade, height| {
+        adjusted_mempool_misbehavior_score(error, transaction_upgrade, height, &network)
+    };
+    for height in [nu8, Height(10_000)] {
+        // The version error doesn't score a v4 transaction, and the deposit rule, which runs
+        // before it, doesn't either.
+        let v4_unsupported = TransactionError::UnsupportedByNetworkUpgrade(4, NetworkUpgrade::Nu8);
+        assert_eq!(score(&v4_unsupported, None, height), 0, "{height:?}");
+        let deposit = TransactionError::NegativeSaplingValueBalance;
+        assert_eq!(score(&deposit, None, height), 0, "{height:?}");
+        assert_eq!(
+            score(&deposit, Some(NetworkUpgrade::Nu8), height),
+            100,
+            "{height:?}"
+        );
+    }
+}
+
+/// An NU8 branch ID has no peer score where NU8 has no height,
+/// so a peer that relays a transaction from a network where another node activated NU8 first
+/// isn't banned. A v7 transaction always has the NU8 branch ID.
+#[test]
+fn nu8_branch_id_without_nu8_height_has_no_mempool_score() {
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu7: Some(10),
+            ..Default::default()
+        });
+    assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), None);
+    let tip = NetworkUpgrade::Nu7
+        .activation_height(&network)
+        .expect("the fixture schedules NU7");
+
+    for height in [tip, Height(10_000_000)] {
+        assert_eq!(
+            adjusted_mempool_misbehavior_score(
+                &TransactionError::WrongConsensusBranchId,
+                Some(NetworkUpgrade::Nu8),
+                height,
+                &network,
+            ),
+            0,
+            "{height:?}"
+        );
+    }
 }
 
 /// A stale NU6.2 branch ID at a maximum-height NU6.3 activation does not panic.
@@ -1103,6 +1291,111 @@ async fn mempool_cancel_mined() -> Result<(), Report> {
     Ok(())
 }
 
+/// The mempool clears its transactions when the next block is the first NU8 block. It verifies
+/// transactions against the next block, and NU8 activates post-quantum (PQ) transparent inputs
+/// and outputs, so the first NU8 block only gets transactions checked under NU8's rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mempool_clears_when_the_next_block_activates_nu8() -> Result<(), Report> {
+    let _init_guard = zebra_test::init();
+
+    let nu8 = 10;
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu8: Some(nu8),
+            ..Default::default()
+        });
+
+    // The mempool follows a chain tip that this test sets. The state answers the mempool's
+    // retries of the cleared transactions.
+    let (mut tips, latest_chain_tip, chain_tip_change) =
+        zebra_state::ChainTipSender::new(None, &network);
+    let (state, _, _, _) = zebra_state::init(
+        StateConfig::ephemeral(),
+        &network,
+        Height::MAX,
+        ShieldedPoolFreezes::builtin(&network),
+        0,
+    )
+    .await;
+    let peer_set: MockPeerSet = MockService::build().for_unit_tests();
+    let tx_verifier: MockTxVerifier = MockService::build().for_unit_tests();
+    let (sync_status, mut recent_syncs) = SyncStatus::new();
+    let (misbehavior_tx, _misbehavior_rx) = tokio::sync::mpsc::channel(1);
+    let (mut mempool, mempool_transaction_subscriber, _transaction_verified) = Mempool::new(
+        &network,
+        &mempool::Config::default(),
+        Buffer::new(BoxService::new(peer_set), 1),
+        ServiceBuilder::new().buffer(10).service(state),
+        Buffer::new(BoxService::new(tx_verifier), 1),
+        sync_status,
+        latest_chain_tip,
+        chain_tip_change,
+        misbehavior_tx,
+    );
+    let mut mempool_changes = mempool_transaction_subscriber.subscribe();
+    tokio::spawn(async move { while mempool_changes.recv().await.is_ok() {} });
+
+    let mut set_tip = |height: u32| {
+        tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+            hash: block::Hash([height as u8; 32]),
+            height: Height(height),
+            time: chrono::Utc::now(),
+            transactions: Vec::new(),
+            transaction_hashes: Arc::from([]),
+            previous_block_hash: block::Hash([height as u8 - 1; 32]),
+        })
+    };
+
+    set_tip(nu8 - 3);
+    mempool.enable(&mut recent_syncs).await;
+    assert!(mempool.is_enabled());
+
+    // A Bonsai lock: format 0, scheme 1, then the commitment.
+    let mut lookup_key = [1; transparent::PQ_LOOKUP_KEY_BYTES];
+    lookup_key[..2].copy_from_slice(&[0, 1]);
+    let bonsai_lock =
+        transparent::PqLock::from_lookup_key(&lookup_key).expect("format 0 and Bonsai are defined");
+    let pq_spend = VerifiedUnminedTx::new(
+        Arc::new(Transaction::test_v7(
+            Vec::new(),
+            Vec::new(),
+            vec![transparent::PqInput {
+                outpoint: OutPoint {
+                    hash: zebra_chain::transaction::Hash([1; 32]),
+                    index: 0,
+                },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[0; 8_000]),
+            }],
+            vec![transparent::PqOutput::new(
+                Amount::try_from(10_000)?,
+                bonsai_lock,
+            )],
+            zebra_chain::transaction::LockTime::unlocked(),
+            Height(1_000),
+        ))
+        .into(),
+        Amount::try_from(1_000_000)?,
+        0,
+        1,
+        Arc::new(Vec::new()),
+    )?;
+    let id = pq_spend.transaction.id;
+    mempool.storage().insert(pq_spend, Vec::new(), None)?;
+
+    // The next block is below NU8, so the mempool keeps its transactions.
+    set_tip(nu8 - 2);
+    mempool.dummy_call().await;
+    assert!(mempool.storage().contains_transaction_exact(&id.mined_id()));
+
+    // The next block is the first NU8 block, so the mempool clears its transactions.
+    set_tip(nu8 - 1);
+    mempool.dummy_call().await;
+    assert_eq!(mempool.storage().transaction_count(), 0);
+
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mempool_cancel_downloads_after_network_upgrade() -> Result<(), Report> {
     // Use a configured Testnet where a network upgrade activates at height 2.
@@ -1240,6 +1533,107 @@ async fn mempool_cancel_downloads_after_network_upgrade() -> Result<(), Report> 
         .await
         .expect("unexpected missing mempool retry");
 
+    assert_eq!(
+        request.request(),
+        &zebra_network::Request::TransactionsById(iter::once(txid).collect()),
+    );
+    assert_eq!(mempool.tx_downloads().in_flight(), 1);
+
+    Ok(())
+}
+
+/// The mempool resets, and cancels its pending downloads, when the chain tip reaches the block
+/// before a shielded pool freeze height, like it does before a network upgrade activation. The
+/// state applies the freeze heights that `zebra_state::init` gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempool_cancel_downloads_before_a_shielded_pool_freeze_height() -> Result<(), Report> {
+    use zebra_chain::shielded_pool::ShieldedPool;
+
+    // No network upgrade activates at Mainnet height 2, so only the freeze resets the mempool when
+    // block 1 is committed.
+    let network = Network::Mainnet;
+    let freezes =
+        ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Sapling, Height(2));
+
+    let block1: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let block2: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_2_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+
+    let (
+        mut mempool,
+        mut peer_set,
+        mut state_service,
+        mut chain_tip_change,
+        _tx_verifier,
+        mut recent_syncs,
+        _mempool_transaction_receiver,
+    ) = setup_with_shielded_pool_freezes(
+        &network,
+        mempool::Config {
+            tx_cost_limit: u64::MAX,
+            ..Default::default()
+        },
+        true,
+        true,
+        freezes,
+    )
+    .await;
+
+    mempool.enable(&mut recent_syncs).await;
+    assert!(mempool.is_enabled());
+
+    // Queue a transaction from block 2 for download. Block 2 is never committed, so the
+    // transaction is never mined and the download can be retried after the reset.
+    let txid = block2.transactions[0].unmined_id();
+    let response = mempool
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::Queue(vec![txid.into()]))
+        .await
+        .unwrap();
+    let Response::Queued(queued_responses) = response else {
+        unreachable!("the mempool responds to a queue request with queue responses")
+    };
+    assert_eq!(queued_responses.len(), 1);
+    assert!(queued_responses[0].is_ok());
+    assert_eq!(mempool.tx_downloads().in_flight(), 1);
+
+    // Query the mempool to make it poll chain_tip_change
+    mempool.dummy_call().await;
+
+    // Push block 1 to the state. Its next height (2) is the freeze height.
+    state_service
+        .ready()
+        .await
+        .unwrap()
+        .call(zebra_state::Request::CommitCheckpointVerifiedBlock(
+            block1.clone().into(),
+        ))
+        .await
+        .unwrap();
+    timeout(
+        CHAIN_TIP_UPDATE_WAIT_LIMIT,
+        chain_tip_change.wait_for_tip_change(),
+    )
+    .await
+    .expect("the chain tip changes after a block is committed")
+    .expect("unexpected chain tip update failure");
+
+    // Ignore all the previous network requests.
+    while let Some(_request) = peer_set.try_next_request().await {}
+
+    // Query the mempool to make it poll chain_tip_change
+    mempool.dummy_call().await;
+
+    // The reset cancelled the download, and the mempool retries it.
+    let request = peer_set
+        .try_next_request()
+        .await
+        .expect("unexpected missing mempool retry");
     assert_eq!(
         request.request(),
         &zebra_network::Request::TransactionsById(iter::once(txid).collect()),
@@ -2044,7 +2438,7 @@ async fn mempool_responds_to_await_output() -> Result<(), Report> {
 
     assert_eq!(
         mempool.storage().created_output(&outpoint),
-        Some(expected_output.clone()),
+        Some(transparent::CreatedOutput::Legacy(expected_output.clone())),
         "created output should match expected output"
     );
 
@@ -2061,7 +2455,8 @@ async fn mempool_responds_to_await_output() -> Result<(), Report> {
     };
 
     assert_eq!(
-        response, expected_output,
+        response,
+        transparent::CreatedOutput::Legacy(expected_output.clone()),
         "AwaitOutput response should match expected output"
     );
 
@@ -2080,7 +2475,8 @@ async fn mempool_responds_to_await_output() -> Result<(), Report> {
     };
 
     assert_eq!(
-        response, expected_output,
+        response,
+        transparent::CreatedOutput::Legacy(expected_output),
         "AwaitOutput response should match expected output"
     );
 
@@ -2743,12 +3139,39 @@ async fn setup_with_mempool_config(
     RecentSyncLengths,
     tokio::sync::broadcast::Receiver<MempoolChange>,
 ) {
+    setup_with_shielded_pool_freezes(
+        network,
+        mempool_config,
+        should_commit_genesis_block,
+        spawn_change_drain,
+        ShieldedPoolFreezes::builtin(network),
+    )
+    .await
+}
+
+/// Sets up the mempool like [`setup_with_mempool_config`], with a state that applies
+/// `shielded_pool_freezes`.
+async fn setup_with_shielded_pool_freezes(
+    network: &Network,
+    mempool_config: mempool::Config,
+    should_commit_genesis_block: bool,
+    spawn_change_drain: bool,
+    shielded_pool_freezes: ShieldedPoolFreezes,
+) -> (
+    Mempool,
+    MockPeerSet,
+    StateService,
+    ChainTipChange,
+    MockTxVerifier,
+    RecentSyncLengths,
+    tokio::sync::broadcast::Receiver<MempoolChange>,
+) {
     let peer_set = MockService::build().for_unit_tests();
 
     // UTXO verification doesn't matter here.
     let state_config = StateConfig::ephemeral();
     let (state, _read_only_state_service, latest_chain_tip, mut chain_tip_change) =
-        zebra_state::init(state_config, network, Height::MAX, 0).await;
+        zebra_state::init(state_config, network, Height::MAX, shielded_pool_freezes, 0).await;
     let mut state_service = ServiceBuilder::new().buffer(10).service(state);
 
     let tx_verifier = MockService::build().for_unit_tests();
@@ -3050,8 +3473,14 @@ async fn enabled_mempool_with_mock_verifier(
     tokio::sync::mpsc::Receiver<zn::MisbehaviorReport>,
 ) {
     let peer_set: MockPeerSet = MockService::build().for_unit_tests();
-    let (state, _read_only_state, latest_chain_tip, mut chain_tip_change) =
-        zebra_state::init(StateConfig::ephemeral(), network, Height::MAX, 0).await;
+    let (state, _read_only_state, latest_chain_tip, mut chain_tip_change) = zebra_state::init(
+        StateConfig::ephemeral(),
+        network,
+        Height::MAX,
+        ShieldedPoolFreezes::builtin(network),
+        0,
+    )
+    .await;
     let mut state_service = ServiceBuilder::new().buffer(10).service(state);
     let tx_verifier: MockTxVerifier = MockService::build().for_unit_tests();
     let (sync_status, mut recent_syncs) = SyncStatus::new();
@@ -3307,6 +3736,61 @@ async fn mempool_refuses_listed_shielded_pools() {
     }
 }
 
+/// A transaction queued the way `sendrawtransaction` queues it is refused for its pool, and the
+/// caller gets an error that names the pool and the setting. With every other pool listed it
+/// reaches the verifier.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempool_queue_request_refuses_listed_shielded_pools() {
+    use mempool::config::ShieldedPool::{Ironwood, Orchard, Sapling};
+
+    let _init_guard = zebra_test::init();
+    let sapling_tx = Network::Mainnet
+        .unmined_transactions_in_blocks(1..)
+        .map(|tx| tx.transaction)
+        .find(|tx| {
+            let tx = &tx.transaction;
+            !tx.is_coinbase() && tx.has_sapling_shielded_data() && !tx.has_orchard_shielded_data()
+        })
+        .expect("the Mainnet test blocks have Sapling transactions");
+
+    for (pools, is_refused) in [(vec![Sapling], true), (vec![Orchard, Ironwood], false)] {
+        let config = mempool::Config {
+            reject_shielded_pools: pools.clone(),
+            ..Default::default()
+        };
+        let (mut mempool, mut tx_verifier, _misbehavior_rx) =
+            enabled_mempool_with_mock_verifier(&Network::Mainnet, config).await;
+
+        let request = Request::Queue(vec![Gossip::Tx(sapling_tx.clone())]);
+        let response = (&mut mempool).oneshot(request).await.unwrap();
+        let Response::Queued(mut results) = response else {
+            panic!("wrong response from mempool to Queue request");
+        };
+        let mut result_rx = results.remove(0).expect("the transaction is queued");
+        let result = futures::future::poll_fn(|cx| {
+            let _ = mempool.poll_ready(cx);
+            result_rx.poll_unpin(cx)
+        });
+
+        // The verifier is called first, unless the transaction is refused before it.
+        tokio::select! {
+            request = tx_verifier.expect_request_that(|_| true) => {
+                assert!(!is_refused, "a Sapling transaction is verified with {pools:?} listed");
+                request.respond(Err(TransactionError::NoInputs));
+            }
+            result = result => {
+                assert!(is_refused, "a Sapling transaction is refused with {pools:?} listed");
+                let error = result
+                    .expect("the result channel stays open")
+                    .expect_err("the transaction is refused")
+                    .to_string();
+                let named = "the sapling pool, which mempool.reject_shielded_pools";
+                assert!(error.contains(named), "{error}");
+            }
+        }
+    }
+}
+
 /// Queue checks reap abandoned output channels without waiting for a new block.
 #[tokio::test]
 async fn stalled_tip_queue_check_prunes_abandoned_output_waiters() {
@@ -3345,7 +3829,10 @@ async fn stalled_tip_queue_check_prunes_abandoned_output_waiters() {
         );
     }
 
-    let expected = transparent::Output::new(Amount::zero(), transparent::Script::new(&[]));
+    let expected = transparent::CreatedOutput::Legacy(transparent::Output::new(
+        Amount::zero(),
+        transparent::Script::new(&[]),
+    ));
     mempool
         .storage()
         .pending_outputs
@@ -3356,4 +3843,720 @@ async fn stalled_tip_queue_check_prunes_abandoned_output_waiters() {
         .expect("live output request receives its matching output");
     assert!(matches!(response, Response::UnspentOutput(output) if output == expected));
     assert_eq!(mempool.storage().pending_outputs.len(), 0);
+}
+
+/// Builds a V7 transaction paying `fee` zatoshis from its transparent value pool.
+fn balanced_v7_tx(
+    inputs: Vec<transparent::Input>,
+    outputs: Vec<transparent::Output>,
+    pq_inputs: Vec<transparent::PqInput>,
+    pq_outputs: Vec<transparent::PqOutput>,
+    fee: u64,
+) -> Transaction {
+    use zcash_primitives::transaction::{
+        zip248::{BundleId, BundleType, BundleVariant, ValuePoolDeltas},
+        Authorized, TransactionData, TxVersion,
+    };
+    use zcash_protocol::value::ZatBalance;
+
+    let unbalanced = Transaction::test_v7(
+        inputs,
+        outputs,
+        pq_inputs,
+        pq_outputs,
+        zebra_chain::transaction::LockTime::unlocked(),
+        Height(1_000),
+    );
+    let unbalanced: &TransactionData<Authorized> = &unbalanced;
+    let fee = ZatBalance::from_u64(fee).unwrap();
+    let deltas = ValuePoolDeltas::from_entries(
+        [(BundleType::TRANSPARENT, fee), (BundleType::FEE, -fee)]
+            .map(|(kind, value)| (BundleId::new(kind, BundleVariant::DEFAULT), value)),
+    )
+    .unwrap();
+    let data = TransactionData::from_parts_with_value_pool_deltas(
+        TxVersion::V7,
+        unbalanced.consensus_branch_id(),
+        unbalanced.lock_time(),
+        unbalanced.expiry_height(),
+        deltas,
+        unbalanced.transparent_bundle().cloned(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    data.freeze().unwrap().write(&mut bytes).unwrap();
+    bytes.zcash_deserialize_into().unwrap()
+}
+
+/// Builds a signed, consensus-valid V7 PQ transaction whose serialized size is `target_size` bytes
+/// (around 320,000 bytes), spending two PQ coins whose individual input scripts stay below the
+/// 166,912-byte per-input standardness limit.
+fn signed_v7_pq_tx_of_size(
+    target_size: usize,
+    seed_byte: u8,
+) -> (
+    zebra_chain::transaction::UnminedTx,
+    HashMap<OutPoint, transparent::Utxo>,
+) {
+    use zcash_script::pq;
+    use zebra_chain::{
+        serialization::ZcashSerialize as _,
+        transaction::{test_signing_pq::pq_unlock_script, PqSigningKey, SigHasher},
+    };
+
+    const OP_2DROP: u8 = 0x6d;
+    const COIN_VALUE: u64 = 50_000_000;
+    const FEE: u64 = 15_000_000;
+
+    let key = PqSigningKey::from_seed(&[seed_byte; PqSigningKey::SEED_BYTES]);
+    let mut body = vec![OP_2DROP; 10];
+    body.extend(key.body());
+    let lock = transparent::PqLock {
+        format: transparent::PqFormat::ZERO,
+        scheme: transparent::PqScheme::BONSAI,
+        commitment: transparent::pq_commitment(&body),
+    };
+    let pq_coin = transparent::PqOutput::new(Amount::try_from(COIN_VALUE).unwrap(), lock);
+    let outpoints = [
+        OutPoint {
+            hash: zebra_chain::transaction::Hash([seed_byte; 32]),
+            index: 0,
+        },
+        OutPoint {
+            hash: zebra_chain::transaction::Hash([seed_byte.wrapping_add(1); 32]),
+            index: 1,
+        },
+    ];
+    let utxos: HashMap<OutPoint, transparent::Utxo> = outpoints
+        .into_iter()
+        .map(|op| (op, transparent::Utxo::new_pq(pq_coin, Height(1), false)))
+        .collect();
+
+    let payment = transparent::Output::new(
+        Amount::try_from(2 * COIN_VALUE - FEE).unwrap(),
+        p2pkh_script([seed_byte; 20]),
+    );
+    let build_v7 = |scripts: [transparent::Script; 2]| -> Transaction {
+        let pq_inputs = outpoints
+            .into_iter()
+            .zip(scripts)
+            .map(|(outpoint, unlock_script)| transparent::PqInput {
+                outpoint,
+                sequence: u32::MAX,
+                unlock_script,
+            })
+            .collect();
+        balanced_v7_tx(
+            Vec::new(),
+            vec![payment.clone()],
+            pq_inputs,
+            Vec::new(),
+            FEE,
+        )
+    };
+
+    let unsigned = build_v7([transparent::Script::new(&[]), transparent::Script::new(&[])]);
+    let sighasher = SigHasher::new(
+        &unsigned,
+        NetworkUpgrade::Nu8,
+        Arc::new(Vec::new()),
+        Arc::new(outpoints.into_iter().map(|op| (op, pq_coin)).collect()),
+    )
+    .unwrap();
+    let sig0 = key.sign_pq_input(&sighasher, 0);
+    let sig1 = key.sign_pq_input(&sighasher, 1);
+
+    let make_script = |sig: &[u8], last_filler: usize| {
+        assert!((256..=pq::MAX_ARGUMENT_BYTES).contains(&last_filler));
+        let full_filler = vec![0x33; pq::MAX_ARGUMENT_BYTES];
+        let tail_filler = vec![0x33; last_filler];
+        let mut args: Vec<&[u8]> = Vec::with_capacity(21);
+        args.push(sig);
+        args.extend(std::iter::repeat_n(full_filler.as_slice(), 19));
+        args.push(tail_filler.as_slice());
+        let script = pq_unlock_script(&args, &body);
+        assert!(script.as_raw_bytes().len() <= tx::check::MAX_STANDARD_PQ_SCRIPTSIG_SIZE);
+        script
+    };
+
+    let first_last_filler = 3_500;
+    let probe_last_filler = 3_500;
+    let probe = build_v7([
+        make_script(&sig0, first_last_filler),
+        make_script(&sig1, probe_last_filler),
+    ]);
+    let probe_size = probe.zcash_serialized_size();
+    let second_last_filler = if target_size >= probe_size {
+        probe_last_filler + (target_size - probe_size)
+    } else {
+        probe_last_filler - (probe_size - target_size)
+    };
+    let tx = build_v7([
+        make_script(&sig0, first_last_filler),
+        make_script(&sig1, second_last_filler),
+    ]);
+    let unmined: zebra_chain::transaction::UnminedTx = Arc::new(tx).into();
+    assert_eq!(unmined.size, target_size);
+
+    (unmined, utxos)
+}
+
+/// The mempool accepts a consensus-valid transaction of 320,000 bytes and rejects a 320,001-byte
+/// transaction as non-standard before verification without penalizing the peer, while block
+/// verification still accepts the 320,001-byte transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempool_enforces_standard_transaction_size_limit() -> Result<(), Report> {
+    let _init_guard = zebra_test::init();
+
+    let nu8 = 10;
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu8: Some(nu8),
+            ..Default::default()
+        });
+
+    let (at_limit, mut utxos) = signed_v7_pq_tx_of_size(320_000, 0x21);
+    let (oversized, oversized_utxos) = signed_v7_pq_tx_of_size(320_001, 0x41);
+    utxos.extend(oversized_utxos);
+
+    let utxos = Arc::new(utxos);
+    let state_fn = tower::service_fn(move |req: zs::Request| {
+        let utxos = utxos.clone();
+        async move {
+            let rsp = match req {
+                zs::Request::Transaction(_) => zs::Response::Transaction(None),
+                zs::Request::Tip => {
+                    zs::Response::Tip(Some((Height(nu8 - 1), block::Hash([9; 32]))))
+                }
+                zs::Request::AwaitUtxo(outpoint) => zs::Response::Utxo(utxos[&outpoint].clone()),
+                zs::Request::UnspentBestChainUtxo(outpoint) => {
+                    zs::Response::UnspentBestChainUtxo(utxos.get(&outpoint).cloned())
+                }
+                zs::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                    zs::Response::ValidBestChainTipNullifiersAndAnchors
+                }
+                other => unreachable!("unexpected state request: {other:?}"),
+            };
+            Ok::<_, zs::BoxError>(rsp)
+        }
+    });
+
+    // Both 320,000-byte and 320,001-byte transactions remain consensus-valid in blocks.
+    for candidate in [&at_limit, &oversized] {
+        tx::BlockTxVerifier::new(&network, state_fn.clone())
+            .oneshot(tx::BlockRequest {
+                transaction: candidate.transaction.clone(),
+                known_utxos: Arc::new(HashMap::new()),
+                height: Height(nu8),
+                time: chrono::DateTime::<chrono::Utc>::MAX_UTC,
+                transaction_hash: candidate.id.mined_id(),
+            })
+            .await
+            .expect("blocks accept valid transactions above the 320,000-byte mempool limit");
+    }
+
+    let (mut tips, latest_chain_tip, chain_tip_change) =
+        zebra_state::ChainTipSender::new(None, &network);
+    let peer_set: MockPeerSet = MockService::build().for_unit_tests();
+    let (_mempool_setup_tx, mempool_setup_rx) =
+        tokio::sync::oneshot::channel::<Buffer<BoxService<Request, Response, BoxError>, Request>>();
+    let real_verifier = tx::MempoolTxVerifier::new(&network, state_fn.clone(), mempool_setup_rx);
+    let (sync_status, mut recent_syncs) = SyncStatus::new();
+    let (misbehavior_tx, mut misbehavior_rx) = tokio::sync::mpsc::channel(10);
+    let (mut mempool, mempool_changes, _transaction_verified) = Mempool::new(
+        &network,
+        &mempool::Config::default(),
+        Buffer::new(BoxService::new(peer_set), 1),
+        Buffer::new(BoxService::new(state_fn), 10),
+        Buffer::new(BoxService::new(real_verifier), 10),
+        sync_status,
+        latest_chain_tip,
+        chain_tip_change,
+        misbehavior_tx,
+    );
+    let mut changes = mempool_changes.subscribe();
+    tokio::spawn(async move { while changes.recv().await.is_ok() {} });
+
+    tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+        hash: block::Hash([9; 32]),
+        height: Height(nu8 - 1),
+        time: chrono::Utc::now(),
+        transactions: Vec::new(),
+        transaction_hashes: Arc::from([]),
+        previous_block_hash: block::Hash([8; 32]),
+    });
+    mempool.enable(&mut recent_syncs).await;
+
+    let source: std::net::SocketAddr = "203.0.113.7:8233".parse().unwrap();
+    mempool
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::QueueFromPeer {
+            candidates: vec![Gossip::Tx(at_limit.clone()), Gossip::Tx(oversized.clone())],
+            source,
+        })
+        .await
+        .expect("both transactions are queued");
+
+    timeout(
+        Duration::from_secs(30),
+        futures::future::poll_fn(|cx| {
+            let _ = mempool.poll_ready(cx);
+            let at_limit_done = mempool
+                .storage()
+                .contains_transaction_exact(&at_limit.id.mined_id())
+                || mempool.storage().contains_rejected(&at_limit.id);
+            let oversized_done = mempool
+                .storage()
+                .contains_transaction_exact(&oversized.id.mined_id())
+                || mempool.storage().contains_rejected(&oversized.id);
+            if at_limit_done && oversized_done {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("mempool finishes processing both transactions");
+
+    assert!(
+        mempool
+            .storage()
+            .contains_transaction_exact(&at_limit.id.mined_id()),
+        "320,000-byte transaction is accepted into the mempool"
+    );
+    assert!(
+        !mempool
+            .storage()
+            .contains_transaction_exact(&oversized.id.mined_id()),
+        "320,001-byte transaction must not be accepted into the mempool"
+    );
+    assert_eq!(
+        mempool.storage().rejection_error(&oversized.id),
+        Some(MempoolError::StorageExactTip(
+            ExactTipRejectionError::FailedVerification(
+                TransactionError::NonStandardTransactionSize { size: 320_001 }
+            )
+        )),
+        "320,001-byte transaction must be cached as rejected for exceeding the standard size limit"
+    );
+    assert!(
+        misbehavior_rx.try_recv().is_err(),
+        "rejecting a non-standard >320,000-byte transaction must not penalize the peer"
+    );
+
+    // Consensus-invalid transactions above 320,000 bytes (for example, no inputs) still fail
+    // structural consensus validation first and penalize the sending peer.
+    let invalid_oversized_tx = Transaction::test_v4(
+        Vec::new(),
+        vec![
+            transparent::Output {
+                value: Amount::new(10_000),
+                lock_script: p2pkh_script([0x22; 20]),
+            };
+            9_500
+        ],
+        zebra_chain::transaction::LockTime::unlocked(),
+        Height(1_000),
+    );
+    let invalid_oversized: zebra_chain::transaction::UnminedTx =
+        Arc::new(invalid_oversized_tx).into();
+    assert!(invalid_oversized.size > 320_000);
+    let invalid_oversized_id = invalid_oversized.id;
+    mempool
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::QueueFromPeer {
+            candidates: vec![Gossip::Tx(invalid_oversized)],
+            source,
+        })
+        .await
+        .expect("consensus-invalid oversized transaction is queued");
+    let invalid_error = timeout(
+        Duration::from_secs(10),
+        futures::future::poll_fn(|cx| {
+            let _ = mempool.poll_ready(cx);
+            mempool
+                .storage()
+                .rejection_error(&invalid_oversized_id)
+                .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+        }),
+    )
+    .await
+    .expect("consensus-invalid oversized transaction is rejected");
+    assert_eq!(
+        invalid_error,
+        MempoolError::StorageExactTip(ExactTipRejectionError::FailedVerification(
+            TransactionError::NoInputs
+        )),
+    );
+    assert!(
+        misbehavior_rx.try_recv().is_ok(),
+        "consensus-invalid >320,000-byte transactions must still penalize the peer"
+    );
+
+    Ok(())
+}
+
+/// The mempool admits a PQ child spending an unmined mempool PQ output (tracking and removing
+/// dependencies with its parent), and immediately rejects cross-kind spends of unmined mempool
+/// outputs with score 100 instead of stalling until the output-lookup timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempool_chains_unmined_pq_spends_and_rejects_cross_kind_unmined_spends(
+) -> Result<(), Report> {
+    use zebra_chain::transaction::{test_signing_pq::pq_unlock_script, PqSigningKey, SigHasher};
+
+    let _init_guard = zebra_test::init();
+
+    let nu8 = 10;
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu8: Some(nu8),
+            ..Default::default()
+        });
+
+    let key = PqSigningKey::from_seed(&[0x55; PqSigningKey::SEED_BYTES]);
+    let lock = key.lock();
+
+    // Mined PQ coin funding the parent transaction.
+    let chain_outpoint = OutPoint {
+        hash: zebra_chain::transaction::Hash([0x77; 32]),
+        index: 0,
+    };
+    let chain_pq_coin = transparent::PqOutput::new(Amount::try_from(100_000_000)?, lock);
+    let chain_utxo = transparent::Utxo::new_pq(chain_pq_coin, Height(1), false);
+
+    // Parent creates one standard P2PKH legacy output (index 0) and one PQ output (index 1).
+    let parent_legacy_out =
+        transparent::Output::new(Amount::try_from(30_000_000)?, p2pkh_script([0x11; 20]));
+    let parent_pq_out = transparent::PqOutput::new(Amount::try_from(60_000_000)?, lock);
+    let parent_fee = 10_000_000;
+    let sign_single_pq = |spent_outpoint: OutPoint,
+                          spent_coin: transparent::PqOutput,
+                          outputs: Vec<transparent::Output>,
+                          pq_outputs: Vec<transparent::PqOutput>,
+                          fee: u64|
+     -> zebra_chain::transaction::UnminedTx {
+        let unsigned = balanced_v7_tx(
+            Vec::new(),
+            outputs.clone(),
+            vec![transparent::PqInput {
+                outpoint: spent_outpoint,
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[]),
+            }],
+            pq_outputs.clone(),
+            fee,
+        );
+        let sighasher = SigHasher::new(
+            &unsigned,
+            NetworkUpgrade::Nu8,
+            Arc::new(Vec::new()),
+            Arc::new(vec![(spent_outpoint, spent_coin)]),
+        )
+        .unwrap();
+        let sig = key.sign_pq_input(&sighasher, 0);
+        let signed = balanced_v7_tx(
+            Vec::new(),
+            outputs,
+            vec![transparent::PqInput {
+                outpoint: spent_outpoint,
+                sequence: u32::MAX,
+                unlock_script: pq_unlock_script(&[&sig], &key.body()),
+            }],
+            pq_outputs,
+            fee,
+        );
+        Arc::new(signed).into()
+    };
+
+    let parent = sign_single_pq(
+        chain_outpoint,
+        chain_pq_coin,
+        vec![parent_legacy_out],
+        vec![parent_pq_out],
+        parent_fee,
+    );
+    let parent_hash = parent.id.mined_id();
+    let unmined_legacy_outpoint = OutPoint {
+        hash: parent_hash,
+        index: 0,
+    };
+    let unmined_pq_outpoint = OutPoint {
+        hash: parent_hash,
+        index: 1,
+    };
+
+    // Valid PQ child spending the unmined PQ output at index 1, creating 1 legacy + 1 PQ output.
+    let child_fee = 10_000_000;
+    let child_pq_out = transparent::PqOutput::new(Amount::try_from(25_000_000)?, key.lock());
+    let pq_child = sign_single_pq(
+        unmined_pq_outpoint,
+        parent_pq_out,
+        vec![transparent::Output::new(
+            Amount::try_from(25_000_000)?,
+            p2pkh_script([0x22; 20]),
+        )],
+        vec![child_pq_out],
+        child_fee,
+    );
+    let child_hash = pq_child.id.mined_id();
+    let child_pq_outpoint = OutPoint {
+        hash: child_hash,
+        index: 1,
+    };
+
+    // Out-of-order PQ grandchild spending `pq_child`'s unmined PQ output before `pq_child` arrives.
+    let pq_grandchild = sign_single_pq(
+        child_pq_outpoint,
+        child_pq_out,
+        vec![transparent::Output::new(
+            Amount::try_from(15_000_000)?,
+            p2pkh_script([0x25; 20]),
+        )],
+        Vec::new(),
+        10_000_000,
+    );
+
+    // Cross-kind invalid transaction 1: legacy input spending the unmined PQ output at index 1.
+    let legacy_spends_unmined_pq: zebra_chain::transaction::UnminedTx = Arc::new(balanced_v7_tx(
+        vec![transparent::Input::PrevOut {
+            outpoint: unmined_pq_outpoint,
+            unlock_script: transparent::Script::new(&[0x01, 0x51]),
+            sequence: u32::MAX,
+        }],
+        vec![transparent::Output::new(
+            Amount::try_from(50_000_000)?,
+            p2pkh_script([0x33; 20]),
+        )],
+        Vec::new(),
+        Vec::new(),
+        10_000_000,
+    ))
+    .into();
+
+    // Cross-kind invalid transaction 2: PQ input spending the unmined legacy output at index 0.
+    let pq_spends_unmined_legacy: zebra_chain::transaction::UnminedTx = Arc::new(balanced_v7_tx(
+        Vec::new(),
+        vec![transparent::Output::new(
+            Amount::try_from(20_000_000)?,
+            p2pkh_script([0x44; 20]),
+        )],
+        vec![transparent::PqInput {
+            outpoint: unmined_legacy_outpoint,
+            sequence: u32::MAX,
+            unlock_script: transparent::Script::new(&[0x51]),
+        }],
+        Vec::new(),
+        10_000_000,
+    ))
+    .into();
+
+    let state_fn = tower::service_fn(move |req: zs::Request| {
+        let chain_utxo = chain_utxo.clone();
+        async move {
+            let rsp = match req {
+                zs::Request::Transaction(_) => zs::Response::Transaction(None),
+                zs::Request::Tip => {
+                    zs::Response::Tip(Some((Height(nu8 - 1), block::Hash([9; 32]))))
+                }
+                zs::Request::UnspentBestChainUtxo(outpoint) => zs::Response::UnspentBestChainUtxo(
+                    (outpoint == chain_outpoint).then_some(chain_utxo),
+                ),
+                zs::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                    zs::Response::ValidBestChainTipNullifiersAndAnchors
+                }
+                other => unreachable!("unexpected state request: {other:?}"),
+            };
+            Ok::<_, zs::BoxError>(rsp)
+        }
+    });
+
+    let (mut tips, latest_chain_tip, chain_tip_change) =
+        zebra_state::ChainTipSender::new(None, &network);
+    let peer_set: MockPeerSet = MockService::build().for_unit_tests();
+    let (mempool_setup_tx, mempool_setup_rx) =
+        tokio::sync::oneshot::channel::<Buffer<BoxService<Request, Response, BoxError>, Request>>();
+    let real_verifier = tx::MempoolTxVerifier::new(&network, state_fn.clone(), mempool_setup_rx);
+    let (sync_status, mut recent_syncs) = SyncStatus::new();
+    let (misbehavior_tx, mut misbehavior_rx) = tokio::sync::mpsc::channel(10);
+    let (mut mempool, mempool_changes, transaction_verified) = Mempool::new(
+        &network,
+        &mempool::Config::default(),
+        Buffer::new(BoxService::new(peer_set), 1),
+        Buffer::new(BoxService::new(state_fn), 10),
+        Buffer::new(BoxService::new(real_verifier), 10),
+        sync_status,
+        latest_chain_tip,
+        chain_tip_change,
+        misbehavior_tx,
+    );
+    let mut changes = mempool_changes.subscribe();
+    tokio::spawn(async move { while changes.recv().await.is_ok() {} });
+
+    tips.set_best_non_finalized_tip(zebra_state::ChainTipBlock {
+        hash: block::Hash([9; 32]),
+        height: Height(nu8 - 1),
+        time: chrono::Utc::now(),
+        transactions: Vec::new(),
+        transaction_hashes: Arc::from([]),
+        previous_block_hash: block::Hash([8; 32]),
+    });
+    mempool.enable(&mut recent_syncs).await;
+
+    let mempool_service = Buffer::new(BoxService::new(mempool), 10);
+    let _ = mempool_setup_tx.send(mempool_service.clone());
+
+    // Background queue checker task so AwaitOutput and verified downloads make progress promptly.
+    let mut checker_mempool = mempool_service.clone();
+    let checker_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = transaction_verified.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            let Ok(svc) = checker_mempool.ready().await else {
+                break;
+            };
+            let _ = svc.call(Request::CheckForVerifiedTransactions).await;
+        }
+    });
+
+    // Submit parent and valid PQ child via Queue and await both verification receivers.
+    let queue_one = |mut svc: Buffer<BoxService<Request, Response, BoxError>, Request>,
+                     unmined: zebra_chain::transaction::UnminedTx| async move {
+        let Response::Queued(mut results) = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::Queue(vec![Gossip::Tx(unmined)]))
+            .await
+            .unwrap()
+        else {
+            unreachable!("Queue responds with Queued");
+        };
+        results.pop().unwrap().unwrap().await.unwrap()
+    };
+
+    timeout(
+        Duration::from_secs(10),
+        queue_one(mempool_service.clone(), parent.clone()),
+    )
+    .await
+    .expect("parent verification finishes")
+    .expect("parent PQ transaction is admitted to the mempool");
+
+    // Queue `pq_grandchild` BEFORE `pq_child` so its AwaitOutput parks in PendingOutputs until
+    // `pq_child` is verified and inserted.
+    let grandchild_task = tokio::spawn(queue_one(mempool_service.clone(), pq_grandchild.clone()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    timeout(
+        Duration::from_secs(10),
+        queue_one(mempool_service.clone(), pq_child.clone()),
+    )
+    .await
+    .expect("child verification finishes")
+    .expect("PQ child spending unmined mempool PQ output must be admitted to the mempool");
+
+    timeout(Duration::from_secs(10), grandchild_task)
+        .await
+        .expect("grandchild verification finishes after child arrives")
+        .expect("grandchild task succeeds")
+        .expect("out-of-order PQ grandchild spending unmined PQ output must be admitted");
+
+    // Verify dependencies are tracked in FullTransactions.
+    let mut query_svc = mempool_service.clone();
+    let Response::FullTransactions {
+        transactions,
+        transaction_dependencies,
+        ..
+    } = query_svc
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::FullTransactions)
+        .await
+        .unwrap()
+    else {
+        unreachable!("FullTransactions responds with FullTransactions");
+    };
+    assert_eq!(transactions.len(), 3);
+    assert_eq!(
+        transaction_dependencies.direct_dependencies(&child_hash),
+        std::collections::HashSet::from([parent_hash]),
+    );
+    assert_eq!(
+        transaction_dependencies.direct_dependencies(&pq_grandchild.id.mined_id()),
+        std::collections::HashSet::from([child_hash]),
+    );
+
+    // Cross-kind spends of unmined outputs must fail immediately (< 5s, far below the 60s
+    // AwaitOutput timeout) and penalize the sending peer with score 100.
+    let source: std::net::SocketAddr = "203.0.113.9:8233".parse().unwrap();
+
+    // Neither transaction is signed, so a failed script check would score 100 as well. The
+    // rejection that the mempool keeps has to be the cross-kind error.
+    for (bad_tx, kind_error) in [
+        (
+            legacy_spends_unmined_pq,
+            TransactionError::LegacyInputSpendsPqCoin { input_index: 0 },
+        ),
+        (
+            pq_spends_unmined_legacy,
+            TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 },
+        ),
+    ] {
+        let bad_id = bad_tx.id;
+        let mut peer_svc = mempool_service.clone();
+        peer_svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::QueueFromPeer {
+                candidates: vec![Gossip::Tx(bad_tx)],
+                source,
+            })
+            .await
+            .unwrap();
+        let report = timeout(Duration::from_secs(5), misbehavior_rx.recv())
+            .await
+            .expect("cross-kind spend of unmined output must reject immediately without stalling")
+            .expect("misbehavior channel open");
+        assert_eq!(
+            report.score, 100,
+            "cross-kind spend {bad_id:?} must score 100"
+        );
+
+        let Response::Queued(mut queued) = peer_svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::Queue(vec![bad_id.into()]))
+            .await
+            .unwrap()
+        else {
+            unreachable!("Queue responds with Queued");
+        };
+        assert_eq!(
+            queued
+                .pop()
+                .expect("one result for one transaction ID")
+                .unbox_mempool_error(),
+            MempoolError::StorageExactTip(ExactTipRejectionError::FailedVerification(kind_error)),
+            "cross-kind spend {bad_id:?} must be rejected for its coin kind"
+        );
+    }
+
+    checker_handle.abort();
+    Ok(())
 }

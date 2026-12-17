@@ -44,6 +44,7 @@ async fn db_init_outside_future_executor() -> Result<()> {
                 config.state.clone(),
                 &config.network.network,
                 Height::MAX,
+                zebra_chain::parameters::ShieldedPoolFreezes::builtin(&config.network.network),
                 0,
             )
             .await

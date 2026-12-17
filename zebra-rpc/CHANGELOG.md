@@ -5,6 +5,68 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [25.0.0] - 2026-12-15
+
+### Breaking Changes
+
+- Added the required `RpcServer::precious_block` method for equal-work tip selection; downstream trait implementations must implement it.
+- Updated `zcash_keys` to 0.18.0, whose `address::Address` is returned by `MinerParams::addr`, `zcash_address` to 0.15.0, whose `ZcashAddress` is in `config::mining::Config`, and `zcash_protocol` to 0.12.0, whose `MemoBytes` is returned by `MinerParams::memo`.
+
+### Added
+
+- Select an equal-work tip through the `RpcServer::precious_block` RPC method.
+- Added the `shieldedPoolFreezes` field to the `getblockchaininfo` response, omitted when no shielded pool has a freeze height. Block templates leave out transactions in frozen pools, and their coinbase transaction skips miner address receivers in frozen pools. Added `RpcImpl::with_shielded_pool_freezes`, `GetBlockTemplateHandler::with_shielded_pool_freezes`, `GetBlockchainInfoResponse::with_shielded_pool_freezes`, and `MinerParams::first_height_frozen_pools_leave_without_receiver`.
+- Added `MinerParams::pq_receiver`. `TransactionTemplate::new_coinbase` pays a post-quantum (PQ) receiver of the miner address from NU8, and `MinerParams::new` rejects a PQ receiver whose signature scheme the consensus rules don't define.
+- Added `methods::parse_zcash_address`, which parses an address string from an untrusted source in linear time, and its length bound `methods::MAX_NON_UNIFIED_ADDRESS_STRING_LEN`. Exported the `methods::validate_address` and `methods::z_validate_address` functions.
+
+### Changed
+
+- Moved `ShieldedPool` to `zebra_chain::shielded_pool`. `methods::types::get_block_template::ShieldedPool` re-exports it, and it now also implements `Hash`, `Ord` and `PartialOrd`.
+- Included post-quantum transparent inputs when computing BIP 22 transaction depends arrays in getblocktemplate.
+
+### Fixed
+
+- Fixed `getblocksubsidy` to return `"fundingstreams": []` when no direct funding streams are active, so mining pools can always iterate the field.
+
+### Security
+
+- Fixed a denial of service where one request with a very long address string took time quadratic in its length. It affected the lightwalletd gRPC address methods and the `validateaddress`, `z_validateaddress`, `z_converttex`, `generatetoaddress`, `getaddressbalance`, `getaddresstxids` and `getaddressutxos` RPCs, which now reject over-long strings without Base58-decoding them ([GHSA-7vxv-9632-vrcj](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-7vxv-9632-vrcj)).
+
+## [24.0.0] - 2026-12-11
+
+### Breaking Changes
+
+- Updated `zcash_keys` to 0.18.0-pre.1, whose `address::Address` is returned by `MinerParams::addr`, `zcash_address` to 0.15.0-pre.1, whose `ZcashAddress` is in `config::mining::Config`, and `zcash_protocol` to 0.12.0-pre.1, whose `MemoBytes` is returned by `MinerParams::memo`. The `authdigest` of a V7 transaction with transparent or post-quantum inputs changes in `getrawtransaction`, `getblock` and `getblocktemplate`, following the updated [ZIP 248](https://zips.z.cash/zip-0248).
+
+### Fixed
+
+- Rejected trailing bytes after a transaction in `sendrawtransaction` and lightwalletd `SendTransaction` with deserialization error code `-22` instead of silently dropping them.
+
+## [23.0.0] - 2026-12-10
+
+### Breaking Changes
+
+- `getaddressbalance`, `getaddresstxids` and `getaddressutxos` accept post-quantum (PQ) lookup strings beside transparent addresses. They read the transparent and PQ indexes at one best chain tip, merge the answers in chain order, list each transaction once, and apply the 10,000 address limit, `maxEntries` and the 100,000 result limit to both kinds together. A lookup string whose scheme consensus rules do not define adds nothing, and a request that names only such strings reads no state. A PQ UTXO has the canonical lookup string as its `address`, an empty `script`, and an `outputIndex` that counts the legacy outputs first. `Utxo::address` returns the new `UtxoAddress`, which serializes as a string, and `Utxo::new` and `Utxo::into_parts` take and return it. `ValidateAddresses::valid_addresses` takes a `NetworkKind` and returns the new `ValidAddresses`. `gettxout` returns null for a PQ output, and `z_listunifiedreceivers` omits a PQ receiver.
+- Updated `zcash_keys` to 0.18.0-pre.0, whose `address::Address` is returned by `MinerParams::addr`, `zcash_address` to 0.15.0-pre.0, whose `ZcashAddress` is in `config::mining::Config`, and `zcash_protocol` to 0.12.0-pre.0, whose `MemoBytes` is returned by `MinerParams::memo`.
+- Changed BlockchainValuePoolBalances from a six-element array to a seven-element array. The seventh entry reports the fdldf balance. Decoding a valuePools list now requires seven entries.
+
+### Added
+
+- Added `pqvin` and `pqvout` to verbose v7 transaction objects, listing post-quantum transparent inputs and outputs, and `PqInput`, `PqScriptSig` and `PqOutput`; both fields are omitted when empty. At `getblock` verbosity 3, each `pqvin` entry has a `prevout` (`PqPrevout`) with the PQ coin it spends. `zebra_rpc::client` re-exports `PqInput`, `PqScriptSig`, `PqOutput`, `PqPrevout` and `UtxoAddress`.
+- Added `value_pool_deltas` and `coinbase` to `client::TransactionObject` for V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)), with the types `client::ValuePoolDelta`, `CoinbaseObject`, `LockboxDeposit`, `MinerPoll` and `MinerSignal`. `TransactionObject::new` leaves them empty.
+- Included Future Dev and Legal Defense Fund (FDLDF) deposits in v7 coinbase templates on custom networks with an active funding stream for it.
+
+### Changed
+
+- Changed `TransactionTemplate::new_coinbase()` to skip the Sapling receiver of the miner address from NU8, which the draft [ZIP 219](https://zips.z.cash/zip-0219) closes to coinbase outputs, and to return an error naming ZIP 219 when the address has no other receiver. Added `MinerParams::is_sapling_only()`.
+- Changed `client::TransactionTemplate::new_coinbase` and `new_coinbase_with_parent_pools` to build a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8, except at a height that has lockbox disbursements.
+- Raised the MSRV to 1.91.
+- Allowed block templates from NU8 to include V7 transactions that remove value from circulation under ZIP 233. The template's own coinbase still removes no value.
+
+### Fixed
+
+- Preserved the original error code and message when `generate` or `generatetoaddress` fails in its internal `getblocktemplate` or `submitblock` call, instead of returning code -1 with a formatted `ErrorObject` string.
+
 ## [22.0.0] - 2026-12-07
 
 ### Added

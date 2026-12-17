@@ -50,7 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          PRODUCER_PATH: .github/workflows/zfnd-ci-integration-tests-gcp.yml
+          PRODUCER_PATH: .github/workflows/tests-e2e.yml
         run: |
           # The only provenance check: runs of our own integration test workflow on
           # main, from `push`, `schedule` or `workflow_dispatch` events.

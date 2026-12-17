@@ -22,7 +22,7 @@ use zebra_chain::{
         CompactSizeMessage, FakeWriter, SerializationError, TrustedPreallocate, ZcashDeserialize,
         ZcashSerialize, MAX_PROTOCOL_MESSAGE_LEN,
     },
-    transaction::{Transaction, UnminedTx, UnminedTxId, MIN_TRANSPARENT_TX_SIZE},
+    transaction::{Transaction, UnminedTx, UnminedTxId, MIN_TX_SIZE},
 };
 
 #[cfg(test)]
@@ -160,7 +160,7 @@ impl CompactBlock {
         let mut next = 0;
         let mut bytes = self.header.zcash_serialized_size()
             + CompactSizeMessage::try_from(count)?.zcash_serialized_size()
-            + self.short_ids.len() * usize::try_from(MIN_TRANSPARENT_TX_SIZE)?;
+            + self.short_ids.len() * usize::try_from(MIN_TX_SIZE)?;
         for (index, tx) in &self.prefilled {
             if *index < next || *index >= count || (*index != 0 && tx.is_coinbase()) {
                 return Err(SerializationError::Parse(
@@ -410,7 +410,7 @@ fn check_bytes(bytes: usize) -> Result<(), SerializationError> {
 /// bytes, average fewer bytes than the smallest valid transaction. The block decoder has the
 /// same rule for a block's transactions.
 fn check_transactions_size(parsed: usize, bytes: u64) -> Result<(), SerializationError> {
-    if bytes < u64::try_from(parsed)?.saturating_mul(MIN_TRANSPARENT_TX_SIZE) {
+    if bytes < u64::try_from(parsed)?.saturating_mul(MIN_TX_SIZE) {
         return Err(SerializationError::Parse(
             "compact transactions are smaller than the smallest valid transaction",
         ));

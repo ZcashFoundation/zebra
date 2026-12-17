@@ -229,9 +229,9 @@ where
     Some(MinedTx::new(tx, height, confirmations, time, tip_hash))
 }
 
-/// Returns the transparent outputs spent by the non-coinbase inputs of the block with
-/// `hash_or_height`, keyed by the [`OutPoint`](transparent::OutPoint) that spends them, if the
-/// block exists in the non-finalized `chain` or finalized `db`.
+/// Returns the transparent outputs spent by the non-coinbase legacy and post-quantum inputs of the
+/// block with `hash_or_height`, keyed by the [`OutPoint`](transparent::OutPoint) that spends them,
+/// if the block exists in the non-finalized `chain` or finalized `db`.
 ///
 /// Used by the `getblock` RPC at verbosity 3 to fill in each input's prevout and the
 /// transaction fee.
@@ -306,11 +306,21 @@ where
             continue;
         };
         let from_coinbase = parent_tx.is_coinbase();
+
+        // Post-quantum outputs follow the legacy outputs, as in `transparent::created_utxo`.
+        // Each list is converted once per parent, not once per spend.
         let outputs = parent_tx.outputs();
+        let pq_outputs = parent_tx.pq_outputs();
         for outpoint in outpoints {
-            if let Some(output) = outputs.get(outpoint.index as usize) {
-                spent_outputs.insert(outpoint, Utxo::new(output.clone(), height, from_coinbase));
-            }
+            let index = outpoint.index as usize;
+            let utxo = match outputs.get(index) {
+                Some(output) => Utxo::new(output.clone(), height, from_coinbase),
+                None => match pq_outputs.get(index - outputs.len()) {
+                    Some(output) => Utxo::new_pq(*output, height, from_coinbase),
+                    None => continue,
+                },
+            };
+            spent_outputs.insert(outpoint, utxo);
         }
     }
 

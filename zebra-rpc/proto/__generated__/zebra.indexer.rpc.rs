@@ -123,6 +123,19 @@ pub mod indexer_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
+    /// Zebra's indexer API.
+    ///
+    /// Each request message must encode to at most 16 KiB. The server rejects a
+    /// larger request with `OUT_OF_RANGE` before decoding it.
+    ///
+    /// The server allows at most 20 active streaming subscriptions per connection across
+    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all
+    /// slots on a connection are in use, a new subscription
+    /// fails with `RESOURCE_EXHAUSTED`. A subscription holds its slot until the
+    /// client has received the end of the stream, cancels the call, or closes its
+    /// connection. A client that stops reading keeps its slot, even after the
+    /// server stops sending to it, until the stream or connection is dropped.
+    /// `GetBlock` calls do not use a subscription slot.
     #[derive(Debug, Clone)]
     pub struct IndexerClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -204,6 +217,13 @@ pub mod indexer_client {
             self
         }
         /// Notifies listeners of chain tip changes
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server stops tracking the chain tip, for example during shutdown, the stream
+        /// ends with `UNAVAILABLE`. When the client cancels the call or disconnects,
+        /// the server stops the subscription promptly and releases its resources.
         pub async fn chain_tip_change(
             &mut self,
             request: impl tonic::IntoRequest<super::Empty>,
@@ -233,6 +253,14 @@ pub mod indexer_client {
         /// Callers may provide the hashes of the chain tips they already have so the
         /// server only streams blocks after those tips. An empty request streams every
         /// block currently in the non-finalized state.
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server cannot subscribe to, or stops publishing, non-finalized state
+        /// changes, for example during shutdown, the stream ends with `UNAVAILABLE`.
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         pub async fn non_finalized_state_change(
             &mut self,
             request: impl tonic::IntoRequest<super::NonFinalizedStateChangeRequest>,
@@ -262,7 +290,23 @@ pub mod indexer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
-        /// Notifies listeners of mempool changes
+        /// Streams changes since subscription. There is no initial snapshot or replay.
+        ///
+        /// If the subscriber falls behind and misses updates, the stream ends with
+        /// `ABORTED`. On startup or reconnect, subscribe first and buffer changes
+        /// while fetching a fresh snapshot with JSON-RPC `getrawmempool` from the
+        /// same node. Apply buffered changes in order. Refresh the snapshot on tip
+        /// changes because a chain reset can clear the mempool without reporting
+        /// individual removals.
+        ///
+        /// If the server stops publishing mempool changes, for example during
+        /// shutdown, the stream ends with `UNAVAILABLE`. If the client does not accept
+        /// the next message within 60 seconds, the server drops the subscription as a
+        /// slow consumer and the stream ends with `DEADLINE_EXCEEDED`. In each case,
+        /// the client receives the status after any messages already buffered for it.
+        ///
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         pub async fn mempool_change(
             &mut self,
             request: impl tonic::IntoRequest<super::Empty>,
@@ -334,6 +378,13 @@ pub mod indexer_server {
             + std::marker::Send
             + 'static;
         /// Notifies listeners of chain tip changes
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server stops tracking the chain tip, for example during shutdown, the stream
+        /// ends with `UNAVAILABLE`. When the client cancels the call or disconnects,
+        /// the server stops the subscription promptly and releases its resources.
         async fn chain_tip_change(
             &self,
             request: tonic::Request<super::Empty>,
@@ -352,6 +403,14 @@ pub mod indexer_server {
         /// Callers may provide the hashes of the chain tips they already have so the
         /// server only streams blocks after those tips. An empty request streams every
         /// block currently in the non-finalized state.
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server cannot subscribe to, or stops publishing, non-finalized state
+        /// changes, for example during shutdown, the stream ends with `UNAVAILABLE`.
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         async fn non_finalized_state_change(
             &self,
             request: tonic::Request<super::NonFinalizedStateChangeRequest>,
@@ -365,7 +424,23 @@ pub mod indexer_server {
             >
             + std::marker::Send
             + 'static;
-        /// Notifies listeners of mempool changes
+        /// Streams changes since subscription. There is no initial snapshot or replay.
+        ///
+        /// If the subscriber falls behind and misses updates, the stream ends with
+        /// `ABORTED`. On startup or reconnect, subscribe first and buffer changes
+        /// while fetching a fresh snapshot with JSON-RPC `getrawmempool` from the
+        /// same node. Apply buffered changes in order. Refresh the snapshot on tip
+        /// changes because a chain reset can clear the mempool without reporting
+        /// individual removals.
+        ///
+        /// If the server stops publishing mempool changes, for example during
+        /// shutdown, the stream ends with `UNAVAILABLE`. If the client does not accept
+        /// the next message within 60 seconds, the server drops the subscription as a
+        /// slow consumer and the stream ends with `DEADLINE_EXCEEDED`. In each case,
+        /// the client receives the status after any messages already buffered for it.
+        ///
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         async fn mempool_change(
             &self,
             request: tonic::Request<super::Empty>,
@@ -382,6 +457,19 @@ pub mod indexer_server {
             request: tonic::Request<super::BlockRequest>,
         ) -> std::result::Result<tonic::Response<super::BlockAndHash>, tonic::Status>;
     }
+    /// Zebra's indexer API.
+    ///
+    /// Each request message must encode to at most 16 KiB. The server rejects a
+    /// larger request with `OUT_OF_RANGE` before decoding it.
+    ///
+    /// The server allows at most 20 active streaming subscriptions per connection across
+    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all
+    /// slots on a connection are in use, a new subscription
+    /// fails with `RESOURCE_EXHAUSTED`. A subscription holds its slot until the
+    /// client has received the end of the stream, cancels the call, or closes its
+    /// connection. A client that stops reading keeps its slot, even after the
+    /// server stops sending to it, until the stream or connection is dropped.
+    /// `GetBlock` calls do not use a subscription slot.
     #[derive(Debug)]
     pub struct IndexerServer<T> {
         inner: Arc<T>,

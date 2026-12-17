@@ -137,6 +137,11 @@ pub enum RejectionError {
 #[derive(Error, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Arbitrary))]
 pub enum NonStandardTransactionError {
+    #[error(
+        "transaction exceeds the {} byte standard size limit",
+        policy::MAX_STANDARD_TX_SIZE
+    )]
+    TransactionTooLarge,
     #[error("transaction is dust")]
     IsDust,
     #[error("transaction scriptSig is too large")]
@@ -158,6 +163,23 @@ pub enum NonStandardTransactionError {
     #[error("transaction uses the {0} pool, which mempool.reject_shielded_pools refuses")]
     #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
     RejectedShieldedPool(config::ShieldedPool),
+}
+
+/// Checks that a transaction's serialized size does not exceed [`policy::MAX_STANDARD_TX_SIZE`]
+/// ([ZIP 273]).
+///
+/// This limit applies to all mempool transactions, including those without post-quantum inputs.
+/// The mempool runs this before verification, and again when it stores a transaction.
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273#relay-policy
+pub(crate) fn check_standard_transaction_size(
+    tx: &UnminedTx,
+) -> Result<(), NonStandardTransactionError> {
+    if tx.size > policy::MAX_STANDARD_TX_SIZE {
+        return Err(NonStandardTransactionError::TransactionTooLarge);
+    }
+
+    Ok(())
 }
 
 /// Checks that a transaction's outputs are standard, like the output checks in zcashd's
@@ -211,6 +233,16 @@ pub(crate) fn check_standard_outputs(
     // Rule: only one OP_RETURN output is permitted.
     if data_out_count > 1 {
         return Err(NonStandardTransactionError::MultiOpReturn);
+    }
+
+    // Rule: post-quantum (PQ) outputs must not be dust. The legacy dust formula, applied to the
+    // 42 bytes of a PQ output, makes a PQ output below 57 zatoshis dust.
+    if transaction
+        .pq_outputs()
+        .iter()
+        .any(transparent::PqOutput::is_dust)
+    {
+        return Err(NonStandardTransactionError::IsDust);
     }
 
     Ok(())
@@ -312,11 +344,22 @@ impl Storage {
     /// This checks are applied before inserting a transaction in `AcceptToMemoryPool`:
     /// <https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1819>
     ///
-    /// Currently, we implement: per-transaction sigops limit, standard input script checks,
-    /// input scriptSig size/push-only checks, standard output script checks (including OP_RETURN
-    /// limits), and dust checks.
+    /// Currently, we implement: maximum standard transaction size, per-transaction sigops limit,
+    /// standard input script checks, input scriptSig size/push-only checks, standard output script
+    /// checks (including OP_RETURN limits), and dust checks.
+    ///
+    /// For post-quantum (PQ) inputs and outputs, we implement the relay policy of [ZIP 273]:
+    /// the 320,000-byte limit on the size of a whole transaction (for every transaction), the PQ
+    /// input script size limit, PQ checks in the sigops limit, PQ output dust checks, and spends
+    /// of PQ outputs of unmined transactions.
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273
     fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
         use zcash_script::script::{self, Evaluable as _};
+
+        if let Err(rejection_error) = check_standard_transaction_size(&tx.transaction) {
+            return self.reject_non_standard(tx, rejection_error);
+        }
 
         let transaction = tx.transaction.transaction.as_ref();
         let spent_outputs = &tx.spent_outputs;
@@ -339,6 +382,15 @@ impl Storage {
                 return self
                     .reject_non_standard(tx, NonStandardTransactionError::ScriptSigNotPushOnly);
             }
+        }
+
+        // Rule: post-quantum (PQ) input scripts must be within the standard PQ size limit. The
+        // legacy size and push-only rules above don't apply to PQ inputs.
+        if transaction
+            .pq_unlock_scripts()
+            .any(|script| script.len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE)
+        {
+            return self.reject_non_standard(tx, NonStandardTransactionError::ScriptSigTooLarge);
         }
 
         if !spent_outputs.is_empty() {
@@ -368,9 +420,10 @@ impl Storage {
                 return self.reject_non_standard(tx, NonStandardTransactionError::TooManySigops);
             }
         } else {
-            // No spent outputs available (e.g. shielded-only transaction).
-            // Only check legacy sigops.
-            if tx.legacy_sigop_count > policy::MAX_STANDARD_TX_SIGOPS {
+            // No legacy spent outputs (e.g. a shielded-only transaction, or one whose inputs are
+            // all PQ). The P2SH count holds only the signature checks of PQ inputs, so check the
+            // total.
+            if tx.block_sigop_count() > policy::MAX_STANDARD_TX_SIGOPS {
                 return self.reject_non_standard(tx, NonStandardTransactionError::TooManySigops);
             }
         }
@@ -697,9 +750,12 @@ impl Storage {
         self.verified.transaction_dependencies()
     }
 
-    /// Returns a [`transparent::Output`] created by a mempool transaction for the provided
+    /// Returns a [`transparent::CreatedOutput`] created by a mempool transaction for the provided
     /// [`transparent::OutPoint`] if one exists, or None otherwise.
-    pub fn created_output(&self, outpoint: &transparent::OutPoint) -> Option<transparent::Output> {
+    pub fn created_output(
+        &self,
+        outpoint: &transparent::OutPoint,
+    ) -> Option<transparent::CreatedOutput> {
         self.verified.created_output(outpoint)
     }
 

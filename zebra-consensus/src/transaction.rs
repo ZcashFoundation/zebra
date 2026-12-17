@@ -28,7 +28,7 @@ use zcash_protocol::value::ZatBalance;
 use zebra_chain::{
     amount::{Amount, NonNegative},
     block,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     serialization::DateTime32,
     transaction::{
         self, HashType, SigHash, Transaction, TxVersion, UnminedTx, UnminedTxId, VerifiedUnminedTx,
@@ -45,7 +45,7 @@ use crate::{error::TransactionError, primitives, script, BoxError};
 pub mod check;
 mod epoch;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use epoch::VerificationRulesEpoch;
 
@@ -89,6 +89,7 @@ const POLL_MEMPOOL_DELAY: std::time::Duration = Duration::from_millis(50);
 /// module documentation for details.
 pub struct BlockTxVerifier<ZS> {
     network: Network,
+    shielded_pool_freezes: ShieldedPoolFreezes,
     state: Timeout<ZS>,
     script_verifier: script::Verifier,
 }
@@ -98,13 +99,25 @@ where
     ZS: Service<zs::Request, Response = zs::Response, Error = BoxError> + Send + Clone + 'static,
     ZS::Future: Send + 'static,
 {
-    /// Creates a new block transaction verifier.
+    /// Creates a new block transaction verifier, which applies the shielded pool freeze heights
+    /// built into this release for `network`.
     pub fn new(network: &Network, state: ZS) -> Self {
         Self {
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
             state: Timeout::new(state, UTXO_LOOKUP_TIMEOUT),
             script_verifier: script::Verifier,
         }
+    }
+
+    /// Returns this verifier, applying `shielded_pool_freezes` instead of the built-in freeze
+    /// heights.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 }
 
@@ -117,6 +130,7 @@ where
 /// module documentation for details.
 pub struct MempoolTxVerifier<ZS, Mempool> {
     network: Network,
+    shielded_pool_freezes: ShieldedPoolFreezes,
     state: Timeout<ZS>,
     mempool: Option<Timeout<Mempool>>,
     script_verifier: script::Verifier,
@@ -133,15 +147,27 @@ where
         + 'static,
     Mempool::Future: Send + 'static,
 {
-    /// Creates a new mempool transaction verifier.
+    /// Creates a new mempool transaction verifier, which applies the shielded pool freeze heights
+    /// built into this release for `network`.
     pub fn new(network: &Network, state: ZS, mempool_setup_rx: oneshot::Receiver<Mempool>) -> Self {
         Self {
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
             state: Timeout::new(state, UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
             mempool_setup_rx,
         }
+    }
+
+    /// Returns this verifier, applying `shielded_pool_freezes` instead of the built-in freeze
+    /// heights.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 }
 
@@ -160,6 +186,7 @@ where
     pub fn new_for_tests(network: &Network, state: ZS) -> Self {
         Self {
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
             state: Timeout::new(state, UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
@@ -224,7 +251,8 @@ pub struct BlockResponse {
     pub miner_fee: Option<Amount<NonNegative>>,
 
     /// The total number of transparent signature operations counted for block
-    /// verification in this transaction: legacy sigops plus P2SH sigops.
+    /// verification in this transaction: legacy sigops plus P2SH sigops, plus the
+    /// signature checks of its post-quantum (PQ) inputs.
     ///
     /// This value is used to enforce the block-level `MAX_BLOCK_SIGOPS` limit.
     pub sigops: u32,
@@ -282,18 +310,24 @@ where
     fn call(&mut self, req: BlockRequest) -> Self::Future {
         let script_verifier = self.script_verifier;
         let network = self.network.clone();
+        let shielded_pool_freezes = self.shielded_pool_freezes;
         let state = self.state.clone();
 
         let tx = req.transaction.clone();
-        let tx_id = unmined_id(&tx, req.transaction_hash);
+        let transaction_hash = req.transaction_hash;
+        // Defer `unmined_id` onto Rayon when the transaction carries post-quantum inputs, so
+        // hashing up to ~2 MB of PQ unlock scripts for `auth_digest` never blocks `Service::call`
+        // on a Tokio worker thread.
+        let precomputed_tx_id =
+            (!has_pq_inputs(&tx, &[])).then(|| unmined_id(&tx, transaction_hash));
         let height = req.height;
         let time = req.time;
         let known_utxos = req.known_utxos.clone();
         let nu = NetworkUpgrade::current(&network, height);
-        let span = tracing::debug_span!("tx", ?tx_id);
+        let span = tracing::debug_span!("tx", ?transaction_hash);
 
         async move {
-            tracing::trace!(?tx_id, ?req, "got tx verify request");
+            tracing::trace!(?transaction_hash, ?req, "got tx verify request");
 
             // Do quick checks first. The block verifier runs only these checks on a transaction
             // that it takes from the mempool, and skips the rest of this verifier for it, so a
@@ -307,9 +341,10 @@ where
                     network_upgrade: nu,
                 },
                 &network,
+                &shielded_pool_freezes,
             )?;
 
-            tracing::trace!(?tx_id, "passed quick checks");
+            tracing::trace!(?transaction_hash, "passed quick checks");
 
             // "The consensus rules applied to valueBalance, vShieldedOutput, and bindingSig
             // in non-coinbase transactions MUST also be applied to coinbase transactions."
@@ -323,11 +358,44 @@ where
 
             // Load spent UTXOs from the block context and state.
             // The UTXOs are required for almost all the async checks.
-            let (spent_utxos, spent_outputs) =
+            let (spent_utxos, spent_outputs, pq_spent_outputs) =
                 Self::block_spent_utxos(tx.clone(), known_utxos, state.clone()).await?;
 
-            let cached_ffi_transaction =
-                Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
+            check::transparent_delta_matches_spent_coins(tx.as_ref(), &spent_utxos)?;
+
+            // Offload authorizing-data hashing and sighash/context-digest preparation onto Rayon
+            // when the transaction carries post-quantum inputs, so large V7 PQ unlock scripts
+            // never block a Tokio worker thread.
+            let offload_pq = has_pq_inputs(tx.as_ref(), &pq_spent_outputs);
+            let (tx_id, cached_ffi_transaction) = if offload_pq {
+                let tx_for_prep = tx.clone();
+                spawn_fifo_tx(move || {
+                    let tx_id = precomputed_tx_id
+                        .unwrap_or_else(|| unmined_id(&tx_for_prep, transaction_hash));
+                    let version = tx_for_prep.version();
+                    let cached = CachedFfiTransaction::new(
+                        tx_for_prep,
+                        Arc::new(spent_outputs),
+                        Arc::new(pq_spent_outputs),
+                        nu,
+                    )
+                    .map_err(|error| sighasher_error(error, version, nu))?;
+
+                    Ok((tx_id, Arc::new(cached)))
+                })
+                .await?
+            } else {
+                let tx_id = precomputed_tx_id.unwrap_or_else(|| unmined_id(&tx, transaction_hash));
+                let cached = CachedFfiTransaction::new(
+                    tx.clone(),
+                    Arc::new(spent_outputs),
+                    Arc::new(pq_spent_outputs),
+                    nu,
+                )
+                .map_err(|error| sighasher_error(error, tx.version(), nu))?;
+
+                (tx_id, Arc::new(cached))
+            };
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
@@ -351,26 +419,44 @@ where
             } else {
                 Some(miner_fee(tx.as_ref(), &spent_utxos)?)
             };
-            let sigops = tx.sigops();
+
+            // In block validation, the consensus sigop total must include P2SH
+            // redeem-script sigops, matching zcashd's `ConnectBlock` which sums
+            // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
+            // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
+            // sigops. See
+            // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
+            //
+            // Offload post-quantum script scanning and BLAKE2b commitment hashing for block sigop
+            // accounting onto Rayon when the transaction carries PQ inputs.
+            let sigops = if offload_pq {
+                spawn_fifo_tx(move || {
+                    Ok(tx
+                        .sigops()
+                        .saturating_add(cached_ffi_transaction.p2sh_sigops()))
+                })
+                .await?
+            } else {
+                tx.sigops()
+                    .saturating_add(cached_ffi_transaction.p2sh_sigops())
+            };
 
             Ok(BlockResponse {
                 tx_id,
                 miner_fee,
-                // In block validation, the consensus sigop total must include P2SH
-                // redeem-script sigops, matching zcashd's `ConnectBlock` which sums
-                // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
-                // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
-                // sigops. See
-                // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
-                sigops: sigops.saturating_add(cached_ffi_transaction.p2sh_sigops()),
+                sigops,
             })
         }
-            .inspect(move |result| {
-                // Hide the transaction data to avoid filling the logs
-                tracing::trace!(?tx_id, result = ?result.as_ref().map(|_tx| ()), "got tx verify result");
-            })
-            .instrument(span)
-            .boxed()
+        .inspect(move |result| {
+            // Hide the transaction data to avoid filling the logs
+            tracing::trace!(
+                ?transaction_hash,
+                result = ?result.as_ref().map(|_tx| ()),
+                "got tx verify result"
+            );
+        })
+        .instrument(span)
+        .boxed()
     }
 }
 
@@ -382,8 +468,15 @@ where
     /// Looks up UTXOs spent by `tx` from the best chain state, also checking
     /// `known_utxos` for UTXOs from earlier transactions in the same block.
     ///
-    /// Returns an `OutPoint -> Utxo` map and a vec of `Output`s in the same
-    /// order as the matching inputs in `tx`.
+    /// Returns an `OutPoint -> Utxo` map of the coins that the legacy and post-quantum (PQ)
+    /// inputs spend, a vec of `Output`s in the same order as the matching legacy inputs in `tx`,
+    /// and a vec of `PqOutput`s in the same order as the PQ inputs.
+    ///
+    /// # Consensus
+    ///
+    /// A legacy input spends only a legacy coin, and a PQ input spends only a PQ coin. The txid of
+    /// the transaction that created a coin commits to its legacy output count and its PQ outputs,
+    /// so the kind of the coin at an outpoint never changes.
     async fn block_spent_utxos(
         tx: Arc<Transaction>,
         known_utxos: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
@@ -392,6 +485,7 @@ where
         (
             HashMap<transparent::OutPoint, transparent::Utxo>,
             Vec<transparent::Output>,
+            Vec<(transparent::OutPoint, transparent::PqOutput)>,
         ),
         TransactionError,
     > {
@@ -402,28 +496,12 @@ where
 
         for (input_idx, input) in inputs.iter().enumerate() {
             if let transparent::Input::PrevOut { outpoint, .. } = input {
-                tracing::trace!("awaiting outpoint lookup");
-
-                let utxo = if let Some(output) = known_utxos.get(outpoint) {
-                    tracing::trace!("UTXO in known_utxos, discarding query");
-                    output.utxo.clone()
-                } else {
-                    let response = state
-                        .clone()
-                        .oneshot(zebra_state::Request::AwaitUtxo(*outpoint))
-                        .await
-                        .map_err(|boxed_error| match boxed_error.downcast::<Elapsed>() {
-                            Ok(_) => TransactionError::TransparentInputNotFound,
-                            Err(boxed_error) => TransactionError::from(boxed_error),
-                        })?;
-
-                    if let zebra_state::Response::Utxo(utxo) = response {
-                        utxo
-                    } else {
-                        unreachable!("AwaitUtxo always responds with Utxo")
-                    }
-                };
-                tracing::trace!(?utxo, "got UTXO");
+                let utxo = Self::block_spent_utxo(*outpoint, &known_utxos, state.clone()).await?;
+                if utxo.is_pq() {
+                    return Err(TransactionError::LegacyInputSpendsPqCoin {
+                        input_index: input_idx,
+                    });
+                }
                 spent_outputs[input_idx] = Some(utxo.output.clone());
                 spent_utxos.insert(*outpoint, utxo);
             }
@@ -431,7 +509,51 @@ where
 
         let spent_outputs: Vec<transparent::Output> = spent_outputs.into_iter().flatten().collect();
 
-        Ok((spent_utxos, spent_outputs))
+        // Pair each PQ coin with the outpoint it was loaded from, so the signature hasher can
+        // refuse a coin loaded for another input.
+        let mut pq_spent_outputs = Vec::new();
+        for (pq_input_index, outpoint) in tx.pq_spent_outpoints().enumerate() {
+            let utxo = Self::block_spent_utxo(outpoint, &known_utxos, state.clone()).await?;
+            let pq_output = utxo
+                .pq_output()
+                .ok_or(TransactionError::PqInputSpendsLegacyCoin { pq_input_index })?;
+            pq_spent_outputs.push((outpoint, pq_output));
+            spent_utxos.insert(outpoint, utxo);
+        }
+
+        Ok((spent_utxos, spent_outputs, pq_spent_outputs))
+    }
+
+    /// Looks up the UTXO at `outpoint` in `known_utxos`, the outputs of earlier transactions in
+    /// the same block, or waits for it in the state.
+    async fn block_spent_utxo(
+        outpoint: transparent::OutPoint,
+        known_utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+        state: Timeout<ZS>,
+    ) -> Result<transparent::Utxo, TransactionError> {
+        tracing::trace!("awaiting outpoint lookup");
+
+        let utxo = if let Some(output) = known_utxos.get(&outpoint) {
+            tracing::trace!("UTXO in known_utxos, discarding query");
+            output.utxo.clone()
+        } else {
+            let response = state
+                .oneshot(zebra_state::Request::AwaitUtxo(outpoint))
+                .await
+                .map_err(|boxed_error| match boxed_error.downcast::<Elapsed>() {
+                    Ok(_) => TransactionError::TransparentInputNotFound,
+                    Err(boxed_error) => TransactionError::from(boxed_error),
+                })?;
+
+            if let zebra_state::Response::Utxo(utxo) = response {
+                utxo
+            } else {
+                unreachable!("AwaitUtxo always responds with Utxo")
+            }
+        };
+        tracing::trace!(?utxo, "got UTXO");
+
+        Ok(utxo)
     }
 }
 
@@ -467,6 +589,7 @@ where
     fn call(&mut self, req: MempoolRequest) -> Self::Future {
         let script_verifier = self.script_verifier;
         let network = self.network.clone();
+        let shielded_pool_freezes = self.shielded_pool_freezes;
         let state = self.state.clone();
         let mempool = self.mempool.clone();
 
@@ -496,7 +619,22 @@ where
             }
 
             // Do quick checks first
-            check_common_consensus_rules(tx.as_ref(), height, nu, &network)?;
+            check_common_consensus_rules(
+                tx.as_ref(),
+                height,
+                nu,
+                &network,
+                &shielded_pool_freezes,
+            )?;
+
+            // Reject transactions above the ZIP 273 standard size limit after cheap structural
+            // consensus checks (so consensus-invalid oversized transactions still penalize peers)
+            // and before any state lookup, mempool output wait, or script/proof verification.
+            if unmined_tx.size > check::MAX_STANDARD_TX_SIZE {
+                return Err(TransactionError::NonStandardTransactionSize {
+                    size: unmined_tx.size,
+                });
+            }
 
             tracing::trace!(?tx_id, "passed quick checks");
 
@@ -515,36 +653,41 @@ where
 
             // Load spent UTXOs from state.
             // The UTXOs are required for almost all the async checks.
-            let (spent_utxos, spent_outputs, spent_mempool_outpoints) =
+            let (spent_utxos, spent_outputs, pq_spent_outputs, spent_mempool_outpoints) =
                 Self::mempool_spent_utxos(tx.clone(), height, state.clone(), mempool.clone()).await?;
+
+            check::transparent_delta_matches_spent_coins(tx.as_ref(), &spent_utxos)?;
 
             // Mempool transactions have no block context, so there are no outputs from
             // earlier transactions in the same block to consider.
             check_maturity_height(tx.clone(), height, &network, &spent_utxos)?;
 
-            // Reject non-standard input scripts (oversized or non-push-only
-            // scriptSigs, and high-sigop P2SH redeem scripts) *before*
-            // doing expensive script verification, to avoid DoS attacks on
-            // the script interpreter.
-            check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
-
-            // Reject transactions above the standard sigop limit before script verification
-            // checks every one of their signatures, in the same order as zcashd:
-            // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1901-L1905
-            let sigops = tx.sigops();
-            let p2sh_sigops = zebra_script::p2sh_sigop_count(tx.as_ref(), &spent_outputs);
-            let total_sigops = sigops.saturating_add(p2sh_sigops);
-            if total_sigops > check::MAX_STANDARD_TX_SIGOPS {
-                return Err(TransactionError::NonStandardSigops { sigops: total_sigops });
-            }
-
-            // Apply ZIP-317 policy before expensive cryptographic verification.
-            let miner_fee = miner_fee(tx.as_ref(), &spent_utxos)?;
-            let unpaid_actions = transaction::zip317::unpaid_actions(&unmined_tx, miner_fee);
-            transaction::zip317::mempool_checks(unpaid_actions, miner_fee, unmined_tx.size)?;
-
-            let cached_ffi_transaction =
-                Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
+            // Offload post-quantum script scanning, BLAKE2b commitment hashing, sigop counting,
+            // and sighash/context preparation onto Rayon when the transaction carries PQ inputs,
+            // without copying input scripts or spent-output vectors, while keeping non-PQ
+            // transactions inline with zero extra channel hops.
+            let (miner_fee, sigops, p2sh_sigops, cached_ffi_transaction) =
+                if has_pq_inputs(tx.as_ref(), &pq_spent_outputs) {
+                    let unmined_tx_for_prep = unmined_tx.clone();
+                    spawn_fifo_tx(move || {
+                        prepare_mempool_transaction(
+                            &unmined_tx_for_prep,
+                            &spent_utxos,
+                            spent_outputs,
+                            pq_spent_outputs,
+                            nu,
+                        )
+                    })
+                    .await?
+                } else {
+                    prepare_mempool_transaction(
+                        &unmined_tx,
+                        &spent_utxos,
+                        spent_outputs,
+                        pq_spent_outputs,
+                        nu,
+                    )?
+                };
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
@@ -676,14 +819,22 @@ where
     }
 
     /// Looks up UTXOs spent by a mempool `tx`, first querying the best chain state
-    /// and then the mempool for inputs whose outputs are not present in the best chain.
+    /// and then the mempool for legacy and post-quantum (PQ) inputs whose outputs are not present
+    /// in the best chain.
     ///
     /// `height` is the next block height, used to construct `Utxo` values for
     /// outputs sourced from the mempool.
     ///
-    /// Returns an `OutPoint -> Utxo` map, a vec of `Output`s in the same order
-    /// as the matching inputs in `tx`, and a vec of `OutPoint`s that were
-    /// sourced from the mempool rather than the best chain.
+    /// Returns an `OutPoint -> Utxo` map of the coins that the legacy and PQ
+    /// inputs spend, a vec of `Output`s in the same order as the matching legacy inputs in `tx`,
+    /// a vec of `(OutPoint, PqOutput)` pairs in the same order as the PQ inputs, and a vec of
+    /// `OutPoint`s that were sourced from the mempool rather than the best chain.
+    ///
+    /// # Consensus
+    ///
+    /// A legacy input spends only a legacy coin, and a PQ input spends only a PQ coin, as in
+    /// [`BlockTxVerifier::block_spent_utxos`]. This isolation holds whether the coin comes from
+    /// the best chain or from an unmined transaction in the mempool.
     async fn mempool_spent_utxos(
         tx: Arc<Transaction>,
         height: block::Height,
@@ -693,6 +844,7 @@ where
         (
             HashMap<transparent::OutPoint, transparent::Utxo>,
             Vec<transparent::Output>,
+            Vec<(transparent::OutPoint, transparent::PqOutput)>,
             Vec<transparent::OutPoint>,
         ),
         TransactionError,
@@ -702,51 +854,59 @@ where
         // Pre-allocate with None so we can fill each slot by input index, preserving input order
         // even when chain and mempool UTXOs are fetched in separate passes.
         let mut spent_outputs: Vec<Option<transparent::Output>> = vec![None; inputs.len()];
-        // Stores (input_idx, outpoint) for UTXOs not found in the best chain (fetched from mempool later).
-        let mut spent_mempool_outpoints: Vec<(usize, transparent::OutPoint)> = Vec::new();
+        // Stores (input_idx, outpoint) for legacy UTXOs not found in the best chain.
+        let mut legacy_mempool_outpoints: Vec<(usize, transparent::OutPoint)> = Vec::new();
 
         for (input_idx, input) in inputs.iter().enumerate() {
             if let transparent::Input::PrevOut { outpoint, .. } = input {
-                tracing::trace!("awaiting outpoint lookup");
-
-                let query = state
-                    .clone()
-                    .oneshot(zs::Request::UnspentBestChainUtxo(*outpoint));
-
-                let zebra_state::Response::UnspentBestChainUtxo(utxo) = query
-                    .await
-                    .map_err(|_| TransactionError::TransparentInputNotFound)?
-                else {
-                    unreachable!("UnspentBestChainUtxo always responds with Option<Utxo>")
-                };
-
-                let Some(utxo) = utxo else {
-                    spent_mempool_outpoints.push((input_idx, *outpoint));
+                let Some(utxo) = Self::best_chain_utxo(*outpoint, state.clone()).await? else {
+                    legacy_mempool_outpoints.push((input_idx, *outpoint));
                     continue;
                 };
 
-                tracing::trace!(?utxo, "got UTXO");
+                if utxo.is_pq() {
+                    return Err(TransactionError::LegacyInputSpendsPqCoin {
+                        input_index: input_idx,
+                    });
+                }
                 spent_outputs[input_idx] = Some(utxo.output.clone());
                 spent_utxos.insert(*outpoint, utxo);
             }
         }
 
-        if let Some(mempool) = mempool {
-            for &(input_idx, spent_mempool_outpoint) in &spent_mempool_outpoints {
-                let query = mempool
-                    .clone()
-                    .oneshot(mempool::Request::AwaitOutput(spent_mempool_outpoint));
+        // Pair each PQ coin with the outpoint it was loaded from, in exact PQ input order, so the
+        // signature hasher can refuse a coin loaded for another input.
+        let pq_outpoints: Vec<transparent::OutPoint> = tx.pq_spent_outpoints().collect();
+        let mut pq_spent_outputs: Vec<Option<(transparent::OutPoint, transparent::PqOutput)>> =
+            vec![None; pq_outpoints.len()];
+        let mut pq_mempool_outpoints: Vec<(usize, transparent::OutPoint)> = Vec::new();
 
-                let output = match query.await {
-                    Ok(mempool::Response::UnspentOutput(output)) => output,
-                    Ok(_) => unreachable!("UnspentOutput always responds with UnspentOutput"),
-                    Err(err) => {
-                        return match err.downcast::<Elapsed>() {
-                            Ok(_) => Err(TransactionError::TransparentInputNotFound),
-                            Err(err) => Err(err.into()),
-                        };
-                    }
-                };
+        for (pq_input_index, outpoint) in pq_outpoints.into_iter().enumerate() {
+            let Some(utxo) = Self::best_chain_utxo(outpoint, state.clone()).await? else {
+                pq_mempool_outpoints.push((pq_input_index, outpoint));
+                continue;
+            };
+
+            let pq_output = utxo
+                .pq_output()
+                .ok_or(TransactionError::PqInputSpendsLegacyCoin { pq_input_index })?;
+            pq_spent_outputs[pq_input_index] = Some((outpoint, pq_output));
+            spent_utxos.insert(outpoint, utxo);
+        }
+
+        if let Some(mempool) = mempool {
+            for &(input_idx, spent_mempool_outpoint) in &legacy_mempool_outpoints {
+                let output =
+                    match Self::await_mempool_output(mempool.clone(), spent_mempool_outpoint)
+                        .await?
+                    {
+                        transparent::CreatedOutput::Legacy(output) => output,
+                        transparent::CreatedOutput::Pq(_) => {
+                            return Err(TransactionError::LegacyInputSpendsPqCoin {
+                                input_index: input_idx,
+                            });
+                        }
+                    };
 
                 spent_outputs[input_idx] = Some(output.clone());
                 spent_utxos.insert(
@@ -760,18 +920,201 @@ where
                     transparent::Utxo::new(output, height, false),
                 );
             }
-        } else if !spent_mempool_outpoints.is_empty() {
+
+            for &(pq_input_index, spent_mempool_outpoint) in &pq_mempool_outpoints {
+                let pq_output =
+                    match Self::await_mempool_output(mempool.clone(), spent_mempool_outpoint)
+                        .await?
+                    {
+                        transparent::CreatedOutput::Pq(output) => output,
+                        transparent::CreatedOutput::Legacy(_) => {
+                            return Err(TransactionError::PqInputSpendsLegacyCoin {
+                                pq_input_index,
+                            });
+                        }
+                    };
+
+                pq_spent_outputs[pq_input_index] = Some((spent_mempool_outpoint, pq_output));
+                spent_utxos.insert(
+                    spent_mempool_outpoint,
+                    transparent::Utxo::new_pq(pq_output, height, false),
+                );
+            }
+        } else if !legacy_mempool_outpoints.is_empty() || !pq_mempool_outpoints.is_empty() {
             return Err(TransactionError::TransparentInputNotFound);
         }
 
         // Convert back to return types; slots are in input order.
         let spent_outputs: Vec<transparent::Output> = spent_outputs.into_iter().flatten().collect();
-        let spent_mempool_outpoints: Vec<transparent::OutPoint> = spent_mempool_outpoints
+        let pq_spent_outputs: Vec<(transparent::OutPoint, transparent::PqOutput)> =
+            pq_spent_outputs.into_iter().flatten().collect();
+        let spent_mempool_outpoints: Vec<transparent::OutPoint> = legacy_mempool_outpoints
             .into_iter()
+            .chain(pq_mempool_outpoints)
             .map(|(_, op)| op)
             .collect();
 
-        Ok((spent_utxos, spent_outputs, spent_mempool_outpoints))
+        Ok((
+            spent_utxos,
+            spent_outputs,
+            pq_spent_outputs,
+            spent_mempool_outpoints,
+        ))
+    }
+
+    /// Waits for the mempool to report the output created at `outpoint`.
+    async fn await_mempool_output(
+        mempool: Timeout<Mempool>,
+        outpoint: transparent::OutPoint,
+    ) -> Result<transparent::CreatedOutput, TransactionError> {
+        match mempool
+            .oneshot(mempool::Request::AwaitOutput(outpoint))
+            .await
+        {
+            Ok(mempool::Response::UnspentOutput(output)) => Ok(output),
+            Ok(_) => unreachable!("AwaitOutput always responds with UnspentOutput"),
+            Err(err) => match err.downcast::<Elapsed>() {
+                Ok(_) => Err(TransactionError::TransparentInputNotFound),
+                Err(err) => Err(err.into()),
+            },
+        }
+    }
+
+    /// Returns the unspent UTXO at `outpoint` in the best chain, or `None` if the best chain
+    /// has no unspent UTXO there.
+    async fn best_chain_utxo(
+        outpoint: transparent::OutPoint,
+        state: Timeout<ZS>,
+    ) -> Result<Option<transparent::Utxo>, TransactionError> {
+        tracing::trace!("awaiting outpoint lookup");
+
+        let query = state.oneshot(zs::Request::UnspentBestChainUtxo(outpoint));
+
+        let zebra_state::Response::UnspentBestChainUtxo(utxo) = query
+            .await
+            .map_err(|_| TransactionError::TransparentInputNotFound)?
+        else {
+            unreachable!("UnspentBestChainUtxo always responds with Option<Utxo>")
+        };
+        tracing::trace!(?utxo, "got UTXO");
+
+        Ok(utxo)
+    }
+}
+
+/// Returns `true` if `tx` or `pq_spent_outputs` carries post-quantum (PQ) transparent inputs,
+/// whose unlock scripts can reach up to ~2 MB and must be scanned and hashed off the Tokio
+/// runtime threads.
+fn has_pq_inputs(
+    tx: &Transaction,
+    pq_spent_outputs: &[(transparent::OutPoint, transparent::PqOutput)],
+) -> bool {
+    !pq_spent_outputs.is_empty()
+        || tx
+            .transparent_bundle()
+            .is_some_and(|bundle| !bundle.pq_inputs().is_empty())
+}
+
+/// Validates standardness, signature-operation limits, and ZIP-317 fee policy for a mempool
+/// transaction, then prepares its [`CachedFfiTransaction`].
+fn prepare_mempool_transaction(
+    unmined_tx: &UnminedTx,
+    spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
+    spent_outputs: Vec<transparent::Output>,
+    pq_spent_outputs: Vec<(transparent::OutPoint, transparent::PqOutput)>,
+    nu: NetworkUpgrade,
+) -> Result<(Amount<NonNegative>, u32, u32, Arc<CachedFfiTransaction>), TransactionError> {
+    let tx = &unmined_tx.transaction;
+
+    // Reject non-standard input scripts (oversized or non-push-only
+    // scriptSigs, and high-sigop P2SH redeem scripts) *before*
+    // doing expensive script verification, to avoid DoS attacks on
+    // the script interpreter.
+    check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
+
+    // Reject post-quantum (PQ) input scripts above the standard size limit, and fail
+    // PQ inputs that don't reveal the body of their coin with a script error, also before
+    // verifying any signature.
+    let pq_sigops = check::mempool_standard_pq_inputs(tx.as_ref(), &pq_spent_outputs)?;
+
+    // Reject transactions above the standard sigop limit before script verification
+    // checks every one of their signatures, in the same order as zcashd:
+    // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1901-L1905
+    //
+    // The P2SH count includes the signature checks of PQ inputs, as
+    // `CachedFfiTransaction::p2sh_sigops` does for block verification. Blocks that reuse
+    // this verification count `p2sh_sigops`, so the two counts must agree.
+    let sigops = tx.sigops();
+    let p2sh_sigops =
+        zebra_script::p2sh_sigop_count(tx.as_ref(), &spent_outputs).saturating_add(pq_sigops);
+    let total_sigops = sigops.saturating_add(p2sh_sigops);
+    if total_sigops > check::MAX_STANDARD_TX_SIGOPS {
+        return Err(TransactionError::NonStandardSigops {
+            sigops: total_sigops,
+        });
+    }
+
+    // Apply ZIP-317 policy before expensive cryptographic verification.
+    let miner_fee = miner_fee(tx.as_ref(), spent_utxos)?;
+    let unpaid_actions = transaction::zip317::unpaid_actions(unmined_tx, miner_fee);
+    transaction::zip317::mempool_checks(unpaid_actions, miner_fee, unmined_tx.size)?;
+
+    let cached_ffi_transaction = Arc::new(
+        CachedFfiTransaction::new(
+            tx.clone(),
+            Arc::new(spent_outputs),
+            Arc::new(pq_spent_outputs),
+            nu,
+        )
+        .map_err(|error| sighasher_error(error, tx.version(), nu))?,
+    );
+
+    Ok((miner_fee, sigops, p2sh_sigops, cached_ffi_transaction))
+}
+
+/// Runs CPU-bound post-quantum transaction preparation or signature-operation counting on the
+/// Rayon thread pool, so scanning and hashing large PQ unlock scripts never blocks a Tokio worker
+/// thread.
+async fn spawn_fifo_tx<T, F>(f: F) -> Result<T, TransactionError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, TransactionError> + Send + 'static,
+{
+    #[cfg(test)]
+    let recorded_threads = tests::PQ_OFFLOAD_THREADS.try_with(Clone::clone).ok();
+
+    primitives::spawn_fifo(move || {
+        #[cfg(test)]
+        if let Some(threads) = recorded_threads {
+            // The test that records threads might have stopped listening.
+            let _ = threads.send((std::thread::current().id(), rayon::current_thread_index()));
+        }
+        f()
+    })
+    .await
+    .map_err(|_| {
+        BoxError::from(
+            "threadpool unexpectedly dropped response channel sender. Is Zebra shutting down?",
+        )
+    })?
+}
+
+/// Returns the verification error for an `error` from building the signature hasher of a
+/// `version` transaction under `nu`.
+///
+/// Only a consensus branch ID error means that `nu` doesn't support the transaction. Other
+/// errors, such as a V7 transaction with more inputs than a signature hash can encode, are
+/// script verification errors.
+fn sighasher_error(
+    error: zebra_script::Error,
+    version: u32,
+    nu: NetworkUpgrade,
+) -> TransactionError {
+    match error {
+        zebra_script::Error::TxInvalid(zebra_chain::Error::InvalidConsensusBranchId) => {
+            TransactionError::UnsupportedByNetworkUpgrade(version, nu)
+        }
+        error => TransactionError::Script(error),
     }
 }
 
@@ -825,18 +1168,30 @@ pub(crate) fn check_block_context_rules(
     tx: &Transaction,
     block: &BlockContext,
     network: &Network,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
 ) -> Result<(), TransactionError> {
-    check_common_consensus_rules(tx, block.height, block.network_upgrade, network)?;
+    check_common_consensus_rules(
+        tx,
+        block.height,
+        block.network_upgrade,
+        network,
+        shielded_pool_freezes,
+    )?;
     // Block transactions are checked against the block's own time directly.
     check::lock_time_has_passed(tx, block.height, block.time)?;
-    // `dispatch_version_verification()` repeats this check for the transactions it verifies,
-    // because the mempool transaction verifier, which doesn't call this function, relies on it.
-    // The block verifier needs the check here too, for the transactions it takes from the mempool
-    // without verifying them. Both checks use the network upgrade that the caller already has.
+    Ok(())
+}
+
+/// Checks that `network_upgrade` supports `tx`'s version.
+fn verify_transaction_network_upgrade(
+    tx: &Transaction,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
     match tx.tx_version() {
-        TxVersion::V4 => verify_v4_transaction_network_upgrade(tx, block.network_upgrade),
-        TxVersion::V5 => verify_v5_transaction_network_upgrade(tx, block.network_upgrade),
-        TxVersion::V6 => verify_v6_transaction_network_upgrade(tx, block.network_upgrade),
+        TxVersion::V4 => verify_v4_transaction_network_upgrade(tx, network_upgrade),
+        TxVersion::V5 => verify_v5_transaction_network_upgrade(tx, network_upgrade),
+        TxVersion::V6 => verify_v6_transaction_network_upgrade(tx, network_upgrade),
+        TxVersion::V7 => verify_v7_transaction_network_upgrade(tx, network_upgrade),
         _ => Err(TransactionError::WrongVersion),
     }
 }
@@ -867,6 +1222,7 @@ fn check_common_consensus_rules(
     height: block::Height,
     network_upgrade: NetworkUpgrade,
     network: &Network,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
 ) -> Result<(), TransactionError> {
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
 
@@ -887,10 +1243,28 @@ fn check_common_consensus_rules(
     // These are pure consensus rules over the transaction structure and must always hold.
     check_transaction_invariants(tx, height, network)?;
 
+    // Reject unsupported transaction versions before the mempool queries state UTXOs, waits on
+    // `AwaitOutput`, or precomputes sighashes, and when the block verifier reuses a mempool
+    // verification.
+    verify_transaction_network_upgrade(tx, network_upgrade)?;
+
+    // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
+    //
+    // The freeze persists across network upgrades, and applies to coinbase transactions too.
+    // It comes after the other structural rules, so a transaction that also breaks one of them
+    // gets that rule's error and misbehaviour score, and before the proofs and signatures are
+    // verified, so a transaction in a frozen pool is rejected cheaply.
+    if let Some((pool, freeze)) = shielded_pool_freezes.frozen_pool_used_by(tx, height) {
+        return Err(TransactionError::FrozenShieldedPool {
+            pool,
+            freeze_height: freeze.height,
+        });
+    }
+
     Ok(())
 }
 
-/// Performs basic structural validation and Orchard-related network upgrade rules.
+/// Performs basic structural validation and the shielded pool rules of network upgrades.
 fn check_structure_and_network_rules(
     tx: &Transaction,
     height: block::Height,
@@ -910,13 +1284,42 @@ fn check_structure_and_network_rules(
     // NU6.3 / Ironwood flag rules (no-ops for pre-v6 transactions).
     check::has_enough_ironwood_flags(tx)?;
     check::orchard_cross_address_disabled(tx)?;
-    // [NU6.3 onward] valueBalanceOrchard must be non-negative (Orchard pool frozen against new
-    // inflows; see `orchard_value_balance_non_negative`).
-    check::orchard_value_balance_non_negative(tx, network_upgrade)?;
-    // [NU6.3 onward] Coinbase transactions must have an empty Orchard component (new shielded
-    // coinbase value is routed to the Ironwood pool instead).
-    check::coinbase_orchard_component_empty(tx, network_upgrade)?;
     check::consensus_branch_id(tx, height, network)?;
+    // [NU6.3 onward] valueBalanceOrchard must be non-negative (Orchard pool frozen against new
+    // inflows; see `orchard_value_balance_non_negative`), and coinbase transactions must have an
+    // empty Orchard component (new shielded coinbase value is routed to the Ironwood pool instead).
+    // Like the NU8 Sapling rules below, these run after the branch ID check so the mempool rejects
+    // an NU6.2 transaction from a lagging peer with `WrongConsensusBranchId`, which is exempt from
+    // misbehaviour scoring during the activation grace period.
+    check::orchard_value_balance_non_negative(tx, network_upgrade)?;
+    check::coinbase_orchard_component_empty(tx, network_upgrade)?;
+    // [NU8 onward] The Sapling pool is closed to new value, and coinbase transactions can't create
+    // Sapling notes (ZIP 219). These rules run after the branch ID check, so the mempool rejects a
+    // transaction signed for NU7 by a peer that hasn't reached NU8 yet as `WrongConsensusBranchId`,
+    // which it doesn't score during the activation grace period. A v4 transaction has no branch ID,
+    // so the mempool's peer scoring exempts a v4 deposit instead.
+    check::sapling_value_balance_non_negative(tx, network_upgrade)?;
+    check::coinbase_sapling_outputs_empty(tx, network_upgrade)?;
+
+    // The ZIP 248 and ZIP 233 rules that need no chain state, checked by `zcash_primitives`. This
+    // call comes after the branch ID check, so a V7 transaction made for a later network upgrade
+    // gets the branch ID error, which doesn't count against the peer that sent it. From NU8
+    // onward, ZIP 233 is active and a positive NSM delta maps to `V7NsmAddsValue`.
+    //
+    // They count post-quantum (PQ) inputs and outputs as transparent inputs and outputs: a
+    // coinbase transaction has no PQ inputs, no PQ input spends the null outpoint, the legacy
+    // and PQ inputs spend distinct coins, every PQ output uses a defined format and scheme pair,
+    // and the legacy and PQ outputs total at most `MAX_MONEY`.
+    // `check::transparent_delta_matches_spent_coins` checks the transparent value pool delta
+    // against the spent coins, which the library leaves to the caller.
+    if tx.tx_version() == TxVersion::V7 {
+        tx.check_v7_consensus_rules().map_err(|error| match error {
+            zcash_primitives::transaction::V7ConsensusError::Zip233DeltaPositive { .. } => {
+                TransactionError::V7NsmAddsValue
+            }
+            other => TransactionError::V7ConsensusRule(other.to_string()),
+        })?;
+    }
 
     // Soft fork: temporarily require transactions to not contain Orchard actions.
     //
@@ -1021,13 +1424,12 @@ fn check_maturity_height(
 /// `nu` is the network upgrade active at the transaction's verification height,
 /// pre-computed by the caller using [`NetworkUpgrade::current`].
 ///
-/// The version-specific functions check that `nu` supports the transaction's version. Block
-/// transactions have already passed the same check in `check_block_context_rules`, but mempool
-/// transactions haven't, so the check stays here for every caller.
+/// The version-specific functions also check that `nu` supports the transaction's version as
+/// defense in depth after `check_common_consensus_rules`.
 ///
 /// `tx_id` must be the unmined ID of `tx`: the shielded verifiers key their caches on it, so an
 /// ID that does not identify `tx` would let one transaction's bundle be answered from another's
-/// verification. A v5 or v6 transaction's witnessed ID is passed down to the Halo2 verifier,
+/// verification. A v5, v6 or v7 transaction's witnessed ID is passed down to the Halo2 verifier,
 /// which needs the transaction's authorizing-data digest; a legacy ID has none, so those bundles
 /// are verified without consulting the Halo2 cache.
 ///
@@ -1040,9 +1442,10 @@ fn dispatch_version_verification(
     cached_ffi_transaction: Arc<CachedFfiTransaction>,
     tx_id: UnminedTxId,
 ) -> Result<AsyncChecks, TransactionError> {
-    // V5 and V6 transactions always have a witnessed ID, so this is `Some` for the versions that
-    // reach the Orchard verifiers below. It stays an `Option` rather than an assertion because a
-    // missing ID only costs a cache miss, and consensus code must not panic on transaction data.
+    // V5, V6 and V7 transactions always have a witnessed ID, so this is `Some` for the versions
+    // that reach the Orchard verifiers below. It stays an `Option` rather than an assertion
+    // because a missing ID only costs a cache miss, and consensus code must not panic on
+    // transaction data.
     let wtx_id = match tx_id {
         UnminedTxId::Witnessed(wtx_id) => Some(wtx_id),
         UnminedTxId::Legacy(_) => None,
@@ -1072,6 +1475,13 @@ fn dispatch_version_verification(
             tx_id,
             wtx_id,
         ),
+        // A V7 transaction must not reach `verify_v6_transaction`, which would panic on its
+        // sighash.
+        TxVersion::V7 => {
+            // Only the witnessed ID commits to the anchors, proofs and signatures of V7 bundles.
+            let wtx_id = wtx_id.ok_or(TransactionError::WrongVersion)?;
+            verify_v7_transaction(tx, nu, script_verifier, cached_ffi_transaction, wtx_id)
+        }
         #[allow(unreachable_patterns)]
         _ => {
             tracing::debug!(?tx, "got transaction with unsupported version");
@@ -1330,10 +1740,106 @@ fn verify_v6_transaction_network_upgrade(
     }
 }
 
+/// Verifies the scripts, proofs and signatures of a V7 ([ZIP 248]) transaction.
+///
+/// It queues the same checks as [`verify_v6_transaction`], against different sighashes: each
+/// signature of a V7 transaction has its own, and its Orchard and Ironwood bundles verify under
+/// the NU6.3 key, like those of a V6 transaction. The shared sighash that the earlier versions
+/// use does not exist for V7, and asking for it panics, so nothing here does.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
+fn verify_v7_transaction(
+    tx: &Transaction,
+    nu: NetworkUpgrade,
+    script_verifier: script::Verifier,
+    cached_ffi_transaction: Arc<CachedFfiTransaction>,
+    wtx_id: transaction::WtxId,
+) -> Result<AsyncChecks, TransactionError> {
+    verify_v7_transaction_network_upgrade(tx, nu)?;
+
+    // The bundles and their sighashes come from the same cached transaction, which the
+    // verifiers' cache keys rely on.
+    let sighasher = cached_ffi_transaction.sighasher();
+    let sapling =
+        v7_bundle_with_sighashes(sighasher.sapling_bundle(), sighasher.v7_sapling_sighashes())?;
+    let orchard =
+        v7_bundle_with_sighashes(sighasher.orchard_bundle(), sighasher.v7_orchard_sighashes())?;
+    let ironwood = v7_bundle_with_sighashes(
+        sighasher.ironwood_bundle(),
+        sighasher.v7_ironwood_sighashes(),
+    )?;
+
+    // The script verifier uses the V7 sighash of each transparent input, and only accepts
+    // `SIGHASH_ALL` signatures for it.
+    Ok(
+        verify_transparent_inputs_and_outputs(tx, script_verifier, cached_ffi_transaction)?
+            .and(verify_v7_sapling_bundle(sapling, wtx_id))
+            .and(verify_v7_orchard_bundle(orchard, wtx_id))
+            .and(verify_v7_orchard_bundle(ironwood, wtx_id)),
+    )
+}
+
+/// The sighash of each spend or action of a bundle of a V7 transaction, in order, and the
+/// sighash of the bundle's binding signature.
+type V7Sighashes = (Vec<SigHash>, SigHash);
+
+/// Returns a bundle of a V7 transaction with the sighashes of its signatures, or `None` if the
+/// transaction has no such bundle.
+///
+/// # Errors
+///
+/// Returns [`TransactionError::WrongVersion`] for a bundle without sighashes, so that a bundle
+/// is never accepted without its signatures being checked. A bundle of a V7 transaction always
+/// has them: the sighash methods only return `None` for another version or a missing bundle.
+fn v7_bundle_with_sighashes<Bundle>(
+    bundle: Option<Bundle>,
+    sighashes: Option<V7Sighashes>,
+) -> Result<Option<(Bundle, V7Sighashes)>, TransactionError> {
+    match (bundle, sighashes) {
+        (Some(bundle), Some(sighashes)) => Ok(Some((bundle, sighashes))),
+        (Some(_), None) => Err(TransactionError::WrongVersion),
+        (None, _) => Ok(None),
+    }
+}
+
+/// Verifies that a V7 `transaction` is supported by `network_upgrade`.
+///
+/// V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) are only valid from NU8 onward.
+fn verify_v7_transaction_network_upgrade(
+    transaction: &Transaction,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
+    match network_upgrade {
+        NetworkUpgrade::Nu8 => Ok(()),
+
+        #[cfg(zcash_unstable = "zfuture")]
+        NetworkUpgrade::ZFuture => Ok(()),
+
+        // V7 transactions are not valid before NU8.
+        NetworkUpgrade::Genesis
+        | NetworkUpgrade::BeforeOverwinter
+        | NetworkUpgrade::Overwinter
+        | NetworkUpgrade::Sapling
+        | NetworkUpgrade::Blossom
+        | NetworkUpgrade::Heartwood
+        | NetworkUpgrade::Canopy
+        | NetworkUpgrade::Nu5
+        | NetworkUpgrade::Nu6
+        | NetworkUpgrade::Nu6_1
+        | NetworkUpgrade::Nu6_2
+        | NetworkUpgrade::Nu6_3
+        | NetworkUpgrade::Nu7 => Err(TransactionError::UnsupportedByNetworkUpgrade(
+            transaction.version(),
+            network_upgrade,
+        )),
+    }
+}
+
 /// Verifies if a transaction's transparent inputs are valid using the provided
 /// `script_verifier` and `cached_ffi_transaction`.
 ///
-/// Returns the asynchronous script verification checks for transparent inputs in `tx`.
+/// Returns the asynchronous script verification checks for the legacy and post-quantum (PQ)
+/// transparent inputs in `tx`, one check per input.
 fn verify_transparent_inputs_and_outputs(
     tx: &Transaction,
     script_verifier: script::Verifier,
@@ -1341,16 +1847,25 @@ fn verify_transparent_inputs_and_outputs(
 ) -> Result<AsyncChecks, TransactionError> {
     if tx.is_coinbase() {
         // The script verifier only verifies PrevOut inputs and their corresponding UTXOs.
-        // Coinbase transactions don't have any PrevOut inputs.
+        // Coinbase transactions don't have any PrevOut inputs, and the ZIP 248 rules reject a
+        // V7 coinbase transaction with PQ inputs.
         Ok(AsyncChecks::new())
     } else {
         // feed all of the inputs to the script verifier
-        let inputs = tx.inputs();
+        let (legacy_count, pq_count) = tx.transparent_bundle().map_or((0, 0), |bundle| {
+            (bundle.vin().len(), bundle.pq_inputs().len())
+        });
 
-        let script_checks = (0..inputs.len())
-            .map(move |input_index| {
+        let legacy_inputs =
+            (0..legacy_count).map(|input_index| (script::InputKind::Legacy, input_index));
+        let pq_inputs = (0..pq_count).map(|input_index| (script::InputKind::Pq, input_index));
+
+        let script_checks = legacy_inputs
+            .chain(pq_inputs)
+            .map(move |(kind, input_index)| {
                 let request = script::Request {
                     cached_ffi_transaction: cached_ffi_transaction.clone(),
+                    kind,
                     input_index,
                 };
 
@@ -1502,6 +2017,40 @@ fn verify_sapling_bundle(
     async_checks
 }
 
+/// Verifies the Sapling bundle of a V7 transaction, with the sighash of each of its signatures.
+///
+/// The Sapling batch verifier checks the same consensus rules as for
+/// [`verify_sapling_bundle`]. `wtx_id` must identify the transaction that contains the bundle,
+/// and the sighashes must be that transaction's own, because the verifier's cache only keys on
+/// the ID and the binding sighash.
+fn verify_v7_sapling_bundle(
+    bundle: Option<(
+        sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>,
+        V7Sighashes,
+    )>,
+    wtx_id: transaction::WtxId,
+) -> AsyncChecks {
+    let mut async_checks = AsyncChecks::new();
+
+    if let Some((bundle, (spend_sighashes, binding_sighash))) = bundle {
+        let verifier = primitives::sapling::VERIFIER.clone();
+        #[cfg(test)]
+        let verifier = tests::SAPLING_CACHE_VERIFIER
+            .try_with(Clone::clone)
+            .unwrap_or(verifier);
+        async_checks.push(
+            verifier.oneshot(primitives::sapling::Item::new_with_sighashes(
+                bundle,
+                &spend_sighashes,
+                binding_sighash,
+                wtx_id,
+            )),
+        );
+    }
+
+    async_checks
+}
+
 /// Verifies a **v5** transaction's Orchard bundle.
 ///
 /// A v5 Orchard bundle commits to the Orchard Action circuit of the block's era, so the
@@ -1542,6 +2091,41 @@ fn verify_orchard_v6_bundle(
         sighash,
         wtx_id,
     )
+}
+
+/// Verifies the Orchard or Ironwood bundle of a V7 transaction, with the sighash of each of its
+/// signatures.
+///
+/// Like a V6 bundle, it always verifies under the NU6.3 key, see [`verify_orchard_v6_bundle`].
+/// `wtx_id` must identify the transaction that contains the bundle, and the sighashes must be
+/// that transaction's own for this bundle, because the verifier's cache only keys on the ID, the
+/// binding sighash and the bundle's pool.
+fn verify_v7_orchard_bundle(
+    bundle: Option<(
+        ::orchard::bundle::Bundle<::orchard::bundle::Authorized, ZatBalance>,
+        V7Sighashes,
+    )>,
+    wtx_id: transaction::WtxId,
+) -> AsyncChecks {
+    let mut async_checks = AsyncChecks::new();
+
+    if let Some((bundle, (action_sighashes, binding_sighash))) = bundle {
+        let item = primitives::halo2::Item::new_with_sighashes(
+            bundle,
+            &action_sighashes,
+            binding_sighash,
+            Some(wtx_id),
+        );
+
+        let verifier = primitives::halo2::cached_orchard_v6_verifier().clone();
+        #[cfg(test)]
+        let verifier = tests::HALO2_CACHE_VERIFIER
+            .try_with(Clone::clone)
+            .unwrap_or(verifier);
+        async_checks.push(verifier.oneshot(item));
+    }
+
+    async_checks
 }
 
 /// Queues an Orchard-shaped bundle's single aggregated Halo2 proof against a verifier.

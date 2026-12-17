@@ -170,8 +170,14 @@ async fn rejected_checkpoint_twin_is_downloaded_again() -> Result<(), crate::Box
         .to_network()
         .expect("valid final test network");
 
-    let (state, read_state, latest_chain_tip, _chain_tip_change) =
-        zebra_state::init(StateConfig::ephemeral(), &network, Height(8), 1_000).await;
+    let (state, read_state, latest_chain_tip, _chain_tip_change) = zebra_state::init(
+        StateConfig::ephemeral(),
+        &network,
+        Height(8),
+        zebra_chain::parameters::ShieldedPoolFreezes::builtin(&network),
+        1_000,
+    )
+    .await;
     let mut state_service = ServiceBuilder::new().buffer(100).service(state);
     for prefix in chain.iter().take(target_index) {
         state_service

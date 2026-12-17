@@ -34,7 +34,7 @@ use tower::buffer::Buffer;
 use zebra_chain::{
     block::{self, CountedHeader, HeightDiff},
     diagnostic::CodeTimer,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     serialization::ZcashSerialize,
     subtree::NoteCommitmentSubtreeIndex,
 };
@@ -44,8 +44,8 @@ use crate::{
         MAX_FIND_BLOCK_HASHES_RESULTS, MAX_FIND_BLOCK_HEADERS_RESULTS, MAX_LEGACY_CHAIN_BLOCKS,
     },
     error::{
-        CommitBlockError, CommitCheckpointVerifiedError, InvalidateError, ReconsiderError,
-        ValidateContextError,
+        CommitBlockError, CommitCheckpointVerifiedError, InvalidateError, PreciousError,
+        ReconsiderError, ValidateContextError,
     },
     request::TimedSpan,
     response::{MiningCandidateChanges, MiningCandidateGuard, NonFinalizedBlocksListener},
@@ -76,6 +76,7 @@ mod pending_utxos;
 mod precomputed_trees;
 mod queued_blocks;
 pub(crate) mod read;
+pub(crate) mod shielded_pool_freeze;
 mod traits;
 mod write;
 
@@ -294,6 +295,12 @@ impl MiningCandidate {
 /// would be without early work.
 const MINING_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long a request waits for the block write task to answer it from its non-finalized queue.
+///
+/// The task answers between block commits, which take well under a second each. This bounds the
+/// wait when it is busy with a long queue of blocks.
+const WRITE_TASK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Publishes the early mining work on a block to `candidates`, and withdraws the work when the
 /// verifier's guard is dropped, or after [`MINING_CANDIDATE_TIMEOUT`].
 ///
@@ -394,13 +401,15 @@ impl Drop for ReadStateService {
 impl StateService {
     const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
-    /// Creates a new state service for the state `config` and `network`.
+    /// Creates a new state service for the state `config` and `network`, with the shielded pool
+    /// freeze heights built into this release for `network`.
     ///
     /// Uses the `max_checkpoint_height` and `checkpoint_verify_concurrency_limit`
     /// to work out when it is near the final checkpoint.
     ///
     /// Returns the read-write and read-only state services,
     /// and read-only watch channels for its best chain tip.
+    #[cfg(any(test, feature = "proptest-impl"))]
     pub async fn new(
         config: Config,
         network: &Network,
@@ -411,6 +420,7 @@ impl StateService {
             config,
             network,
             max_checkpoint_height,
+            ShieldedPoolFreezes::builtin(network),
             checkpoint_verify_concurrency_limit,
             false,
         )
@@ -422,6 +432,7 @@ impl StateService {
         config: Config,
         network: &Network,
         max_checkpoint_height: block::Height,
+        shielded_pool_freezes: ShieldedPoolFreezes,
         checkpoint_verify_concurrency_limit: usize,
         debug_skip_format_upgrades: bool,
     ) -> (Self, ReadStateService, LatestChainTip, ChainTipChange) {
@@ -485,11 +496,12 @@ impl StateService {
         let skip_backup_task = config.debug_skip_non_finalized_state_backup_task;
         let (non_finalized_state, non_finalized_state_sender, non_finalized_state_receiver) =
             NonFinalizedState::new(network)
-                .with_backup(
+                .with_backup_and_shielded_pool_freezes(
                     backup_dir_path.clone(),
                     &finalized_state.db,
                     is_finalized_tip_past_max_checkpoint,
                     config.debug_skip_non_finalized_state_backup_task,
+                    shielded_pool_freezes,
                 )
                 .await;
 
@@ -505,6 +517,7 @@ impl StateService {
 
         let (chain_tip_sender, latest_chain_tip, chain_tip_change) =
             ChainTipSender::new(initial_tip, network);
+        let chain_tip_change = chain_tip_change.with_shielded_pool_freezes(shielded_pool_freezes);
 
         let finalized_state_for_writing = finalized_state.clone();
         let should_use_finalized_block_write_sender = non_finalized_state.is_chain_set_empty();
@@ -1264,6 +1277,45 @@ impl StateService {
         rsp_rx
     }
 
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    fn send_precious_block(
+        &self,
+        hash: block::Hash,
+    ) -> oneshot::Receiver<Result<block::Hash, PreciousError>> {
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+
+        // The block write task reads non-finalized requests only after it has committed the
+        // checkpointed blocks, so it wouldn't answer until then. Its non-finalized state stays empty
+        // until then, so the only blocks it has are finalized.
+        let sender = self
+            .block_write_sender
+            .non_finalized
+            .as_ref()
+            .filter(|_| self.block_write_sender.finalized.is_none());
+        let Some(sender) = sender else {
+            let _ = rsp_tx.send(if self.read_service.db.contains_hash(hash) {
+                Ok(hash)
+            } else {
+                Err(PreciousError::MissingBlock(hash))
+            });
+            return rsp_rx;
+        };
+
+        if let Err(tokio::sync::mpsc::error::SendError(error)) =
+            sender.send(NonFinalizedWriteMessage::Precious { hash, rsp_tx })
+        {
+            let NonFinalizedWriteMessage::Precious { rsp_tx, .. } = error else {
+                unreachable!("should return the same Precious message that could not be sent");
+            };
+
+            let _ = rsp_tx.send(Err(PreciousError::SendPreciousRequestFailed));
+        }
+
+        rsp_rx
+    }
+
     /// Assert some assumptions about the semantically verified `block` before it is queued.
     fn assert_block_can_be_validated(&self, block: &SemanticallyVerifiedBlock) {
         // required by `Request::CommitSemanticallyVerifiedBlock` call
@@ -1688,6 +1740,27 @@ impl Service<Request> for StateService {
                 async move { Ok(Response::MiningCandidate(guard)) }.boxed()
             }
 
+            // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+            // The expected error type for this request is `PreciousError`.
+            Request::PreciousBlock(block_hash) => {
+                let rsp_rx = tokio::task::block_in_place(move || {
+                    span.in_scope(|| self.send_precious_block(block_hash))
+                });
+
+                let span = Span::current();
+                async move {
+                    tokio::time::timeout(WRITE_TASK_RESPONSE_TIMEOUT, rsp_rx)
+                        .await
+                        .map_err(|_elapsed| PreciousError::PreciousRequestTimedOut)?
+                        .map_err(|_recv_error| PreciousError::PreciousRequestDropped)
+                        .and_then(|result| result)
+                        .map_err(BoxError::from)
+                        .map(Response::Precious)
+                }
+                .instrument(span)
+                .boxed()
+            }
+
             // Runs concurrently using the ReadStateService
             Request::Tip
             | Request::Depth(_)
@@ -2088,7 +2161,7 @@ impl Service<ReadRequest> for ReadStateService {
             // For the get_address_balance RPC.
             ReadRequest::AddressBalance(addresses) => {
                 let (balance, received) =
-                    read::transparent_balance(state.latest_best_chain(), &state.db, addresses)?;
+                    read::transparent_balance(|| state.latest_best_chain(), &state.db, addresses)?;
                 Ok(ReadResponse::AddressBalance { balance, received })
             }
 
@@ -2098,7 +2171,7 @@ impl Service<ReadRequest> for ReadStateService {
                 height_range,
                 max_entries,
             } => read::transparent_tx_ids(
-                state.latest_best_chain(),
+                || state.latest_best_chain(),
                 &state.db,
                 addresses,
                 height_range,
@@ -2113,13 +2186,45 @@ impl Service<ReadRequest> for ReadStateService {
                 max_entries,
             } => read::address_utxos(
                 &state.network,
-                state.latest_best_chain(),
+                || state.latest_best_chain(),
                 &state.db,
                 addresses,
                 height_range,
                 max_entries,
             )
             .map(ReadResponse::AddressUtxos),
+
+            ReadRequest::PqKeyBalance(keys) => {
+                let (balance, received) =
+                    read::pq_key_balance(|| state.latest_best_chain(), &state.db, keys)?;
+                Ok(ReadResponse::PqKeyBalance { balance, received })
+            }
+
+            ReadRequest::TransactionIdsByPqKeys {
+                keys,
+                height_range,
+                max_entries,
+            } => read::pq_key_tx_ids(
+                || state.latest_best_chain(),
+                &state.db,
+                keys,
+                height_range,
+                max_entries,
+            )
+            .map(ReadResponse::PqKeysTransactionIds),
+
+            ReadRequest::UtxosByPqKeys {
+                keys,
+                height_range,
+                max_entries,
+            } => read::pq_key_utxos(
+                || state.latest_best_chain(),
+                &state.db,
+                keys,
+                height_range,
+                max_entries,
+            )
+            .map(ReadResponse::PqKeyUtxos),
 
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(unmined_tx) => {
                 let latest_non_finalized_best_chain = state.latest_best_chain();
@@ -2317,6 +2422,9 @@ impl Service<ReadRequest> for ReadStateService {
 /// The state uses the `max_checkpoint_height` and `checkpoint_verify_concurrency_limit`
 /// to work out when it is near the final checkpoint.
 ///
+/// The returned [`ChainTipChange`] resets at the `shielded_pool_freezes` heights, which must be
+/// the ones that the verifiers apply.
+///
 /// To share access to the state, wrap the returned service in a `Buffer`,
 /// or clone the returned [`ReadStateService`].
 ///
@@ -2327,6 +2435,7 @@ pub async fn init(
     config: Config,
     network: &Network,
     max_checkpoint_height: block::Height,
+    shielded_pool_freezes: ShieldedPoolFreezes,
     checkpoint_verify_concurrency_limit: usize,
 ) -> (
     BoxService<Request, Response, BoxError>,
@@ -2335,11 +2444,13 @@ pub async fn init(
     ChainTipChange,
 ) {
     let (state_service, read_only_state_service, latest_chain_tip, chain_tip_change) =
-        StateService::new(
+        StateService::new_with_debug(
             config,
             network,
             max_checkpoint_height,
+            shielded_pool_freezes,
             checkpoint_verify_concurrency_limit,
+            false,
         )
         .await;
 

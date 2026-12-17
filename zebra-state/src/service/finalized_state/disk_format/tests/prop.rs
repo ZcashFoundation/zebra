@@ -19,7 +19,7 @@ use crate::service::finalized_state::{
         block::MAX_ON_DISK_HEIGHT,
         transparent::{
             AddressBalanceLocation, AddressLocation, AddressTransaction, AddressUnspentOutput,
-            OutputLocation,
+            OutputLocation, StoredCoin,
         },
         FromDisk, IntoDisk, TransactionLocation,
     },
@@ -148,6 +148,16 @@ fn roundtrip_transparent_address() {
 }
 
 #[test]
+fn roundtrip_pq_lookup_key() {
+    let _init_guard = zebra_test::init();
+
+    proptest!(|(val in any::<transparent::PqLock>())| {
+        assert_eq!(val.as_bytes(), val.lookup_key());
+        assert_value_properties(val)
+    });
+}
+
+#[test]
 fn roundtrip_output_location() {
     let _init_guard = zebra_test::init();
 
@@ -188,6 +198,64 @@ fn roundtrip_transparent_output() {
     let _init_guard = zebra_test::init();
 
     proptest!(|(val in any::<transparent::Output>())| assert_value_properties(val));
+}
+
+/// A stored coin round-trips with its kind, and a legacy coin keeps the bytes of its output.
+#[test]
+fn roundtrip_stored_coin() {
+    let _init_guard = zebra_test::init();
+
+    proptest!(
+        |(utxo in any::<transparent::Utxo>(), mut location in any::<OutputLocation>())| {
+            location.height_mut().0 %= MAX_ON_DISK_HEIGHT.0 + 1;
+
+            let coin = StoredCoin {
+                output: utxo.output.clone(),
+                pq_lock: utxo.pq_lock.as_deref().cloned(),
+            };
+            prop_assert_eq!(utxo.as_bytes(), coin.as_bytes());
+            if !utxo.is_pq() {
+                prop_assert_eq!(coin.as_bytes(), utxo.output.as_bytes());
+            }
+            assert_value_properties(coin);
+
+            let read = StoredCoin::from_bytes(utxo.as_bytes()).into_ordered_utxo(location);
+            prop_assert_eq!(read.tx_index_in_block, location.transaction_index().as_usize());
+            prop_assert_eq!(read.utxo.height, location.height());
+            prop_assert_eq!(read.utxo.from_coinbase, read.tx_index_in_block == 0);
+            prop_assert_eq!(&read.utxo.output, &utxo.output);
+            prop_assert_eq!(read.utxo.pq_lock, utxo.pq_lock);
+        }
+    );
+}
+
+/// A stored PQ coin whose format and scheme pair consensus rules do not define reads back with
+/// its lock, instead of panicking the reader.
+#[test]
+fn stored_coin_with_an_undefined_lock_reads_back() {
+    let _init_guard = zebra_test::init();
+
+    for (format, scheme) in [(0, 2), (1, 1), (0xff, 0xff)] {
+        let lock = transparent::PqLock {
+            format: transparent::PqFormat::from_u8(format),
+            scheme: transparent::PqScheme::from_u8(scheme),
+            commitment: [7; transparent::PQ_COMMITMENT_LEN],
+        };
+        assert!(!lock.is_defined());
+
+        let coin = StoredCoin {
+            output: transparent::Output::new(
+                Amount::try_from(1_000).expect("valid amount"),
+                transparent::Script::new(&transparent::PQ_COIN_LEGACY_SCRIPT),
+            ),
+            pq_lock: Some(lock),
+        };
+
+        let read = StoredCoin::from_bytes(coin.as_bytes());
+        assert_eq!(read.pq_lock, Some(lock));
+        assert_eq!(read.output, coin.output);
+        assert_eq!(transparent::PqLock::from_bytes(lock.as_bytes()), lock);
+    }
 }
 
 #[test]
@@ -501,6 +569,58 @@ fn roundtrip_block_info() {
     );
 }
 
+/// The v30 record starts with the block size followed by the eight pool amounts.
+#[test]
+fn fdldf_block_info_layout() {
+    let _guard = zebra_test::init();
+
+    proptest!(|(
+        size in any::<u32>(),
+        mut pools in any::<ValueBalance<NonNegative>>(),
+        fdldf in any::<Amount<NonNegative>>(),
+    )| {
+        pools.set_fdldf_amount(fdldf);
+
+        let mut expected = size.to_le_bytes().to_vec();
+        for amount in [
+            pools.transparent_amount(),
+            pools.sprout_amount(),
+            pools.sapling_amount(),
+            pools.orchard_amount(),
+            pools.deferred_amount(),
+            pools.ironwood_amount(),
+            pools.nsm_amount(),
+            fdldf,
+        ] {
+            expected.extend(amount.zatoshis().to_le_bytes());
+        }
+
+        let info = BlockInfo::new(
+            pools,
+            size,
+        );
+
+        let encoded = info.as_bytes();
+
+        prop_assert_eq!(
+            encoded.as_slice(),
+            expected.as_slice(),
+        );
+        prop_assert_eq!(
+            BlockInfo::from_bytes(&expected),
+            info.clone(),
+        );
+
+        // The decoder must ignore bytes after the v30 record.
+        expected.push(0xff);
+
+        prop_assert_eq!(
+            BlockInfo::from_bytes(&expected),
+            info,
+        );
+    });
+}
+
 /// Read legacy records and preserve the v28 prefix when appending the NSM reserve.
 #[test]
 fn block_info_reads_every_record_layout() {
@@ -522,8 +642,8 @@ fn block_info_reads_every_record_layout() {
     for (bytes, layout, expected_nsm_reserve) in [
         (legacy_40, "pre-NU6.3", Amount::zero()),
         (narrow, "pre-NU7", Amount::zero()),
-        (wide_zero.clone(), "zero NSM reserve", Amount::zero()),
-        (wide.clone(), "non-zero NSM reserve", nsm_reserve),
+        (wide_zero, "zero NSM reserve", Amount::zero()),
+        (wide, "non-zero NSM reserve", nsm_reserve),
     ] {
         let block_info = <BlockInfo as FromDisk>::from_bytes(&bytes);
 
@@ -535,27 +655,11 @@ fn block_info_reads_every_record_layout() {
 
         let mut expected_pools = ValueBalance::zero();
         expected_pools.set_nsm_amount(expected_nsm_reserve);
+
         assert_eq!(
             *block_info.value_pools(),
             expected_pools,
             "the pools of a zeroed {layout} record must be zero apart from its NSM reserve",
         );
     }
-
-    // Both zero and nonzero balances use the v29 layout.
-    assert_eq!(
-        BlockInfo::new(ValueBalance::zero(), size)
-            .as_bytes()
-            .as_slice(),
-        wide_zero,
-        "a zero reserve still occupies its field in the v29 layout",
-    );
-
-    let mut value_pools = ValueBalance::zero();
-    value_pools.set_nsm_amount(nsm_reserve);
-    assert_eq!(
-        BlockInfo::new(value_pools, size).as_bytes().as_slice(),
-        wide,
-        "NSM follows the unchanged pre-NU7 pool-and-size prefix",
-    );
 }

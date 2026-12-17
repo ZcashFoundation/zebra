@@ -916,6 +916,12 @@ fn only_scored_failures_after_the_early_relay_checks_are_later_validation_failur
         source: BlockError::Transaction(TransactionError::Subsidy(error)),
     };
 
+    let fee_overflow =
+        (zebra_chain::amount::Amount::<zebra_chain::amount::NonNegative>::new(
+            zebra_chain::amount::MAX_MONEY,
+        ) + zebra_chain::amount::Amount::<zebra_chain::amount::NonNegative>::new(1))
+        .expect_err("MAX_MONEY + 1 overflows");
+
     let later_failures = [
         VerifyBlockError::Transaction(TransactionError::BadBalance),
         VerifyBlockError::Block {
@@ -925,8 +931,17 @@ fn only_scored_failures_after_the_early_relay_checks_are_later_validation_failur
                 sigops: MAX_BLOCK_SIGOPS + 1,
             },
         },
+        VerifyBlockError::Block {
+            source: BlockError::SummingMinerFees {
+                height,
+                hash,
+                source: fee_overflow,
+            },
+        },
         subsidy(SubsidyError::InvalidMinerFees),
         subsidy(SubsidyError::Overflow),
+        // The fees that a V7 coinbase transaction states are checked with the miner fees.
+        subsidy(SubsidyError::CoinbaseFeesMismatch),
     ];
     for error in later_failures {
         assert_ne!(error.misbehavior_score(), 0, "{error:?}");
@@ -958,6 +973,10 @@ fn only_scored_failures_after_the_early_relay_checks_are_later_validation_failur
             source: BlockError::Transaction(TransactionError::CoinbasePosition),
         },
         subsidy(SubsidyError::FundingStreamNotFound),
+        // The subsidy and the deposits that a V7 coinbase transaction states are checked with
+        // the funding streams.
+        subsidy(SubsidyError::CoinbaseSubsidyMismatch),
+        subsidy(SubsidyError::CoinbaseLockboxDepositsMismatch),
         VerifyBlockError::Subsidy(SubsidyError::NoCoinbase),
         auth_commitment_mismatch,
     ];

@@ -118,8 +118,8 @@ cargo nextest run -p zebra-state
 # Run a single test by name
 cargo nextest run -p zebra-chain test_name
 
-# CI-like nextest profile (unit + integration, excludes stateful and E2E)
-cargo nextest run --profile ci --cargo-profile ci-test --locked --features default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload --run-ignored=all
+# CI-like nextest profile (unit + integration, excludes live, e2e, and zcashd tests)
+cargo test-integration --profile ci --cargo-profile ci-test
 
 # Zebrad test category and GCP profile examples are maintained in zebrad/tests/main.rs.
 ```
@@ -143,7 +143,7 @@ Before opening or updating a PR, follow the `zebra-pr` skill in [`.agents/skills
 Zebra is a Zcash full node implementation in Rust. It is a validator node — it excludes features not strictly needed for block validation and chain sync.
 
 - **Rust edition**: 2021
-- **MSRV**: 1.89 (libraries), 1.91 (zebrad binary)
+- **MSRV**: 1.91 (libraries and the zebrad binary)
 - **Database format version**: defined in `zebra-state/src/constants.rs`
 
 ## Crate Architecture
@@ -248,7 +248,7 @@ S::Future: Send + 'static,
 # Unit tests (all crates); use nextest, not `cargo test` (see Build, Test, and Development Commands)
 cargo nextest run
 
-# zebrad unit + integration tests (default nextest profile excludes stateful and E2E)
+# zebrad integration tests (default nextest profile excludes live, e2e, and zcashd tests)
 cargo nextest run -p zebrad
 
 # Zebrad test category and GCP profile examples are maintained in zebrad/tests/main.rs.

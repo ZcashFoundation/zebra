@@ -260,6 +260,7 @@ fn received_saturates_past_u64_max() {
             Height(height),
             Arc::new(BlockTransparentTransfers {
                 by_address: HashMap::from([(address, transfers)]),
+                by_pq_key: HashMap::new(),
             }),
         );
     }

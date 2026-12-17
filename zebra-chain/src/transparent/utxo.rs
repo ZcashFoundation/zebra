@@ -9,11 +9,12 @@ use crate::{
 };
 
 /// An unspent `transparent::Output`, with accompanying metadata.
+///
+/// A `Utxo` is a legacy coin or a post-quantum (PQ) coin. Both kinds share one UTXO set, so the
+/// double-spend checks, the spender index and reorg handling cover both. PQ coins count in the
+/// transparent value pool.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    any(test, feature = "proptest-impl"),
-    derive(proptest_derive::Arbitrary, serde::Serialize)
-)]
+#[cfg_attr(any(test, feature = "proptest-impl"), derive(serde::Serialize))]
 pub struct Utxo {
     /// The output itself.
     pub output: transparent::Output,
@@ -25,7 +26,30 @@ pub struct Utxo {
     pub height: block::Height,
     /// Whether the output originated in a coinbase transaction.
     pub from_coinbase: bool,
+
+    /// What a PQ coin is locked to, or `None` for a legacy coin.
+    ///
+    /// A PQ coin's `output` holds its value and the [`PQ_COIN_LEGACY_SCRIPT`] placeholder. Only a
+    /// PQ input may spend a PQ coin, and only a legacy input a legacy coin.
+    ///
+    /// The lock is boxed, so that legacy coins, the common case, do not grow to hold it.
+    #[cfg_attr(
+        any(test, feature = "proptest-impl"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
+    pub pq_lock: Option<Box<transparent::PqLock>>,
 }
+
+// The node keeps many `Utxo`s in memory, so the PQ lock adds only one pointer to every coin.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Utxo>() == 48);
+
+/// The lock script of the [`transparent::Output`] that stands in for a post-quantum coin in code
+/// that only reads legacy coins.
+///
+/// It is a lone `OP_RETURN`, which has no address and which no legacy input can satisfy, so that
+/// code fails closed on a PQ coin.
+pub const PQ_COIN_LEGACY_SCRIPT: [u8; 1] = [0x6a];
 
 /// A [`Utxo`], and the index of its transaction within its block.
 ///
@@ -67,16 +91,46 @@ impl AsRef<Utxo> for OrderedUtxo {
 }
 
 impl Utxo {
-    /// Create a new UTXO from its fields.
+    /// Create a new legacy UTXO from its fields.
     pub fn new(output: transparent::Output, height: block::Height, from_coinbase: bool) -> Utxo {
         Utxo {
             output,
             height,
             from_coinbase,
+            pq_lock: None,
         }
     }
 
-    /// Create a new UTXO from an output and its transaction location.
+    /// Create a new post-quantum UTXO from a PQ output.
+    pub fn new_pq(
+        output: transparent::PqOutput,
+        height: block::Height,
+        from_coinbase: bool,
+    ) -> Utxo {
+        Utxo {
+            output: transparent::Output::new(
+                output.value,
+                transparent::Script::new(&PQ_COIN_LEGACY_SCRIPT),
+            ),
+            height,
+            from_coinbase,
+            pq_lock: Some(Box::new(output.lock)),
+        }
+    }
+
+    /// Returns `true` if this is a post-quantum coin, which only a PQ input may spend.
+    pub fn is_pq(&self) -> bool {
+        self.pq_lock.is_some()
+    }
+
+    /// Returns the PQ output that created this coin, or `None` for a legacy coin.
+    pub fn pq_output(&self) -> Option<transparent::PqOutput> {
+        self.pq_lock
+            .as_deref()
+            .map(|&lock| transparent::PqOutput::new(self.output.value, lock))
+    }
+
+    /// Create a new legacy UTXO from an output and its transaction location.
     pub fn from_location(
         output: transparent::Output,
         height: block::Height,
@@ -86,11 +140,7 @@ impl Utxo {
         // we check the other consensus rules separately.
         let from_coinbase = tx_index_in_block == 0;
 
-        Utxo {
-            output,
-            height,
-            from_coinbase,
-        }
+        Utxo::new(output, height, from_coinbase)
     }
 }
 
@@ -107,6 +157,18 @@ impl OrderedUtxo {
 
         OrderedUtxo {
             utxo: Utxo::new(output, height, from_coinbase),
+            tx_index_in_block,
+        }
+    }
+
+    /// Create a new ordered post-quantum UTXO from a PQ output.
+    pub fn new_pq(
+        output: transparent::PqOutput,
+        height: block::Height,
+        tx_index_in_block: usize,
+    ) -> OrderedUtxo {
+        OrderedUtxo {
+            utxo: Utxo::new_pq(output, height, tx_index_in_block == 0),
             tx_index_in_block,
         }
     }
@@ -231,6 +293,80 @@ pub fn new_ordered_outputs_with_height(
     new_ordered_outputs
 }
 
+/// A transparent output created by a transaction: either a legacy output or a post-quantum (PQ)
+/// output.
+///
+/// Legacy outputs come first at indices `0..transaction.outputs().len()`, followed by PQ outputs
+/// at indices `transaction.outputs().len()..`, matching [`new_transaction_ordered_outputs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreatedOutput {
+    /// A legacy transparent output.
+    Legacy(transparent::Output),
+
+    /// A post-quantum transparent output.
+    Pq(transparent::PqOutput),
+}
+
+impl CreatedOutput {
+    /// Converts this created output into a [`Utxo`] at `height`.
+    pub fn into_utxo(self, height: block::Height, from_coinbase: bool) -> Utxo {
+        match self {
+            Self::Legacy(output) => Utxo::new(output, height, from_coinbase),
+            Self::Pq(output) => Utxo::new_pq(output, height, from_coinbase),
+        }
+    }
+
+    /// Converts this created output into an [`OrderedUtxo`] at `height` and `tx_index_in_block`.
+    pub fn into_ordered_utxo(self, height: block::Height, tx_index_in_block: usize) -> OrderedUtxo {
+        match self {
+            Self::Legacy(output) => OrderedUtxo::new(output, height, tx_index_in_block),
+            Self::Pq(output) => OrderedUtxo::new_pq(output, height, tx_index_in_block),
+        }
+    }
+}
+
+/// Returns the transparent output that `transaction` creates at output index `index`, numbered as
+/// [`new_transaction_ordered_outputs`] numbers them: a legacy output, or past the legacy outputs,
+/// a post-quantum output. Returns `None` if the transaction has no such output.
+pub fn created_output(transaction: &Transaction, index: u32) -> Option<CreatedOutput> {
+    let index = usize::try_from(index).ok()?;
+    let outputs = transaction.outputs();
+
+    match outputs.get(index) {
+        Some(output) => Some(CreatedOutput::Legacy(output.clone())),
+        None => transaction
+            .pq_outputs()
+            .get(index - outputs.len())
+            .copied()
+            .map(CreatedOutput::Pq),
+    }
+}
+
+/// Returns every transparent output created by `transaction`, paired with its output index:
+/// legacy outputs at `0..transaction.outputs().len()`, followed by post-quantum outputs at
+/// `transaction.outputs().len()..`.
+pub fn created_outputs(transaction: &Transaction) -> impl Iterator<Item = (usize, CreatedOutput)> {
+    transaction
+        .outputs()
+        .into_iter()
+        .map(CreatedOutput::Legacy)
+        .chain(transaction.pq_outputs().into_iter().map(CreatedOutput::Pq))
+        .enumerate()
+}
+
+/// Returns the coin that `transaction` creates at output index `index`, numbered as
+/// [`new_transaction_ordered_outputs`] numbers them: a legacy output, or past the legacy outputs,
+/// a post-quantum output. Returns `None` if the transaction has no such output.
+pub fn created_utxo(
+    transaction: &Transaction,
+    index: u32,
+    height: block::Height,
+    tx_index_in_block: usize,
+) -> Option<OrderedUtxo> {
+    created_output(transaction, index)
+        .map(|output| output.into_ordered_utxo(height, tx_index_in_block))
+}
+
 /// Compute an index of newly created [`OrderedUtxo`]s, given a transaction,
 /// its precomputed transaction hash, the transaction's index in its block,
 /// and the block's height.
@@ -242,21 +378,12 @@ pub fn new_transaction_ordered_outputs(
     tx_index_in_block: usize,
     height: block::Height,
 ) -> HashMap<transparent::OutPoint, OrderedUtxo> {
-    let mut new_ordered_outputs = HashMap::new();
-
-    for (output_index_in_transaction, output) in transaction.outputs().iter().cloned().enumerate() {
-        let output_index_in_transaction = output_index_in_transaction
-            .try_into()
-            .expect("unexpectedly large number of outputs");
-
-        new_ordered_outputs.insert(
-            transparent::OutPoint {
-                hash,
-                index: output_index_in_transaction,
-            },
-            OrderedUtxo::new(output, height, tx_index_in_block),
-        );
-    }
-
-    new_ordered_outputs
+    created_outputs(transaction)
+        .map(|(index, output)| {
+            (
+                transparent::OutPoint::from_usize(hash, index),
+                output.into_ordered_utxo(height, tx_index_in_block),
+            )
+        })
+        .collect()
 }

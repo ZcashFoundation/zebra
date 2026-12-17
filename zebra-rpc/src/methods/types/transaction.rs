@@ -12,24 +12,26 @@ use zcash_script::script::Asm;
 
 use zcash_keys::address::Address;
 use zcash_primitives::transaction::{
-    builder::{BuildConfig, Builder},
+    builder::{BuildConfig, Builder, V7CoinbaseConfig},
     fees::fixed::FeeRule,
+    zip248::{CoinbaseBundle, LockboxId},
 };
 use zcash_protocol::{consensus::BlockHeight, memo::MemoBytes, value::ZatBalance, value::Zatoshis};
+use zcash_transparent::{builder::NoPqKeys, bundle::pq};
 use zebra_chain::{
     amount::{self, Amount, NegativeAllowed, NegativeOrZero, NonNegative},
     block::{self, merkle::AUTH_DIGEST_PLACEHOLDER, Height},
     parameters::{
         subsidy::{
             block_subsidy, funding_stream_address, funding_stream_values, miner_subsidy,
-            nsm_fee_contribution,
+            nsm_fee_contribution, v7_lockbox_deposits,
         },
         Network, NetworkUpgrade,
     },
     primitives::ed25519,
     sapling::ValueCommitment,
-    transaction::{self, SerializedTransaction, Transaction, VerifiedUnminedTx},
-    transparent::{OutPoint, Script, Utxo},
+    transaction::{self, SerializedTransaction, Transaction, TxVersion, VerifiedUnminedTx},
+    transparent::{OutPoint, PqLock, Script, Utxo},
 };
 use zebra_consensus::error::TransactionError;
 use zebra_script::Sigops;
@@ -142,6 +144,11 @@ impl TransactionTemplate<NegativeOrZero> {
     /// The parent's NSM value balance is required from the NSM reissuance height, because it
     /// determines the block subsidy.
     /// The payout and negative `fee` include only net miner fees after the NSM contribution.
+    ///
+    /// From NU8, this is a V7 transaction ([ZIP 248]), except at a height that has lockbox
+    /// disbursements.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn new_coinbase_with_parent_pools(
         net: &Network,
         height: Height,
@@ -164,18 +171,21 @@ impl TransactionTemplate<NegativeOrZero> {
         let miner_reward = miner_subsidy(height, net, block_subsidy)? + miner_fees;
         let miner_reward = Zatoshis::try_from(miner_reward?)?;
 
-        let mut builder = Builder::new(
-            net,
-            BlockHeight::from(height),
+        let is_v7 = super::get_block_template::coinbase_is_v7(net, height);
+        let build_config = if is_v7 {
+            let bundle = v7_coinbase_bundle(net, height, miner_params, block_subsidy)?;
+            BuildConfig::V7Coinbase(V7CoinbaseConfig::new(bundle, txs_fee.try_into()?))
+        } else {
             BuildConfig::Coinbase {
                 miner_data: miner_params.data().clone(),
-            },
-        );
+            }
+        };
+        let mut builder = Builder::new(net, BlockHeight::from(height), build_config);
 
         let default_memo = MemoBytes::empty();
         let memo = miner_params.memo().unwrap_or(&default_memo);
 
-        // ZIP-233 was dropped from the v6 transaction format, so no burn amount is set here. The
+        // The template's coinbase removes no value under ZIP 233, so it sets no burn amount. The
         // fees ZIP 235 removes from circulation are left out of the miner reward above, and need
         // no transaction field.
 
@@ -227,23 +237,103 @@ impl TransactionTemplate<NegativeOrZero> {
             )
         };
 
-        use super::get_block_template::ShieldedPool::{self, Sapling};
-        let rejected = |pool| miner_params.rejected_pools.contains(&pool);
-        let orchard_pool = ShieldedPool::of_orchard_receiver(net, height);
+        // A PQ P2SH receiver is paid by a PQ output in the V7 transparent bundle (ZIP 273), which
+        // only a V7 coinbase transaction has (ZIP 248).
+        let add_pq_reward = |builder: &mut Builder<_, _>, lock: PqLock| {
+            builder.add_transparent_pq_output(pq::Output::new(
+                miner_reward,
+                pq::Scheme::from_byte(lock.scheme.to_u8()),
+                pq::Commitment::from_bytes(lock.commitment),
+            ));
+            Some(())
+        };
 
-        // Name the rejected pools when they are what leaves the miner address without a receiver.
-        let is_payable =
-            |pools: &[ShieldedPool]| miner_params.can_be_paid_outside(pools, orchard_pool);
-        if is_payable(&[]) && !is_payable(&miner_params.rejected_pools) {
-            let pools = miner_params.rejected_pools.iter().map(ToString::to_string);
+        use super::get_block_template::ShieldedPool::{self, Sapling};
+        // A coinbase transaction pays into neither the frozen pools nor the rejected pools.
+        let frozen_pools = miner_params.shielded_pool_freezes.frozen_pools(height);
+        let excluded_pools: Vec<ShieldedPool> = frozen_pools
+            .iter()
+            .chain(&miner_params.rejected_pools)
+            .copied()
+            .collect();
+        let rejected = |pool| excluded_pools.contains(&pool);
+        let orchard_pool = super::get_block_template::orchard_receiver_pool(net, height);
+        // From NU8, ZIP 219 forbids Sapling outputs in coinbase transactions.
+        let sapling_pool = super::get_block_template::sapling_receiver_pool(net, height);
+
+        let is_payable = |pools: &[ShieldedPool]| {
+            miner_params.can_be_paid_outside(pools, orchard_pool, sapling_pool, is_v7)
+        };
+
+        // Name the missing V7 coinbase when it is what leaves the miner address without a
+        // receiver.
+        if !is_payable(&[])
+            && miner_params.can_be_paid_outside(&[], orchard_pool, sapling_pool, true)
+        {
             Err(TransactionError::CoinbaseConstruction(format!(
-                "the miner address has no receiver outside the rejected shielded pools ({}) at \
-                 height {}",
+                "the miner address has no receiver other than a post-quantum (PQ) receiver, and \
+                 only a V7 coinbase transaction can pay one (ZIP 273). The coinbase transaction \
+                 at height {} isn't V7, because NU8 isn't active or the block has lockbox \
+                 disbursements. Use a unified address with an Orchard receiver beside the PQ \
+                 receiver",
+                height.0,
+            )))?;
+        }
+
+        // ZIP 219 asks block template software to reject a Sapling-only miner address with a clear
+        // error.
+        if !is_payable(&[])
+            && miner_params.can_be_paid_outside(&[], orchard_pool, Some(Sapling), is_v7)
+        {
+            Err(TransactionError::CoinbaseConstruction(format!(
+                "the miner address has no receiver other than Sapling that a coinbase \
+                 transaction can pay, and coinbase transactions can't pay into the Sapling pool \
+                 from NU8 (ZIP 219), which is active at height {}. Use a unified address with an \
+                 Orchard or transparent receiver",
+                height.0,
+            )))?;
+        }
+
+        // Name the frozen pools when they are what leaves the miner address without a receiver.
+        if is_payable(&[]) && !is_payable(&frozen_pools) {
+            let pools = frozen_pools.iter().map(ToString::to_string);
+            Err(TransactionError::CoinbaseConstruction(format!(
+                "the miner address has no receiver outside the frozen shielded pools ({}) at \
+                 height {}. Use a unified address with a transparent receiver, or a receiver in \
+                 a pool that isn't frozen",
                 pools.collect::<Vec<_>>().join(", "),
                 height.0,
             )))?;
         }
 
+        // Name the rejected pools when they are what leaves the miner address without a receiver,
+        // and the frozen pools too when it takes both.
+        if is_payable(&frozen_pools) && !is_payable(&excluded_pools) {
+            let join = |pools: &[ShieldedPool]| {
+                pools
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let (frozen, hint) = if is_payable(&miner_params.rejected_pools) {
+                (
+                    format!("the frozen shielded pools ({}) and ", join(&frozen_pools)),
+                    ". Use a unified address with a transparent receiver, or a receiver in a pool \
+                     that isn't frozen or rejected",
+                )
+            } else {
+                (String::new(), "")
+            };
+            Err(TransactionError::CoinbaseConstruction(format!(
+                "the miner address has no receiver outside {frozen}the rejected shielded pools \
+                 ({}) at height {}{hint}",
+                join(&miner_params.rejected_pools),
+                height.0,
+            )))?;
+        }
+
+        let pays_sapling = sapling_pool.is_some_and(|pool| !rejected(pool));
         match miner_params.addr() {
             Address::Unified(addr) => addr
                 .orchard()
@@ -251,15 +341,22 @@ impl TransactionTemplate<NegativeOrZero> {
                 .and_then(|addr| add_shielded_reward(&mut builder, addr))
                 .or_else(|| {
                     addr.sapling()
-                        .filter(|_| !rejected(Sapling))
+                        .filter(|_| pays_sapling)
                         .and_then(|addr| add_sapling_reward(&mut builder, addr))
                 })
                 .or_else(|| {
                     addr.transparent()
+                        .and_then(zcash_keys::address::TransparentReceiver::legacy)
                         .and_then(|addr| add_transparent_reward(&mut builder, addr))
+                })
+                .or_else(|| {
+                    miner_params
+                        .pq_receiver()
+                        .filter(|_| is_v7)
+                        .and_then(|lock| add_pq_reward(&mut builder, lock))
                 }),
 
-            Address::Sapling(addr) if !rejected(Sapling) => add_sapling_reward(&mut builder, addr),
+            Address::Sapling(addr) if pays_sapling => add_sapling_reward(&mut builder, addr),
 
             Address::Transparent(addr) => add_transparent_reward(&mut builder, addr),
 
@@ -291,6 +388,7 @@ impl TransactionTemplate<NegativeOrZero> {
         let sapling_prover = zebra_consensus::sapling_prover();
         let build_result = builder.build(
             &Default::default(),
+            &NoPqKeys,
             Default::default(),
             Default::default(),
             UnwrapErr(SysRng),
@@ -306,13 +404,47 @@ impl TransactionTemplate<NegativeOrZero> {
         Ok(Self {
             data: data.into(),
             hash: tx.txid().as_ref().into(),
-            auth_digest: tx.auth_commitment().as_ref().try_into()?,
+            auth_digest: tx
+                .auth_commitment(&())
+                .map_err(|error| TransactionError::CoinbaseConstruction(error.to_string()))?
+                .as_ref()
+                .try_into()?,
             depends: Vec::new(),
             fee: (-miner_fees).constrain()?,
             sigops: tx.sigops(),
             required: true,
         })
     }
+}
+
+/// Returns the coinbase bundle of the V7 coinbase transaction of a block at `height`.
+fn v7_coinbase_bundle(
+    net: &Network,
+    height: Height,
+    miner_params: &MinerParams,
+    block_subsidy: Amount<NonNegative>,
+) -> Result<CoinbaseBundle, TransactionError> {
+    let invalid = || TransactionError::CoinbaseConstruction("invalid coinbase bundle".to_string());
+
+    let lockbox_deposits = v7_lockbox_deposits(height, net, block_subsidy)?
+        .into_iter()
+        .map(|(lockbox_id, value)| {
+            let lockbox_id = LockboxId::new(lockbox_id).ok_or_else(invalid)?;
+            Ok((lockbox_id, value.try_into()?))
+        })
+        .collect::<Result<_, TransactionError>>()?;
+
+    // The bundle has the miner data itself, not a script that pushes it.
+    let miner_data = miner_params.data().as_ref().map(|data| data.value());
+
+    CoinbaseBundle::from_parts(
+        height.into(),
+        block_subsidy.try_into()?,
+        lockbox_deposits,
+        miner_data.unwrap_or_default(),
+        None,
+    )
+    .ok_or_else(invalid)
 }
 
 /// A Transaction object as returned by `getrawtransaction` and `getblock` RPC
@@ -354,6 +486,18 @@ pub struct TransactionObject {
     /// Transparent outputs of the transaction.
     #[serde(rename = "vout")]
     pub(crate) outputs: Vec<Output>,
+
+    /// Post-quantum (PQ) transparent inputs of a v7 transaction, in encoding order,
+    /// omitted when the transaction has none.
+    #[serde(rename = "pqvin", default, skip_serializing_if = "Vec::is_empty")]
+    #[new(default)]
+    pub(crate) pq_inputs: Vec<PqInput>,
+
+    /// Post-quantum (PQ) transparent outputs of a v7 transaction, in encoding order,
+    /// omitted when the transaction has none.
+    #[serde(rename = "pqvout", default, skip_serializing_if = "Vec::is_empty")]
+    #[new(default)]
+    pub(crate) pq_outputs: Vec<PqOutput>,
 
     /// Sapling spends of the transaction.
     #[serde(rename = "vShieldedSpend")]
@@ -483,6 +627,139 @@ pub struct TransactionObject {
     #[serde(rename = "blocktime", skip_serializing_if = "Option::is_none")]
     #[getter(copy)]
     pub(crate) block_time: Option<i64>,
+
+    /// The value pool deltas of a V7 transaction ([ZIP 248](https://zips.z.cash/zip-0248)), in
+    /// ascending order of bundle type.
+    #[serde(rename = "valuePoolDeltas", skip_serializing_if = "Option::is_none")]
+    #[new(default)]
+    pub(crate) value_pool_deltas: Option<Vec<ValuePoolDelta>>,
+
+    /// The coinbase bundle of a V7 coinbase transaction, which has no transparent input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[new(default)]
+    pub(crate) coinbase: Option<CoinbaseObject>,
+}
+
+/// The value that one bundle of a V7 transaction adds to the transaction, or takes from it if
+/// negative.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct ValuePoolDelta {
+    /// The bundle type: 0 is transparent, 1 coinbase, 2 Sapling, 3 Orchard, 4 Ironwood, 5 the
+    /// fee, and 6 the ZIP 233 amount.
+    #[getter(copy)]
+    bundle_type: u64,
+    /// The bundle variant.
+    #[getter(copy)]
+    bundle_variant: u64,
+    /// The value in ZEC.
+    #[getter(copy)]
+    value: f64,
+    /// The value in zatoshis.
+    #[getter(copy)]
+    value_zat: i64,
+}
+
+/// The coinbase bundle of a V7 coinbase transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct CoinbaseObject {
+    /// The height of the block.
+    #[getter(copy)]
+    block_height: u32,
+    /// The block subsidy in ZEC.
+    #[getter(copy)]
+    block_subsidy: f64,
+    /// The block subsidy in zatoshis.
+    #[getter(copy)]
+    block_subsidy_zat: i64,
+    /// The parts of the block subsidy that go into lockboxes.
+    lockbox_deposits: Vec<LockboxDeposit>,
+    /// The data that the miner chose, as hex.
+    #[serde(with = "crate::methods::hex_data::bytes")]
+    coinbase_data: Vec<u8>,
+    /// The miner's answers to a poll, if there are any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    miner_poll: Option<MinerPoll>,
+}
+
+/// A deposit into a lockbox in a V7 coinbase transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct LockboxDeposit {
+    /// The lockbox identifier.
+    #[getter(copy)]
+    lockbox_id: u64,
+    /// The value in ZEC.
+    #[getter(copy)]
+    value: f64,
+    /// The value in zatoshis.
+    #[getter(copy)]
+    value_zat: i64,
+}
+
+/// The miner's answers to a poll in a V7 coinbase transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct MinerPoll {
+    /// The digest of the poll, as hex in the transaction's byte order.
+    #[serde(with = "hex")]
+    #[getter(copy)]
+    poll_digest: [u8; 16],
+    /// The answers, in ascending order of signal code.
+    signals: Vec<MinerSignal>,
+}
+
+/// One of the miner's answers to a poll in a V7 coinbase transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
+#[serde(rename_all = "camelCase")]
+pub struct MinerSignal {
+    /// The code of the question.
+    #[getter(copy)]
+    signal_code: u8,
+    /// The miner's level of support.
+    #[getter(copy)]
+    level_of_support: u8,
+}
+
+impl From<&CoinbaseBundle> for CoinbaseObject {
+    fn from(bundle: &CoinbaseBundle) -> Self {
+        let (block_subsidy, block_subsidy_zat) = zec_and_zat(bundle.block_subsidy().into());
+
+        Self {
+            block_height: bundle.block_height().into(),
+            block_subsidy,
+            block_subsidy_zat,
+            lockbox_deposits: bundle
+                .lockbox_deposits()
+                .iter()
+                .map(|(lockbox_id, value)| {
+                    let (value, value_zat) = zec_and_zat((*value).into());
+                    LockboxDeposit::new(lockbox_id.to_u64(), value, value_zat)
+                })
+                .collect(),
+            coinbase_data: bundle.coinbase_data().to_vec(),
+            miner_poll: bundle.miner_signals().map(|poll| MinerPoll {
+                poll_digest: poll.poll_digest().to_bytes(),
+                signals: poll
+                    .signals()
+                    .iter()
+                    .map(|signal| MinerSignal {
+                        signal_code: signal.signal_code().to_u8(),
+                        level_of_support: signal.level_of_support().to_u8(),
+                    })
+                    .collect(),
+            }),
+        }
+    }
+}
+
+/// Returns `value` in ZEC and in zatoshis.
+fn zec_and_zat(value: ZatBalance) -> (f64, i64) {
+    let amount = Amount::<NegativeAllowed>::try_from(i64::from(value))
+        .expect("both types have the same range");
+
+    (Zec::from(amount).lossy_zec(), amount.zatoshis())
 }
 
 /// The transparent input of a transaction.
@@ -656,6 +933,170 @@ pub struct ScriptSig {
     asm: String,
     /// The hex.
     hex: Script,
+}
+
+/// A post-quantum (PQ) transparent input of a v7 transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqInput {
+    /// The id of the transaction that created the spent PQ output.
+    txid: String,
+    /// The output index of the spent PQ output.
+    vout: u32,
+    /// The script that the input's authorizing data carries.
+    #[serde(rename = "scriptSig")]
+    script_sig: PqScriptSig,
+    /// The input's sequence number.
+    sequence: u32,
+    /// The PQ output being spent, only present at `getblock` verbosity 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prevout: Option<Box<PqPrevout>>,
+}
+
+impl PqInput {
+    fn from_input(input: zebra_chain::transparent::PqInput) -> Self {
+        Self {
+            txid: input.outpoint.hash.encode_hex(),
+            vout: input.outpoint.index,
+            script_sig: PqScriptSig {
+                hex: input.unlock_script,
+            },
+            sequence: input.sequence,
+            prevout: None,
+        }
+    }
+}
+
+/// The post-quantum (PQ) output that a PQ input spends.
+///
+/// Only present at `getblock` verbosity 3, like [`Prevout`]. A PQ output has no script, so this
+/// shows its lock as [`PqOutput`] does.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqPrevout {
+    /// Whether the output being spent was created by a coinbase transaction.
+    #[getter(copy)]
+    generated: bool,
+    /// The height of the block that created the output being spent.
+    #[getter(copy)]
+    height: u32,
+    /// The value of the output being spent in ZEC.
+    #[getter(copy)]
+    value: f64,
+    /// The name of the parameter set that the output's format and scheme select, eg `bonsai`,
+    /// or `unknown` when consensus rules define no such set.
+    #[serde(rename = "parameterSet")]
+    parameter_set: String,
+    /// The output's format byte.
+    format: u8,
+    /// The output's scheme byte.
+    scheme: u8,
+    /// The commitment to the script that may spend the output, as hex.
+    #[serde(with = "arrayhex")]
+    commitment: [u8; zebra_chain::transparent::PQ_COMMITMENT_LEN],
+}
+
+impl PqPrevout {
+    fn from_utxo(output: &zebra_chain::transparent::PqOutput, utxo: &Utxo) -> Self {
+        let lock = &output.lock;
+        Self {
+            generated: utxo.from_coinbase,
+            height: utxo.height.0,
+            value: Zec::from(output.value).lossy_zec(),
+            parameter_set: parameter_set_name(lock).to_string(),
+            format: lock.format.to_u8(),
+            scheme: lock.scheme.to_u8(),
+            commitment: lock.commitment,
+        }
+    }
+}
+
+/// Returns the name of the parameter set that `lock`'s format and scheme select, or `unknown`
+/// when consensus rules define no such set.
+///
+/// Each defined pair is named here, so a pair that a later network upgrade defines reads as
+/// `unknown` until it is added.
+fn parameter_set_name(lock: &zebra_chain::transparent::PqLock) -> &'static str {
+    use zebra_chain::transparent::{PqFormat, PqScheme};
+
+    match (lock.format, lock.scheme) {
+        (PqFormat::ZERO, PqScheme::BONSAI) => "bonsai",
+        _ => "unknown",
+    }
+}
+
+/// The scriptSig of a post-quantum (PQ) input.
+///
+/// It has no `asm`: the asm renderer rejects pushes over 520 bytes, and every PQ
+/// signature is larger.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqScriptSig {
+    /// The hex.
+    hex: Script,
+}
+
+/// A post-quantum (PQ) transparent output of a v7 transaction.
+///
+/// A PQ output has no script. It names a format and a scheme, and commits to the script that
+/// may spend it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqOutput {
+    /// The value in ZEC.
+    value: f64,
+    /// The value in zats.
+    #[serde(rename = "valueZat")]
+    value_zat: i64,
+    /// The output index, which follows the legacy outputs: PQ output `j` of a
+    /// transaction with `k` legacy outputs has the index `k + j`.
+    n: u32,
+    /// The name of the parameter set that the output's format and scheme select, eg `bonsai`,
+    /// or `unknown` when consensus rules define no such set.
+    #[serde(rename = "parameterSet")]
+    parameter_set: String,
+    /// The output's format byte.
+    format: u8,
+    /// The output's scheme byte.
+    scheme: u8,
+    /// The commitment to the script that may spend the output, as hex.
+    #[serde(with = "arrayhex")]
+    commitment: [u8; zebra_chain::transparent::PQ_COMMITMENT_LEN],
+}
+
+impl PqOutput {
+    fn from_output(output: &zebra_chain::transparent::PqOutput, n: u32) -> Self {
+        let lock = &output.lock;
+        Self {
+            value: Zec::from(output.value).lossy_zec(),
+            value_zat: output.value.zatoshis(),
+            n,
+            parameter_set: parameter_set_name(lock).to_string(),
+            format: lock.format.to_u8(),
+            scheme: lock.scheme.to_u8(),
+            commitment: lock.commitment,
+        }
+    }
+}
+
+/// The PQ outputs of `tx` as verbose RPC objects.
+///
+/// PQ output `j` has the index `k + j`, where `k` is the number of legacy outputs, because
+/// that is its outpoint index.
+fn pq_output_objects(tx: &Transaction) -> Vec<PqOutput> {
+    if tx.pq_output_count() == 0 {
+        return Vec::new();
+    }
+    let legacy_outputs = tx
+        .transparent_bundle()
+        .map_or(0, |bundle| bundle.vout().len());
+
+    tx.pq_outputs()
+        .iter()
+        .enumerate()
+        .map(|(j, output)| {
+            let n = (legacy_outputs + j)
+                .try_into()
+                .expect("a decoded transaction has fewer than 2^32 outputs");
+            PqOutput::from_output(output, n)
+        })
+        .collect()
 }
 
 /// A Sprout JoinSplit of a transaction.
@@ -908,6 +1349,8 @@ impl Default for TransactionObject {
             fee: None,
             inputs: Vec::new(),
             outputs: Vec::new(),
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
             shielded_spends: Vec::new(),
             shielded_outputs: Vec::new(),
             joinsplits: Vec::new(),
@@ -930,6 +1373,8 @@ impl Default for TransactionObject {
             expiry_height: None,
             block_hash: None,
             block_time: None,
+            value_pool_deltas: None,
+            coinbase: None,
         }
     }
 }
@@ -1018,6 +1463,12 @@ impl TransactionObject {
                     script_pub_key: ScriptPubKey::from_output(output, network),
                 })
                 .collect(),
+            pq_inputs: tx
+                .pq_inputs()
+                .into_iter()
+                .map(PqInput::from_input)
+                .collect(),
+            pq_outputs: pq_output_objects(&tx),
             shielded_spends: tx
                 .sapling_spends()
                 .map(|spend| {
@@ -1137,6 +1588,22 @@ impl TransactionObject {
             },
             block_hash,
             block_time,
+            // Earlier versions don't encode the deltas that `zcash_primitives` derives for them.
+            value_pool_deltas: (tx.tx_version() == TxVersion::V7).then(|| {
+                tx.value_pool_deltas()
+                    .iter()
+                    .map(|(bundle_type, (bundle_variant, value))| {
+                        let (value, value_zat) = zec_and_zat(*value);
+                        ValuePoolDelta::new(
+                            bundle_type.to_u64(),
+                            bundle_variant.to_u64(),
+                            value,
+                            value_zat,
+                        )
+                    })
+                    .collect()
+            }),
+            coinbase: tx.coinbase_bundle().map(CoinbaseObject::from),
         }
     }
 
@@ -1145,7 +1612,7 @@ impl TransactionObject {
     ///
     /// `spent_utxos` maps each spent outpoint to the output it spends. Coinbase transactions
     /// spend no outputs and have no fee, so they are left unchanged. A `prevout` object is set
-    /// for every input whose spent output is present in `spent_utxos`; the `fee` is only set when
+    /// for every legacy or post-quantum input whose spent output is present in `spent_utxos`; the `fee` is only set when
     /// every spent output is present, because the value balance is otherwise incomplete.
     pub fn add_prevouts(
         &mut self,
@@ -1174,6 +1641,17 @@ impl TransactionObject {
                 Zec::from(utxo.output.value).lossy_zec(),
                 ScriptPubKey::from_output(&utxo.output, network),
             )));
+        }
+
+        // A PQ input spends a PQ coin, which has a lock in place of a script.
+        for (input, outpoint) in self.pq_inputs.iter_mut().zip(tx.pq_spent_outpoints()) {
+            let Some(utxo) = spent_utxos.get(&outpoint) else {
+                continue;
+            };
+            let Some(output) = utxo.pq_output() else {
+                continue;
+            };
+            input.prevout = Some(Box::new(PqPrevout::from_utxo(&output, utxo)));
         }
 
         // The fee needs every spent output to complete the value balance.
@@ -1223,6 +1701,112 @@ mod tests {
                     && tx.sprout_joinsplit_descriptions().next().is_none()
             })
             .expect("the mainnet block vectors contain a transparent-only transaction")
+    }
+
+    /// Returns the RPC object of `tx`.
+    fn object(tx: &Arc<Transaction>) -> TransactionObject {
+        let network = Network::Mainnet;
+        TransactionObject::from_transaction(
+            tx.clone(),
+            None,
+            None,
+            &network,
+            None,
+            None,
+            None,
+            tx.hash(),
+        )
+    }
+
+    /// The V7 fields have the same JSON as in Zakura, for the V7 coinbase and the V7 spend in
+    /// its RPC snapshots. Their post-quantum lists are empty, and the lockbox ID and the poll
+    /// digest are changed to values that show their encoding.
+    #[test]
+    fn v7_fields_match_zakura() {
+        let coinbase =
+            "0700008020a387879230e142e8030000030000e09a37dfffffffff0100103ec820000000000500102700\
+             00000000000200000e00012065c8200000000001510000010036e803000040be4025000000000101c0687804\
+             000000000af09f8cb83a20706f6f6c0201020300000102030405060708090a0b0c0d0e0f00";
+        let spend =
+            "0700008020a387879230e142e803000002000010270000000000000500f0d8ffffffffffff0100003a01\
+             010101010101010101010101010101010101010101010101010101010101010100000000ffffffff0190\
+             5f01000000000001510000000000000100000401000151";
+
+        let delta = |bundle_type: u64, value: f64, value_zat: i64| {
+            serde_json::json!({
+                "bundleType": bundle_type,
+                "bundleVariant": 0,
+                "value": value,
+                "valueZat": value_zat,
+            })
+        };
+        let coinbase_deltas = [
+            delta(0, -5.50004, -550_004_000),
+            delta(1, 5.49994, 549_994_000),
+            delta(5, 0.0001, 10_000),
+        ];
+        let spend_deltas = [delta(0, 0.0001, 10_000), delta(5, -0.0001, -10_000)];
+        let coinbase_object = serde_json::json!({
+            "blockHeight": 1000,
+            "blockSubsidy": 6.25,
+            "blockSubsidyZat": 625_000_000,
+            "lockboxDeposits": [{"lockboxId": 1, "value": 0.75, "valueZat": 75_000_000}],
+            "coinbaseData": "f09f8cb83a20706f6f6c",
+            "minerPoll": {
+                "pollDigest": "000102030405060708090a0b0c0d0e0f",
+                "signals": [
+                    {"signalCode": 1, "levelOfSupport": 2},
+                    {"signalCode": 3, "levelOfSupport": 0},
+                ],
+            },
+        });
+
+        for (tx, deltas, coinbase) in [
+            (coinbase, &coinbase_deltas[..], Some(&coinbase_object)),
+            (spend, &spend_deltas[..], None),
+        ] {
+            let tx: Arc<Transaction> = hex::decode(tx).unwrap().zcash_deserialize_into().unwrap();
+            let object = object(&tx);
+            let json = serde_json::to_value(&object).unwrap();
+            assert_eq!(json["valuePoolDeltas"], serde_json::json!(deltas));
+            assert_eq!(json.get("coinbase"), coinbase);
+            assert_eq!(json["versiongroupid"], "8787a320");
+
+            // Clients read the same object back.
+            assert_eq!(
+                serde_json::from_value::<TransactionObject>(json).unwrap(),
+                object
+            );
+        }
+    }
+
+    /// Earlier versions don't have the V7 fields, and neither does a pre-Overwinter transaction
+    /// with the version number 7.
+    #[test]
+    fn earlier_versions_have_no_v7_fields() {
+        let blocks = zebra_test::vectors::MAINNET_BLOCKS.values();
+        let mut transactions: Vec<Arc<Transaction>> = blocks
+            .flat_map(|bytes| {
+                let block: Block = bytes.zcash_deserialize_into().unwrap();
+                block.transactions
+            })
+            .collect();
+        let lock_time = transaction::LockTime::unlocked();
+        let mut sprout_7 = Transaction::test_v2(vec![], vec![], lock_time)
+            .zcash_serialize_to_vec()
+            .unwrap();
+        sprout_7[0] = 7;
+        transactions.push(sprout_7.zcash_deserialize_into().unwrap());
+        assert_eq!(transactions.last().unwrap().version(), 7);
+        // `zcash_primitives` derives deltas for these transactions.
+        assert!(transactions
+            .iter()
+            .any(|tx| !tx.value_pool_deltas().is_empty()));
+
+        for tx in &transactions {
+            let json = serde_json::to_value(object(tx)).unwrap();
+            assert!(json.get("valuePoolDeltas").is_none() && json.get("coinbase").is_none());
+        }
     }
 
     /// `add_prevouts` fills every input's `prevout` and computes the `fee` when all spent outputs
@@ -1533,3 +2117,6 @@ mod tests {
         assert!(TransactionObject::default().joinsplits.is_empty());
     }
 }
+
+#[cfg(test)]
+mod v7_tests;

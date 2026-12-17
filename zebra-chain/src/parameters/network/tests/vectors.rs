@@ -18,6 +18,19 @@ use crate::{
     },
 };
 
+/// The configured legal defense fund defaults to an eight percent share and no addresses.
+#[test]
+fn configured_fdldf_defaults() {
+    let _guard = zebra_test::init();
+    let receiver = FundingStreamReceiver::FutureDevAndLegalDefenseFund;
+
+    let recipient = ConfiguredFundingStreamRecipient::new_for(receiver);
+
+    assert_eq!(recipient.receiver, receiver);
+    assert_eq!(recipient.numerator, 8);
+    assert_eq!(recipient.addresses, None);
+}
+
 /// Checks that every method in the `Parameters` impl for `zebra_chain::Network` has the same output
 /// as the Parameters impl for `zcash_protocol::consensus::NetworkType` on Mainnet and the default Testnet.
 #[test]

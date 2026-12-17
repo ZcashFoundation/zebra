@@ -92,7 +92,10 @@ use tokio::{
 use tower::{builder::ServiceBuilder, util::BoxService, ServiceExt};
 use tracing::Instrument;
 
-use zebra_chain::block::genesis::regtest_genesis_block;
+use zebra_chain::{
+    block::genesis::regtest_genesis_block,
+    parameters::{NetworkUpgrade, ShieldedPoolFreezes},
+};
 use zebra_consensus::router::BackgroundTaskHandles;
 use zebra_rpc::{
     config::rpc::StaticCredentialsError, methods::RpcImpl, server::RpcServer, MinerParams,
@@ -179,8 +182,10 @@ fn check_tcp_slow_start_after_idle() {
 #[cfg(not(target_os = "linux"))]
 fn check_tcp_slow_start_after_idle() {}
 
-/// Returns an error if `mempool.reject_shielded_pools` leaves `mining.miner_address` without a
-/// receiver that the coinbase transaction of a block template can pay.
+/// Returns an error if `mining.miner_address` has no receiver that the coinbase transaction of a
+/// block template can pay, because NU8 closes the Sapling pool to coinbase outputs, because the
+/// network doesn't schedule the NU8 activation that lets a coinbase pay a post-quantum receiver,
+/// or because `mempool.reject_shielded_pools` leaves none.
 fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkError> {
     // Zebra starts without miner parameters when the miner address is missing or invalid.
     let network = &config.network.network;
@@ -188,8 +193,41 @@ fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkE
         return Ok(());
     };
 
-    // An address that no block template can pay without the list is not this check's to refuse.
+    // ZIP 219 forbids Sapling outputs in coinbase transactions from NU8, and asks block template
+    // software to reject a Sapling-only miner address with a clear error.
+    if let Some(nu8) = NetworkUpgrade::Nu8
+        .activation_height(network)
+        .filter(|_| miner_params.is_sapling_only(network))
+    {
+        return Err(std::io::Error::other(format!(
+            "mining.miner_address has no receiver other than Sapling that a block template can \
+             pay, and coinbase transactions can't pay into the Sapling pool from NU8 (ZIP 219), \
+             which activates at height {} on {network}. Use a unified address with an Orchard or \
+             transparent receiver",
+            nu8.0,
+        ))
+        .into());
+    }
+
     let has_receiver = |pools: &[ShieldedPool]| miner_params.has_receiver_outside(pools, network);
+
+    // Only a V7 coinbase transaction, from NU8, can pay a post-quantum (PQ) P2SH receiver
+    // (ZIP 273), so no block template on a network that doesn't schedule NU8 can pay an address
+    // whose only other receivers it can't pay either.
+    if miner_params.pq_receiver().is_some()
+        && NetworkUpgrade::Nu8.activation_height(network).is_none()
+        && !has_receiver(&[])
+    {
+        return Err(std::io::Error::other(format!(
+            "mining.miner_address has no receiver other than a post-quantum (PQ) receiver that a \
+             block template can pay, and only V7 coinbase transactions can pay one (ZIP 273), \
+             from NU8, which {network} doesn't schedule. Use a unified address with an Orchard \
+             receiver beside the PQ receiver",
+        ))
+        .into());
+    }
+
+    // An address that no block template can pay without the list is not this check's to refuse.
     if has_receiver(&config.mempool.reject_shielded_pools) || !has_receiver(&[]) {
         return Ok(());
     }
@@ -205,6 +243,58 @@ fn check_miner_address_receivers(config: &ZebradConfig) -> Result<(), FrameworkE
             .join(", "),
     ))
     .into())
+}
+
+/// Logs a warning if a shielded pool freeze leaves `mining.miner_address` without a receiver
+/// that a block template can pay from the freeze height, because the frozen pools, alone or with
+/// the pools in `mempool.reject_shielded_pools`, have all its shielded receivers.
+///
+/// From that height, `getblocktemplate` returns an error instead of a template.
+fn warn_if_frozen_pools_leave_miner_address_without_receiver(
+    config: &ZebradConfig,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
+) {
+    let network = &config.network.network;
+    let Ok(miner_params) = MinerParams::new(network, config.mining.clone()) else {
+        return;
+    };
+    let rejected_pools = &config.mempool.reject_shielded_pools;
+
+    if let Some((height, pools, is_rejection_needed)) = miner_params
+        .first_height_frozen_pools_leave_without_receiver(
+            network,
+            shielded_pool_freezes,
+            rejected_pools,
+        )
+    {
+        let join = |pools: &[ShieldedPool]| {
+            pools
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let (with_rejected, or_rejected) = if is_rejection_needed {
+            (
+                format!(
+                    ", with the pools in mempool.reject_shielded_pools ({}),",
+                    join(rejected_pools)
+                ),
+                " or rejected",
+            )
+        } else {
+            (String::new(), "")
+        };
+        warn!(
+            height = ?height,
+            "the frozen shielded pools ({}){with_rejected} leave mining.miner_address without a \
+             receiver that a block template can pay from height {}, so getblocktemplate will fail \
+             from that height. Use a unified address with a transparent receiver, or a receiver in \
+             a pool that isn't frozen{or_rejected}",
+            join(&pools),
+            height.0,
+        );
+    }
 }
 
 /// Report credential configuration errors while preserving panic diagnostics for other RPC failures.
@@ -387,10 +477,28 @@ impl StartCmd {
         };
 
         info!("initializing node state");
-        let (_, max_checkpoint_height) = zebra_consensus::router::init_checkpoint_list(
-            config.consensus.clone(),
-            &config.network.network,
-        );
+        let (checkpoint_list, max_checkpoint_height) =
+            zebra_consensus::router::init_checkpoint_list(
+                config.consensus.clone(),
+                &config.network.network,
+            );
+
+        // The state, the verifiers, and block templates must apply the same shielded pool freeze
+        // heights. `override_config()` has already refused the configured heights that this
+        // release rejects.
+        let shielded_pool_freezes = config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)?;
+        for (pool, freeze) in shielded_pool_freezes.iter() {
+            info!(
+                %pool,
+                height = ?freeze.height,
+                source = %freeze.source,
+                "the {pool} pool is frozen from height {}",
+                freeze.height.0,
+            );
+        }
+        warn_if_frozen_pools_leave_miner_address_without_receiver(&config, &shielded_pool_freezes);
 
         info!("opening database, this may take a few minutes");
 
@@ -399,6 +507,7 @@ impl StartCmd {
                 config.state.clone(),
                 &config.network.network,
                 max_checkpoint_height,
+                shielded_pool_freezes,
                 config.sync.checkpoint_verify_concurrency_limit
                     * (VERIFICATION_PIPELINE_SCALING_MULTIPLIER + 1),
             )
@@ -406,6 +515,16 @@ impl StartCmd {
 
         info!("logging database metrics on startup");
         read_only_state_service.log_db_metrics();
+
+        // Zebra doesn't verify the blocks that it already has, so check that they follow the
+        // freezes before syncing on top of them. The check skips the blocks up to a checkpoint
+        // in the full checkpoint list that the stored chain has.
+        read_only_state_service
+            .check_stored_chain_shielded_pool_freezes(
+                shielded_pool_freezes,
+                checkpoint_list.clone(),
+            )
+            .await?;
 
         let state = ServiceBuilder::new()
             .buffer(Self::state_buffer_bound())
@@ -533,9 +652,11 @@ impl StartCmd {
             Some(submit_block_channel.sender()),
             config.mempool.reject_shielded_pools.clone(),
         );
-        let rpc_impl = rpc_impl.with_end_of_support_height(
-            sync::end_of_support::end_of_support_height(&config.network.network),
-        );
+        let rpc_impl = rpc_impl
+            .with_end_of_support_height(sync::end_of_support::end_of_support_height(
+                &config.network.network,
+            ))
+            .with_shielded_pool_freezes(shielded_pool_freezes);
 
         // Keep a block template ready for the `getblocktemplate` RPC, if this node is configured
         // for mining, and something can actually ask for a template. Without the RPC server and
@@ -1078,6 +1199,11 @@ impl config::Override<ZebradConfig> for StartCmd {
         pools.extend(&self.reject_shielded_pool);
         check_miner_address_receivers(&config)?;
 
+        config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+
         if config.zcashd_compat.enabled && config.zcashd_compat.manage_zcashd {
             zcashd_compat::reject_peer_selection_extra_args(
                 &config.zcashd_compat.zcashd_extra_args,
@@ -1284,12 +1410,50 @@ mod tests {
         );
     }
 
+    /// Zebra refuses to start with a configured shielded pool freeze height at or below the last
+    /// checkpoint, including when checkpoint sync is off, and starts with a higher one.
+    #[test]
+    fn configured_shielded_pool_freeze_heights_are_checked_at_startup() {
+        for checkpoint_sync in [true, false] {
+            let mut config = ZebradConfig::default();
+            config.consensus.checkpoint_sync = checkpoint_sync;
+            let max_checkpoint = config.network.network.checkpoint_list().max_height();
+
+            config.consensus.shielded_pool_freeze_heights.ironwood = Some(max_checkpoint);
+            let error = StartCmd::default()
+                .override_config(config.clone())
+                .expect_err("the height is at the last checkpoint");
+            let error = format!("{error:?}");
+            assert!(
+                error.contains("consensus.shielded_pool_freeze_heights.ironwood")
+                    && error.contains("at or below the last checkpoint"),
+                "{error}"
+            );
+
+            config.consensus.shielded_pool_freeze_heights.ironwood = max_checkpoint + 1;
+            let config = StartCmd::default()
+                .override_config(config)
+                .expect("the height is above the last checkpoint");
+            let freezes = config
+                .consensus
+                .shielded_pool_freezes(&config.network.network)
+                .expect("the height is valid");
+            assert_eq!(
+                freezes.heights().collect::<Vec<_>>(),
+                [(max_checkpoint + 1).unwrap()]
+            );
+        }
+    }
+
     /// Zebra refuses to start when `mempool.reject_shielded_pools`, with the pools that
     /// `--reject-shielded-pool` adds to it, leaves `mining.miner_address` without a receiver to pay.
     #[test]
     fn rejected_shielded_pools_need_a_miner_address_receiver_outside_them() {
         use zebra_chain::parameters::{
-            testnet::ConfiguredActivationHeights, Network, NetworkKind::Mainnet,
+            testnet::ConfiguredActivationHeights,
+            Network,
+            NetworkKind::{self, Mainnet},
+            NetworkUpgrade,
         };
         use zebra_rpc::config::mining::{default_miner_address, MinerAddressType};
 
@@ -1300,15 +1464,19 @@ mod tests {
         const SHIELDED: &str = "u1447hfyu2pd04u5tpxzwt383pnvlvkscun86qjaduvpnk34w2j83usfuyd68s5l7h03x6q5hl0dncgl0js73h5wcw8phcurtp6mue5kegek20me0cql39xh666gn0pp2qv8lcdvvgsqwy5ameux6usxuq88ds0wht0kzu75275cg56cw2";
         let unified = default_miner_address(Mainnet, &MinerAddressType::Unified);
         let sapling = default_miner_address(Mainnet, &MinerAddressType::Sapling);
+        // A Sapling receiver is paid only on a network that doesn't schedule NU8 (ZIP 219).
+        let pays_sapling = NetworkUpgrade::Nu8
+            .activation_height(&Network::Mainnet)
+            .is_none();
 
         let cases: [(Option<&str>, &[ShieldedPool], bool); 8] = [
             (None, &[Sapling, Orchard, Ironwood], true),
             (Some(unified), &[Sapling, Orchard, Ironwood], true),
-            (Some(sapling), &[Orchard, Ironwood], true),
+            (Some(sapling), &[Orchard, Ironwood], pays_sapling),
             (Some(sapling), &[Sapling], false),
             (Some(ORCHARD), &[Sapling, Orchard], true),
             (Some(ORCHARD), &[Ironwood], false),
-            (Some(SHIELDED), &[Orchard, Ironwood], true),
+            (Some(SHIELDED), &[Orchard, Ironwood], pays_sapling),
             (Some(SHIELDED), &[Sapling, Ironwood], false),
         ];
         for (address, pools, starts) in cases {
@@ -1343,6 +1511,35 @@ mod tests {
             assert_eq!(result.is_ok(), starts, "{nu6_3:?}, {pool:?}: {result:?}");
         }
 
+        // ZIP 219 closes the Sapling pool to coinbase outputs from NU8, so a network that schedules
+        // NU8 refuses a miner address with only a Sapling receiver, whatever the list.
+        let sapling = default_miner_address(NetworkKind::Regtest, &MinerAddressType::Sapling);
+        let unified = default_miner_address(NetworkKind::Regtest, &MinerAddressType::Unified);
+        let heights = |nu8| ConfiguredActivationHeights {
+            nu7: Some(5),
+            nu8,
+            ..Default::default()
+        };
+        for (nu8, address, starts) in [
+            (None, sapling, true),
+            (Some(10), sapling, false),
+            (Some(10), unified, true),
+        ] {
+            let mut config = ZebradConfig::default();
+            config.network.network = Network::new_regtest(heights(nu8).into());
+            config.mining.miner_address = Some(address.parse().unwrap());
+
+            let result = StartCmd::default().override_config(config);
+            assert_eq!(result.is_ok(), starts, "{nu8:?}, {address}: {result:?}");
+            if let Err(error) = result {
+                let error = format!("{error:?}");
+                assert!(
+                    error.contains("at height 10") && error.contains("(ZIP 219)"),
+                    "{error}"
+                );
+            }
+        }
+
         // An address that no block template can pay without the list is not refused for the list:
         // a default Regtest never activates NU5, so it never pays an Orchard receiver.
         let mut config = ZebradConfig::default();
@@ -1363,6 +1560,58 @@ mod tests {
             "{error}"
         );
         assert!(parse("start --reject-shielded-pool sprout").is_err());
+    }
+
+    /// `--reject-shielded-pool` adds to the pools that `mempool.reject_shielded_pools` already
+    /// lists, also when both name a pool, and the startup check sees the pools of both. A
+    /// transparent miner address starts with every pool listed.
+    #[test]
+    fn reject_shielded_pool_flag_adds_to_the_configured_pools() {
+        use zebra_chain::parameters::NetworkKind::Mainnet;
+        use zebra_rpc::config::mining::{default_miner_address, MinerAddressType};
+
+        use crate::components::mempool::config::ShieldedPool::{self, Ironwood, Orchard, Sapling};
+
+        // A unified address with an Orchard and a Sapling receiver, and no transparent one.
+        const SHIELDED: &str = "u1447hfyu2pd04u5tpxzwt383pnvlvkscun86qjaduvpnk34w2j83usfuyd68s5l7h03x6q5hl0dncgl0js73h5wcw8phcurtp6mue5kegek20me0cql39xh666gn0pp2qv8lcdvvgsqwy5ameux6usxuq88ds0wht0kzu75275cg56cw2";
+        let unified = default_miner_address(Mainnet, &MinerAddressType::Unified);
+        let transparent = default_miner_address(Mainnet, &MinerAddressType::Transparent);
+
+        let start = |flags: &str, address: &str, pools: &[ShieldedPool]| {
+            let mut config = ZebradConfig::default();
+            config.mining.miner_address = Some(address.parse().unwrap());
+            config.mempool.reject_shielded_pools = pools.to_vec();
+            <StartCmd as clap::Parser>::try_parse_from(flags.split(' '))
+                .unwrap()
+                .override_config(config)
+        };
+
+        // Sapling is in the config and in the flag.
+        let config = start(
+            "start --reject-shielded-pool sapling,ironwood",
+            unified,
+            &[Sapling],
+        )
+        .expect("the unified address has a transparent receiver");
+        let pools = config.mempool.reject_shielded_pools;
+        assert!(
+            pools.contains(&Sapling) && pools.contains(&Ironwood),
+            "{pools:?}"
+        );
+        assert!(!pools.contains(&Orchard), "{pools:?}");
+
+        // The Orchard receiver can still be paid into Ironwood until the flag rejects it.
+        assert!(start("start", SHIELDED, &[Sapling]).is_ok());
+        let error = start(
+            "start --reject-shielded-pool ironwood",
+            SHIELDED,
+            &[Sapling],
+        )
+        .expect_err("no receiver is left");
+        let error = format!("{error:?}");
+        assert!(error.contains("lists sapling, ironwood, which"), "{error}");
+
+        assert!(start("start", transparent, &[Sapling, Orchard, Ironwood]).is_ok());
     }
 
     #[test]
@@ -1419,5 +1668,49 @@ mod tests {
         assert!(!StartCmd::zcashd_compat_supervisor_should_exit(Err(
             join_err
         )));
+    }
+
+    /// Startup refuses a miner address whose only receiver is a post-quantum (PQ) receiver on a
+    /// network that doesn't schedule NU8, because only a V7 coinbase transaction can pay one. It
+    /// accepts the address on a network that schedules NU8.
+    #[test]
+    fn startup_refuses_a_pq_only_miner_address_without_nu8() {
+        use zebra_chain::{
+            parameters::{testnet::ConfiguredActivationHeights, Network, NetworkKind},
+            transparent::{pq_address, PqScheme},
+        };
+
+        let pq_only = |kind| pq_address::encode(kind, PqScheme::BONSAI.to_u8(), &[7; 32]);
+        let config = |network: Network, address: String| {
+            let mut config = ZebradConfig::default();
+            config.mining.miner_address = Some(address.parse().expect("the address parses"));
+            config.network.network = network;
+            config
+        };
+
+        let regtest = |nu8| {
+            Network::new_regtest(
+                ConfiguredActivationHeights {
+                    nu7: Some(1),
+                    nu8,
+                    ..Default::default()
+                }
+                .into(),
+            )
+        };
+
+        let error = super::check_miner_address_receivers(&config(
+            regtest(None),
+            pq_only(NetworkKind::Regtest),
+        ))
+        .expect_err("the network doesn't schedule NU8")
+        .to_string();
+        assert!(error.contains("(ZIP 273)"), "{error}");
+
+        super::check_miner_address_receivers(&config(
+            regtest(Some(2)),
+            pq_only(NetworkKind::Regtest),
+        ))
+        .expect("a coinbase pays the PQ receiver from NU8");
     }
 }
