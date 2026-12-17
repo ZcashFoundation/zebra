@@ -142,6 +142,12 @@ and head commits, so a queue entry costs what its changes cost rather than a ful
 matrix. On `push` to `main` the filter step is skipped and every gated worker runs
 (the `|| 'true'` default on the `changes` job outputs makes this explicit).
 
+Workflows that are not required checks, such as `docs-check.yml` and `test-docker.yml`,
+filter with native `on.pull_request.paths` instead, and have no `changes` job or
+aggregator. A workflow skipped by `paths` reports no check at all, which only matters for
+a required check, so a non-required workflow can skip itself outright. To make one of these
+workflows a required check, convert it to the pattern above first.
+
 ### Branch Protection Rules
 
 Branch protection rules should be added for every failure that should stop a PR merging, break a release, or cause problems for Zebra users.
