@@ -91,7 +91,18 @@ fi
 # The install reads the package cache, so a stalling mirror cannot hold it up.
 # It is not retried: a timeout here means dpkg hung, and the dpkg it leaves
 # behind would fail the retry anyway.
+#
+# On a runner with slow disks, dpkg can finish installing every package just
+# before the timeout kills apt-get. So when the install fails, check what dpkg
+# actually recorded before failing the job: a package that dpkg left unpacked
+# or half-configured does not count as installed.
 if ! apt_get 120s -q install -y --no-install-recommends "$@"; then
-  echo "::error::apt-get install failed for: $*"
-  exit 1
+  for package in "$@"; do
+    if [ "$(dpkg-query -W -f='${Status}' "$package" 2> /dev/null)" != "install ok installed" ]; then
+      echo "::error::apt-get install failed for: $*"
+      exit 1
+    fi
+  done
+
+  echo "::warning::apt-get install timed out or failed, but every package is installed: $*"
 fi
