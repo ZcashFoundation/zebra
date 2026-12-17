@@ -63,9 +63,9 @@ const OTHER_LABEL_VALUES: usize = 4;
 const OBSERVED_LABEL_SETS: &[(&str, usize)] = &[
     // A two-node Regtest run exported 51 connection state series.
     ("zebra.net.connection.state", 51),
-    // `zebra.indexer.rpc.Indexer` defines 4 RPCs, 3 of which are server streams.
-    ("indexer.grpc.request.duration_seconds", 4),
-    ("indexer.grpc.streams.active", 3),
+    // `zebra.indexer.rpc.Indexer` defines 5 RPCs, 4 of which are server streams.
+    ("indexer.grpc.request.duration_seconds", 5),
+    ("indexer.grpc.streams.active", 4),
 ];
 
 static METADATA: Metadata<'static> =

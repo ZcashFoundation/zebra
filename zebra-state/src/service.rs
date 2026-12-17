@@ -42,6 +42,7 @@ use zebra_chain::{
 use crate::{
     constants::{
         MAX_FIND_BLOCK_HASHES_RESULTS, MAX_FIND_BLOCK_HEADERS_RESULTS, MAX_LEGACY_CHAIN_BLOCKS,
+        MAX_RAW_BLOCKS_BYTES,
     },
     error::{
         CommitBlockError, CommitCheckpointVerifiedError, InvalidateError, PreciousError,
@@ -1883,6 +1884,9 @@ impl Service<ReadRequest> for ReadStateService {
                 &state.db,
             ))),
 
+            // Used by the indexer `GetBlockRange` gRPC method.
+            ReadRequest::FinalizedTip => Ok(ReadResponse::Tip(state.db.tip())),
+
             // Used by `getblockchaininfo` RPC method.
             ReadRequest::TipPoolValues => {
                 let (tip_height, tip_hash, value_balance) =
@@ -1939,6 +1943,11 @@ impl Service<ReadRequest> for ReadStateService {
                 &state.db,
                 hash_or_height,
             )?)),
+
+            // Used by the indexer `GetBlockRange` gRPC method.
+            ReadRequest::RawBlocksByHeightRange { start, count } => Ok(ReadResponse::RawBlocks(
+                read::raw_blocks_by_height_range(&state.db, start, count, MAX_RAW_BLOCKS_BYTES)?,
+            )),
 
             // Used by the get_block (verbosity 3) RPC.
             ReadRequest::SpentOutputs(hash_or_height) => {

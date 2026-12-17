@@ -25,7 +25,13 @@ use zebra_chain::chain_tip::ChainTip;
 use zebra_node_services::mempool::MempoolTxSubscriber;
 use zebra_state::ReadState;
 
-use crate::{indexer::indexer_server::IndexerServer, server::OPENED_RPC_ENDPOINT_MSG};
+use crate::{
+    indexer::{
+        indexer_server::IndexerServer,
+        methods::{MAX_BLOCK_RANGE_STREAMS, MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION},
+    },
+    server::OPENED_RPC_ENDPOINT_MSG,
+};
 
 /// Maximum concurrent HTTP/2 streams per connection.
 ///
@@ -82,6 +88,8 @@ where
     pub(super) read_state: ReadStateService,
     pub(super) chain_tip_change: Tip,
     pub(super) mempool_change: MempoolTxSubscriber,
+    /// One permit per `get_block_range` stream the server may serve at once.
+    pub(super) block_range_permits: Arc<Semaphore>,
 }
 
 impl<ReadStateService, Tip> IndexerRPC<ReadStateService, Tip>
@@ -99,6 +107,7 @@ where
             read_state,
             chain_tip_change,
             mempool_change,
+            block_range_permits: Arc::new(Semaphore::new(MAX_BLOCK_RANGE_STREAMS)),
         }
     }
 }
@@ -137,7 +146,7 @@ where
     let incoming = tcp_incoming(tcp_listener).map(|result| {
         result.map(|socket| IndexerConnection {
             socket,
-            subscription_limit: SubscriptionLimit::new(),
+            limits: ConnectionLimits::new(),
         })
     });
 
@@ -167,24 +176,30 @@ fn tcp_incoming(tcp_listener: tokio::net::TcpListener) -> TcpIncoming {
 
 /// Shared by the RPC requests on a single accepted transport connection.
 #[derive(Clone)]
-pub(super) struct SubscriptionLimit(pub(super) Arc<Semaphore>);
+pub(super) struct ConnectionLimits {
+    pub(super) subscriptions: Arc<Semaphore>,
+    pub(super) block_ranges: Arc<Semaphore>,
+}
 
-impl SubscriptionLimit {
+impl ConnectionLimits {
     pub(super) fn new() -> Self {
-        Self(Arc::new(Semaphore::new(MAX_ACTIVE_SUBSCRIPTIONS)))
+        Self {
+            subscriptions: Arc::new(Semaphore::new(MAX_ACTIVE_SUBSCRIPTIONS)),
+            block_ranges: Arc::new(Semaphore::new(MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION)),
+        }
     }
 }
 
 struct IndexerConnection {
     socket: TcpStream,
-    subscription_limit: SubscriptionLimit,
+    limits: ConnectionLimits,
 }
 
 impl Connected for IndexerConnection {
-    type ConnectInfo = SubscriptionLimit;
+    type ConnectInfo = ConnectionLimits;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.subscription_limit.clone()
+        self.limits.clone()
     }
 }
 

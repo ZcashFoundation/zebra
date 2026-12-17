@@ -1310,6 +1310,10 @@ pub enum ReadRequest {
     /// with the current best chain tip.
     Tip,
 
+    /// Returns [`ReadResponse::Tip(Option<(Height, block::Hash)>)`](ReadResponse::Tip)
+    /// with the finalized tip, ignoring the non-finalized best chain.
+    FinalizedTip,
+
     /// Returns [`ReadResponse::TipPoolValues(Option<(Height, block::Hash, ValueBalance)>)`](ReadResponse::TipPoolValues)
     /// with the pool values of the current best chain tip.
     TipPoolValues,
@@ -1381,6 +1385,33 @@ pub enum ReadRequest {
     /// Returns [`crate::BlockReadError`] for incomplete primary data.
     /// Returns `None` for incomplete secondary views.
     RawBlock(HashOrHeight),
+
+    /// Looks up contiguous blocks by height in the finalized state, in ascending order, as their
+    /// raw Zcash consensus serializations, read from the stored header and transaction bytes.
+    ///
+    /// Non-finalized blocks are never returned. The response stops early at the finalized tip.
+    /// If a block body at or below the finalized tip is not stored, the response stops before it,
+    /// or, if it is the block at `start`, the request fails with
+    /// [`BlockReadError::BlockBodyUnavailable`](crate::BlockReadError::BlockBodyUnavailable).
+    /// So a caller that gets fewer than `count` blocks can request the next height to tell the
+    /// finalized tip, an empty response, from a missing body, an error.
+    ///
+    /// Any other block missing at or below the tip is handled the same way, with
+    /// [`BlockReadError::CorruptBlock`](crate::BlockReadError::CorruptBlock). An incomplete
+    /// secondary view instead stops the response before the first block it can't read yet.
+    ///
+    /// The response has at most [`MAX_RAW_BLOCKS_RESULTS`](crate::MAX_RAW_BLOCKS_RESULTS) blocks
+    /// and [`MAX_RAW_BLOCKS_BYTES`](crate::MAX_RAW_BLOCKS_BYTES), whatever `count` is.
+    ///
+    /// Returns
+    ///
+    /// [`ReadResponse::RawBlocks(Vec<(block::Height, SerializedBlock)>)`](ReadResponse::RawBlocks).
+    RawBlocksByHeightRange {
+        /// The height of the first block to read.
+        start: block::Height,
+        /// The maximum number of blocks to return.
+        count: u32,
+    },
 
     /// Looks up a block header by hash or height in the current best chain.
     ///
@@ -1885,6 +1916,7 @@ impl ReadRequest {
         match self {
             ReadRequest::UsageInfo => "usage_info",
             ReadRequest::Tip => "tip",
+            ReadRequest::FinalizedTip => "finalized_tip",
             ReadRequest::TipPoolValues => "tip_pool_values",
             ReadRequest::BlockInfo(_) => "block_info",
             ReadRequest::Depth(_) => "depth",
@@ -1892,6 +1924,7 @@ impl ReadRequest {
             ReadRequest::AnyChainBlock(_) => "any_chain_block",
             ReadRequest::BlockAndSize(_) => "block_and_size",
             ReadRequest::RawBlock(_) => "raw_block",
+            ReadRequest::RawBlocksByHeightRange { .. } => "raw_blocks_by_height_range",
             ReadRequest::SpentOutputs(_) => "spent_outputs",
             ReadRequest::BlockHeader(_) => "block_header",
             ReadRequest::Transaction(_) => "transaction",

@@ -18,13 +18,18 @@ use zebra_test::{
 
 use crate::{
     indexer::{
-        self, indexer_client::IndexerClient, BlockAndHash, BlockRequest, Empty,
+        self, indexer_client::IndexerClient, BlockAndHash, BlockRangeRequest, BlockRequest, Empty,
         NonFinalizedStateChangeRequest,
     },
     metrics::tests::TestMetricsRecorder,
 };
 
-const STREAM_METHODS: [&str; 3] = ["ChainTipChange", "NonFinalizedStateChange", "MempoolChange"];
+const STREAM_METHODS: [&str; 4] = [
+    "ChainTipChange",
+    "NonFinalizedStateChange",
+    "MempoolChange",
+    "GetBlockRange",
+];
 
 async fn start_indexer_server() -> Result<(
     tokio::task::JoinHandle<Result<(), BoxError>>,
@@ -235,6 +240,23 @@ async fn indexer_grpc_active_stream_gauges_return_to_zero_and_stop_producers_on_
         .await?
         .into_inner();
     let (nf_stream, nf_tx) = open_non_finalized_stream(&client, &mut mock_read_service).await?;
+    // The read gets no answer, so the stream stays open.
+    let (range_stream, ()) = tokio::join!(
+        client.get_block_range(BlockRangeRequest {
+            start_height: 0,
+            end_height: 0,
+        }),
+        async {
+            mock_read_service
+                .expect_request(ReadRequest::FinalizedTip)
+                .await
+                .respond(ReadResponse::Tip(Some((
+                    block::Height(0),
+                    block::Hash([0; 32]),
+                ))));
+        },
+    );
+    let range_stream = range_stream?.into_inner();
 
     for method in STREAM_METHODS {
         assert_eq!(
@@ -255,6 +277,7 @@ async fn indexer_grpc_active_stream_gauges_return_to_zero_and_stop_producers_on_
     drop(chain_stream);
     drop(nf_stream);
     drop(mempool_stream);
+    drop(range_stream);
 
     for method in STREAM_METHODS {
         wait_for_condition(&format!("{method} active gauge == 0.0"), || {

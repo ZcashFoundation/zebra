@@ -20,23 +20,24 @@ use zebra_chain::{
 };
 use zebra_node_services::mempool::MempoolChangeKind;
 use zebra_state::{
-    ReadRequest, ReadResponse, ReadState, MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS,
+    BlockReadError, ReadRequest, ReadResponse, ReadState,
+    MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS, MAX_RAW_BLOCKS_RESULTS,
 };
 
 use super::{
     indexer_server::Indexer,
-    server::{IndexerRPC, SubscriptionLimit},
-    BlockAndHash, BlockHashAndHeight, BlockRequest, Empty, MempoolChangeMessage,
-    NonFinalizedStateChangeRequest,
+    server::{ConnectionLimits, IndexerRPC},
+    BlockAndHash, BlockAndHeight, BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty,
+    MempoolChangeMessage, NonFinalizedStateChangeRequest,
 };
 
 /// The maximum number of messages that can be queued to be streamed to a client.
 const RESPONSE_BUFFER_SIZE: usize = 64;
 
 /// How long to wait for a backpressured send before treating the consumer as hung and dropping
-/// the subscription.
+/// the stream.
 ///
-/// All three indexer streams apply backpressure so a slow consumer doesn't miss notifications,
+/// All indexer streams apply backpressure so a slow consumer doesn't miss notifications,
 /// but without a bound a consumer whose connection is half-open (dead TCP not yet detected) would
 /// block the listener task indefinitely.
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -45,10 +46,10 @@ fn acquire_subscription_permit(
     extensions: &tonic::Extensions,
 ) -> Result<Arc<OwnedSemaphorePermit>, Status> {
     let limit = extensions
-        .get::<SubscriptionLimit>()
+        .get::<ConnectionLimits>()
         .ok_or_else(|| Status::internal("missing indexer connection subscription limit"))?;
     limit
-        .0
+        .subscriptions
         .clone()
         .try_acquire_owned()
         .map(Arc::new)
@@ -58,8 +59,12 @@ fn acquire_subscription_permit(
 }
 
 /// Server-streaming method names exposed by [`Indexer`].
-pub(super) const STREAM_METHODS: &[&str] =
-    &["ChainTipChange", "NonFinalizedStateChange", "MempoolChange"];
+pub(super) const STREAM_METHODS: &[&str] = &[
+    "ChainTipChange",
+    "NonFinalizedStateChange",
+    "MempoolChange",
+    "GetBlockRange",
+];
 
 /// Records `indexer.grpc.request.duration_seconds` for an indexer RPC handler invocation.
 async fn record_method_duration<T>(
@@ -104,6 +109,21 @@ impl<S: Stream + Unpin> Stream for TrackedStream<S> {
     }
 }
 
+/// The number of blocks a `get_block_range` stream queues for its transport. The producer holds the
+/// rest of each state read, so it can drop them if the client stalls.
+const BLOCK_RANGE_BUFFER_SIZE: usize = 1;
+
+/// The number of `get_block_range` streams the server serves at once, across all connections.
+///
+/// Each holds at most one state read ([`zebra_state::MAX_RAW_BLOCKS_BYTES`]), one queued block, and
+/// about two blocks in its transport: about 22 MB, or 352 MB for all of them. A finished or stalled stream
+/// gives up its slot, but keeps its last three or so blocks until the client takes them.
+pub(super) const MAX_BLOCK_RANGE_STREAMS: usize = 16;
+
+/// The number of `get_block_range` streams one connection can have at once. A stream counts until
+/// the client has read it to its end, or has cancelled it and its state read is done.
+pub(super) const MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION: usize = 8;
+
 #[tonic::async_trait]
 impl<ReadStateService, Tip> Indexer for IndexerRPC<ReadStateService, Tip>
 where
@@ -116,6 +136,7 @@ where
         Pin<Box<dyn Stream<Item = Result<BlockAndHash, Status>> + Send>>;
     type MempoolChangeStream =
         Pin<Box<dyn Stream<Item = Result<MempoolChangeMessage, Status>> + Send>>;
+    type GetBlockRangeStream = Pin<Box<dyn Stream<Item = Result<BlockAndHeight, Status>> + Send>>;
 
     async fn chain_tip_change(
         &self,
@@ -125,7 +146,7 @@ where
             let subscription_permit = acquire_subscription_permit(request.extensions())?;
             let span = Span::current();
             let (mut response_sender, response_stream) =
-                indexer_stream_channel(subscription_permit);
+                indexer_stream_channel(RESPONSE_BUFFER_SIZE, subscription_permit);
             let mut chain_tip_change = self.chain_tip_change.clone();
 
             tokio::spawn(async move {
@@ -197,7 +218,7 @@ where
             let span = Span::current();
             let read_state = self.read_state.clone();
             let (mut response_sender, response_stream) =
-                indexer_stream_channel(subscription_permit);
+                indexer_stream_channel(RESPONSE_BUFFER_SIZE, subscription_permit);
 
             tokio::spawn(async move {
                 let subscribe_result = tokio::select! {
@@ -289,7 +310,7 @@ where
             let subscription_permit = acquire_subscription_permit(request.extensions())?;
             let span = Span::current();
             let (mut response_sender, response_stream) =
-                indexer_stream_channel(subscription_permit);
+                indexer_stream_channel(RESPONSE_BUFFER_SIZE, subscription_permit);
             let mut mempool_change = self.mempool_change.subscribe();
 
             tokio::spawn(async move {
@@ -422,41 +443,243 @@ where
         })
         .await
     }
+
+    async fn get_block_range(
+        &self,
+        request: tonic::Request<BlockRangeRequest>,
+    ) -> Result<Response<Self::GetBlockRangeStream>, Status> {
+        record_method_duration("GetBlockRange", async move {
+            let (_, extensions, body) = request.into_parts();
+            let BlockRangeRequest {
+                start_height,
+                end_height,
+            } = body;
+
+            // Invalid ranges are rejected up front, without touching the state.
+            let start = block::Height::try_from(start_height).map_err(|_| {
+                Status::invalid_argument(format!("start height out of range: {start_height}"))
+            })?;
+            let end = block::Height::try_from(end_height).map_err(|_| {
+                Status::invalid_argument(format!("end height out of range: {end_height}"))
+            })?;
+            if end < start {
+                return Err(Status::invalid_argument(format!(
+                    "end height {end_height} must not be below start height {start_height}"
+                )));
+            }
+
+            let connection_permit = extensions
+                .get::<ConnectionLimits>()
+                .ok_or_else(|| Status::internal("missing indexer connection limits"))?
+                .block_ranges
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| {
+                    Status::resource_exhausted(format!(
+                        "this connection already has {MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION} \
+                     GetBlockRange streams"
+                    ))
+                })?;
+            let server_permit = self
+                .block_range_permits
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| {
+                    Status::resource_exhausted(format!(
+                    "the server is already serving {MAX_BLOCK_RANGE_STREAMS} GetBlockRange streams"
+                ))
+                })?;
+
+            let finalized_tip = match self
+                .read_state
+                .clone()
+                .oneshot(ReadRequest::FinalizedTip)
+                .await
+            {
+                Ok(ReadResponse::Tip(tip)) => tip.map(|(height, _hash)| height),
+                Ok(_) => unreachable!("unexpected response type from ReadStateService"),
+                Err(error) => {
+                    return Err(Status::unavailable(format!(
+                        "failed to read the finalized tip: {error}"
+                    )));
+                }
+            };
+            let Some(finalized_tip) = finalized_tip else {
+                return Err(Status::not_found("there is no finalized tip yet"));
+            };
+            if start > finalized_tip {
+                return Err(Status::not_found(format!(
+                    "start height {start_height} is above the finalized tip"
+                )));
+            }
+            let end = end.min(finalized_tip);
+
+            let stream = block_range_stream(
+                self.read_state.clone(),
+                connection_permit,
+                server_permit,
+                start,
+                end,
+            );
+            let stream: Self::GetBlockRangeStream =
+                Box::pin(TrackedStream::new(stream, "GetBlockRange"));
+            Ok(Response::new(stream))
+        })
+        .await
+    }
+}
+
+/// Streams the finalized blocks from `start` to `end` inclusive. `end` must be at or below the
+/// finalized tip.
+///
+/// The producer holds `server_permit` until it has queued its last block, or has given up on a
+/// stalled or cancelled stream. `connection_permit` is also held until the returned stream is
+/// dropped.
+fn block_range_stream<ReadStateService: ReadState>(
+    read_state: ReadStateService,
+    connection_permit: OwnedSemaphorePermit,
+    server_permit: OwnedSemaphorePermit,
+    start: block::Height,
+    end: block::Height,
+) -> IndexerStream<BlockAndHeight> {
+    let span = Span::current();
+    let (mut response_sender, response_stream) =
+        indexer_stream_channel(BLOCK_RANGE_BUFFER_SIZE, Arc::new(connection_permit));
+
+    tokio::spawn(async move {
+        let result = serve_block_range(read_state, start, end, &mut response_sender, &span).await;
+
+        // Free the server-wide slot first, so a client that sees the end can use it.
+        drop(server_permit);
+        if let Some(result) = result {
+            response_sender.finish(result);
+        }
+    });
+
+    response_stream
+}
+
+/// Sends the finalized blocks from `start` to `end` inclusive to `response_sender`.
+///
+/// Returns how the stream should end, or `None` if the client has stalled or disconnected:
+/// - `Ok` after the block at `end`,
+/// - `FAILED_PRECONDITION` for a block body that is not stored,
+/// - `DATA_LOSS` for any other missing or corrupt block,
+/// - `UNAVAILABLE` if the state can't be read yet.
+async fn serve_block_range<ReadStateService: ReadState>(
+    read_state: ReadStateService,
+    start: block::Height,
+    end: block::Height,
+    response_sender: &mut StreamSender<BlockAndHeight>,
+    span: &Span,
+) -> Option<Result<(), Status>> {
+    let block::Height(end) = end;
+    let mut next = start.0;
+    while next <= end {
+        // A client that has gone away costs no further state reads.
+        if response_sender.items.is_closed() {
+            return None;
+        }
+
+        // `next <= end`, so this can't underflow, and `end` is a valid height, far below
+        // `u32::MAX`, so this can't overflow.
+        let count = (end - next + 1).min(MAX_RAW_BLOCKS_RESULTS);
+        // A started read runs to its end even if its future is dropped, so wait for it here, while
+        // the stream still holds its permits.
+        let response = read_state
+            .clone()
+            .oneshot(ReadRequest::RawBlocksByHeightRange {
+                start: block::Height(next),
+                count,
+            })
+            .await;
+
+        let blocks = match response {
+            Ok(ReadResponse::RawBlocks(blocks)) => blocks,
+            Ok(_) => unreachable!("unexpected response type from ReadStateService"),
+            Err(error) => {
+                let status = match error.downcast_ref::<BlockReadError>() {
+                    Some(BlockReadError::BlockBodyUnavailable { height }) => {
+                        Status::failed_precondition(format!(
+                            "block body at height {} is not stored",
+                            height.0
+                        ))
+                    }
+                    Some(BlockReadError::CorruptBlock { height }) => Status::data_loss(format!(
+                        "block at height {} is missing or corrupt",
+                        height.0
+                    )),
+                    None => Status::unavailable(format!("failed to read blocks: {error}")),
+                };
+                span.in_scope(|| {
+                    tracing::warn!(?error, "failed to read blocks for get_block_range");
+                });
+                return Some(Err(status));
+            }
+        };
+
+        // `next` is at or below the finalized tip, so only an incomplete secondary view is empty.
+        // A short response ends at a read limit or a missing block, which the next read tells apart.
+        let Some(&(last_height, _)) = blocks.last() else {
+            return Some(Err(Status::unavailable(format!(
+                "block at height {next} is not visible yet"
+            ))));
+        };
+
+        for (height, block) in blocks {
+            let message = BlockAndHeight {
+                height: height.0,
+                data: block.into_bytes(),
+            };
+            if !response_sender
+                .send_item(message, "get_block_range", span)
+                .await
+            {
+                return None;
+            }
+        }
+
+        // The last height is at most `end`, far below `u32::MAX`, so this can't overflow.
+        next = last_height.0 + 1;
+    }
+
+    Some(Ok(()))
 }
 
 /// Producer half of an indexer server stream, pairing a bounded item queue with a side channel
-/// for its terminal gRPC status so status delivery never blocks on or loses to a full item queue.
+/// for how the stream ends, so its status never blocks on or loses to a full item queue.
 struct StreamSender<T> {
     items: mpsc::Sender<T>,
-    terminal_status: Option<oneshot::Sender<Status>>,
-    _subscription_permit: Arc<OwnedSemaphorePermit>,
+    terminal_status: Option<oneshot::Sender<Result<(), Status>>>,
+    _connection_permit: Arc<OwnedSemaphorePermit>,
 }
 
 /// Consumer half of an indexer server stream that drains buffered items before yielding any
 /// terminal error status.
 struct IndexerStream<T> {
     items: mpsc::Receiver<T>,
-    terminal_status: Option<oneshot::Receiver<Status>>,
-    _subscription_permit: Arc<OwnedSemaphorePermit>,
+    terminal_status: Option<oneshot::Receiver<Result<(), Status>>>,
+    _connection_permit: Arc<OwnedSemaphorePermit>,
 }
 
-/// Creates a paired [`StreamSender`] and [`IndexerStream`] with a bounded item buffer, retaining
-/// `subscription_permit` until both halves release their resources.
+/// Creates a paired [`StreamSender`] and [`IndexerStream`] with a queue of `buffer_size` items,
+/// retaining `connection_permit` until both halves release their resources.
 fn indexer_stream_channel<T>(
-    subscription_permit: Arc<OwnedSemaphorePermit>,
+    buffer_size: usize,
+    connection_permit: Arc<OwnedSemaphorePermit>,
 ) -> (StreamSender<T>, IndexerStream<T>) {
-    let (items_tx, items_rx) = mpsc::channel(RESPONSE_BUFFER_SIZE);
+    let (items_tx, items_rx) = mpsc::channel(buffer_size);
     let (status_tx, status_rx) = oneshot::channel();
     (
         StreamSender {
             items: items_tx,
             terminal_status: Some(status_tx),
-            _subscription_permit: subscription_permit.clone(),
+            _connection_permit: connection_permit.clone(),
         },
         IndexerStream {
             items: items_rx,
             terminal_status: Some(status_rx),
-            _subscription_permit: subscription_permit,
+            _connection_permit: connection_permit,
         },
     )
 }
@@ -483,20 +706,29 @@ impl<T> StreamSender<T> {
                         "slow consumer, dropping {stream_name} stream after send timed out"
                     );
                 });
-                if let Some(status_tx) = self.terminal_status.take() {
-                    let _ = status_tx.send(Status::deadline_exceeded(format!(
-                        "{stream_name} stream timed out sending to slow consumer"
-                    )));
-                }
+                self.set_terminal_status(Err(Status::deadline_exceeded(format!(
+                    "{stream_name} stream timed out sending to slow consumer"
+                ))));
                 false
             }
         }
     }
 
     /// Records a terminal gRPC error status independently of the item queue and closes the stream.
-    fn finish_with_status(mut self, status: Status) {
+    fn finish_with_status(self, status: Status) {
+        self.finish(Err(status));
+    }
+
+    /// Closes the stream, ending it with `OK` or an error status.
+    ///
+    /// A stream that is closed without this ends with `INTERNAL`.
+    fn finish(mut self, result: Result<(), Status>) {
+        self.set_terminal_status(result);
+    }
+
+    fn set_terminal_status(&mut self, result: Result<(), Status>) {
         if let Some(status_tx) = self.terminal_status.take() {
-            let _ = status_tx.send(status);
+            let _ = status_tx.send(result);
         }
     }
 }
@@ -517,8 +749,14 @@ impl<T> Stream for IndexerStream<T> {
                     Poll::Ready(result) => {
                         this.terminal_status = None;
                         match result {
-                            Ok(status) => Poll::Ready(Some(Err(status))),
-                            Err(_) => Poll::Ready(None),
+                            Ok(Ok(())) => Poll::Ready(None),
+                            Ok(Err(status)) => Poll::Ready(Some(Err(status))),
+                            // Every normal producer exit sends a status first, so a closed
+                            // status channel means the producer exited or panicked early. Don't
+                            // report that to the client as a clean end of stream.
+                            Err(_) => Poll::Ready(Some(Err(Status::internal(
+                                "indexer stream producer exited without a terminal status",
+                            )))),
                         }
                     }
                     Poll::Pending => Poll::Pending,
@@ -668,7 +906,7 @@ mod tests {
 
         use chrono::{DateTime, Utc};
         use futures::StreamExt;
-        use tokio::sync::{broadcast, mpsc, oneshot};
+        use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
         use tower::{BoxError, Service};
         use zebra_chain::{
             chain_tip::mock::MockChainTip,
@@ -677,7 +915,7 @@ mod tests {
         };
         use zebra_node_services::mempool::{MempoolChange, MempoolTxSubscriber};
         use zebra_state::NonFinalizedBlocksListener;
-        use zebra_test::mock_service::MockService;
+        use zebra_test::mock_service::{MockService, PanicAssertion};
 
         use super::*;
 
@@ -785,7 +1023,7 @@ mod tests {
             .is_ok()
         }
 
-        fn subscription_request<T>(message: T, limit: &SubscriptionLimit) -> tonic::Request<T> {
+        fn subscription_request<T>(message: T, limit: &ConnectionLimits) -> tonic::Request<T> {
             let mut request = tonic::Request::new(message);
             request.extensions_mut().insert(limit.clone());
             request
@@ -797,7 +1035,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(4);
             let read_state = MockService::build().for_unit_tests();
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(read_state, tip, MempoolTxSubscriber::new(mempool_tx));
 
             let stream = rpc
@@ -828,7 +1066,7 @@ mod tests {
                 .with_max_request_delay(Duration::from_secs(2))
                 .for_unit_tests();
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(
                 read_state.clone(),
                 tip,
@@ -879,7 +1117,7 @@ mod tests {
                 dropped: Arc::new(std::sync::Mutex::new(Some(dropped_tx))),
             };
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(read_state, tip, MempoolTxSubscriber::new(mempool_tx));
 
             let stream = rpc
@@ -910,7 +1148,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(4);
             let read_state = MockService::build().for_unit_tests();
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -939,7 +1177,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -983,7 +1221,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -1021,7 +1259,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -1095,7 +1333,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -1150,13 +1388,97 @@ mod tests {
             );
         }
 
+        /// Returns a subscription permit for a stream created directly in a test.
+        async fn test_subscription_permit() -> Arc<OwnedSemaphorePermit> {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+            Arc::new(
+                semaphore
+                    .acquire_owned()
+                    .await
+                    .expect("a fresh semaphore always has a permit"),
+            )
+        }
+
+        /// Asserts that `stream` yields `expected` in order, then an `INTERNAL` status for a
+        /// producer that never sent a terminal status, then ends.
+        async fn assert_internal_status_after_items(
+            mut stream: IndexerStream<u32>,
+            expected: &[u32],
+        ) {
+            for expected_item in expected {
+                let item = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                    .await
+                    .expect("buffered item should be readable")
+                    .expect("buffered items must drain before the stream ends")
+                    .expect("buffered item should succeed");
+                assert_eq!(item, *expected_item, "buffered items must keep their order");
+            }
+
+            let status = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .expect("terminal status should follow buffered items")
+                .expect("stream must yield terminal INTERNAL status instead of EOF")
+                .expect_err("terminal item must be an error status");
+            assert_eq!(status.code(), Code::Internal);
+            assert!(
+                status.message().contains("without a terminal status"),
+                "unexpected status message: {}",
+                status.message()
+            );
+            assert!(
+                stream.next().await.is_none(),
+                "stream must end after status"
+            );
+        }
+
+        #[tokio::test]
+        async fn stream_returns_internal_when_producer_drops_sender_without_status() {
+            let (mut sender, stream) = indexer_stream_channel::<u32>(
+                RESPONSE_BUFFER_SIZE,
+                test_subscription_permit().await,
+            );
+            let span = Span::none();
+
+            let producer = tokio::spawn(async move {
+                for item in [1, 2, 3] {
+                    assert!(sender.send_item(item, "test", &span).await);
+                }
+                // Exit without calling `finish_with_status`.
+            });
+            producer.await.expect("producer should exit cleanly");
+
+            assert_internal_status_after_items(stream, &[1, 2, 3]).await;
+        }
+
+        #[tokio::test]
+        async fn stream_returns_internal_when_producer_panics_without_status() {
+            let (mut sender, stream) = indexer_stream_channel::<u32>(
+                RESPONSE_BUFFER_SIZE,
+                test_subscription_permit().await,
+            );
+            let span = Span::none();
+
+            let producer = tokio::spawn(async move {
+                for item in [1, 2, 3] {
+                    assert!(sender.send_item(item, "test", &span).await);
+                }
+                panic!("simulated indexer producer panic");
+            });
+            let join_error = producer
+                .await
+                .expect_err("producer should panic before sending a status");
+            assert!(join_error.is_panic());
+
+            assert_internal_status_after_items(stream, &[1, 2, 3]).await;
+        }
+
         #[tokio::test(start_paused = true)]
         async fn mempool_change_returns_deadline_exceeded_when_slow_consumer_times_out() {
             let (tip, _tip_sender, _weak) = TrackedChainTip::new();
             let (mempool_tx, _) = broadcast::channel(4);
             let read_state = MockService::build().for_unit_tests();
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -1233,7 +1555,7 @@ mod tests {
             let (mempool_tx, _) = broadcast::channel(1);
             let read_state = MockService::build().for_unit_tests();
 
-            let limit = SubscriptionLimit::new();
+            let limit = ConnectionLimits::new();
             let rpc = IndexerRPC::new(
                 read_state,
                 tip,
@@ -1310,6 +1632,153 @@ mod tests {
                 .into_inner();
             drop(replacement);
             drop(other_streams);
+        }
+
+        type MockReadState = MockService<ReadRequest, ReadResponse, PanicAssertion, BoxError>;
+
+        /// Opens a range stream from height 0 to `end`, holding a connection and a server permit.
+        fn open_range(
+            read_state: &MockReadState,
+            permits: &[Arc<Semaphore>; 2],
+            end: u32,
+        ) -> IndexerStream<BlockAndHeight> {
+            let [connection_permit, server_permit] = permits
+                .each_ref()
+                .map(|permits| permits.clone().try_acquire_owned().expect("a free permit"));
+            block_range_stream(
+                read_state.clone(),
+                connection_permit,
+                server_permit,
+                block::Height(0),
+                block::Height(end),
+            )
+        }
+
+        fn range_permits() -> [Arc<Semaphore>; 2] {
+            [Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(1))]
+        }
+
+        fn available(permits: &[Arc<Semaphore>; 2]) -> [usize; 2] {
+            permits
+                .each_ref()
+                .map(|permits| permits.available_permits())
+        }
+
+        /// Answers the next range read with empty blocks.
+        async fn serve_chunk(read_state: &mut MockReadState, start: u32, count: u32) {
+            read_state
+                .expect_request(ReadRequest::RawBlocksByHeightRange {
+                    start: block::Height(start),
+                    count,
+                })
+                .await
+                .respond(ReadResponse::RawBlocks(
+                    (start..start + count)
+                        .map(|height| (block::Height(height), Vec::new().into()))
+                        .collect(),
+                ));
+        }
+
+        /// A client that stops reading loses its server permit after the timeout. It keeps its
+        /// connection permit and the block already queued until it drops the stream.
+        #[tokio::test(start_paused = true)]
+        async fn stalled_block_range_frees_its_server_permit() {
+            let mut read_state: MockReadState = MockService::build().for_unit_tests();
+            let permits = range_permits();
+            let mut stream = open_range(&read_state, &permits, 1000);
+            serve_chunk(&mut read_state, 0, MAX_RAW_BLOCKS_RESULTS).await;
+            let first = stream.next().await.expect("a block").expect("a block");
+            assert_eq!(first.height, 0);
+
+            tokio::time::sleep(SEND_TIMEOUT - Duration::from_secs(1)).await;
+            assert_eq!(available(&permits), [0, 0]);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(available(&permits), [0, 1]);
+
+            let queued = stream.next().await.expect("a block").expect("a block");
+            assert_eq!(queued.height, 1);
+            let status = stream
+                .next()
+                .await
+                .expect("the stream ends with a status")
+                .expect_err("an incomplete range must not end with OK");
+            assert_eq!(status.code(), Code::DeadlineExceeded);
+            assert!(stream.next().await.is_none());
+
+            drop(stream);
+            assert_eq!(available(&permits), [1, 1]);
+        }
+
+        /// Once its last block is queued, a range only holds its connection permit.
+        #[tokio::test(start_paused = true)]
+        async fn fully_queued_block_range_keeps_its_connection_permit() {
+            let mut read_state: MockReadState = MockService::build().for_unit_tests();
+            let permits = range_permits();
+            let mut stream = open_range(&read_state, &permits, 0);
+            serve_chunk(&mut read_state, 0, 1).await;
+
+            tokio::time::sleep(SEND_TIMEOUT * 2).await;
+            assert_eq!(available(&permits), [0, 1]);
+
+            let block = stream.next().await.expect("a block").expect("a block");
+            assert_eq!(block.height, 0);
+            assert!(stream.next().await.is_none(), "the stream ends with OK");
+            drop(stream);
+            assert_eq!(available(&permits), [1, 1]);
+        }
+
+        /// A client that is slow, but keeps reading, gets the whole range.
+        #[tokio::test(start_paused = true)]
+        async fn slow_block_range_client_gets_every_block() {
+            let mut read_state: MockReadState = MockService::build().for_unit_tests();
+            let permits = range_permits();
+            let mut stream = open_range(&read_state, &permits, 7);
+            serve_chunk(&mut read_state, 0, 8).await;
+
+            for height in 0..8 {
+                tokio::time::sleep(SEND_TIMEOUT - Duration::from_secs(1)).await;
+                let block = stream.next().await.expect("a block").expect("a block");
+                assert_eq!(block.height, height);
+            }
+            assert!(stream.next().await.is_none(), "the stream ends with OK");
+            drop(stream);
+            assert_eq!(available(&permits), [1, 1]);
+        }
+
+        /// A started state read can't be cancelled, so it keeps its permits until it finishes.
+        #[tokio::test(start_paused = true)]
+        async fn cancelled_block_range_keeps_its_permits_while_reading() {
+            let mut read_state: MockReadState = MockService::build().for_unit_tests();
+            let permits = range_permits();
+            let stream = open_range(&read_state, &permits, 1000);
+
+            let read = read_state
+                .expect_request(ReadRequest::RawBlocksByHeightRange {
+                    start: block::Height(0),
+                    count: MAX_RAW_BLOCKS_RESULTS,
+                })
+                .await;
+            drop(stream);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(available(&permits), [0, 0]);
+
+            read.respond(ReadResponse::RawBlocks(vec![(
+                block::Height(0),
+                Vec::new().into(),
+            )]));
+            read_state.expect_no_requests().await;
+            assert_eq!(available(&permits), [1, 1]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn dropped_block_range_stops_reading_and_frees_its_permits() {
+            let mut read_state: MockReadState = MockService::build().for_unit_tests();
+            let permits = range_permits();
+
+            drop(open_range(&read_state, &permits, 1000));
+
+            read_state.expect_no_requests().await;
+            assert_eq!(available(&permits), [1, 1]);
         }
     }
 }
