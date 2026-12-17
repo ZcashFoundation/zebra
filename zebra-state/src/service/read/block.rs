@@ -27,7 +27,7 @@ use zebra_chain::{
 use crate::{
     response::{AnyTx, MinedTx},
     service::{
-        finalized_state::{ZebraDb, MAX_ON_DISK_HEIGHT},
+        finalized_state::ZebraDb,
         non_finalized_state::{Chain, NonFinalizedState},
         read::{find, tip},
     },
@@ -133,16 +133,18 @@ pub fn raw_blocks_by_height_range(
 ) -> Result<Vec<(Height, SerializedBlock)>, BlockReadError> {
     let count = usize::try_from(count).expect("Zebra only supports 32-bit or wider usize");
     let mut blocks = Vec::new();
-    // Heights are stored in 3 bytes, so the database clamps any height above
-    // `MAX_ON_DISK_HEIGHT` to it. Stopping there keeps a block at that height from being read
-    // again as the next one.
-    for height in (start.0..=MAX_ON_DISK_HEIGHT.0).take(count).map(Height) {
-        match db.serialized_block(height.into()) {
-            Ok(Some(block)) => blocks.push((height, block)),
-            // Above the finalized tip, or not yet visible in a secondary view.
-            Ok(None) => break,
+    // Read the tip first, so a block committed during the reads isn't mistaken for a missing one.
+    let Some(tip) = db.finalized_tip_height() else {
+        return Ok(blocks);
+    };
+    for height in (start.0..=tip.0).take(count).map(Height) {
+        let block = db
+            .serialized_block(height.into())
+            .and_then(|block| block.ok_or(BlockReadError::CorruptBlock { height }));
+        match block {
+            Ok(block) => blocks.push((height, block)),
             // Fail only at `start`, so the caller keeps the blocks before a missing
-            // body and gets the error when it requests that height next.
+            // one and gets the error when it requests that height next.
             Err(error) if blocks.is_empty() => return Err(error),
             Err(_) => break,
         }

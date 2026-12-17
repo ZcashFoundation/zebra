@@ -389,6 +389,7 @@ pub mod indexer_client {
         ///
         /// The stream ends with `OK` after the block at `end_height`, or after the
         /// finalized tip if the tip is below `end_height`, possibly with no blocks.
+        /// Blocks finalized while the stream runs are included, up to `end_height`.
         /// It ends with `FAILED_PRECONDITION`, naming the height, at the first block
         /// at or below the finalized tip whose body is not stored, after the blocks
         /// before it. It ends with `UNAVAILABLE` if the state cannot be read.
@@ -549,6 +550,7 @@ pub mod indexer_server {
         ///
         /// The stream ends with `OK` after the block at `end_height`, or after the
         /// finalized tip if the tip is below `end_height`, possibly with no blocks.
+        /// Blocks finalized while the stream runs are included, up to `end_height`.
         /// It ends with `FAILED_PRECONDITION`, naming the height, at the first block
         /// at or below the finalized tip whose body is not stored, after the blocks
         /// before it. It ends with `UNAVAILABLE` if the state cannot be read.

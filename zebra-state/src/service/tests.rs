@@ -306,6 +306,24 @@ async fn raw_blocks_by_height_range_reads_finalized_serializations() {
             error.downcast_ref::<BlockReadError>(),
             Some(&BlockReadError::BlockBodyUnavailable { height }),
         );
+
+        // A block missing below the tip is an error, not the end of the chain.
+        let height = Height(1);
+        let mut batch = DiskWriteBatch::new();
+        for column_family in ["block_header_by_height", "hash_by_height"] {
+            batch.zs_delete(&db.cf_handle(column_family).unwrap(), height);
+        }
+        db.write_batch(batch).unwrap();
+
+        assert_eq!(
+            raw_blocks(0, 10).await.unwrap(),
+            ReadResponse::RawBlocks(serialized[..1].to_vec()),
+        );
+        let error = raw_blocks(1, 10).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<BlockReadError>(),
+            Some(&BlockReadError::CorruptBlock { height }),
+        );
     })
     .await
     .unwrap();

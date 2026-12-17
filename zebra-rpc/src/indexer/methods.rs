@@ -605,7 +605,7 @@ async fn serve_block_range<ReadStateService: ReadState>(
         };
 
         // The state stops at the finalized tip, so an empty response means `next` is above it. A
-        // short response ends before the tip or a missing body, which the next read tells apart.
+        // short response ends before the tip or a missing block, which the next read tells apart.
         let Some(&(last_height, _)) = blocks.last() else {
             break;
         };
