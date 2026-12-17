@@ -1311,6 +1311,81 @@ fn honest_child_queued_before_final_checkpoint_commits() -> Result<()> {
     Ok(())
 }
 
+/// A node that syncs through checkpoints above the note creation closure height of the Orchard
+/// pool doesn't check the Orchard anchors of those blocks, so it hasn't read their Orchard roots.
+/// It reads them once when it switches to full validation, before the first check of an anchor.
+#[test]
+fn orchard_roots_from_the_closure_are_read_after_checkpoint_sync() -> Result<()> {
+    use zebra_chain::{
+        orchard, parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool,
+        transaction::arbitrary::fake_v5_orchard_spend_transaction,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let empty_root = orchard::tree::NoteCommitmentTree::default().root();
+    let blocks: Vec<Arc<Block>> = network
+        .blockchain_map()
+        .range(0..=9)
+        .map(|(height, bytes)| {
+            let mut block: Block = bytes.zcash_deserialize_into()?;
+            // The checkpointed block above the closure height changes the Orchard tree.
+            if *height == 3 {
+                block
+                    .transactions
+                    .push(Arc::new(fake_v5_orchard_spend_transaction(1, empty_root)));
+            }
+            Ok(Arc::new(block))
+        })
+        .collect::<Result<_>>()?;
+    let closed = ShieldedPoolFreezes::default()
+        .with_unchecked_note_creation_closure_height(ShieldedPool::Orchard, Height(2));
+
+    let runtime = Runtime::new()?;
+    let (mut state, read_state, _, _) = runtime.block_on(StateService::new_with_debug(
+        Config::ephemeral(),
+        &network,
+        Height(8),
+        closed,
+        0,
+        false,
+    ));
+    let closure = read_state
+        .non_finalized_state_receiver
+        .borrow_mapped(|state| state.orchard_anchor_closure.clone())
+        .expect("the Orchard pool has a closure height");
+
+    for block in &blocks[..=8] {
+        state
+            .queue_and_commit_to_finalized_state(CheckpointVerifiedBlock::from(block.clone()))
+            .blocking_recv()
+            .expect("write task responds")
+            .expect("checkpoint verified block commits");
+    }
+    assert_eq!(closure.finalized_roots_read_up_to(), None);
+
+    // The first block above the final checkpoint switches the state to full validation.
+    let hash = state
+        .queue_and_commit_to_non_finalized_state(blocks[9].clone().prepare(), None)
+        .blocking_recv()
+        .expect("write task responds")?;
+    assert_eq!(hash, blocks[9].hash());
+    assert_eq!(closure.finalized_roots_read_up_to(), Some(Height(8)));
+
+    // The roots that were read include the one that the block above the closure height created.
+    let root = read_state
+        .db()
+        .orchard_tree_by_height(&Height(3))
+        .expect("the finalized state has the block")
+        .root();
+    assert_ne!(root, empty_root);
+    assert!(closure.rejects(read_state.db(), None, &root));
+    assert!(!closure.rejects(read_state.db(), None, &empty_root));
+
+    Ok(())
+}
+
 /// A same-hash replacement must commit its own body, not the first caller's authorizing data.
 #[test]
 fn queued_replacement_commits_its_own_body() -> Result<()> {

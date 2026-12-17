@@ -40,8 +40,9 @@ struct FinalizedRoots {
 ///
 /// It keeps those roots of the finalized blocks in memory: one root of 32 bytes for each block
 /// from the closure height that has Orchard pool actions. A node reads them from the finalized
-/// state when it starts, and each lookup reads the ones finalized since. The set stops growing
-/// if a network upgrade stops appending to the Orchard tree, as the draft ZIP allows.
+/// state when it starts and after its checkpoint sync, and each lookup reads the ones finalized
+/// since. The set stops growing if a network upgrade stops appending to the Orchard tree, as the
+/// draft ZIP allows.
 #[derive(Clone, Debug)]
 pub(crate) struct OrchardAnchorClosure {
     /// The first height at which the Orchard pool is closed to note creation.
@@ -86,10 +87,13 @@ impl OrchardAnchorClosure {
         anchor: &orchard::tree::Root,
     ) -> bool {
         let is_root_from_closure = chain.is_some_and(|chain| {
-            chain
-                .orchard_anchors_by_height
-                .range(self.height..)
-                .any(|(_, root)| root == anchor)
+            // The chain's set of anchors has the root of each of its blocks, so a root that
+            // isn't in the set isn't the root of one of its blocks from the closure height.
+            chain.orchard_anchors.contains(anchor)
+                && chain
+                    .orchard_anchors_by_height
+                    .range(self.height..)
+                    .any(|(_, root)| root == anchor)
         }) || self.finalized_roots_contain(db, anchor);
         if !is_root_from_closure {
             return false;
@@ -128,8 +132,9 @@ impl OrchardAnchorClosure {
     }
 
     /// Reads the roots of the finalized blocks in `db` from the closure height into the shared
-    /// roots. A node does this once when it starts, so that the first lookup, in a block commit
-    /// or a mempool request, doesn't read them all.
+    /// roots. A node does this when it starts, and when it has committed its checkpoint-verified
+    /// blocks, whose anchors it doesn't check. So the first lookup, in a block commit or a
+    /// mempool request, doesn't read them all.
     pub(crate) fn load_finalized_roots(&self, db: &ZebraDb) {
         let Some(tip) = db.finalized_tip_height().filter(|tip| *tip >= self.height) else {
             return;
