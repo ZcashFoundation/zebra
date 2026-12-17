@@ -279,9 +279,16 @@ jobs:
           NETWORK_CAPS="${{ inputs.network }}"
           echo "NETWORK=${NETWORK_CAPS,,}" >> "$GITHUB_ENV"
 
-      # `gcloud compute ssh` generates its own key with `ssh-keygen`.
-      - name: Install the SSH client
-        run: command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
+      # `gcloud compute ssh` invokes `ssh-keygen` to stdout on first use if no key exists,
+      # which would pollute captured command output. Pre-generate an ephemeral key quietly.
+      - name: Install the SSH client and generate an ephemeral key
+        run: |
+          command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
+          if [ ! -f "${HOME}/.ssh/google_compute_engine" ]; then
+            mkdir -p "${HOME}/.ssh"
+            chmod 700 "${HOME}/.ssh"
+            ssh-keygen -q -t rsa -b 3072 -N "" -f "${HOME}/.ssh/google_compute_engine"
+          fi
 
       # Setup gcloud CLI
       - name: Authenticate to Google Cloud
@@ -527,7 +534,10 @@ jobs:
               --ssh-flag="-o ServerAliveInterval=5" \
               --ssh-flag="-o ConnectionAttempts=20" \
               --ssh-flag="-o ConnectTimeout=5" \
-              --command="sudo docker ps --filter name=${CONTAINER_PREFIX} -q --no-trunc" 2>/dev/null || echo "")
+              --command="sudo docker ps --filter name=${CONTAINER_PREFIX} -q --no-trunc" 2>/dev/null | tr -d '\r' | tail -n 1 || echo "")
+            if [[ ! "${CONTAINER_ID}" =~ ^[0-9a-f]{64}$ ]]; then
+              CONTAINER_ID=""
+            fi
             if [ -z "${CONTAINER_ID}" ]; then
               echo "No running container found yet, waiting 5 seconds..."
               sleep 5
@@ -795,9 +805,15 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      # `gcloud compute scp` generates its own key with `ssh-keygen`.
-      - name: Install the SSH client
-        run: command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
+      # Pre-generate an ephemeral SSH key quietly so `gcloud compute scp` does not emit keygen output.
+      - name: Install the SSH client and generate an ephemeral key
+        run: |
+          command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
+          if [ ! -f "${HOME}/.ssh/google_compute_engine" ]; then
+            mkdir -p "${HOME}/.ssh"
+            chmod 700 "${HOME}/.ssh"
+            ssh-keygen -q -t rsa -b 3072 -N "" -f "${HOME}/.ssh/google_compute_engine"
+          fi
       - name: Authenticate to Google Cloud
         id: auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 #v3.0.0
@@ -863,9 +879,16 @@ jobs:
           short-length: 7
           slug-maxlength: 23
 
-      # `gcloud compute ssh` generates its own key with `ssh-keygen`.
-      - name: Install the SSH client
-        run: command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
+      # `gcloud compute ssh` invokes `ssh-keygen` to stdout on first use if no key exists,
+      # which would pollute captured command output. Pre-generate an ephemeral key quietly.
+      - name: Install the SSH client and generate an ephemeral key
+        run: |
+          command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
+          if [ ! -f "${HOME}/.ssh/google_compute_engine" ]; then
+            mkdir -p "${HOME}/.ssh"
+            chmod 700 "${HOME}/.ssh"
+            ssh-keygen -q -t rsa -b 3072 -N "" -f "${HOME}/.ssh/google_compute_engine"
+          fi
 
       # Setup gcloud CLI
       - name: Authenticate to Google Cloud

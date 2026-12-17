@@ -33,6 +33,14 @@
 
 set -uo pipefail
 
+# Pre-generate an ephemeral SSH key quietly so `gcloud compute ssh` never prints
+# `ssh-keygen` output into captured stdout.
+if [ ! -f "${HOME}/.ssh/google_compute_engine" ] && command -v ssh-keygen >/dev/null 2>&1; then
+  mkdir -p "${HOME}/.ssh"
+  chmod 700 "${HOME}/.ssh"
+  ssh-keygen -q -t rsa -b 3072 -N "" -f "${HOME}/.ssh/google_compute_engine"
+fi
+
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # An instance gets its `e2e-container-id` a few minutes after it is created, once the
 # container is running. Before then it is starting, not stuck.
