@@ -39,8 +39,10 @@ use zebra_test::mock_service::{MockService, PanicAssertion};
 use crate::indexer::{
     self,
     indexer_client::IndexerClient,
+    methods::{MAX_BLOCK_RANGE_STREAMS, MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION},
     server::{MAX_ACTIVE_SUBSCRIPTIONS, MAX_CONCURRENT_STREAMS, MAX_DECODING_MESSAGE_SIZE},
-    BlockHashAndHeight, BlockRequest, Empty, MempoolChangeMessage, NonFinalizedStateChangeRequest,
+    BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty, MempoolChangeMessage,
+    NonFinalizedStateChangeRequest,
 };
 
 type MockReadState = MockService<ReadRequest, ReadResponse, PanicAssertion, BoxError>;
@@ -528,4 +530,62 @@ async fn dropping_a_subscription_releases_its_slot() {
     })
     .await
     .expect("dropping an active subscription frees a slot promptly");
+}
+
+/// Each connection gets its own share of the `GetBlockRange` slots, and every connection together
+/// gets the server-wide limit. Cancelling a stream frees its slots once its state read is done.
+#[tokio::test]
+async fn block_ranges_beyond_the_connection_or_server_limit_are_rejected() {
+    let mut server = start_test_server().await;
+    let request = BlockRangeRequest {
+        start_height: 0,
+        end_height: 0,
+    };
+
+    let mut streams = Vec::new();
+    for _ in 0..MAX_BLOCK_RANGE_STREAMS / MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION {
+        let mut client = IndexerClient::connect(server.endpoint.clone())
+            .await
+            .expect("client connects");
+        for _ in 0..MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION {
+            let stream = client.get_block_range(request).await;
+            let stream = stream.expect("a stream within both limits").into_inner();
+            // The read gets no answer yet, so the stream stays open.
+            let read = server
+                .mock_read_service
+                .expect_request(ReadRequest::RawBlocksByHeightRange {
+                    start: block::Height(0),
+                    count: 1,
+                })
+                .await;
+            streams.push((client.clone(), stream, read));
+        }
+
+        let status = client
+            .get_block_range(request)
+            .await
+            .expect_err("a stream over the connection limit is refused");
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert!(status.message().contains("connection"), "{status:?}");
+    }
+
+    let mut client = server.client.clone();
+    let status = client
+        .get_block_range(request)
+        .await
+        .expect_err("a stream over the server limit is refused");
+    assert_eq!(status.code(), Code::ResourceExhausted);
+    assert!(status.message().contains("server"), "{status:?}");
+
+    // Use the cancelled stream's own connection, which was also at its limit.
+    let (mut client, stream, read) = streams.pop().expect("streams were opened");
+    drop(stream);
+    read.respond(ReadResponse::RawBlocks(Vec::new()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.get_block_range(request).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cancelling a stream frees its slots");
 }

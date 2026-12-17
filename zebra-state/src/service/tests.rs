@@ -280,6 +280,12 @@ async fn raw_blocks_by_height_range_reads_finalized_serializations() {
             ReadResponse::RawBlocks(Vec::new()),
         );
 
+        // At most `count` blocks are returned.
+        assert_eq!(
+            raw_blocks(0, 2).await.unwrap(),
+            ReadResponse::RawBlocks(serialized[..2].to_vec()),
+        );
+
         // A missing body stops the range before it, and fails a range that starts at it.
         let height = Height(2);
         let db = read_state.db();

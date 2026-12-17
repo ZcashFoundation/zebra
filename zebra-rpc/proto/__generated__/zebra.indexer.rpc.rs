@@ -391,19 +391,26 @@ pub mod indexer_client {
         /// finalized tip if the tip is below `end_height`, possibly with no blocks.
         /// It ends with `FAILED_PRECONDITION`, naming the height, at the first block
         /// at or below the finalized tip whose body is not stored, after the blocks
-        /// before it. It ends with `DEADLINE_EXCEEDED`, after the blocks already
-        /// queued, if the consumer stops reading for longer than the server's send
-        /// timeout; the client can resume from the height after the last block it
-        /// received. It ends with `UNAVAILABLE` if the state cannot be read.
+        /// before it. It ends with `UNAVAILABLE` if the state cannot be read.
+        ///
+        /// If the client takes no block for 60 seconds, the server drops the blocks
+        /// still queued for it and ends the stream with `DEADLINE_EXCEEDED`. The
+        /// blocks received before that are contiguous, so the client can resume from
+        /// the height after the last one. The stream counts towards the connection's
+        /// limit until the client reads to its end or cancels it. A cancelled stream
+        /// can keep its slots briefly, while the server finishes reading its blocks.
         ///
         /// Rejects a range whose end is below its start, or a height above the
         /// maximum block height, with `INVALID_ARGUMENT`, before reading any block.
         ///
-        /// The server serves a limited number of these streams at once, across all
-        /// connections (16 in zebrad). Beyond that it refuses a request with
-        /// `RESOURCE_EXHAUSTED` before reading any block; the client should retry
-        /// later or open fewer streams at once. A stream counts against the limit
-        /// until it has ended and been closed.
+        /// zebrad serves at most 4 of these streams at once on each connection, and 16
+        /// across all connections. Beyond either limit it refuses a request with
+        /// `RESOURCE_EXHAUSTED` before reading any block; the client should wait for
+        /// one of its streams to end, or retry later. These streams do not use a
+        /// subscription slot.
+        ///
+        /// This method is unstable: its messages, limits and status codes can change
+        /// in the next release.
         pub async fn get_block_range(
             &mut self,
             request: impl tonic::IntoRequest<super::BlockRangeRequest>,
@@ -544,19 +551,26 @@ pub mod indexer_server {
         /// finalized tip if the tip is below `end_height`, possibly with no blocks.
         /// It ends with `FAILED_PRECONDITION`, naming the height, at the first block
         /// at or below the finalized tip whose body is not stored, after the blocks
-        /// before it. It ends with `DEADLINE_EXCEEDED`, after the blocks already
-        /// queued, if the consumer stops reading for longer than the server's send
-        /// timeout; the client can resume from the height after the last block it
-        /// received. It ends with `UNAVAILABLE` if the state cannot be read.
+        /// before it. It ends with `UNAVAILABLE` if the state cannot be read.
+        ///
+        /// If the client takes no block for 60 seconds, the server drops the blocks
+        /// still queued for it and ends the stream with `DEADLINE_EXCEEDED`. The
+        /// blocks received before that are contiguous, so the client can resume from
+        /// the height after the last one. The stream counts towards the connection's
+        /// limit until the client reads to its end or cancels it. A cancelled stream
+        /// can keep its slots briefly, while the server finishes reading its blocks.
         ///
         /// Rejects a range whose end is below its start, or a height above the
         /// maximum block height, with `INVALID_ARGUMENT`, before reading any block.
         ///
-        /// The server serves a limited number of these streams at once, across all
-        /// connections (16 in zebrad). Beyond that it refuses a request with
-        /// `RESOURCE_EXHAUSTED` before reading any block; the client should retry
-        /// later or open fewer streams at once. A stream counts against the limit
-        /// until it has ended and been closed.
+        /// zebrad serves at most 4 of these streams at once on each connection, and 16
+        /// across all connections. Beyond either limit it refuses a request with
+        /// `RESOURCE_EXHAUSTED` before reading any block; the client should wait for
+        /// one of its streams to end, or retry later. These streams do not use a
+        /// subscription slot.
+        ///
+        /// This method is unstable: its messages, limits and status codes can change
+        /// in the next release.
         async fn get_block_range(
             &self,
             request: tonic::Request<super::BlockRangeRequest>,

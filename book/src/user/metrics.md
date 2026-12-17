@@ -275,12 +275,12 @@ when the corresponding server is enabled:
 | `rpc.request.size_bytes` | histogram | bytes | | Body size of each JSON-RPC HTTP request answered with HTTP 200, in bytes. A batch is one request. |
 | `rpc.response.size_bytes` | histogram | bytes | | Body size of each JSON-RPC HTTP 200 response, in bytes. A batch gets one response. |
 | `rpc.batch.size` | histogram | count | | JSON-RPC calls (including notifications) in each non-empty batch request answered with HTTP 200. |
-| `indexer.grpc.request.duration_seconds` | histogram | seconds | `method` | Time taken to handle an indexer gRPC unary call (`GetBlock`) or open a server stream (`ChainTipChange`, `NonFinalizedStateChange`, `MempoolChange`). |
+| `indexer.grpc.request.duration_seconds` | histogram | seconds | `method` | Time taken to handle an indexer gRPC unary call (`GetBlock`) or open a server stream (`ChainTipChange`, `NonFinalizedStateChange`, `MempoolChange`, `GetBlockRange`). |
 | `indexer.grpc.streams.active` | gauge | count | `method` | Open indexer gRPC server streams, by `method`. |
 
-For server-streaming indexer methods (`ChainTipChange`, `NonFinalizedStateChange`, and
-`MempoolChange`), `indexer.grpc.request.duration_seconds` measures how long opening the stream
-took, not the lifetime of the stream.
+For server-streaming indexer methods (`ChainTipChange`, `NonFinalizedStateChange`,
+`MempoolChange`, and `GetBlockRange`), `indexer.grpc.request.duration_seconds` measures how long
+opening the stream took, not the lifetime of the stream.
 
 ## Network metric aggregation
 
