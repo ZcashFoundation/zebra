@@ -78,6 +78,8 @@ fn all_upgrades_and_wrong_commitments_with_fake_activation_heights() -> Result<(
             nu6_3: Some(48),
             nu7: Some(50),
             nu8: Some(52),
+            // TODO(NU9): activate NU9 here once it has a consensus branch ID.
+            nu9: None,
         })
         .expect("failed to set activation heights")
         .with_nsm_reissuance_height(Height(50))

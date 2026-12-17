@@ -122,6 +122,23 @@ fn nu8_peer_versions_follow_zip_280() {
     );
 }
 
+/// NU9 keeps NU8's minimum peer versions until a ZIP assigns its own.
+#[test]
+fn nu9_peer_versions_match_nu8() {
+    // TODO(NU9): check NU9's own versions once a ZIP assigns them.
+    for network in test_networks::all_kinds() {
+        assert_eq!(
+            Version::min_specified_for_upgrade(&network, Nu9),
+            Version::min_specified_for_upgrade(&network, Nu8),
+            "{network}",
+        );
+        assert!(
+            Version::min_specified_for_upgrade(&network, Nu9) <= CURRENT_NETWORK_PROTOCOL_VERSION,
+            "{network}",
+        );
+    }
+}
+
 /// Mainnet peers can negotiate the required version on both sides of NU8.
 #[test]
 fn mainnet_nu8_peer_version() {
@@ -176,7 +193,7 @@ fn version_consistent(network: &Network) {
     assert!(
         matches!(
             highest_network_upgrade,
-            Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8
+            Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8 | Nu9
         ),
         "expected coverage of all network upgrades: \
         add the new network upgrade to the list in this test"
@@ -196,6 +213,7 @@ fn version_consistent(network: &Network) {
         Nu6_3,
         Nu7,
         Nu8,
+        Nu9,
     ] {
         let height = network_upgrade.activation_height(network);
         if let Some(height) = height {

@@ -161,6 +161,11 @@ impl Version {
             // ZIP 280 assigns the NU8 versions.
             (Testnet(params), Nu8) if params.is_default_testnet() || params.is_regtest() => 170_200,
             (Mainnet, Nu8) => 170_210,
+            // TODO(NU9): use the NU9 versions once a ZIP assigns them. Until then, NU9 uses NU8's
+            // versions, because a version above `CURRENT_NETWORK_PROTOCOL_VERSION` would make
+            // `Version::min_remote_for_height` panic.
+            (Testnet(params), Nu9) if params.is_default_testnet() || params.is_regtest() => 170_200,
+            (Mainnet, Nu9) => 170_210,
 
             // It should be fine to reject peers with earlier network protocol versions on custom testnets for now.
             (Testnet(_), _) => CURRENT_NETWORK_PROTOCOL_VERSION.0,

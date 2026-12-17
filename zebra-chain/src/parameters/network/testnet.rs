@@ -220,6 +220,7 @@ impl From<&BTreeMap<Height, NetworkUpgrade>> for ConfiguredActivationHeights {
                 NetworkUpgrade::Nu6_3 => &mut configured_activation_heights.nu6_3,
                 NetworkUpgrade::Nu7 => &mut configured_activation_heights.nu7,
                 NetworkUpgrade::Nu8 => &mut configured_activation_heights.nu8,
+                NetworkUpgrade::Nu9 => &mut configured_activation_heights.nu9,
                 #[cfg(zcash_unstable = "zfuture")]
                 NetworkUpgrade::ZFuture => &mut configured_activation_heights.zfuture,
                 NetworkUpgrade::Genesis => continue,
@@ -453,6 +454,9 @@ pub struct ConfiguredActivationHeights {
     /// Activation height for `NU8` network upgrade.
     #[serde(rename = "NU8")]
     pub nu8: Option<u32>,
+    /// Activation height for `NU9` network upgrade.
+    #[serde(rename = "NU9")]
+    pub nu9: Option<u32>,
     /// Activation height for `ZFuture` network upgrade.
     #[serde(rename = "ZFuture")]
     #[cfg(zcash_unstable = "zfuture")]
@@ -477,6 +481,7 @@ impl ConfiguredActivationHeights {
             nu6_3,
             nu7,
             nu8,
+            nu9,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         } = self;
@@ -501,6 +506,7 @@ impl ConfiguredActivationHeights {
             nu6_3,
             nu7,
             nu8,
+            nu9,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         }
@@ -721,6 +727,7 @@ impl ParametersBuilder {
             nu6_3,
             nu7,
             nu8,
+            nu9,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         }: ConfiguredActivationHeights,
@@ -748,6 +755,8 @@ impl ParametersBuilder {
                 nu6_3,
                 nu7,
                 nu8,
+                nu9,
+                nu9,
                 #[cfg(zcash_unstable = "zfuture")]
                 zfuture,
             ]

@@ -537,6 +537,8 @@ const NETWORK_UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     Nu7,
     #[cfg(any(test, feature = "zebra-test"))]
     Nu8,
+    #[cfg(any(test, feature = "zebra-test"))]
+    Nu9,
 ];
 
 #[test]
@@ -550,9 +552,20 @@ fn network_upgrade_iter_matches_order_constant() {
 #[test]
 fn full_activation_list_contains_all_upgrades() {
     let network = Network::Mainnet;
-    let full_list = network.full_activation_list();
+    let full_list: Vec<NetworkUpgrade> = network
+        .full_activation_list()
+        .into_iter()
+        .map(|(_, upgrade)| upgrade)
+        .collect();
 
-    assert_eq!(full_list.len(), NETWORK_UPGRADES_IN_ORDER.len());
+    // NU9 has no Mainnet activation height yet.
+    let scheduled_upgrades: Vec<NetworkUpgrade> = NETWORK_UPGRADES_IN_ORDER
+        .iter()
+        .copied()
+        .filter(|upgrade| *upgrade != Nu9)
+        .collect();
+
+    assert_eq!(full_list, scheduled_upgrades);
 }
 
 /// Minimum difficulty keeps its historical start gate and strict timestamp boundary through NU7.

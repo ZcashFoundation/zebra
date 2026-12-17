@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Added `parameters::NetworkUpgrade::Nu9` and `parameters::testnet::ConfiguredActivationHeights::nu9` (the `NU9` activation height key). NU9 has no consensus branch ID or activation height yet, so configuring an `NU9` height is rejected with `ParametersBuilderError::MissingBranchId`.
+time: 2026-12-17T17:16:32.917658649Z

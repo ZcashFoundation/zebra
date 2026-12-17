@@ -120,7 +120,11 @@ fn activates_network_upgrades_correctly() {
         "activation height for all networks after Genesis and BeforeOverwinter should match NU5 activation height"
     );
 
-    for nu in NetworkUpgrade::iter().skip(1) {
+    // NU9 can't be configured until it has a branch ID, so it has no activation height here.
+    for nu in NetworkUpgrade::iter()
+        .skip(1)
+        .filter(|nu| *nu <= NetworkUpgrade::Nu8)
+    {
         let activation_height = nu
             .activation_height(&network)
             .expect("must return an activation height");
@@ -320,6 +324,42 @@ fn activation_order_is_checked_before_coalescing_heights() {
     ));
 }
 
+/// NU9 follows NU8, has no consensus branch ID yet, and can't be scheduled on any network.
+#[test]
+fn nu9_is_unscheduled_without_a_branch_id() {
+    use NetworkUpgrade::*;
+
+    let _init_guard = zebra_test::init();
+
+    assert_eq!(Nu8.next_upgrade(), Some(Nu9));
+    assert_eq!(Nu9.previous_upgrade(), Some(Nu8));
+    // TODO(NU9): check NU9's branch ID once a ZIP assigns it.
+    assert_eq!(Nu9.branch_id(), None);
+
+    for network in test_networks::all_kinds() {
+        assert_eq!(Nu9.activation_height(&network), None, "{network}");
+    }
+
+    let activation_heights: ConfiguredActivationHeights =
+        serde_json::from_str(r#"{ "NU8": 10, "NU9": 20 }"#).expect("valid activation heights");
+    assert_eq!(activation_heights.nu9, Some(20));
+
+    let missing_branch_id = Err(ParametersBuilderError::MissingBranchId { upgrade: Nu9 });
+    assert_eq!(
+        testnet::Parameters::build()
+            .with_activation_heights(activation_heights)
+            .map(|_| ()),
+        missing_branch_id,
+    );
+    assert_eq!(
+        testnet::Parameters::new_regtest(activation_heights.into()).map(|_| ()),
+        missing_branch_id,
+    );
+
+    assert_eq!(Nu9.target_spacing(), Nu8.target_spacing());
+    assert_eq!(Nu9.averaging_window(), Nu8.averaging_window());
+}
+
 /// An upgrade with no consensus branch ID in this build can't be given an activation height.
 #[test]
 fn activation_heights_need_a_branch_id() {
@@ -339,9 +379,10 @@ fn activation_heights_need_a_branch_id() {
         Ok(())
     );
 
-    // Every upgrade in this build has a branch ID, so each one can be configured.
+    // Every upgrade in this build up to NU8 has a branch ID, so each one can be configured.
+    // TODO(NU9): include NU9 once it has a branch ID.
     let branch_ids = NetworkUpgrade::branch_id_list();
-    for upgrade in NetworkUpgrade::iter() {
+    for upgrade in NetworkUpgrade::iter().filter(|upgrade| *upgrade <= NetworkUpgrade::Nu8) {
         assert_eq!(check_branch_id(upgrade, &branch_ids), Ok(()), "{upgrade}");
     }
 }
