@@ -45,6 +45,19 @@ jobs:
     timeout-minutes: 5
     outputs:
       unit_tests: ${{ steps.filter.outputs.unit_tests || 'true' }}
+      # Adding a label that is not `release`, or editing the pull request, cannot change
+      # the result of a test run on a head commit that did not move, and the unit tests are
+      # the longest job in CI, so they must not re-run for one. `allowed-skips` tolerates
+      # the skip; the tests still have to pass on the merge group before anything reaches
+      # main. `next` has no merge queue, so its pull requests always run the tests: a skip
+      # would replace a failed run's result.
+      run_tests: >-
+        ${{
+          (steps.filter.outputs.unit_tests || 'true') == 'true' &&
+          (github.base_ref == 'next' ||
+          (github.event.action != 'labeled' && github.event.action != 'edited') ||
+          github.event.label.name == 'release')
+        }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
@@ -59,17 +72,8 @@ jobs:
   run-unit-tests:
     name: stable 1.100.0
     needs: changes
-    # Adding a label that is not `release`, or editing the pull request, cannot change the
-    # result of a test run on a head commit that did not move, and this is the longest
-    # job in CI, so it must not re-run for one. `allowed-skips` tolerates the skip; the
-    # tests still have to pass on the merge group before anything reaches main. `next`
-    # has no merge queue, so its pull requests always run the tests: a skip would
-    # replace a failed run's result.
-    if: >-
-      needs.changes.outputs.unit_tests == 'true' &&
-      (github.base_ref == 'next' ||
-      (github.event.action != 'labeled' && github.event.action != 'edited') ||
-      github.event.label.name == 'release')
+    # Skips label and edit events: see the `run_tests` output.
+    if: needs.changes.outputs.run_tests == 'true'
     permissions:
       contents: read
       statuses: write
@@ -224,12 +228,8 @@ jobs:
   run-indexer-tests:
     name: zebra-state indexer
     needs: changes
-    # Run whenever `run-unit-tests` runs: see the comment there.
-    if: >-
-      needs.changes.outputs.unit_tests == 'true' &&
-      (github.base_ref == 'next' ||
-      (github.event.action != 'labeled' && github.event.action != 'edited') ||
-      github.event.label.name == 'release')
+    # Run whenever `run-unit-tests` runs.
+    if: needs.changes.outputs.run_tests == 'true'
     permissions:
       contents: read
     runs-on: ubuntu-26.04

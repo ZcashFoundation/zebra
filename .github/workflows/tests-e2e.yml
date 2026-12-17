@@ -124,12 +124,13 @@ env:
   COLORBT_SHOW_HIDDEN: 1
 
 jobs:
-  # Decides whether this run tests anything. It skips forked PRs, which the merge queue
-  # checks instead, PRs without the `run-stateful-tests` label, and repositories whose
-  # `E2E_BACKEND` isn't `gcp`. Every other job needs this one, so they skip with it.
+  # Decides whether this run tests anything. It skips forked PRs, which don't get the GCP
+  # credentials and are tested by the `main` push after they merge, PRs without the
+  # `run-stateful-tests` label, and repositories whose `E2E_BACKEND` isn't `gcp`. Every
+  # other job needs this one, so they skip with it.
   gate:
     name: Decide whether to run end-to-end tests
-    if: ${{ (!startsWith(github.event_name, 'pull') || !github.event.pull_request.head.repo.fork) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-stateful-tests')) && (vars.E2E_BACKEND || (github.repository == 'ZcashFoundation/zebra' && 'gcp')) == 'gcp' }}
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && contains(github.event.pull_request.labels.*.name, 'run-stateful-tests'))) && (vars.E2E_BACKEND || (github.repository == 'ZcashFoundation/zebra' && 'gcp')) == 'gcp' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -240,7 +241,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ (needs.get-available-disks.result == 'success' && !fromJSON(needs.get-available-disks.outputs.zebra_checkpoint_disk)) || inputs.regenerate-disks }}
+    if: ${{ !fromJSON(needs.get-available-disks.outputs.zebra_checkpoint_disk) || inputs.regenerate-disks }}
     concurrency:
       group: ${{ format('{0}sync-to-mandatory-checkpoint-{1}', github.event_name == 'workflow_dispatch' && format('manual-{0}-', github.run_id) || '', inputs.network || vars.ZCASH_NETWORK) }}
       cancel-in-progress: false
@@ -270,7 +271,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ github.event_name == 'schedule' || ((inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && !fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)) || inputs.run-full-sync)) }}
+    if: ${{ github.event_name == 'schedule' || ((inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && (!fromJSON(needs.get-available-disks.outputs.zebra_tip_disk) || inputs.run-full-sync)) }}
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && format('manual-{0}-sync-full-mainnet', github.run_id) || 'sync-full-mainnet' }}
       cancel-in-progress: false
@@ -299,7 +300,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ github.event_name == 'schedule' || (needs.get-available-disks-testnet.result == 'success' && !fromJSON(needs.get-available-disks-testnet.outputs.zebra_tip_disk)) || (inputs.run-full-sync && (inputs.network || vars.ZCASH_NETWORK) == 'Testnet') }}
+    if: ${{ github.event_name == 'schedule' || !fromJSON(needs.get-available-disks-testnet.outputs.zebra_tip_disk) || (inputs.run-full-sync && (inputs.network || vars.ZCASH_NETWORK) == 'Testnet') }}
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && format('manual-{0}-sync-full-testnet', github.run_id) || 'sync-full-testnet' }}
       cancel-in-progress: false
@@ -323,7 +324,7 @@ jobs:
   # Runs on schedule, when there is no lightwalletd disk, and in Mainnet runs with `run-lwd-sync`.
   mainnet-lwd-cache-builder:
     name: Mainnet lightwalletd cache disk
-    needs: [list-tests, mainnet-tip-builder, get-available-disks]
+    needs: [mainnet-tip-builder, get-available-disks]
     permissions:
       contents: read
       id-token: write

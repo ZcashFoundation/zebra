@@ -102,7 +102,7 @@ jobs:
     # Only run when the repository-scoped cleanup jobs were eligible to execute
     if: >-
       ${{
-        always() &&
+        !cancelled() &&
         github.repository == 'ZcashFoundation/zebra'
       }}
     needs:

@@ -126,11 +126,11 @@ jobs:
     name: Release binaries success
     runs-on: ubuntu-26.04
     # Only run for the official v-prefixed zebrad release tags.
-    # `always()` keeps this aggregator running when `build` fails or is cancelled;
-    # otherwise GitHub skips jobs with failed `needs`.
+    # `!cancelled()` keeps this aggregator running when `build` fails; otherwise
+    # GitHub skips jobs with failed `needs`.
     if: >-
       ${{
-        always() &&
+        !cancelled() &&
         github.repository == 'ZcashFoundation/zebra' &&
         startsWith(github.event.release.tag_name, 'v')
       }}

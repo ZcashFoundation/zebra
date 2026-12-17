@@ -539,7 +539,7 @@ jobs:
   deploy-nodes-success:
     name: Deploy nodes success
     runs-on: ubuntu-26.04
-    if: ${{ always() && needs.deploy-nodes.result != 'skipped' }}
+    if: ${{ !cancelled() && needs.deploy-nodes.result != 'skipped' }}
     needs: [validate, get-disk-name-mainnet, get-disk-name-testnet, ensure-health-checks, deploy-nodes]
     timeout-minutes: 1
     steps:

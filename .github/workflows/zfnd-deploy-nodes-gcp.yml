@@ -234,14 +234,14 @@ jobs:
     # Build for:
     # - Pull requests that are not drafts, because the build uses billed larger runners
     # - Manual workflow_dispatch
-    # - Push to main and next branches
+    # - Push to main and next branches, the only branches the push trigger lists
     # - Releases in ZcashFoundation/zebra, because release builds write the shared version tags
     if: >-
       ${{
         (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork &&
           !github.event.pull_request.draft) ||
         github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'next')) ||
+        github.event_name == 'push' ||
         (github.event_name == 'release' && github.repository == 'ZcashFoundation/zebra' &&
           startsWith(github.event.release.tag_name, 'v'))
       }}
@@ -262,14 +262,13 @@ jobs:
   deploy:
     name: Deploy immutable image
     needs: [set-matrix, build]
+    # Deploy every non-PR build. `build` already limits pushes to `main` and `next`, and
+    # releases to v-prefixed tags, and this job only runs when `build` succeeded.
     if: >-
       ${{
         github.repository == 'ZcashFoundation/zebra' &&
-        (
-          (github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'next')) ||
-          (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) ||
-          github.event_name == 'workflow_dispatch'
-        )
+        (github.event_name == 'push' || github.event_name == 'release' ||
+          github.event_name == 'workflow_dispatch')
       }}
     permissions:
       contents: read
@@ -295,7 +294,7 @@ jobs:
   build-failure-issue:
     name: Open or update issues for image build failures
     needs: [build]
-    if: (failure() && github.event.pull_request == null) || (cancelled() && github.event.pull_request == null)
+    if: (failure() || cancelled()) && github.event.pull_request == null
     runs-on: ubuntu-26.04
     permissions:
       contents: read
