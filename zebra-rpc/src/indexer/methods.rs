@@ -518,7 +518,12 @@ impl<T> Stream for IndexerStream<T> {
                         this.terminal_status = None;
                         match result {
                             Ok(status) => Poll::Ready(Some(Err(status))),
-                            Err(_) => Poll::Ready(None),
+                            // Every normal producer exit sends a status first, so a closed
+                            // status channel means the producer exited or panicked early. Don't
+                            // report that to the client as a clean end of stream.
+                            Err(_) => Poll::Ready(Some(Err(Status::internal(
+                                "indexer stream producer exited without a terminal status",
+                            )))),
                         }
                     }
                     Poll::Pending => Poll::Pending,
@@ -1148,6 +1153,86 @@ mod tests {
                 stream.next().await.is_none(),
                 "stream must end after status"
             );
+        }
+
+        /// Returns a subscription permit for a stream created directly in a test.
+        async fn test_subscription_permit() -> Arc<OwnedSemaphorePermit> {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+            Arc::new(
+                semaphore
+                    .acquire_owned()
+                    .await
+                    .expect("a fresh semaphore always has a permit"),
+            )
+        }
+
+        /// Asserts that `stream` yields `expected` in order, then an `INTERNAL` status for a
+        /// producer that never sent a terminal status, then ends.
+        async fn assert_internal_status_after_items(
+            mut stream: IndexerStream<u32>,
+            expected: &[u32],
+        ) {
+            for expected_item in expected {
+                let item = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                    .await
+                    .expect("buffered item should be readable")
+                    .expect("buffered items must drain before the stream ends")
+                    .expect("buffered item should succeed");
+                assert_eq!(item, *expected_item, "buffered items must keep their order");
+            }
+
+            let status = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .expect("terminal status should follow buffered items")
+                .expect("stream must yield terminal INTERNAL status instead of EOF")
+                .expect_err("terminal item must be an error status");
+            assert_eq!(status.code(), Code::Internal);
+            assert!(
+                status.message().contains("without a terminal status"),
+                "unexpected status message: {}",
+                status.message()
+            );
+            assert!(
+                stream.next().await.is_none(),
+                "stream must end after status"
+            );
+        }
+
+        #[tokio::test]
+        async fn stream_returns_internal_when_producer_drops_sender_without_status() {
+            let (mut sender, stream) =
+                indexer_stream_channel::<u32>(test_subscription_permit().await);
+            let span = Span::none();
+
+            let producer = tokio::spawn(async move {
+                for item in [1, 2, 3] {
+                    assert!(sender.send_item(item, "test", &span).await);
+                }
+                // Exit without calling `finish_with_status`.
+            });
+            producer.await.expect("producer should exit cleanly");
+
+            assert_internal_status_after_items(stream, &[1, 2, 3]).await;
+        }
+
+        #[tokio::test]
+        async fn stream_returns_internal_when_producer_panics_without_status() {
+            let (mut sender, stream) =
+                indexer_stream_channel::<u32>(test_subscription_permit().await);
+            let span = Span::none();
+
+            let producer = tokio::spawn(async move {
+                for item in [1, 2, 3] {
+                    assert!(sender.send_item(item, "test", &span).await);
+                }
+                panic!("simulated indexer producer panic");
+            });
+            let join_error = producer
+                .await
+                .expect_err("producer should panic before sending a status");
+            assert!(join_error.is_panic());
+
+            assert_internal_status_after_items(stream, &[1, 2, 3]).await;
         }
 
         #[tokio::test(start_paused = true)]
