@@ -333,7 +333,7 @@ jobs:
   # disk is saved (see `trigger_lwd_sync`).
   mainnet-lwd-cache-builder:
     name: Mainnet lightwalletd cache disk
-    needs: [mainnet-tip-builder, get-available-disks]
+    needs: [build, mainnet-tip-builder, get-available-disks]
     permissions:
       contents: read
       id-token: write
@@ -367,7 +367,7 @@ jobs:
 
   checkpoint-readers:
     name: ${{ matrix.test }}
-    needs: [list-tests, get-available-disks]
+    needs: [build, list-tests, get-available-disks]
     permissions:
       contents: read
       id-token: write
@@ -389,7 +389,7 @@ jobs:
 
   mainnet-tip-readers:
     name: ${{ matrix.test }}
-    needs: [list-tests, get-available-disks]
+    needs: [build, list-tests, get-available-disks]
     permissions:
       contents: read
       id-token: write
@@ -414,7 +414,7 @@ jobs:
   # `main` pushes (#9941).
   mainnet-tip-lwd-readers:
     name: ${{ matrix.test }}
-    needs: [list-tests, get-available-disks]
+    needs: [build, list-tests, get-available-disks]
     permissions:
       contents: read
       id-token: write
@@ -439,7 +439,7 @@ jobs:
 
   testnet-tip-readers:
     name: ${{ matrix.test }}
-    needs: [list-tests, get-available-disks-testnet]
+    needs: [build, list-tests, get-available-disks-testnet]
     permissions:
       contents: read
       id-token: write
