@@ -624,3 +624,208 @@ async fn check_orchard_anchors_after_closure_height(closure_height: zebra_chain:
         }
     }
 }
+
+/// The rule on Orchard anchors reads the roots of the chain that a block extends. Two chains
+/// that fork below the closure height each accept their own last root below it, reject the root
+/// that their own block at the closure height created, and reject a root that only the other
+/// chain has as an unknown anchor. The best chain keeps doing so while its blocks are finalized.
+#[test]
+fn check_orchard_anchors_after_note_creation_closure_on_competing_chains() {
+    use zebra_chain::{
+        block::Height,
+        orchard,
+        parameters::{Network, ShieldedPoolFreezes},
+        shielded_pool::ShieldedPool,
+        transaction::arbitrary::fake_v5_orchard_spend_transaction,
+    };
+
+    use crate::{
+        service::{
+            check::anchors::OrchardAnchorClosure,
+            non_finalized_state::{Chain, NonFinalizedState},
+        },
+        tests::FakeChainHelper,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    const CLOSURE_HEIGHT: Height = Height(3);
+
+    let (mut finalized_state, mut non_finalized_state, _genesis) = new_state_with_mainnet_genesis();
+    let db = finalized_state.db.clone();
+    let closed = ShieldedPoolFreezes::default()
+        .with_unchecked_note_creation_closure_height(ShieldedPool::Orchard, CLOSURE_HEIGHT);
+    non_finalized_state.orchard_anchor_closure = OrchardAnchorClosure::new(&closed);
+    let closure = non_finalized_state
+        .orchard_anchor_closure
+        .clone()
+        .expect("the Orchard pool has a closure height");
+
+    // Returns `block` with a transaction that has an Orchard action and each of the `anchors`,
+    // in place of its transactions after the coinbase transaction. Each block has its own `id`.
+    let with_anchors = |block: Arc<Block>, id: u64, anchors: &[orchard::tree::Root]| {
+        let mut block = Block::clone(&block);
+        block.transactions.truncate(1);
+        for (index, anchor) in (0u64..).zip(anchors) {
+            block
+                .transactions
+                .push(Arc::new(fake_v5_orchard_spend_transaction(
+                    id * 10 + index,
+                    *anchor,
+                )));
+        }
+        Arc::new(block)
+    };
+    let commit = |non_finalized_state: &mut NonFinalizedState, block: &Arc<Block>| {
+        validate_and_commit_non_finalized(&db, non_finalized_state, block.clone().prepare())
+    };
+    let chain_with_tip = |non_finalized_state: &NonFinalizedState, tip: &Arc<Block>| {
+        non_finalized_state
+            .find_chain(|chain| chain.non_finalized_tip_hash() == tip.hash())
+            .expect("the state has a chain with the tip")
+    };
+    let root = |chain: &Arc<Chain>, height| {
+        *chain
+            .orchard_anchors_by_height
+            .get(&Height(height))
+            .expect("the chain has the block")
+    };
+    let unmined_tx_anchor = |chain: Option<&Arc<Chain>>, anchor| {
+        tx_anchors_refer_to_final_treestates(
+            &db,
+            chain,
+            &UnminedTx::from(Arc::new(fake_v5_orchard_spend_transaction(1_000, anchor))),
+            Some(&closure),
+        )
+    };
+    let is_closed = |result: Result<(), ValidateContextError>, anchor| {
+        matches!(
+            result,
+            Err(ValidateContextError::OrchardAnchorAfterNoteCreationClosure {
+                anchor: rejected,
+                closure_height: CLOSURE_HEIGHT,
+                ..
+            }) if rejected == anchor
+        )
+    };
+    let is_unknown = |result: Result<(), ValidateContextError>, anchor| {
+        matches!(
+            result,
+            Err(ValidateContextError::UnknownOrchardAnchor { anchor: unknown, .. })
+                if unknown == anchor
+        )
+    };
+
+    let empty_root = orchard::tree::NoteCommitmentTree::default().root();
+
+    // Both chains have block 1.
+    let mut block_1 = Network::Mainnet
+        .block_map()
+        .get(&1)
+        .expect("the Mainnet test vectors have the block")
+        .zcash_deserialize_into::<Block>()
+        .expect("block should deserialize");
+    // convert the coinbase transaction to a version that the non-finalized state will accept
+    block_1.transactions[0] = transaction_v4_from_coinbase(&block_1.transactions[0]).into();
+    let block_1 = with_anchors(Arc::new(block_1), 1, &[empty_root]);
+    commit(&mut non_finalized_state, &block_1).expect("block 1 is valid");
+
+    // The chains fork at height 2, below the closure height, where each changes the Orchard
+    // tree to its own root. The best chain has more work.
+    let best_2 = with_anchors(block_1.make_fake_child().set_work(100), 2, &[empty_root]);
+    let side_2 = with_anchors(block_1.make_fake_child().set_work(50), 3, &[empty_root]);
+    for block in [&best_2, &side_2] {
+        commit(&mut non_finalized_state, block).expect("block 2 is valid");
+    }
+    let best_root_2 = root(&chain_with_tip(&non_finalized_state, &best_2), 2);
+    let side_root_2 = root(&chain_with_tip(&non_finalized_state, &side_2), 2);
+    assert_ne!(best_root_2, side_root_2);
+
+    // At the closure height, each chain accepts its own last root below that height, and
+    // doesn't know the other chain's.
+    let best_3 = with_anchors(best_2.make_fake_child(), 4, &[best_root_2]);
+    let side_3 = with_anchors(side_2.make_fake_child(), 5, &[side_root_2]);
+    for (block, parent, other_root) in [
+        (&best_3, &best_2, side_root_2),
+        (&side_3, &side_2, best_root_2),
+    ] {
+        let chain = chain_with_tip(&non_finalized_state, parent);
+        assert!(is_unknown(
+            unmined_tx_anchor(Some(&chain), other_root),
+            other_root
+        ));
+        let unknown = with_anchors(parent.make_fake_child(), 6, &[other_root]);
+        assert!(is_unknown(
+            commit(&mut non_finalized_state, &unknown),
+            other_root
+        ));
+
+        commit(&mut non_finalized_state, block).expect("block 3 is valid");
+    }
+    let best_root_3 = root(&chain_with_tip(&non_finalized_state, &best_3), 3);
+    let side_root_3 = root(&chain_with_tip(&non_finalized_state, &side_3), 3);
+    assert_ne!(best_root_3, side_root_3);
+
+    // Above the closure height, each chain rejects the root that its own block at the closure
+    // height created, still accepts its own last root below that height, and doesn't know the
+    // other chain's roots.
+    for (tip, own_root_2, own_root_3, other_root_3) in [
+        (&best_3, best_root_2, best_root_3, side_root_3),
+        (&side_3, side_root_2, side_root_3, best_root_3),
+    ] {
+        let chain = chain_with_tip(&non_finalized_state, tip);
+        assert_eq!(unmined_tx_anchor(Some(&chain), own_root_2), Ok(()));
+        assert!(is_closed(
+            unmined_tx_anchor(Some(&chain), own_root_3),
+            own_root_3
+        ));
+        assert!(is_unknown(
+            unmined_tx_anchor(Some(&chain), other_root_3),
+            other_root_3
+        ));
+
+        let closed = with_anchors(tip.make_fake_child(), 7, &[own_root_3]);
+        assert!(is_closed(
+            commit(&mut non_finalized_state, &closed),
+            own_root_3
+        ));
+    }
+    let best_4 = with_anchors(best_3.make_fake_child().set_work(100), 8, &[best_root_2]);
+    commit(&mut non_finalized_state, &best_4).expect("block 4 is valid");
+    let best_root_4 = root(&chain_with_tip(&non_finalized_state, &best_4), 4);
+
+    // The best chain gives the same answers while its blocks are finalized, which drops the
+    // side chain.
+    for finalized_tip in [1, 2, 3, 4] {
+        while db.finalized_tip_height() < Some(Height(finalized_tip)) {
+            let block = non_finalized_state.finalize();
+            finalized_state
+                .commit_finalized_direct(block, None, "test")
+                .expect("the block is valid");
+        }
+        let best_chain = non_finalized_state.best_chain();
+
+        for anchor in [empty_root, best_root_2] {
+            assert_eq!(
+                unmined_tx_anchor(best_chain, anchor),
+                Ok(()),
+                "finalized tip: {finalized_tip}, anchor: {anchor:?}"
+            );
+        }
+        for anchor in [best_root_3, best_root_4] {
+            assert!(
+                is_closed(unmined_tx_anchor(best_chain, anchor), anchor),
+                "finalized tip: {finalized_tip}, anchor: {anchor:?}"
+            );
+        }
+        if finalized_tip >= 2 {
+            assert_eq!(non_finalized_state.chain_count(), best_chain.iter().count());
+            for anchor in [side_root_2, side_root_3] {
+                assert!(
+                    is_unknown(unmined_tx_anchor(best_chain, anchor), anchor),
+                    "finalized tip: {finalized_tip}, anchor: {anchor:?}"
+                );
+            }
+        }
+    }
+}

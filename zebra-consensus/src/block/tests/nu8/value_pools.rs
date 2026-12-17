@@ -33,12 +33,12 @@ use zebra_state as zs;
 use super::*;
 
 /// The block subsidy before NU7: 12.5 ZEC, halved by the Blossom block interval.
-const SUBSIDY: i64 = 625_000_000;
+pub(super) const SUBSIDY: i64 = 625_000_000;
 /// The block subsidy from NU7, which has three blocks in the time of one.
 const NU7_SUBSIDY: i64 = 208_333_333;
 
 /// Returns the siblings on the path from the leaf at `position` to the root.
-fn path<H: Hashable + Clone>(leaves: &[H], mut position: usize) -> Vec<H> {
+pub(super) fn path<H: Hashable + Clone>(leaves: &[H], mut position: usize) -> Vec<H> {
     let mut nodes = leaves.to_vec();
     (0..32)
         .map(|level| {
@@ -55,36 +55,36 @@ fn path<H: Hashable + Clone>(leaves: &[H], mut position: usize) -> Vec<H> {
         .collect()
 }
 
-fn zatoshis(value: i64) -> Zatoshis {
+pub(super) fn zatoshis(value: i64) -> Zatoshis {
     Zatoshis::from_nonnegative_i64(value).unwrap()
 }
 
 /// What a test transaction spends or creates in each pool, in zatoshis. Zero is nothing.
 #[derive(Clone, Copy, Default)]
-struct Values {
-    transparent: i64,
-    sapling: i64,
-    orchard: i64,
-    ironwood: i64,
+pub(super) struct Values {
+    pub(super) transparent: i64,
+    pub(super) sapling: i64,
+    pub(super) orchard: i64,
+    pub(super) ironwood: i64,
 }
 
 /// The note commitments of the chain, and the notes and outputs of the test's keys.
-struct Wallet {
-    network: Network,
-    sapling_leaves: Vec<sapling_crypto::Node>,
+pub(super) struct Wallet {
+    pub(super) network: Network,
+    pub(super) sapling_leaves: Vec<sapling_crypto::Node>,
     /// The Orchard and the Ironwood note commitments.
-    orchard_leaves: [Vec<MerkleHashOrchard>; 2],
-    sapling_notes: Vec<(usize, sapling_crypto::Note)>,
-    orchard_notes: [Vec<(usize, orchard::Note)>; 2],
-    outputs: Vec<(OutPoint, TxOut<Zatoshis>)>,
+    pub(super) orchard_leaves: [Vec<MerkleHashOrchard>; 2],
+    pub(super) sapling_notes: Vec<(usize, sapling_crypto::Note)>,
+    pub(super) orchard_notes: [Vec<(usize, orchard::Note)>; 2],
+    pub(super) outputs: Vec<(OutPoint, TxOut<Zatoshis>)>,
 }
 
 impl Wallet {
-    fn sapling_key() -> ExtendedSpendingKey {
+    pub(super) fn sapling_key() -> ExtendedSpendingKey {
         ExtendedSpendingKey::master(&[]).unwrap()
     }
 
-    fn orchard_key() -> SpendingKey {
+    pub(super) fn orchard_key() -> SpendingKey {
         SpendingKey::from_bytes([7; 32]).unwrap()
     }
 
@@ -96,7 +96,7 @@ impl Wallet {
 
     /// Adds the outputs of `transaction` to the trees, and the ones of the test's keys to the
     /// notes and outputs that can be spent.
-    fn scan(&mut self, transaction: &Transaction) {
+    pub(super) fn scan(&mut self, transaction: &Transaction) {
         let ivk = Self::sapling_key()
             .to_diversifiable_full_viewing_key()
             .fvk()
@@ -152,7 +152,12 @@ impl Wallet {
 
     /// Returns a signed and proven V7 transaction that spends the one note or output of each
     /// value in `spent`, and creates `created`.
-    fn v7(&mut self, height: Height, spent: Values, created: Values) -> Arc<Transaction> {
+    pub(super) fn v7(
+        &mut self,
+        height: Height,
+        spent: Values,
+        created: Values,
+    ) -> Arc<Transaction> {
         let sapling_key = Self::sapling_key();
         let sapling_viewing_key = sapling_key.to_diversifiable_full_viewing_key();
         let orchard_viewing_key = FullViewingKey::from(&Self::orchard_key());
@@ -295,7 +300,7 @@ impl Wallet {
 
 /// Builds a transaction. Each height has its own seed, because equal seeds can repeat the
 /// nullifiers of padding notes.
-fn build(
+pub(super) fn build(
     builder: Builder<Network, ()>,
     height: Height,
     transparent_keys: &TransparentSigningSet,
