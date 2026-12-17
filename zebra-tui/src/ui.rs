@@ -150,27 +150,33 @@ fn draw_block(
 
 /// Describes the upgrade active at `height` and the next scheduled upgrade.
 fn upgrade_line(upgrades: &UpgradeSchedule, height: u32) -> Line<'static> {
-    let current = upgrades.current.clone().unwrap_or_else(|| "?".to_owned());
+    let current = upgrades
+        .current
+        .as_ref()
+        .map_or_else(|| "?".to_owned(), |upgrade| upgrade.name.clone());
     let next = match &upgrades.next {
-        Some(next) => vec![
-            "   next ".dim(),
-            Span::styled(
-                format!(
-                    "{} at {}",
-                    next.name,
-                    group_thousands(u64::from(next.activation_height))
+        Some(next) => {
+            let blocks = group_thousands(u64::from(next.blocks_remaining(height)));
+            let remaining = match upgrades.estimated_seconds_until_next(height) {
+                Some(seconds) => format!(
+                    " ({blocks} blocks, ~{})",
+                    format_duration(i64::try_from(seconds).unwrap_or(i64::MAX))
                 ),
-                Style::new().fg(Color::Yellow),
-            ),
-            format!(
-                " ({} blocks, ~{})",
-                group_thousands(u64::from(next.blocks_remaining(height))),
-                format_duration(
-                    i64::try_from(next.estimated_seconds_remaining(height)).unwrap_or(i64::MAX)
-                )
-            )
-            .dim(),
-        ],
+                None => format!(" ({blocks} blocks)"),
+            };
+            vec![
+                "   next ".dim(),
+                Span::styled(
+                    format!(
+                        "{} at {}",
+                        next.upgrade.name,
+                        group_thousands(u64::from(next.activation_height))
+                    ),
+                    Style::new().fg(Color::Yellow),
+                ),
+                remaining.dim(),
+            ]
+        }
         None => vec!["   no upgrade scheduled".dim()],
     };
     Line::from([vec!["upgrade ".dim(), Span::raw(current)], next].concat())
