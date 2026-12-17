@@ -179,10 +179,23 @@ custom:
   Action: >-
     If your Testnet node finalized a fork block, resync or
     restore a verified snapshot before serving requests.
-  Notice: This candidate expires next week.'
+  Notice: Verify the Testnet block hash before restoring a snapshot.
+  CandidateNotice: This candidate expires next week.'
 write_file .changes/unreleased/zebrad-breaking-1.yaml 'project: zebrad
 kind: breaking
 body: Removed the old RPC endpoint.'
+write_file .changes/unreleased/zebrad-network-upgrade-1.yaml 'project: zebrad
+kind: network-upgrade
+body: Scheduled the Testnet upgrade at block 4,726,000.
+custom:
+  Upgrade: Back up the database before upgrading from 1.0.x.'
+write_file .changes/unreleased/zebrad-network-upgrade-2.yaml 'project: zebrad
+kind: network-upgrade
+body: Removed support for pinned activation heights.
+custom:
+  Setup: Testnet nodes with pinned heights
+  Impact: before
+  Action: Remove the pinned heights from your Testnet configuration.'
 commit_fixture 'add operator changes'
 printf 'zebrad\t1.1.0-rc.0\n' > "$releases"
 write_file "$support_file" 'pub const EOS_HEIGHT: Height = Height(4_000_123);'
@@ -216,6 +229,17 @@ custom:
   Impact: integration
   Setup: Mining pools and indexers
   Action: Read the new coinbase field before activation.'
+(cd "$fixture" && python3 "$repository_root/.github/scripts/render-release-notes.py" 1.1.0 > "$notes")
+assert_contains "$notes" '> [!CAUTION]'
+assert_contains "$notes" '> Scheduled the Testnet upgrade at block 4,726,000.'
+assert_contains "$notes" '> Verify the Testnet block hash before restoring a snapshot.'
+assert_contains "$notes" 'Back up the database before upgrading from 1.0.x.'
+assert_contains "$notes" '| **Testnet nodes with pinned heights** | **No, change setup first** | Removed support for pinned activation heights. |'
+if grep -q '^> Removed support for pinned activation heights' "${fixture}/${notes}"; then
+  echo "setup-specific advice appeared as a shared warning" >&2
+  exit 1
+fi
+
 write_file .changes/unreleased/zebrad-Changed-1.yaml 'project: zebrad
 kind: Changed
 body: Changed Testnet client responses.
@@ -250,13 +274,16 @@ diff -u - <(grep '^##' "${fixture}/${notes}") <<'HEADINGS'
 HEADINGS
 assert_contains "$notes" '| Setup | Replace and restart? | Summary |'
 assert_contains "$notes" '| **Testnet nodes with finalized fork blocks** | **No, change setup first** | Changed Testnet client responses. Fixed Testnet synchronization. |'
-[[ "$(grep -c '^| \*\*Testnet nodes' "${fixture}/${notes}")" == 1 ]]
+[[ "$(grep -c '^| \*\*Testnet nodes with finalized' "${fixture}/${notes}")" == 1 ]]
 assert_contains "$notes" '- Update Testnet clients after recovery.'
 assert_contains "$notes" '| **Mining pools and indexers** | **Yes, then update integrations** | Changed the coinbase response. |'
 assert_contains "$notes" '> [!CAUTION]'
 assert_contains "$notes" '> Upgrade every Mainnet node before block 3,685,000.'
+assert_contains "$notes" '> Scheduled the Testnet upgrade at block 4,726,000.'
+assert_contains "$notes" '> Verify the Testnet block hash before restoring a snapshot.'
 assert_contains "$notes" '**Upgrade path**'
 assert_contains "$notes" 'Nodes on the release candidate keep their database.'
+assert_contains "$notes" 'Back up the database before upgrading from 1.0.x.'
 assert_contains "$notes" '<summary><strong>Security Advisories (1)</strong></summary>'
 assert_contains "$notes" '<summary><strong>RPC, gRPC &amp; Wallet Interfaces (2)</strong></summary>'
 [[ "$(grep -c '^</details>' "${fixture}/${notes}")" == 3 ]]

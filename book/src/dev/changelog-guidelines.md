@@ -297,7 +297,9 @@ Network upgrades and security fixes have their own groups.
 
 Use `network-upgrade` for the activation. Name the network, height, and
 relevant ZIPs in `body`. Put advice for everyone in `Notice` and version-specific
-guidance in `Upgrade`. Include an estimated date only if you can cite its source.
+guidance in `Upgrade`. Without a `Notice`, the activation summary appears in
+the alert unless it already appears in a setup row. Include an estimated date
+only if you can cite its source.
 The workflow reads the support cutoff separately from the release checkout.
 
 ```yaml
@@ -531,12 +533,14 @@ illustrate how the sections adapt to a release.
 
 - The opening summarizes the change and links to the changelog, comparison,
   and individual crate changelogs for up to two crate releases. A notice includes the last supported Mainnet block
-  from `EOS_HEIGHT`. Upgrade guidance covers earlier versions.
+  from `EOS_HEIGHT`. Stable notes include activation warnings, shared notices,
+  and upgrade steps from matching release candidates. Name the starting version
+  in `Upgrade`. Use `CandidateNotice` for advice that applies only to that
+  candidate, such as when a temporary testing window closes.
 - **Impact by role** asks “Replace and restart?” for setups that need action.
   **What you need to do** groups their steps under **Change setup first** and
-  **Update integrations**. Stable releases include steps from their release
-  candidates. Put candidate-only deadlines in `Notice` so they stay with the
-  candidate. Qualify steps that apply only to specific starting versions.
+  **Update integrations**. Qualify steps that apply only to specific starting
+  versions.
 - A routine release omits the table and steps. A confirmed drop-in upgrade
   requires explicit `Impact: none` on every change and a stable previous version.
   Breaking changes, removals, security fixes, and network upgrades never get

@@ -80,9 +80,7 @@ def impact_for(change):
     setup, action = meta.get("Setup"), meta.get("Action")
     if impact in IMPACTS:
         return impact if setup and action else "check"
-    if setup or action:
-        return "check"
-    if change["Kind"] in BREAKING:
+    if setup or action or change["Kind"] in BREAKING:
         return "check"
     return "none" if impact == "none" else None
 
@@ -106,7 +104,7 @@ def highlights(changes):
 def notice_for(change):
     if notice := change["Custom"].get("Notice"):
         return notice
-    if change["Kind"] == "network-upgrade":
+    if change["Kind"] == "network-upgrade" and impact_for(change) not in IMPACTS:
         return summary(change)
     return None
 

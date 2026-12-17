@@ -120,8 +120,10 @@ def operator_steps(changes, previous, version):
     return [*impact_table(decisions, complete), "## What you need to do", "", *steps]
 
 
-def notices(changes, lead):
+def notices(version, changes, lead):
     messages = [release_changes.notice_for(c) for c in changes]
+    if "-rc." in version:
+        messages.extend(release_changes.custom_values(changes, "CandidateNotice"))
     if any(c["Kind"] == "Security" for c in changes):
         messages.append("Upgrade promptly for the security fixes in this release.")
     return dict.fromkeys(m for m in messages if m and m != lead)
@@ -130,7 +132,7 @@ def notices(changes, lead):
 def alerts(version, changes, lead):
     urgent = any(c["Kind"] in release_changes.URGENT for c in changes)
     lines = ["> [!CAUTION]" if urgent else "> [!IMPORTANT]"]
-    for message in notices(changes, lead):
+    for message in notices(version, changes, lead):
         lines.extend([f"> {message}", ">"])
     return [*lines, f"> {release_changes.support(version)}", ""]
 
@@ -175,8 +177,6 @@ def full_changelog(changes):
 
 
 def current_changes(changes):
-    # Only setup and integration instructions carry over to stable. In
-    # particular, release candidates have their own deadlines and cutoffs.
     current = [c for c in changes if Path(c["Filename"]).parent.name == "unreleased"]
     if not current:
         raise SystemExit("No pending zebrad fragments to preview.")
@@ -189,8 +189,8 @@ def render(version, previous, changes, releases):
         previous = ""
     lead, notable = release_changes.highlights(current)
     lines = [f"# Zebra {version}", "", lead, "", links(version, previous, releases), ""]
-    lines.extend(alerts(version, current, lead))
-    lines.extend(upgrade_path(previous, current))
+    lines.extend(alerts(version, changes, lead))
+    lines.extend(upgrade_path(previous, changes))
     lines.extend(operator_steps(changes, previous, version))
     lines.extend(bullet_section("## Notable changes", notable))
     lines.extend(full_changelog(current))
