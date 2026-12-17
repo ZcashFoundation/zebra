@@ -8,7 +8,8 @@ use metrics::{describe_counter, describe_gauge, describe_histogram, Unit};
 /// The label keys of each labelled metric this crate records.
 ///
 /// - `method`: a JSON-RPC method name the server registers, or `unknown`; or an indexer gRPC
-///   method (`ChainTipChange`, `NonFinalizedStateChange`, `MempoolChange`, `GetBlock`, or `GetBlockRange`).
+///   method (`ChainTipChange`, `NonFinalizedStateChange`, `MempoolChange`, `GetBlock`, or
+///   `GetBlockRange`).
 /// - `status`: `success` or `error`.
 /// - `error_code`: the JSON-RPC error code, such as `-8`, or `unknown`.
 /// - `outcome`: a `submitblock` result, `accepted`, `duplicate`, `duplicate-inconclusive`,

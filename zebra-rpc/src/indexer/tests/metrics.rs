@@ -241,13 +241,22 @@ async fn indexer_grpc_active_stream_gauges_return_to_zero_and_stop_producers_on_
         .into_inner();
     let (nf_stream, nf_tx) = open_non_finalized_stream(&client, &mut mock_read_service).await?;
     // The read gets no answer, so the stream stays open.
-    let range_stream = client
-        .get_block_range(BlockRangeRequest {
+    let (range_stream, ()) = tokio::join!(
+        client.get_block_range(BlockRangeRequest {
             start_height: 0,
             end_height: 0,
-        })
-        .await?
-        .into_inner();
+        }),
+        async {
+            mock_read_service
+                .expect_request(ReadRequest::FinalizedTip)
+                .await
+                .respond(ReadResponse::Tip(Some((
+                    block::Height(0),
+                    block::Hash([0; 32]),
+                ))));
+        },
+    );
+    let range_stream = range_stream?.into_inner();
 
     for method in STREAM_METHODS {
         assert_eq!(

@@ -532,10 +532,30 @@ async fn dropping_a_subscription_releases_its_slot() {
     .expect("dropping an active subscription frees a slot promptly");
 }
 
+/// Answers the finalized tip read that starts each `GetBlockRange` call.
+async fn serve_finalized_tip(read_state: &mut MockReadState) {
+    read_state
+        .expect_request(ReadRequest::FinalizedTip)
+        .await
+        .respond(ReadResponse::Tip(Some((
+            block::Height(0),
+            block::Hash([0; 32]),
+        ))));
+}
+
 /// Each connection gets its own share of the `GetBlockRange` slots, and every connection together
 /// gets the server-wide limit. Cancelling a stream frees its slots once its state read is done.
 #[tokio::test]
 async fn block_ranges_beyond_the_connection_or_server_limit_are_rejected() {
+    assert_eq!(
+        (
+            MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION,
+            MAX_BLOCK_RANGE_STREAMS
+        ),
+        (8, 16),
+        "update these limits in indexer.proto and indexers.md too"
+    );
+
     let mut server = start_test_server().await;
     let request = BlockRangeRequest {
         start_height: 0,
@@ -548,7 +568,10 @@ async fn block_ranges_beyond_the_connection_or_server_limit_are_rejected() {
             .await
             .expect("client connects");
         for _ in 0..MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION {
-            let stream = client.get_block_range(request).await;
+            let (stream, ()) = tokio::join!(
+                client.get_block_range(request),
+                serve_finalized_tip(&mut server.mock_read_service),
+            );
             let stream = stream.expect("a stream within both limits").into_inner();
             // The read gets no answer yet, so the stream stays open.
             let read = server
@@ -582,9 +605,13 @@ async fn block_ranges_beyond_the_connection_or_server_limit_are_rejected() {
     drop(stream);
     read.respond(ReadResponse::RawBlocks(Vec::new()));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while client.get_block_range(request).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // Refused requests don't read the tip, so it is only read once a slot is free.
+        let retry = async {
+            while client.get_block_range(request).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::join!(retry, serve_finalized_tip(&mut server.mock_read_service));
     })
     .await
     .expect("cancelling a stream frees its slots");

@@ -6,7 +6,7 @@ use futures::StreamExt;
 use tokio::{sync::broadcast, task::JoinHandle};
 use tower::BoxError;
 use zebra_chain::{
-    block::{genesis::regtest_genesis_block, Block, Height, SerializedBlock},
+    block::{self, genesis::regtest_genesis_block, Block, Height, SerializedBlock},
     chain_tip::mock::{MockChainTip, MockChainTipSender},
     parameters::Network::Mainnet,
     serialization::{BytesInDisplayOrder, ZcashDeserializeInto, ZcashSerialize},
@@ -371,7 +371,8 @@ async fn get_block_raw_bytes_parity() -> Result<()> {
 }
 
 /// Tests how a `GetBlockRange` stream ends: after the whole range, at the finalized tip, at a
-/// missing block body, or on a state error. Invalid ranges are rejected without reading the state.
+/// missing or corrupt block, or on a state error. Invalid ranges are rejected without reading the
+/// state, and ranges above the tip without reading blocks.
 async fn test_get_block_range(
     client: IndexerClient<tonic::transport::Channel>,
     mut mock_read_service: MockService<ReadRequest, ReadResponse, PanicAssertion, BoxError>,
@@ -386,6 +387,29 @@ async fn test_get_block_range(
             .await
             .expect_err("an invalid block range should be rejected");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    // A start above the finalized tip, or an empty state, is refused before streaming. The highest
+    // valid height gets this far.
+    let finalized_tip = |tip: Option<u32>| {
+        ReadResponse::Tip(tip.map(|height| (Height(height), block::Hash([0; 32]))))
+    };
+    for (start_height, tip) in [(3, Some(2)), (Height::MAX.0, Some(2)), (0, None)] {
+        let mut client = client.clone();
+        let (response, ()) = tokio::join!(
+            client.get_block_range(BlockRangeRequest {
+                start_height,
+                end_height: Height::MAX.0,
+            }),
+            async {
+                mock_read_service
+                    .expect_request(ReadRequest::FinalizedTip)
+                    .await
+                    .respond(finalized_tip(tip));
+            },
+        );
+        let status = response.expect_err("a range above the finalized tip should be rejected");
+        assert_eq!(status.code(), tonic::Code::NotFound);
     }
 
     let blocks: Vec<(Height, SerializedBlock)> = [
@@ -414,38 +438,25 @@ async fn test_get_block_range(
         count,
     };
 
-    // Each case is the requested range, the state's answer to each read, and the final status, with
-    // part of its message.
+    // Each case is the requested range, the finalized tip, the state's answer to each read, and the
+    // final status, with part of its message.
     type Reads = Vec<(ReadRequest, std::result::Result<ReadResponse, BoxError>)>;
-    let cases: Vec<(u32, u32, Reads, Option<(tonic::Code, &str)>)> = vec![
-        // The whole range: ends `OK` after the last requested block, without another read.
-        (1, 2, vec![(read(1, 2), Ok(raw_blocks(0..2)))], None),
-        // The finalized tip is below the end: ends `OK` once a read is empty.
+    type Case<'a> = (u32, u32, u32, Reads, Option<(tonic::Code, &'a str)>);
+    let cases: Vec<Case> = vec![
+        // The whole range: ends `OK` after the last requested block.
+        (1, 2, 9, vec![(read(1, 2), Ok(raw_blocks(0..2)))], None),
+        // The finalized tip is below the end: ends `OK` after the tip.
+        (1, 5, 2, vec![(read(1, 2), Ok(raw_blocks(0..2)))], None),
+        // More than one read: each starts after the last block of the one before. The second one
+        // is cut short by the state's size limit.
         (
             1,
-            5,
+            70,
+            99,
             vec![
-                (read(1, 5), Ok(raw_blocks(0..2))),
-                (read(3, 3), Ok(raw_blocks(0..0))),
-            ],
-            None,
-        ),
-        // The highest valid height is accepted.
-        (
-            Height::MAX.0,
-            Height::MAX.0,
-            vec![(read(Height::MAX.0, 1), Ok(raw_blocks(0..0)))],
-            None,
-        ),
-        // More than one chunk: each read starts after the last block of the one before, and the
-        // stream ends `OK` after the last requested block.
-        (
-            1,
-            17,
-            vec![
-                (read(1, 8), Ok(placeholder_blocks(1..=8))),
-                (read(9, 8), Ok(placeholder_blocks(9..=16))),
-                (read(17, 1), Ok(placeholder_blocks(17..=17))),
+                (read(1, 64), Ok(placeholder_blocks(1..=64))),
+                (read(65, 6), Ok(placeholder_blocks(65..=67))),
+                (read(68, 3), Ok(placeholder_blocks(68..=70))),
             ],
             None,
         ),
@@ -453,6 +464,7 @@ async fn test_get_block_range(
         (
             1,
             5,
+            9,
             vec![
                 (read(1, 5), Ok(raw_blocks(0..2))),
                 (
@@ -462,26 +474,36 @@ async fn test_get_block_range(
             ],
             Some((tonic::Code::FailedPrecondition, "height 3")),
         ),
-        // Corrupt block metadata is a state error, not a missing body: ends `UNAVAILABLE`.
+        // A corrupt or missing block won't come back: ends `DATA_LOSS`, so clients don't retry.
         (
             1,
             2,
+            9,
             vec![(
                 read(1, 2),
                 Err(BlockReadError::CorruptBlock { height: Height(1) }.into()),
             )],
-            Some((tonic::Code::Unavailable, "failed to read blocks")),
+            Some((tonic::Code::DataLoss, "height 1")),
+        ),
+        // A secondary that can't see a block below its tip yet: ends `UNAVAILABLE`, to retry.
+        (
+            1,
+            2,
+            9,
+            vec![(read(1, 2), Ok(raw_blocks(0..0)))],
+            Some((tonic::Code::Unavailable, "height 1 is not visible yet")),
         ),
         // A state read error: ends `UNAVAILABLE`.
         (
             1,
             2,
+            9,
             vec![(read(1, 2), Err("state read failed".into()))],
             Some((tonic::Code::Unavailable, "failed to read blocks")),
         ),
     ];
 
-    for (start_height, end_height, reads, expected_status) in cases {
+    for (start_height, end_height, tip, reads, expected_status) in cases {
         let mut request_client = client.clone();
         let request_task = tokio::spawn(async move {
             request_client
@@ -501,6 +523,10 @@ async fn test_get_block_range(
             .flatten()
             .map(|(height, block)| (height.0, block.clone().into_bytes()))
             .collect();
+        mock_read_service
+            .expect_request(ReadRequest::FinalizedTip)
+            .await
+            .respond(finalized_tip(Some(tip)));
         for (request, response) in reads {
             mock_read_service
                 .expect_request(request)

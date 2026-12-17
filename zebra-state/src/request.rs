@@ -1310,6 +1310,10 @@ pub enum ReadRequest {
     /// with the current best chain tip.
     Tip,
 
+    /// Returns [`ReadResponse::Tip(Option<(Height, block::Hash)>)`](ReadResponse::Tip)
+    /// with the finalized tip, ignoring the non-finalized best chain.
+    FinalizedTip,
+
     /// Returns [`ReadResponse::TipPoolValues(Option<(Height, block::Hash, ValueBalance)>)`](ReadResponse::TipPoolValues)
     /// with the pool values of the current best chain tip.
     TipPoolValues,
@@ -1393,10 +1397,11 @@ pub enum ReadRequest {
     /// finalized tip, an empty response, from a missing body, an error.
     ///
     /// Any other block missing at or below the tip is handled the same way, with
-    /// [`BlockReadError::CorruptBlock`](crate::BlockReadError::CorruptBlock). In a secondary view,
-    /// this includes a block that is not fully visible yet, so the request can be retried.
+    /// [`BlockReadError::CorruptBlock`](crate::BlockReadError::CorruptBlock). An incomplete
+    /// secondary view instead stops the response before the first block it can't read yet.
     ///
-    /// All the blocks are held in memory at once, so keep `count` small.
+    /// The response has at most [`MAX_RAW_BLOCKS_RESULTS`](crate::MAX_RAW_BLOCKS_RESULTS) blocks
+    /// and [`MAX_RAW_BLOCKS_BYTES`](crate::MAX_RAW_BLOCKS_BYTES), whatever `count` is.
     ///
     /// Returns
     ///
@@ -1911,6 +1916,7 @@ impl ReadRequest {
         match self {
             ReadRequest::UsageInfo => "usage_info",
             ReadRequest::Tip => "tip",
+            ReadRequest::FinalizedTip => "finalized_tip",
             ReadRequest::TipPoolValues => "tip_pool_values",
             ReadRequest::BlockInfo(_) => "block_info",
             ReadRequest::Depth(_) => "depth",

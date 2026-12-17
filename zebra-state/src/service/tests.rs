@@ -15,7 +15,7 @@ use tower::{buffer::Buffer, util::BoxService, Service, ServiceExt as _};
 
 use zebra_chain::{
     amount::DeferredPoolBalanceChange,
-    block::{self, Block, CountedHeader, Height, SerializedBlock},
+    block::{self, Block, CountedHeader, Height, SerializedBlock, MAX_BLOCK_BYTES},
     chain_tip::ChainTip,
     fmt::SummaryDebug,
     parameters::{
@@ -285,6 +285,27 @@ async fn raw_blocks_by_height_range_reads_finalized_serializations() {
             raw_blocks(0, 2).await.unwrap(),
             ReadResponse::RawBlocks(serialized[..2].to_vec()),
         );
+
+        // The size limit stops the range once the next block might not fit, but after the first.
+        for (max_bytes, expected) in [
+            (0, 1),
+            (MAX_BLOCK_BYTES, 1),
+            (MAX_BLOCK_BYTES + serialized[0].1.as_ref().len() as u64, 2),
+        ] {
+            let blocks = crate::service::read::raw_blocks_by_height_range(
+                read_state.db(),
+                Height(0),
+                10,
+                max_bytes,
+            );
+            assert_eq!(blocks.unwrap(), serialized[..expected]);
+        }
+
+        let tip = read_state.clone().oneshot(ReadRequest::FinalizedTip);
+        let ReadResponse::Tip(Some((tip, _hash))) = tip.await.unwrap() else {
+            panic!("the state has a finalized tip");
+        };
+        assert_eq!(tip, Height(3));
 
         // A missing body stops the range before it, and fails a range that starts at it.
         let height = Height(2);

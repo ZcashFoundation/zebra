@@ -57,8 +57,8 @@ pub struct BlockRangeRequest {
     pub start_height: u32,
     /// The height of the last block in the range, inclusive.
     ///
-    /// Must be at least `start_height`; the served range ends at the finalized
-    /// tip if that is lower.
+    /// Must be at least `start_height`. The served range ends at the finalized tip
+    /// when the request was made, if that is lower.
     #[prost(uint32, tag = "2")]
     pub end_height: u32,
 }
@@ -387,28 +387,34 @@ pub mod indexer_client {
         /// Used by indexers to backfill finalized history without a request round
         /// trip per block. Non-finalized blocks are never included.
         ///
-        /// The stream ends with `OK` after the block at `end_height`, or after the
-        /// finalized tip if the tip is below `end_height`, possibly with no blocks.
-        /// Blocks finalized while the stream runs are included, up to `end_height`.
-        /// It ends with `FAILED_PRECONDITION`, naming the height, at the first block
-        /// at or below the finalized tip whose body is not stored, after the blocks
-        /// before it. It ends with `UNAVAILABLE` if the state cannot be read.
+        /// The stream ends with `OK` after the block at `end_height`, or at the
+        /// finalized tip when the request was made, if that is lower. `OK` means the
+        /// server sent every block, not that the client application has read them.
         ///
-        /// If the client takes no block for 60 seconds, the server drops the blocks
-        /// still queued for it and ends the stream with `DEADLINE_EXCEEDED`. The
-        /// blocks received before that are contiguous, so the client can resume from
-        /// the height after the last one. The stream counts towards the connection's
-        /// limit until the client reads to its end or cancels it. A cancelled stream
-        /// can keep its slots briefly, while the server finishes reading its blocks.
+        /// Before streaming, the server rejects a range whose end is below its start,
+        /// or a height above the maximum block height, with `INVALID_ARGUMENT`. It
+        /// rejects a start above the finalized tip with `NOT_FOUND`, and a stream over
+        /// the limits below with `RESOURCE_EXHAUSTED`.
         ///
-        /// Rejects a range whose end is below its start, or a height above the
-        /// maximum block height, with `INVALID_ARGUMENT`, before reading any block.
+        /// The stream ends early, after the blocks before it, with
+        /// `FAILED_PRECONDITION` at a block whose body is not stored, or with
+        /// `DATA_LOSS` at any other missing or corrupt block. Both name the height,
+        /// and retrying won't help.
         ///
-        /// zebrad serves at most 4 of these streams at once on each connection, and 16
-        /// across all connections. Beyond either limit it refuses a request with
-        /// `RESOURCE_EXHAUSTED` before reading any block; the client should wait for
-        /// one of its streams to end, or retry later. These streams do not use a
-        /// subscription slot.
+        /// It ends with `UNAVAILABLE` if the state cannot be read yet, with
+        /// `INTERNAL` if the server fails, and with `DEADLINE_EXCEEDED` if the server
+        /// waits 60 seconds to queue a block, because the client isn't reading fast
+        /// enough. The blocks already received are contiguous, so resume from the
+        /// height after the last one. Streams on one connection share its flow-control
+        /// window, so unread streams can stall the others.
+        ///
+        /// zebrad serves at most 8 of these streams at once on each connection, and 16
+        /// across all connections. A stream holds its server-wide slot until its last
+        /// block is queued, or it ends with an error, and counts towards its
+        /// connection's limit until the client reads to its end or cancels it. A
+        /// cancelled stream can keep both briefly, while the server finishes a read.
+        /// A client that takes a block at least every 60 seconds keeps its slot. These
+        /// streams do not use a subscription slot.
         ///
         /// This method is unstable: its messages, limits and status codes can change
         /// in the next release.
@@ -548,28 +554,34 @@ pub mod indexer_server {
         /// Used by indexers to backfill finalized history without a request round
         /// trip per block. Non-finalized blocks are never included.
         ///
-        /// The stream ends with `OK` after the block at `end_height`, or after the
-        /// finalized tip if the tip is below `end_height`, possibly with no blocks.
-        /// Blocks finalized while the stream runs are included, up to `end_height`.
-        /// It ends with `FAILED_PRECONDITION`, naming the height, at the first block
-        /// at or below the finalized tip whose body is not stored, after the blocks
-        /// before it. It ends with `UNAVAILABLE` if the state cannot be read.
+        /// The stream ends with `OK` after the block at `end_height`, or at the
+        /// finalized tip when the request was made, if that is lower. `OK` means the
+        /// server sent every block, not that the client application has read them.
         ///
-        /// If the client takes no block for 60 seconds, the server drops the blocks
-        /// still queued for it and ends the stream with `DEADLINE_EXCEEDED`. The
-        /// blocks received before that are contiguous, so the client can resume from
-        /// the height after the last one. The stream counts towards the connection's
-        /// limit until the client reads to its end or cancels it. A cancelled stream
-        /// can keep its slots briefly, while the server finishes reading its blocks.
+        /// Before streaming, the server rejects a range whose end is below its start,
+        /// or a height above the maximum block height, with `INVALID_ARGUMENT`. It
+        /// rejects a start above the finalized tip with `NOT_FOUND`, and a stream over
+        /// the limits below with `RESOURCE_EXHAUSTED`.
         ///
-        /// Rejects a range whose end is below its start, or a height above the
-        /// maximum block height, with `INVALID_ARGUMENT`, before reading any block.
+        /// The stream ends early, after the blocks before it, with
+        /// `FAILED_PRECONDITION` at a block whose body is not stored, or with
+        /// `DATA_LOSS` at any other missing or corrupt block. Both name the height,
+        /// and retrying won't help.
         ///
-        /// zebrad serves at most 4 of these streams at once on each connection, and 16
-        /// across all connections. Beyond either limit it refuses a request with
-        /// `RESOURCE_EXHAUSTED` before reading any block; the client should wait for
-        /// one of its streams to end, or retry later. These streams do not use a
-        /// subscription slot.
+        /// It ends with `UNAVAILABLE` if the state cannot be read yet, with
+        /// `INTERNAL` if the server fails, and with `DEADLINE_EXCEEDED` if the server
+        /// waits 60 seconds to queue a block, because the client isn't reading fast
+        /// enough. The blocks already received are contiguous, so resume from the
+        /// height after the last one. Streams on one connection share its flow-control
+        /// window, so unread streams can stall the others.
+        ///
+        /// zebrad serves at most 8 of these streams at once on each connection, and 16
+        /// across all connections. A stream holds its server-wide slot until its last
+        /// block is queued, or it ends with an error, and counts towards its
+        /// connection's limit until the client reads to its end or cancels it. A
+        /// cancelled stream can keep both briefly, while the server finishes a read.
+        /// A client that takes a block at least every 60 seconds keeps its slot. These
+        /// streams do not use a subscription slot.
         ///
         /// This method is unstable: its messages, limits and status codes can change
         /// in the next release.
