@@ -31,7 +31,7 @@ pub use address::{
 };
 pub use block::{
     any_block, any_raw_transaction, any_transaction, any_utxo, block, block_and_size, block_header,
-    block_info, mined_transaction, raw_block, spent_outputs_for_block,
+    block_info, mined_transaction, raw_block, raw_blocks_by_height_range, spent_outputs_for_block,
     transaction_hashes_for_any_block, transaction_hashes_for_block, unspent_utxo,
 };
 pub use pq_key::{
