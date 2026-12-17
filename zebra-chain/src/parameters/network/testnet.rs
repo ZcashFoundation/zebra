@@ -23,7 +23,7 @@ use crate::{
                 PRE_BLOSSOM_HALVING_INTERVAL,
             },
             cumulative_scheduled_issuance_zatoshis, funding_stream_address_period,
-            height_for_halving, nsm_reissuance_crossing_height, nu7_funding_stream_end_height,
+            height_for_halving, nsm_reissuance_crossing_height, post_nu7_funding_stream_end_height,
             scheduled_block_subsidy, FundingStreamReceiver, FundingStreamRecipient, FundingStreams,
             ParameterSubsidy, LN2_SCALED, TESTNET_INITIAL_NSM_VALUE_BALANCE,
         },
@@ -805,7 +805,7 @@ impl ParametersBuilder {
                 let mut default_streams = testnet::FUNDING_STREAMS.get(idx).cloned();
                 if idx + 1 == testnet::FUNDING_STREAMS.len() {
                     if let Some(streams) = &mut default_streams {
-                        streams.set_end_height(nu7_funding_stream_end_height(
+                        streams.set_end_height(post_nu7_funding_stream_end_height(
                             testnet::POST_NU6_1_FUNDING_STREAM_END_HEIGHT,
                             nu7,
                         ));
@@ -1073,7 +1073,7 @@ impl ParametersBuilder {
     fn update_funding_stream_end_height(&mut self) {
         let nu7 = self.nu7_activation_height();
         if let Some(streams) = self.funding_streams.last_mut() {
-            streams.set_end_height(nu7_funding_stream_end_height(
+            streams.set_end_height(post_nu7_funding_stream_end_height(
                 testnet::POST_NU6_1_FUNDING_STREAM_END_HEIGHT,
                 nu7,
             ));

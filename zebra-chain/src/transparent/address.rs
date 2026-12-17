@@ -137,10 +137,56 @@ impl fmt::Display for Address {
     }
 }
 
+/// The length of a Base58Check-encoded P2PKH or P2SH address, in bytes, before encoding:
+/// two version bytes, a 20-byte hash and a 4-byte checksum.
+const BASE58CHECK_ADDRESS_BYTES: usize = 2 + 20 + 4;
+
+/// The maximum length of a Base58Check-encoded P2PKH or P2SH address string, in bytes.
+///
+/// Each byte encodes to at most `log(256) / log(58)`, or about 1.37, Base58 characters. This
+/// rounds that up, as Bitcoin does when it sizes its Base58 encoding buffer.
+const MAX_BASE58CHECK_ADDRESS_STRING_LEN: usize = BASE58CHECK_ADDRESS_BYTES * 138 / 100 + 1;
+
+/// The length of a Bech32m-encoded TEX address string after its human-readable part, in
+/// bytes: the `1` separator, a 20-byte hash in 5-bit characters, and a 6-character checksum.
+const TEX_ADDRESS_STRING_SUFFIX_LEN: usize = 1 + (20usize * 8).div_ceil(5) + 6;
+
+/// The maximum length of a string that [`Address::from_str`](std::str::FromStr::from_str)
+/// attempts to decode, in bytes: the length of the longest valid transparent address string.
+///
+/// `zcash_address` does not export address string lengths, so this is derived from its TEX
+/// human-readable parts and the fixed sizes of the encodings.
+const MAX_ADDRESS_STRING_LEN: usize = {
+    let mut max = MAX_BASE58CHECK_ADDRESS_STRING_LEN;
+
+    let hrps = [
+        zcash_address::constants::mainnet::HRP_TEX_ADDRESS,
+        zcash_address::constants::testnet::HRP_TEX_ADDRESS,
+        zcash_address::constants::regtest::HRP_TEX_ADDRESS,
+    ];
+
+    let mut i = 0;
+    while i < hrps.len() {
+        let len = hrps[i].len() + TEX_ADDRESS_STRING_SUFFIX_LEN;
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+
+    max
+};
+
 impl std::str::FromStr for Address {
     type Err = SerializationError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Base58 decoding takes quadratic time in the length of the string, and the checksum is
+        // only verified after the whole string is decoded, so bound the work before decoding.
+        if s.len() > MAX_ADDRESS_STRING_LEN {
+            return Err(SerializationError::Parse("address string is too long"));
+        }
+
         // Try Base58Check (prefixes: t1, t3, tm, t2)
         if let Ok(data) = bs58::decode(s).with_check(None).into_vec() {
             return Address::zcash_deserialize(&data[..]);
@@ -461,6 +507,47 @@ mod tests {
             );
             assert_eq!(tex.script(), p2pkh.script());
         }
+    }
+
+    /// Over-long strings are rejected without Base58-decoding them, which takes quadratic time.
+    ///
+    /// Without the length bound, decoding the strings in this test takes minutes or hours.
+    #[test]
+    fn from_string_rejects_long_strings() {
+        let _init_guard = zebra_test::init();
+
+        for len in [MAX_ADDRESS_STRING_LEN + 1, 1_000, 4 * 1024 * 1024] {
+            "9".repeat(len)
+                .parse::<Address>()
+                .expect_err("an over-long string is not a valid address");
+        }
+
+        // The bound leaves room for every valid encoding, and is the length of the longest one.
+        let mut longest = 0;
+
+        for network_kind in [
+            NetworkKind::Mainnet,
+            NetworkKind::Testnet,
+            NetworkKind::Regtest,
+        ] {
+            for address in [
+                Address::from_pub_key_hash(network_kind, [0xff; 20]),
+                Address::from_script_hash(network_kind, [0xff; 20]),
+                Address::from_tex(network_kind, [0xff; 20]),
+            ] {
+                let encoded = ZcashAddress::from(address).encode();
+
+                assert!(encoded.len() <= MAX_ADDRESS_STRING_LEN);
+                longest = longest.max(encoded.len());
+                // Regtest shares its Base58Check prefixes with Testnet, so only check that the
+                // string is accepted.
+                encoded
+                    .parse::<Address>()
+                    .expect("a valid address is within the length bound");
+            }
+        }
+
+        assert_eq!(longest, MAX_ADDRESS_STRING_LEN);
     }
 
     #[test]

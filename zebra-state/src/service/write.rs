@@ -25,7 +25,7 @@ use crate::{
         non_finalized_state::NonFinalizedState,
         precomputed_trees::PrecomputedTrees,
         queued_blocks::{QueuedCheckpointVerified, QueuedSemanticallyVerified},
-        read, ChainTipBlock, ChainTipSender, InvalidateError, ReconsiderError,
+        read, ChainTipBlock, ChainTipSender, InvalidateError, PreciousError, ReconsiderError,
     },
     GetBlockTemplateChainInfo, SemanticallyVerifiedBlock, ValidateContextError,
 };
@@ -259,6 +259,14 @@ pub enum NonFinalizedWriteMessage {
     MiningCandidate {
         block: Arc<block::Block>,
         rsp_tx: oneshot::Sender<Option<GetBlockTemplateChainInfo>>,
+    },
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    /// The hash of a block to prefer over equal-work chain tips.
+    Precious {
+        hash: block::Hash,
+        rsp_tx: oneshot::Sender<Result<block::Hash, PreciousError>>,
     },
 }
 
@@ -528,6 +536,34 @@ impl WriteBlockWorkerTask {
                         non_finalized_state_sender,
                         backup_dir_path.as_deref(),
                     );
+                    let _ = rsp_tx.send(result);
+                    continue;
+                }
+                // Adapted from zakura-core/zakura#1117
+                // (https://github.com/zakura-core/zakura/pull/1117).
+                NonFinalizedWriteMessage::Precious { hash, rsp_tx } => {
+                    // A caller that timed out has been told the request failed, so applying
+                    // it later would change the best tip behind the caller's back.
+                    if rsp_tx.is_closed() {
+                        tracing::debug!(?hash, "skipping an abandoned precious block request");
+                        continue;
+                    }
+
+                    tracing::info!(?hash, "preferring a block in the non-finalized state");
+                    let best_tip = non_finalized_state.best_tip();
+                    let result = non_finalized_state.precious_block(hash, &finalized_state.db);
+
+                    // Publish a new best tip before answering, so the caller reads it next. A
+                    // call that keeps the best tip has nothing new to publish.
+                    if non_finalized_state.best_tip() != best_tip {
+                        update_latest_chain_channels(
+                            non_finalized_state,
+                            &finalized_state.db,
+                            chain_tip_sender,
+                            non_finalized_state_sender,
+                            backup_dir_path.as_deref(),
+                        );
+                    }
                     let _ = rsp_tx.send(result);
                     continue;
                 }

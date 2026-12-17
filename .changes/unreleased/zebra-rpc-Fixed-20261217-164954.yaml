@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Fixed
+body: '`check_synced_to_tip()` now logs at debug level instead of info, so callers that poll it don''t flood the logs'
+time: 2026-12-17T16:49:54.112123351Z

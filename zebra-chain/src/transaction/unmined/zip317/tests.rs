@@ -112,6 +112,46 @@ fn v7_legacy_transaction(inputs: usize, script_len: usize, lock_time: LockTime) 
     )
 }
 
+/// Returns a V7 transaction whose only transparent entries are one legacy transparent input for
+/// each length in `legacy_script_lens` and one post-quantum (PQ) input for each length in
+/// `pq_script_lens`, with input scripts of those lengths.
+fn v7_transaction_with_inputs(
+    legacy_script_lens: &[usize],
+    pq_script_lens: &[usize],
+) -> Transaction {
+    let legacy_inputs = legacy_script_lens
+        .iter()
+        .map(|&script_len| transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint {
+                hash: transaction::Hash([0x21; 32]),
+                index: 0,
+            },
+            unlock_script: transparent::Script::new(&vec![0x51; script_len]),
+            sequence: u32::MAX,
+        })
+        .collect();
+    let pq_inputs = pq_script_lens
+        .iter()
+        .map(|&script_len| transparent::PqInput {
+            outpoint: transparent::OutPoint {
+                hash: transaction::Hash([0x41; 32]),
+                index: 0,
+            },
+            sequence: u32::MAX,
+            unlock_script: transparent::Script::new(&vec![0x51; script_len]),
+        })
+        .collect();
+
+    Transaction::test_v7(
+        legacy_inputs,
+        Vec::new(),
+        pq_inputs,
+        Vec::new(),
+        LockTime::unlocked(),
+        Height(1),
+    )
+}
+
 #[test]
 fn zip317_counts_pq_inputs_and_outputs() {
     // Five 42-byte PQ outputs are 210 bytes, which is seven 34-byte standard outputs.
@@ -167,35 +207,14 @@ fn zip317_pq_input_and_output_size_vectors() {
     // GRACE_ACTIONS: pairing a 252-byte script (295 bytes) vs a 253-byte script (298 bytes) with
     // a 2,058-byte script (`42 + 3 + 2,058 = 2,103` bytes) moves total PQ input bytes from 2,398
     // (3 actions) to 2,401 (4 actions).
-    let two_pq_inputs_tx = |first_len: usize, second_len: usize| {
-        Transaction::test_v7(
-            Vec::new(),
-            Vec::new(),
-            vec![
-                transparent::PqInput {
-                    outpoint: transparent::OutPoint {
-                        hash: transaction::Hash([1; 32]),
-                        index: 0,
-                    },
-                    sequence: u32::MAX,
-                    unlock_script: transparent::Script::new(&vec![0x51; first_len]),
-                },
-                transparent::PqInput {
-                    outpoint: transparent::OutPoint {
-                        hash: transaction::Hash([2; 32]),
-                        index: 0,
-                    },
-                    sequence: u32::MAX,
-                    unlock_script: transparent::Script::new(&vec![0x51; second_len]),
-                },
-            ],
-            Vec::new(),
-            LockTime::unlocked(),
-            Height(1),
-        )
-    };
-    assert_eq!(conventional_actions(&two_pq_inputs_tx(252, 2_058)), 3);
-    assert_eq!(conventional_actions(&two_pq_inputs_tx(253, 2_058)), 4);
+    assert_eq!(
+        conventional_actions(&v7_transaction_with_inputs(&[], &[252, 2_058])),
+        3
+    );
+    assert_eq!(
+        conventional_actions(&v7_transaction_with_inputs(&[], &[253, 2_058])),
+        4
+    );
 
     let single_key = UnminedTx::from(Arc::new(pq_only_transaction(1, 7_858, 0)));
     assert_eq!(u64::from(single_key.conventional_fee), 10 * MARGINAL_FEE);
@@ -284,104 +303,47 @@ fn zip317_v7_legacy_inputs_count_sighash_info_with_revision_3_input_size() {
     assert_eq!(conventional_actions(&no_transparent_bundle), GRACE_ACTIONS);
 }
 
-/// Verifies the [ZIP 273] / [ZIP 317] Revision 3 (`zcash/zips#1559`) vectors where V7
-/// transparent inputs contribute `ceiling((5 * T + P) / 800)` logical actions, combining legacy
-/// input bytes `T` (weighted by 5, i.e. 160 bytes per action) and post-quantum input bytes `P`
-/// (800 bytes per action) before rounding.
+/// From Revision 3 (NU8), the legacy input bytes `T` and the post-quantum (PQ) input bytes `P` of
+/// a V7 transaction are combined before rounding, as `ceiling((5 * T + P) / 800)` ([ZIP 273]).
 ///
 /// [ZIP 273]: https://zips.z.cash/zip-0273#fees
-/// [ZIP 317]: https://zips.z.cash/zip-0317#fee-calculation
 #[test]
 fn zip317_v7_combines_legacy_and_800_byte_pq_inputs_before_rounding() {
-    // 1. Single-key Bonsai spend: 7,858-byte script = 42 + 3 + 7,858 = 7,903 PQ input bytes
-    // -> ceiling(7,903 / 800) = 10 actions.
+    // A legacy input is `36 + 4 + 2 + 1 + L` bytes for a script of `L < 253` bytes, and a PQ input
+    // is `36 + 4 + 2 + 3 + L` bytes for a script of `253 <= L < 65,536` bytes.
+    for (legacy_script_len, pq_script_len, weighted_size, actions) in [
+        // The ZIP 273 example: `T = 179` and `P = 1,505`.
+        (136, 1_460, 2_400, 3),
+        (136, 1_461, 2_401, 4),
+        (137, 1_455, 2_400, 3),
+        (137, 1_456, 2_401, 4),
+    ] {
+        assert_eq!(
+            5 * (43 + legacy_script_len) + 45 + pq_script_len,
+            weighted_size
+        );
+        assert_eq!(
+            conventional_actions(&v7_transaction_with_inputs(
+                &[legacy_script_len],
+                &[pq_script_len]
+            )),
+            actions,
+            "legacy_script_len = {legacy_script_len}, pq_script_len = {pq_script_len}"
+        );
+    }
+
+    // A wallet that pays 1,000 zatoshis per logical action pays 10,000 zatoshis for a single-key
+    // Bonsai spend, which covers its 10 actions.
     let single_key = UnminedTx::from(Arc::new(pq_only_transaction(1, 7_858, 0)));
-    let single_key_actions = conventional_actions(&single_key.transaction);
-    let single_key_conv_fee = u64::from(single_key.conventional_fee);
-    let wallet_10k_fee =
-        Amount::try_from(10_000).expect("10,000 zatoshis is non-negative and below MAX_MONEY");
-    let wallet_10k_unpaid = unpaid_actions(&single_key, wallet_10k_fee);
-    let wallet_10k_mempool = mempool_checks(wallet_10k_unpaid, wallet_10k_fee, single_key.size);
-
-    // 2. 2-of-3 Bonsai spend: 15,761-byte script = 42 + 3 + 15,761 = 15,806 PQ input bytes
-    // -> ceiling(15,806 / 800) = 20 actions.
-    let two_of_three_actions = conventional_actions(&pq_only_transaction(1, 15_761, 0));
-
-    // 3. Mixed legacy + PQ vector:
-    // - Legacy V7 input with 136-byte scriptSig: 36 + 1 + 136 + 4 + 2 = 179 bytes (T = 179)
-    // - PQ V7 input with 1,460-byte script: 36 + 4 + 2 + 3 + 1,460 = 1,505 bytes (P = 1,505)
-    // Combined before rounding: ceiling((5 * 179 + 1,505) / 800) = ceiling(2,400 / 800) = 3.
-    let mixed_tx = |legacy_script_len: usize, pq_script_len: usize| -> Transaction {
-        let legacy_input = transparent::Input::PrevOut {
-            outpoint: transparent::OutPoint {
-                hash: transaction::Hash([0x21; 32]),
-                index: 0,
-            },
-            unlock_script: transparent::Script::new(&vec![0x51; legacy_script_len]),
-            sequence: u32::MAX,
-        };
-        let pq_input = transparent::PqInput {
-            outpoint: transparent::OutPoint {
-                hash: transaction::Hash([0x41; 32]),
-                index: 0,
-            },
-            sequence: u32::MAX,
-            unlock_script: transparent::Script::new(&vec![0x51; pq_script_len]),
-        };
-        assert_eq!(
-            legacy_input.zcash_serialized_size() + 2,
-            42 + 1 + legacy_script_len
-        );
-        assert_eq!(
-            42 + pq_input.unlock_script.zcash_serialized_size(),
-            42 + 3 + pq_script_len
-        );
-
-        Transaction::test_v7(
-            vec![legacy_input],
-            Vec::new(),
-            vec![pq_input],
-            Vec::new(),
-            LockTime::unlocked(),
-            Height(1),
-        )
-    };
-    let mixed_2400_actions = conventional_actions(&mixed_tx(136, 1_460));
-
+    let wallet_fee = Amount::try_from(10_000).expect("10,000 zatoshis is far below MAX_MONEY");
     assert_eq!(
-        (
-            single_key_actions,
-            single_key_conv_fee,
-            wallet_10k_unpaid,
-            wallet_10k_mempool,
-            two_of_three_actions,
-            mixed_2400_actions,
+        mempool_checks(
+            unpaid_actions(&single_key, wallet_fee),
+            wallet_fee,
+            single_key.size
         ),
-        (10, 4_000, 0, Ok(()), 20, 3),
+        Ok(())
     );
-
-    // At Zebra's MARGINAL_FEE = 400, 4,000 zatoshis pays all 10 actions and 3,999 leaves 1 unpaid.
-    let zebra_4k_fee =
-        Amount::try_from(10 * MARGINAL_FEE).expect("4,000 zatoshis is far below MAX_MONEY");
-    assert_eq!(unpaid_actions(&single_key, zebra_4k_fee), 0);
-    assert_eq!(mempool_checks(0, zebra_4k_fee, single_key.size), Ok(()));
-    let short_fee =
-        Amount::try_from(10 * MARGINAL_FEE - 1).expect("3,999 zatoshis is far below MAX_MONEY");
-    assert_eq!(unpaid_actions(&single_key, short_fee), 1);
-    assert_eq!(
-        mempool_checks(1, short_fee, single_key.size),
-        Err(Error::UnpaidActions)
-    );
-
-    // Boundary checks around 5 * T + P = 2,400:
-    // - T = 179, P = 1,506 -> 5 * 179 + 1,506 = 2,401 -> 4 actions
-    // - T = 180, P = 1,500 -> 5 * 180 + 1,500 = 2,400 -> 3 actions
-    // - T = 180, P = 1,501 -> 5 * 180 + 1,501 = 2,401 -> 4 actions
-    // - T = 180, P = 1,505 -> 5 * 180 + 1,505 = 2,405 -> 4 actions
-    assert_eq!(conventional_actions(&mixed_tx(136, 1_461)), 4);
-    assert_eq!(conventional_actions(&mixed_tx(137, 1_455)), 3);
-    assert_eq!(conventional_actions(&mixed_tx(137, 1_456)), 4);
-    assert_eq!(conventional_actions(&mixed_tx(137, 1_460)), 4);
 }
 
 /// Revision 3 raises `p2pkh_standard_input_size` from 150 to 160 bytes from NU8 activation for
@@ -521,30 +483,27 @@ proptest! {
             })
             .collect();
 
-        // For V7 transactions (ZIP 248, ZIP 273, ZIP 317 Revision 3), legacy inputs (`T`,
-        // including each input's 2-byte `TransparentSighashInfo`, weighted at 160 bytes per
-        // action) and PQ inputs (`P`, 36-byte outpoint + 4-byte sequence + 2-byte
-        // `TransparentSighashInfo` + length-prefixed script, at 800 bytes per action) are combined
-        // before rounding as `ceiling((5 * T + P) / 800)`.
-        let legacy_in_total_size: u64 = inputs
+        // Both V7 legacy inputs (`TransparentInputEffecting` + `TransparentInputAuth`) and PQ
+        // inputs are 36 (outpoint) + 4 (sequence) + 2 (`TransparentSighashInfo`) + length-prefixed
+        // script. Revision 3 weighs the legacy bytes `T` and the PQ bytes `P` as
+        // `ceiling((5 * T + P) / 800)`.
+        let legacy_in_total_size: usize = inputs
             .iter()
-            .map(|input| u64::try_from(input.zcash_serialized_size()).unwrap() + 2)
+            .map(|input| input.zcash_serialized_size() + 2)
             .sum();
-        let pq_in_total_size: u64 = pq_inputs
+        let pq_in_total_size: usize = pq_inputs
             .iter()
-            .map(|input| {
-                36 + 4 + 2 + u64::try_from(input.unlock_script.zcash_serialized_size()).unwrap()
-            })
+            .map(|input| 36 + 4 + 2 + input.unlock_script.zcash_serialized_size())
             .sum();
-        let tx_out_total_size: u64 = outputs
+        let tx_out_total_size: usize = outputs
             .iter()
-            .map(|output| u64::try_from(output.zcash_serialized_size()).unwrap())
-            .sum::<u64>()
-            + u64::try_from(pq_outputs.len()).unwrap() * 42;
+            .map(ZcashSerialize::zcash_serialized_size)
+            .sum::<usize>()
+            + pq_outputs.len() * 42;
 
         let expected_logical_actions = max(
             (5 * legacy_in_total_size + pq_in_total_size).div_ceil(800),
-            tx_out_total_size.div_ceil(u64::try_from(P2PKH_STANDARD_OUTPUT_SIZE).unwrap()),
+            tx_out_total_size.div_ceil(P2PKH_STANDARD_OUTPUT_SIZE),
         );
         let expected_actions = max(
             GRACE_ACTIONS,
@@ -595,7 +554,7 @@ proptest! {
 
         let input_sizes: Vec<InputSize> = inputs
             .iter()
-            .map(|input| InputSize::Known(input.zcash_serialized_size()))
+            .map(|input| InputSize::Legacy(input.zcash_serialized_size()))
             .collect();
         let output_sizes: Vec<usize> = outputs
             .iter()

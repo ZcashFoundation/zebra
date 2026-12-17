@@ -751,10 +751,20 @@ fn non_blocking_logger() -> Result<()> {
         let result: Result<()> = async {
             // This test configures zebrad to drop log lines, so it can't learn an OS-assigned port
             // by reading the logs: the line reporting that port is dropped like any other line.
-            // TODO: release-before-spawn still races; a non-log address channel would remove it.
-            let port_reservation = TcpListener::bind("127.0.0.1:0")?;
-            let mut config =
-                rpc_port_config(port_reservation.local_addr()?.port(), false, &Mainnet)?;
+            //
+            // So it picks the port, below the ranges that operating systems assign automatically.
+            // An OS-assigned port that is released for zebrad to reuse can be taken first by any
+            // port 0 listener, including zebrad's own Zcash listener.
+            let (rpc_port, port_reservation) =
+                std::iter::repeat_with(|| rand::random_range(10_000..32_768))
+                    .take(100)
+                    .find_map(|port| {
+                        TcpListener::bind(("127.0.0.1", port))
+                            .ok()
+                            .map(|listener| (port, listener))
+                    })
+                    .ok_or_else(|| eyre!("could not find an unused port for the RPC server"))?;
+            let mut config = rpc_port_config(rpc_port, false, &Mainnet)?;
             config.tracing.filter = Some("trace".to_string());
             config.tracing.buffer_limit = 100;
 

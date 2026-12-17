@@ -1,4 +1,0 @@
-project: zebrad
-kind: Changed
-body: 'Rejected unsupported transaction versions in the mempool before UTXO lookups or output waits, avoided penalizing lagging pre-NU6.3 peers during the activation grace window, and scored peer misbehaviour for internal double-spends, oversized expiry heights, miner fee overflows, and unsupported transaction versions in blocks. An early-relayed compact block that fails one of these checks uses up the relaying peer''s one unscored failure for its parent block, as other transaction failures do.'
-time: 2026-12-11T01:55:01.000000000Z
