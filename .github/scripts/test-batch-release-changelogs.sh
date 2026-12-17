@@ -164,7 +164,15 @@ fi
 # A fix can require recovery. An unannotated break stays visible without a verdict.
 write_file .changes/unreleased/zebrad-Fixed-1.yaml 'project: zebrad
 kind: Fixed
-body: Fixed Testnet synchronization.
+body: |-
+  Fixed Testnet synchronization.
+
+  ```toml
+  [network]
+  network = "Testnet"
+  ```
+
+  - Check the network before restarting.
 custom:
   Impact: before
   Setup: Testnet nodes with finalized fork blocks
@@ -185,6 +193,16 @@ assert_contains "$notes" '### Check before upgrading'
 assert_contains "$notes" '- Removed the old RPC endpoint.'
 assert_contains "$notes" '### Change setup first'
 assert_contains "$notes" '- If your Testnet node finalized a fork block, resync or restore a verified snapshot before serving requests.'
+diff -u - <(sed -n '/^- Fixed Testnet synchronization\.$/,/^  - Check the network/p' "${fixture}/${notes}") <<'DETAIL'
+- Fixed Testnet synchronization.
+
+  ```toml
+  [network]
+  network = "Testnet"
+  ```
+
+  - Check the network before restarting.
+DETAIL
 test -f "${fixture}/.changes/rc/1.1.0-rc.0/zebrad-Fixed-1.yaml"
 test ! -f "${fixture}/.changes/unreleased/zebrad-Fixed-1.yaml"
 commit_fixture 'batch the release candidate'

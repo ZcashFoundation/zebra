@@ -5,6 +5,7 @@ import argparse
 import html
 from collections import defaultdict
 from pathlib import Path
+from textwrap import indent
 
 import release_changes
 
@@ -12,16 +13,20 @@ REPO = "https://github.com/ZcashFoundation/zebra"
 INSTALL = "[replace your `zebrad` binary or Docker image](https://zebra.zfnd.org/user/install.html)"
 
 
+def crate_links(releases):
+    return [
+        f"[`{name}`]({REPO}/blob/{name}-v{tag}/{name}/CHANGELOG.md)"
+        for name, tag in releases
+        if name != "zebrad"
+    ]
+
+
 def links(version, previous, releases):
     parts = [f"[Full changelog]({REPO}/blob/v{version}/CHANGELOG.md)"]
     if previous:
         span = f"{previous}...v{version}"
         parts.append(f"[All commits (`{span}`)]({REPO}/compare/{span})")
-    crates = [
-        f"[`{name}`]({REPO}/blob/{name}-v{tag}/{name}/CHANGELOG.md)"
-        for name, tag in releases
-        if name != "zebrad"
-    ]
+    crates = crate_links(releases)
     if 0 < len(crates) <= 2:
         parts.append("**Rust crates** " + ", ".join(crates))
     return " · ".join(parts)
@@ -31,7 +36,23 @@ def cell(value):
     return value.replace("|", r"\|")
 
 
-def impact_table(rows, before, complete):
+def setup_rows(decisions):
+    rows = defaultdict(list)
+    before = set()
+    for impact, change in decisions:
+        if impact not in release_changes.IMPACTS:
+            continue
+        setup = change["Custom"]["Setup"]
+        rows[setup].append(release_changes.summary(change))
+        if impact == "before":
+            before.add(setup)
+    return rows, before
+
+
+def impact_table(decisions, complete):
+    rows, before = setup_rows(decisions)
+    if not rows:
+        return []
     lines = [
         "## Impact by role",
         "",
@@ -64,52 +85,53 @@ def drop_in_message(previous, version, changes):
     ]
 
 
-def instructions(actions):
+def bullet(body):
+    # Keep continuation lines inside the list item, including fenced examples.
+    return "- " + indent(body.strip("\n"), "  ").removeprefix("  ")
+
+
+def bullet_section(heading, entries):
+    if not entries:
+        return []
+    return [heading, "", *map(bullet, entries), ""]
+
+
+def instructions(decisions):
     headings = {key: title for key, (_, title) in release_changes.IMPACTS.items()}
     headings["check"] = "Check before upgrading"
-    lines = ["## What you need to do", ""]
+    groups = defaultdict(list)
+    for impact, change in decisions:
+        if impact in headings:
+            step = change["Custom"].get("Action") or change["Body"]
+            groups[impact].append(step)
+
+    lines = []
     for key, title in headings.items():
-        if steps := actions.get(key):
-            lines.extend([f"### {title}", ""])
-            lines.extend(f"- {step}" for step in dict.fromkeys(steps))
-            lines.append("")
+        lines.extend(bullet_section(f"### {title}", dict.fromkeys(groups[key])))
     return lines
 
 
 def operator_steps(changes, previous, version):
-    rows = defaultdict(list)
-    before = set()
-    actions = defaultdict(list)
-    complete = True
-    for change in changes:
-        meta = change["Custom"]
-        impact = release_changes.impact_for(change)
-        if impact in release_changes.IMPACTS:
-            rows[meta["Setup"]].append(release_changes.summary(change))
-            actions[impact].append(meta["Action"])
-        if impact == "before":
-            before.add(meta["Setup"])
-        if impact == "check":
-            actions[impact].append(meta.get("Action") or change["Body"])
-        if impact in {None, "check"}:
-            complete = False
-
-    if not actions:
+    decisions = [(release_changes.impact_for(c), c) for c in changes]
+    complete = all(impact not in {None, "check"} for impact, _ in decisions)
+    steps = instructions(decisions)
+    if not steps:
         return drop_in_message(previous, version, changes) if complete else []
-    table = impact_table(rows, before, complete) if rows else []
-    return table + instructions(actions)
+    return [*impact_table(decisions, complete), "## What you need to do", "", *steps]
+
+
+def notices(changes, lead):
+    messages = [release_changes.notice_for(c) for c in changes]
+    if any(c["Kind"] == "Security" for c in changes):
+        messages.append("Upgrade promptly for the security fixes in this release.")
+    return dict.fromkeys(m for m in messages if m and m != lead)
 
 
 def alerts(version, changes, lead):
-    kinds = {c["Kind"] for c in changes}
-    messages = [release_changes.notice_for(c) for c in changes]
-    if "Security" in kinds:
-        messages.append("Upgrade promptly for the security fixes in this release.")
-
-    lines = ["> [!CAUTION]" if kinds & release_changes.URGENT else "> [!IMPORTANT]"]
-    for message in dict.fromkeys(messages):
-        if message and message != lead:
-            lines.extend([f"> {message}", ">"])
+    urgent = any(c["Kind"] in release_changes.URGENT for c in changes)
+    lines = ["> [!CAUTION]" if urgent else "> [!IMPORTANT]"]
+    for message in notices(changes, lead):
+        lines.extend([f"> {message}", ">"])
     return [*lines, f"> {release_changes.support(version)}", ""]
 
 
@@ -128,6 +150,18 @@ def upgrade_path(previous, changes):
     return ["**Upgrade path**", "", advice, ""]
 
 
+def details(title, entries):
+    return [
+        "",
+        "<details>",
+        f"<summary><strong>{html.escape(title)} ({len(entries)})</strong></summary>",
+        "",
+        *map(bullet, entries),
+        "",
+        "</details>",
+    ]
+
+
 def full_changelog(changes):
     groups = defaultdict(list)
     for change in changes:
@@ -136,25 +170,21 @@ def full_changelog(changes):
     lines = ["## Full changelog"]
     for key, title in release_changes.AREAS.items():
         if entries := groups.get(key):
-            lines.extend(
-                [
-                    "",
-                    "<details>",
-                    f"<summary><strong>{html.escape(title)} ({len(entries)})</strong></summary>",
-                    "",
-                ]
-            )
-            lines.extend(f"- {body}" for body in entries)
-            lines.extend(["", "</details>"])
+            lines.extend(details(title, entries))
     return lines
 
 
-def render(version, previous, changes, releases):
+def current_changes(changes):
     # Only setup and integration instructions carry over to stable. In
     # particular, release candidates have their own deadlines and cutoffs.
     current = [c for c in changes if Path(c["Filename"]).parent.name == "unreleased"]
     if not current:
         raise SystemExit("No pending zebrad fragments to preview.")
+    return current
+
+
+def render(version, previous, changes, releases):
+    current = current_changes(changes)
     if previous == "v0.0.0":
         previous = ""
     lead, notable = release_changes.highlights(current)
@@ -162,8 +192,7 @@ def render(version, previous, changes, releases):
     lines.extend(alerts(version, current, lead))
     lines.extend(upgrade_path(previous, current))
     lines.extend(operator_steps(changes, previous, version))
-    if notable:
-        lines.extend(["## Notable changes", "", *(f"- {h}" for h in notable), ""])
+    lines.extend(bullet_section("## Notable changes", notable))
     lines.extend(full_changelog(current))
     return "\n".join(lines) + "\n"
 

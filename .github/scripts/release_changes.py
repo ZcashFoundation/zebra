@@ -46,7 +46,6 @@ def collect(version):
         output = subprocess.check_output(args, text=True)
     previous, changes = json.loads(output.split("\n", 2)[1])
     for change in changes or []:
-        change["Body"] = line(change["Body"])
         change["Custom"] = {k: line(v) for k, v in (change["Custom"] or {}).items()}
     return previous, changes or []
 
@@ -71,7 +70,8 @@ def support(version):
 
 def summary(change):
     # Omit trailing PR links from the decision table and introductory text.
-    return re.sub(r"\s*\(\[#\d+\]\([^)]+\)\)$", "", change["Body"])
+    first_paragraph = change["Body"].partition("\n\n")[0]
+    return re.sub(r"\s*\(\[#\d+\]\([^)]+\)\)$", "", line(first_paragraph))
 
 
 def impact_for(change):
