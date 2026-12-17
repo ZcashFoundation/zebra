@@ -107,6 +107,14 @@ The indexer gRPC server applies these limits to each client connection:
   and `MempoolChange` subscriptions. Further subscription calls fail with
   `RESOURCE_EXHAUSTED` until an existing subscription ends. Open more
   connections if you need more subscriptions.
+- **Block ranges:** up to `8` active `GetBlockRange` streams, and `16` across all
+  connections. Further calls fail with `RESOURCE_EXHAUSTED`. After 60 seconds of
+  backpressure, because the client isn't reading fast enough, a stream loses its
+  server-wide slot and ends with `DEADLINE_EXCEEDED`: resume from the height after the last
+  block received. It still counts towards the connection's limit until the client
+  reads to its end or cancels it. A client that takes a block at least every 60
+  seconds keeps its slot. Streams on one connection share its flow-control window,
+  so unread streams can stall the others. `GetBlockRange` is unstable, and can change in the next release.
 - **Request size:** encoded request messages larger than 16 KiB are rejected
   with `OUT_OF_RANGE` before the request is processed.
 

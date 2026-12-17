@@ -1015,3 +1015,36 @@ fn address_tx_ids_limit_spans_finalized_and_non_finalized_blocks() -> Result<()>
 
     Ok(())
 }
+
+/// `raw_blocks_by_height_range` returns at most `MAX_RAW_BLOCKS_RESULTS` blocks, whatever the
+/// caller asks for.
+#[test]
+fn raw_blocks_by_height_range_caps_the_block_count() {
+    use crate::{
+        tests::{setup::new_state_with_mainnet_genesis, FakeChainHelper},
+        CheckpointVerifiedBlock, MAX_RAW_BLOCKS_BYTES, MAX_RAW_BLOCKS_RESULTS,
+    };
+
+    let _init_guard = zebra_test::init();
+    let (mut state, _, _) = new_state_with_mainnet_genesis();
+    let mut block: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .expect("block should deserialize");
+    for _ in 0..=MAX_RAW_BLOCKS_RESULTS {
+        state
+            .commit_finalized_direct(
+                CheckpointVerifiedBlock::from(block.clone()).into(),
+                None,
+                "test",
+            )
+            .expect("the fake child extends the finalized tip");
+        block = block.make_fake_child();
+    }
+
+    for count in [MAX_RAW_BLOCKS_RESULTS, MAX_RAW_BLOCKS_RESULTS + 1, u32::MAX] {
+        let blocks =
+            read::raw_blocks_by_height_range(&state.db, Height(0), count, MAX_RAW_BLOCKS_BYTES)
+                .expect("the blocks are stored");
+        assert_eq!(blocks.len(), MAX_RAW_BLOCKS_RESULTS as usize);
+    }
+}

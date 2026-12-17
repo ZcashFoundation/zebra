@@ -538,6 +538,10 @@ pub enum ReadResponse {
     /// Response to [`ReadRequest::RawBlock`] with the specified serialized block.
     RawBlock(Option<SerializedBlock>),
 
+    /// Response to [`ReadRequest::RawBlocksByHeightRange`] with each block's height and raw Zcash
+    /// consensus serialization, in ascending height order.
+    RawBlocks(Vec<(block::Height, SerializedBlock)>),
+
     /// Response to [`ReadRequest::SpentOutputs`] with the outputs spent by the
     /// non-coinbase legacy and post-quantum inputs of the specified block, keyed by the spending
     /// [`OutPoint`](transparent::OutPoint), or `None` if the block was not found.
@@ -811,6 +815,7 @@ impl TryFrom<ReadResponse> for Response {
             ReadResponse::UsageInfo(_)
             | ReadResponse::TipPoolValues { .. }
             | ReadResponse::BlockInfo(_)
+            | ReadResponse::RawBlocks(_)
             | ReadResponse::TransactionIdsForBlock(_)
             | ReadResponse::RawBlock(_)
             | ReadResponse::RawTransaction(_)
