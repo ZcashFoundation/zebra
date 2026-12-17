@@ -425,6 +425,8 @@ impl Service<zebra_state::ReadRequest> for MockReadState {
             }
             R::UsageInfo => Ok(Resp::UsageInfo(0)),
             R::SolutionRate { .. } => Ok(Resp::SolutionRate(None)),
+            // An Err here would end `getinfo` and `getblockchaininfo` early.
+            R::BestChainNextDifficulty => Ok(Resp::BestChainNextDifficulty(None)),
             R::TipBlockSize => Ok(Resp::TipBlockSize(None)),
             R::BestChainBlockHash(_) => Ok(Resp::BlockHash(None)),
             R::BlockInfo(_) => Ok(Resp::BlockInfo(None)),
@@ -435,11 +437,11 @@ impl Service<zebra_state::ReadRequest> for MockReadState {
             R::SaplingSubtrees { .. } => Ok(Resp::SaplingSubtrees(Default::default())),
             R::OrchardSubtrees { .. } => Ok(Resp::OrchardSubtrees(Default::default())),
             // Fall through for variants that need non-trivial Ok payloads.
-            // NOTE: TipPoolValues / ChainInfo are deliberately NOT mocked Ok —
+            // NOTE: TipPoolValues is deliberately NOT mocked Ok —
             // `get_blockchain_info` already falls back to genesis defaults on
-            // their Err (methods.rs Err arm) and `chain_tip_difficulty` returns
-            // Ok by default, so the formatter is already fully covered; a mock
-            // Ok there would only swap which trivial arm runs. SaplingTree /
+            // its Err (methods.rs Err arm), so the formatter is already fully
+            // covered; a mock Ok there would only swap which trivial arm runs.
+            // SaplingTree /
             // BlockHeader need a `Block(Some(..))` first (the handler gates on a
             // block lookup), which would require fabricating an internally
             // consistent Arc<Block> across every Block-consuming handler — high

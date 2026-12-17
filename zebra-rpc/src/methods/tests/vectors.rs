@@ -116,6 +116,59 @@ async fn rpc_getinfo() {
     assert!(rpc_tx_queue_task_result.is_none());
 }
 
+/// `getinfo` and `getblockchaininfo` report a failed difficulty read instead of a made-up value.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_info_methods_return_difficulty_errors() {
+    let _init_guard = zebra_test::init();
+
+    let mut read_state: MockService<_, _, _, BoxError> =
+        MockService::build().for_unit_tests();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(MockService::build().for_unit_tests::<_, _, BoxError>(), 1),
+        Buffer::new(MockService::build().for_unit_tests::<_, _, BoxError>(), 1),
+        Buffer::new(read_state.clone(), 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let info = tokio::spawn({
+        let rpc = rpc.clone();
+        async move { rpc.get_info().await }
+    });
+    read_state
+        .expect_request(ReadRequest::BestChainNextDifficulty)
+        .await
+        .respond_error("headers are incomplete".into());
+    let error = info.await.unwrap().expect_err("the read failed");
+    assert!(error.message().contains("headers are incomplete"));
+
+    let info = tokio::spawn(async move { rpc.get_blockchain_info().await });
+    read_state
+        .expect_request(ReadRequest::UsageInfo)
+        .await
+        .respond(ReadResponse::UsageInfo(0));
+    read_state
+        .expect_request(ReadRequest::TipPoolValues)
+        .await
+        .respond_error("no tip".into());
+    read_state
+        .expect_request(ReadRequest::BestChainNextDifficulty)
+        .await
+        .respond_error("headers are incomplete".into());
+    let error = info.await.unwrap().expect_err("the read failed");
+    assert!(error.message().contains("headers are incomplete"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_getdeprecationinfo() {
     let _init_guard = zebra_test::init();
@@ -7581,12 +7634,16 @@ async fn rpc_getblockchaininfo_on_read_only_secondary() {
     // Open a persistent primary state and wait for the version file before opening the secondary.
     let mut primary = zebra_state::FinalizedState::new(&config, &Mainnet)
         .expect("opening persistent primary state succeeds");
-    while zebra_state::state_database_format_version_on_disk(&config, &Mainnet)
-        .expect("reading version file succeeds")
-        .is_none()
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while zebra_state::state_database_format_version_on_disk(&config, &Mainnet)
+            .expect("reading version file succeeds")
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the version file is written");
 
     // Open the read-only secondary while the primary is still empty.
     let (secondary_read_state, secondary_db, _non_finalized_sender) =
