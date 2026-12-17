@@ -39,9 +39,9 @@ struct FinalizedRoots {
 /// that the blocks from the closure height changed the tree to.
 ///
 /// It keeps those roots of the finalized blocks in memory: one root of 32 bytes for each block
-/// from the closure height that has Orchard pool actions. The first lookup after a start reads
-/// them from the finalized state, and later lookups read the ones finalized since. The set stops
-/// growing if a network upgrade stops appending to the Orchard tree, as the draft ZIP allows.
+/// from the closure height that has Orchard pool actions. A node reads them from the finalized
+/// state when it starts, and each lookup reads the ones finalized since. The set stops growing
+/// if a network upgrade stops appending to the Orchard tree, as the draft ZIP allows.
 #[derive(Clone, Debug)]
 pub(crate) struct OrchardAnchorClosure {
     /// The first height at which the Orchard pool is closed to note creation.
@@ -124,6 +124,32 @@ impl OrchardAnchorClosure {
             return is_known_root;
         }
 
+        is_known_root || self.read_finalized_roots(db, up_to, tip).contains(root)
+    }
+
+    /// Reads the roots of the finalized blocks in `db` from the closure height into the shared
+    /// roots. A node does this once when it starts, so that the first lookup, in a block commit
+    /// or a mempool request, doesn't read them all.
+    pub(crate) fn load_finalized_roots(&self, db: &ZebraDb) {
+        let Some(tip) = db.finalized_tip_height().filter(|tip| *tip >= self.height) else {
+            return;
+        };
+
+        let up_to = self.finalized_roots.borrow().up_to;
+        if up_to < Some(tip) {
+            self.read_finalized_roots(db, up_to, tip);
+        }
+    }
+
+    /// Reads the roots that the finalized blocks in `db` above `up_to`, or from the closure
+    /// height, up to `tip` changed the Orchard tree to. Adds them to the shared roots, and
+    /// returns them.
+    fn read_finalized_roots(
+        &self,
+        db: &ZebraDb,
+        up_to: Option<Height>,
+        tip: Height,
+    ) -> Vec<orchard::tree::Root> {
         // The finalized state stores a tree only at the heights where it changed.
         let from = up_to
             .and_then(|up_to| up_to.next().ok())
@@ -132,19 +158,24 @@ impl OrchardAnchorClosure {
             .orchard_tree_by_height_range(from..=tip)
             .map(|(_, tree)| tree.root())
             .collect();
-        let is_new_root = new_roots.contains(root);
 
         // Another clone can have read further in the meantime. The shared roots never go back,
         // so they have every root below `from`, and adding a root again changes nothing.
         self.finalized_roots.send_if_modified(|known| {
             let is_further = known.up_to < Some(tip);
             if is_further {
-                known.roots.extend(new_roots);
+                known.roots.extend(new_roots.iter().copied());
                 known.up_to = Some(tip);
             }
             is_further
         });
 
-        is_known_root || is_new_root
+        new_roots
+    }
+
+    /// Returns the finalized height that the shared roots are complete up to.
+    #[cfg(test)]
+    pub(crate) fn finalized_roots_read_up_to(&self) -> Option<Height> {
+        self.finalized_roots.borrow().up_to
     }
 }

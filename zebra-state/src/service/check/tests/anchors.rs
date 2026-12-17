@@ -623,6 +623,18 @@ async fn check_orchard_anchors_after_closure_height(closure_height: zebra_chain:
             );
         }
     }
+
+    // A node that starts with these finalized blocks reads their roots before its first lookup.
+    let restarted = OrchardAnchorClosure::new(&closed).expect("the pool has a closure height");
+    assert_eq!(restarted.finalized_roots_read_up_to(), None);
+    restarted.load_finalized_roots(&db);
+    assert_eq!(restarted.finalized_roots_read_up_to(), Some(Height(4)));
+    for anchor in [root_3, root_4] {
+        assert!(restarted.rejects(&db, None, &anchor));
+    }
+    for anchor in [empty_root, root_1] {
+        assert!(!restarted.rejects(&db, None, &anchor));
+    }
 }
 
 /// The rule on Orchard anchors reads the roots of the chain that a block extends. Two chains

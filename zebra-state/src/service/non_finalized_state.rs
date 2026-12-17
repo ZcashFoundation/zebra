@@ -13,6 +13,7 @@ use indexmap::IndexMap;
 use tokio::sync::watch;
 use zebra_chain::{
     block::{self, Block, Hash, Height},
+    diagnostic::task::WaitForPanics,
     parameters::{Network, ShieldedPoolFreezes},
     sprout::{self},
     transparent,
@@ -241,6 +242,14 @@ impl NonFinalizedState {
     ) {
         self.orchard_anchor_closure =
             check::anchors::OrchardAnchorClosure::new(&shielded_pool_freezes);
+        // Read the Orchard roots of the finalized blocks from the closure height now, so that
+        // the first check of an Orchard anchor doesn't wait for them.
+        if let Some(closure) = self.orchard_anchor_closure.clone() {
+            let db = finalized_state.clone();
+            tokio::task::spawn_blocking(move || closure.load_finalized_roots(&db))
+                .wait_for_panics()
+                .await;
+        }
 
         let with_watch_channel = |non_finalized_state: NonFinalizedState| {
             let (sender, receiver) = watch::channel(non_finalized_state.clone());
