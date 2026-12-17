@@ -20,8 +20,10 @@ jobs:
     # obvious team cases: it reports private org members as CONTRIBUTOR, so the step checks access too.
     if: >-
       github.event.sender.type != 'Bot' &&
-      !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
-                github.event.issue.author_association || github.event.pull_request.author_association)
+      !contains(
+        fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
+        github.event.issue.author_association || github.event.pull_request.author_association
+      )
     runs-on: ubuntu-26.04
     permissions:
       issues: write

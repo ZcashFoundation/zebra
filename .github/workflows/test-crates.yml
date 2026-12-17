@@ -46,7 +46,12 @@ jobs:
             && vars.CI_FAST_RUNNER || '' }}
       # Edits report the checks as skipped for `main`, whose merge queue reruns them.
       # `next` has no queue, so edits there, such as a retarget, rerun the filter.
-      test_crates: ${{ github.event.action == 'edited' && github.base_ref != 'next' && 'false' || steps.filter.outputs.test_crates || 'true' }}
+      test_crates: >-
+        ${{
+          github.event.action == 'edited' && github.base_ref != 'next' && 'false' ||
+          steps.filter.outputs.test_crates ||
+          'true'
+        }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
