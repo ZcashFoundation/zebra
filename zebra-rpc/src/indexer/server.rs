@@ -29,18 +29,18 @@ use crate::{indexer::indexer_server::IndexerServer, server::OPENED_RPC_ENDPOINT_
 
 /// Maximum concurrent HTTP/2 streams per connection.
 ///
-/// Matches hyper's HTTP/2 default so single-connection indexers can pipeline
-/// concurrent `GetBlock` requests alongside long-lived change streams.
+/// Lets single-connection indexers pipeline concurrent `GetBlock` requests
+/// alongside long-lived change streams.
 ///
 /// Paired with [`MAX_DECODING_MESSAGE_SIZE`], this bounds the encoded request
 /// messages one connection can have buffered for decoding at
-/// `200 * 16 KiB = 3.125 MiB`, down from `20 * 4 MiB = 80 MiB` under tonic's
+/// `64 * 16 KiB = 1 MiB`, down from `20 * 4 MiB = 80 MiB` under tonic's
 /// default 4 MiB decode cap. The bound covers incoming request payloads only. It
 /// excludes decoded request objects, state reads, and outgoing response buffers,
 /// such as unary `GetBlock` responses held while the client's HTTP/2 receive
 /// window is zero. It is also per connection, and the server does not limit the
 /// number of connections.
-pub(super) const MAX_CONCURRENT_STREAMS: u32 = 200;
+pub(super) const MAX_CONCURRENT_STREAMS: u32 = 64;
 
 /// Maximum active streaming subscriptions (`ChainTipChange`, `NonFinalizedStateChange`,
 /// and `MempoolChange`) on each indexer gRPC connection.

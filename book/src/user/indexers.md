@@ -101,7 +101,7 @@ A transaction that entered and left during a gap may never appear.
 
 The indexer gRPC server applies these limits to each client connection:
 
-- **HTTP/2 streams:** up to `200` concurrent streams, so a client can pipeline
+- **HTTP/2 streams:** up to `64` concurrent streams, so a client can pipeline
   many `GetBlock` requests on one connection.
 - **Subscriptions:** up to `20` active `ChainTipChange`, `NonFinalizedStateChange`,
   and `MempoolChange` subscriptions. Further subscription calls fail with
