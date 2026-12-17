@@ -149,6 +149,7 @@ pub fn raw_blocks_by_height_range(
         }
         match db.serialized_block(height.into()) {
             Ok(Some(block)) => {
+                // A `usize` length always fits in a `u64` on the platforms Zebra supports.
                 bytes += block.as_ref().len() as u64;
                 blocks.push((height, block));
             }

@@ -393,15 +393,17 @@ pub mod indexer_client {
         ///
         /// Before streaming, the server rejects a range whose end is below its start,
         /// or a height above the maximum block height, with `INVALID_ARGUMENT`. It
-        /// rejects a start above the finalized tip with `NOT_FOUND`, and a stream over
-        /// the limits below with `RESOURCE_EXHAUSTED`.
+        /// rejects a start above the finalized tip, or any start if there is no
+        /// finalized tip yet, with `NOT_FOUND`, and a stream over the limits below
+        /// with `RESOURCE_EXHAUSTED`.
         ///
         /// The stream ends early, after the blocks before it, with
         /// `FAILED_PRECONDITION` at a block whose body is not stored, or with
-        /// `DATA_LOSS` at any other missing or corrupt block. Both name the height,
-        /// and retrying won't help.
+        /// `DATA_LOSS` at a block that is otherwise missing from the finalized state,
+        /// or corrupt. Both name the height, and retrying won't help.
         ///
-        /// It ends with `UNAVAILABLE` if the state cannot be read yet, with
+        /// It ends with `UNAVAILABLE` if the state cannot be read yet, such as a block
+        /// that a secondary database can't see until it catches up, with
         /// `INTERNAL` if the server fails, and with `DEADLINE_EXCEEDED` if the server
         /// waits 60 seconds to queue a block, because the client isn't reading fast
         /// enough. The blocks already received are contiguous, so resume from the
@@ -560,15 +562,17 @@ pub mod indexer_server {
         ///
         /// Before streaming, the server rejects a range whose end is below its start,
         /// or a height above the maximum block height, with `INVALID_ARGUMENT`. It
-        /// rejects a start above the finalized tip with `NOT_FOUND`, and a stream over
-        /// the limits below with `RESOURCE_EXHAUSTED`.
+        /// rejects a start above the finalized tip, or any start if there is no
+        /// finalized tip yet, with `NOT_FOUND`, and a stream over the limits below
+        /// with `RESOURCE_EXHAUSTED`.
         ///
         /// The stream ends early, after the blocks before it, with
         /// `FAILED_PRECONDITION` at a block whose body is not stored, or with
-        /// `DATA_LOSS` at any other missing or corrupt block. Both name the height,
-        /// and retrying won't help.
+        /// `DATA_LOSS` at a block that is otherwise missing from the finalized state,
+        /// or corrupt. Both name the height, and retrying won't help.
         ///
-        /// It ends with `UNAVAILABLE` if the state cannot be read yet, with
+        /// It ends with `UNAVAILABLE` if the state cannot be read yet, such as a block
+        /// that a secondary database can't see until it catches up, with
         /// `INTERNAL` if the server fails, and with `DEADLINE_EXCEEDED` if the server
         /// waits 60 seconds to queue a block, because the client isn't reading fast
         /// enough. The blocks already received are contiguous, so resume from the

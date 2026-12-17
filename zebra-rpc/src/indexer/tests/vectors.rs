@@ -394,7 +394,11 @@ async fn test_get_block_range(
     let finalized_tip = |tip: Option<u32>| {
         ReadResponse::Tip(tip.map(|height| (Height(height), block::Hash([0; 32]))))
     };
-    for (start_height, tip) in [(3, Some(2)), (Height::MAX.0, Some(2)), (0, None)] {
+    for (start_height, tip, message) in [
+        (3, Some(2), "above the finalized tip"),
+        (Height::MAX.0, Some(2), "above the finalized tip"),
+        (0, None, "no finalized tip yet"),
+    ] {
         let mut client = client.clone();
         let (response, ()) = tokio::join!(
             client.get_block_range(BlockRangeRequest {
@@ -410,6 +414,7 @@ async fn test_get_block_range(
         );
         let status = response.expect_err("a range above the finalized tip should be rejected");
         assert_eq!(status.code(), tonic::Code::NotFound);
+        assert!(status.message().contains(message), "{status:?}");
     }
 
     let blocks: Vec<(Height, SerializedBlock)> = [

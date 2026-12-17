@@ -504,11 +504,14 @@ where
                     )));
                 }
             };
-            let Some(finalized_tip) = finalized_tip.filter(|tip| start <= *tip) else {
+            let Some(finalized_tip) = finalized_tip else {
+                return Err(Status::not_found("there is no finalized tip yet"));
+            };
+            if start > finalized_tip {
                 return Err(Status::not_found(format!(
                     "start height {start_height} is above the finalized tip"
                 )));
-            };
+            }
             let end = end.min(finalized_tip);
 
             let stream = block_range_stream(
