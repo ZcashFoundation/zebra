@@ -35,11 +35,33 @@ permissions:
   contents: read
 
 jobs:
+  # Environment-scoped variables are only visible after the environment is
+  # applied, so the GCP check has to run in a step rather than a job-level `if`.
+  check-gcp:
+    name: Check GCP configuration
+    runs-on: ubuntu-26.04
+    environment: dev
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - name: Check for GCP credentials
+        id: check
+        env:
+          GCP_WIF: ${{ vars.GCP_WIF }}
+        run: |
+          if [[ -z "${GCP_WIF}" ]]; then
+            echo "::notice::GCP_WIF is not configured; skipping resource cleanup."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
   delete-resources:
     name: Delete old GCP resources
     # Runs for any ZcashFoundation repository with GCP configured, so private
     # repositories that run stateful tests can clean up their own resources.
-    if: github.repository_owner == 'ZcashFoundation' && vars.GCP_WIF != ''
+    needs: check-gcp
+    if: needs.check-gcp.outputs.configured == 'true'
     runs-on: ubuntu-26.04
     permissions:
       contents: read
