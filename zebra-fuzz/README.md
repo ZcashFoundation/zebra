@@ -20,7 +20,9 @@ zebra-fuzz/
     ├── Cargo.toml
     ├── fuzz_targets/        # 16 targets, one file each
     ├── dicts/               # libFuzzer dictionaries, named <target>.dict
+    ├── src/                 # oracles shared by targets, with unit tests
     ├── seed_gen.rs          # helper binary, not a fuzz target
+    ├── nu8_seed_gen.rs      # helper binary, not a fuzz target
     └── corpus/              # runtime corpus, git-ignored
 ```
 
@@ -83,6 +85,7 @@ semver guarantee.
 | `jsonrpsee_envelope_fuzz` | Raw JSON-RPC envelope deserialization via `RpcModule::raw_json_request` |
 | `v6_transaction_fuzz` | NU6.3 v6 transaction wire decode ↔ encode round-trip |
 | `v6_transaction_semantic_fuzz` | The parsed v6 transaction driven through accessors and consensus structure checks |
+| `v7_transaction_fuzz` | ZIP 248 (V7): Zebra's V7 framer against `zcash_primitives`' parser, parse-time checks against the V7 consensus rules, round-trip canonicality, and the `SigHasher` position mapping. Digests come from `zcash_primitives` itself, so this target can't detect a disagreement with another ZIP 248 implementation |
 | `ironwood_value_balance_codec_fuzz` | `ValueBalance` on-disk state record codec, which grew a 48-byte form under NU6.3 |
 
 Only panics, aborts, and broken invariants are bugs. Parser errors on malformed
@@ -205,3 +208,18 @@ from the repository root with a fresh output directory. The generator reports
 written and skipped candidates and exits unsuccessfully if any candidate is
 skipped. On failure, discard the partial output and fix the rejected candidates
 before publishing the corpus.
+
+## Generating NU8 seeds
+
+Run `cargo run --manifest-path zebra-fuzz/fuzz/Cargo.toml --bin generate_nu8_seeds -- <output_dir>`
+from the repository root with a fresh output directory. It writes each NU8
+target's seeds to `<output_dir>/<target>/`. The seeds are deterministic, so two
+runs write identical files, and every V7 seed must pass the `v7_transaction_fuzz`
+oracle before it is written. The generator exits unsuccessfully if any candidate
+is skipped; discard the partial output in that case.
+
+## Oracles with unit tests
+
+Newer targets keep their checks in `fuzz/src/`, a library that the fuzz
+binaries share, so that the checks have unit tests:
+`cargo test -p zebra-fuzz-targets --lib`.
