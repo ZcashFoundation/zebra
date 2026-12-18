@@ -253,7 +253,10 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     (Nu7, ConsensusBranchId(0x77190ad9)),
     // ZIP 280, matching zcash_protocol's `BranchId::Nu8`.
     (Nu8, ConsensusBranchId(0x42e13092)),
-    // TODO(NU9): add NU9's consensus branch ID once a ZIP assigns it.
+    // TODO(NU9): replace this placeholder with the consensus branch ID a ZIP assigns. It matches
+    // Zakura's provisional NU9 branch ID (`zakura-protocol` 8.0.0-alpha.2), so test networks with
+    // both nodes agree.
+    (Nu9, ConsensusBranchId(0x3d9f4c21)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
 ];

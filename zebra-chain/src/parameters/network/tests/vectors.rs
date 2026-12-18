@@ -102,7 +102,7 @@ fn activates_network_upgrades_correctly() {
     let network = testnet::Parameters::build()
         .with_slow_start_interval(Height(0))
         .with_activation_heights(ConfiguredActivationHeights {
-            nu8: Some(expected_activation_height),
+            nu9: Some(expected_activation_height),
             ..Default::default()
         })
         .expect("failed to set activation heights")
@@ -120,11 +120,7 @@ fn activates_network_upgrades_correctly() {
         "activation height for all networks after Genesis and BeforeOverwinter should match NU5 activation height"
     );
 
-    // NU9 can't be configured until it has a branch ID, so it has no activation height here.
-    for nu in NetworkUpgrade::iter()
-        .skip(1)
-        .filter(|nu| *nu <= NetworkUpgrade::Nu8)
-    {
+    for nu in NetworkUpgrade::iter().skip(1) {
         let activation_height = nu
             .activation_height(&network)
             .expect("must return an activation height");
@@ -324,17 +320,25 @@ fn activation_order_is_checked_before_coalescing_heights() {
     ));
 }
 
-/// NU9 follows NU8, has no consensus branch ID yet, and can't be scheduled on any network.
+/// NU9 follows NU8 with a placeholder branch ID, is unscheduled on public networks, and can be
+/// scheduled on Regtest.
 #[test]
-fn nu9_is_unscheduled_without_a_branch_id() {
+fn nu9_placeholder_branch_id_and_configured_activation() {
+    use crate::parameters::ConsensusBranchId;
     use NetworkUpgrade::*;
 
     let _init_guard = zebra_test::init();
 
+    // TODO(NU9): check the branch ID a ZIP assigns instead of this placeholder.
+    let branch_id = Nu9.branch_id().expect("NU9 has a placeholder branch ID");
+    // Zakura's provisional NU9 branch ID.
+    assert_eq!(u32::from(branch_id), 0x3d9f_4c21);
+    assert_eq!(
+        NetworkUpgrade::try_from(0x3d9f_4c21).expect("the branch ID is in the list"),
+        Nu9
+    );
     assert_eq!(Nu8.next_upgrade(), Some(Nu9));
     assert_eq!(Nu9.previous_upgrade(), Some(Nu8));
-    // TODO(NU9): check NU9's branch ID once a ZIP assigns it.
-    assert_eq!(Nu9.branch_id(), None);
 
     for network in test_networks::all_kinds() {
         assert_eq!(Nu9.activation_height(&network), None, "{network}");
@@ -344,16 +348,14 @@ fn nu9_is_unscheduled_without_a_branch_id() {
         serde_json::from_str(r#"{ "NU8": 10, "NU9": 20 }"#).expect("valid activation heights");
     assert_eq!(activation_heights.nu9, Some(20));
 
-    let missing_branch_id = Err(ParametersBuilderError::MissingBranchId { upgrade: Nu9 });
+    let regtest = test_networks::with_activations(activation_heights);
+    let nu9_height = Height(20);
+    assert_eq!(Nu9.activation_height(&regtest), Some(nu9_height));
+    assert_eq!(NetworkUpgrade::current(&regtest, nu9_height), Nu9);
+    assert_eq!(NetworkUpgrade::current(&regtest, Height(19)), Nu8);
     assert_eq!(
-        testnet::Parameters::build()
-            .with_activation_heights(activation_heights)
-            .map(|_| ()),
-        missing_branch_id,
-    );
-    assert_eq!(
-        testnet::Parameters::new_regtest(activation_heights.into()).map(|_| ()),
-        missing_branch_id,
+        ConsensusBranchId::current(&regtest, nu9_height),
+        Some(branch_id)
     );
 
     assert_eq!(Nu9.target_spacing(), Nu8.target_spacing());
@@ -379,10 +381,9 @@ fn activation_heights_need_a_branch_id() {
         Ok(())
     );
 
-    // Every upgrade in this build up to NU8 has a branch ID, so each one can be configured.
-    // TODO(NU9): include NU9 once it has a branch ID.
+    // Every upgrade in this build has a branch ID, so each one can be configured.
     let branch_ids = NetworkUpgrade::branch_id_list();
-    for upgrade in NetworkUpgrade::iter().filter(|upgrade| *upgrade <= NetworkUpgrade::Nu8) {
+    for upgrade in NetworkUpgrade::iter() {
         assert_eq!(check_branch_id(upgrade, &branch_ids), Ok(()), "{upgrade}");
     }
 }
