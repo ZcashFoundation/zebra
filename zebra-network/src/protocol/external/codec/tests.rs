@@ -3,6 +3,7 @@
 use super::*;
 
 mod compact;
+mod crawler;
 mod decode_metrics;
 
 mod vectors;
