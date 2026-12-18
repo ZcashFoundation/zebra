@@ -627,6 +627,13 @@ impl NonFinalizedState {
         let Some(chain) = self.find_chain(|chain| chain.contains_block_hash(block_hash)) else {
             return Err(InvalidateError::BlockNotFound(block_hash));
         };
+        // Other chains can hold the block too, with other blocks above it.
+        let dropped_hashes: Vec<_> = self
+            .chain_set
+            .iter()
+            .filter(|chain| chain.contains_block_hash(block_hash))
+            .flat_map(|chain| chain.blocks.values().map(|block| block.hash))
+            .collect();
 
         let invalidated_blocks = if chain.non_finalized_root_hash() == block_hash {
             if self.chain_set.len() == 1 {
@@ -653,11 +660,11 @@ impl NonFinalizedState {
             invalidated_blocks
         };
 
-        // The state service must stop treating these blocks as sent. Otherwise it answers that it
-        // has a copy of them for as long as they are above the finalized tip, and a block that
-        // arrives again is called a duplicate, not a block that was invalidated.
-        self.evicted_block_hashes
-            .extend(invalidated_blocks.iter().map(|block| block.hash));
+        // The state service must stop treating the dropped blocks as sent. Otherwise it answers
+        // that it has a copy of them for as long as they are above the finalized tip, and a block
+        // that arrives again is called a duplicate, not a block that was invalidated.
+        // `take_evicted_block_hashes()` leaves out the ones that a chain still has.
+        self.evicted_block_hashes.extend(dropped_hashes);
 
         // TODO: Allow for invalidating multiple block hashes at a given height (#9552).
         self.invalidated_blocks.insert(

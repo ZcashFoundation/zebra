@@ -1,6 +1,6 @@
 //! Fixed test vectors for the non-finalized state.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use zebra_chain::{
     amount::{Amount, NonNegative},
@@ -495,6 +495,42 @@ fn invalidating_same_height_fork_tips_is_idempotent() {
     assert!(best_chain.contains_block_hash(block1.hash()));
     assert!(!best_chain.contains_block_hash(block2a.hash()));
     assert!(!best_chain.contains_block_hash(block2b.hash()));
+}
+
+/// Invalidating a block that two chains share drops both chains from that block up. The blocks of
+/// both are reported, so the state service can download and commit any of them again.
+#[test]
+fn invalidating_a_shared_block_reports_the_blocks_of_every_dropped_chain() {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let block1: Arc<Block> = Arc::new(network.test_block(653599, 583999).unwrap());
+    let block2 = block1.make_fake_child().set_work(10);
+    let block3a = block2.make_fake_child().set_work(10);
+    let block3b = block2.make_fake_child().set_work(11);
+
+    let (mut state, finalized_state) = new_invalidate_test_state(&network);
+
+    state
+        .commit_new_chain(block1.clone().prepare(), &finalized_state)
+        .expect("the root block commits to an empty non-finalized state");
+    for block in [&block2, &block3a, &block3b] {
+        state
+            .commit_block(block.clone().prepare(), &finalized_state)
+            .expect("the block extends or forks the chain");
+    }
+    state.take_evicted_block_hashes();
+
+    state
+        .invalidate_block(block2.hash())
+        .expect("a block above the root is invalidated");
+
+    let evicted: HashSet<_> = state.take_evicted_block_hashes().into_iter().collect();
+    assert_eq!(
+        evicted,
+        HashSet::from([block2.hash(), block3a.hash(), block3b.hash()])
+    );
+    assert!(state.any_chain_contains(&block1.hash()));
 }
 
 /// Regression test: invalidating a block at or below the height where its chain last forked must
