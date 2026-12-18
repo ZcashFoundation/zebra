@@ -138,11 +138,13 @@ A client that answers pings also has to keep taking its responses. If the server
 has response data to send but the client's HTTP/2 flow-control window stays full,
 so that it can't send any response data on the connection for 90 seconds, the
 server closes the connection. Cancelling calls doesn't restart the wait, even if
-you cancel all of them. Slow readers and quiet subscriptions are not affected,
-and neither is an idle reflection stream that hasn't sent anything yet. Once
-part of a reflection response is sent and the rest is blocked by a full window,
-the same 90-second limit applies. If your
-indexer can pause for that long, be ready to reconnect. Until it is closed, a
+you cancel all of them. Quiet subscriptions are not affected, and neither is an
+idle reflection stream that hasn't sent anything yet. Once part of a reflection
+response is sent and the rest is blocked by a full window, the same 90-second
+limit applies. Slow readers are not affected if they make room in the window at
+least every 90 seconds. Some clients only do that after reading half of it, which
+takes about 6 KB/s with a 1 MiB window. If your indexer can pause for that long,
+be ready to reconnect. Until it is closed, a
 connection can hold about 128 MB of unread `GetBlock` responses in memory, or
 about 4 GB for all `32`. Read or cancel every call.
 
