@@ -1,35 +1,8 @@
 #!/usr/bin/env bash
 #
-# Finalizes the long end-to-end tests that zfnd-deploy-integration-tests-gcp.yml launched
-# and handed over. zfnd-e2e-long-test-finalize.yml runs it every 30 minutes.
-#
-# A handed-over test runs on an instance labelled `long-test=true` that carries `e2e-*`
-# metadata, written by the `Hand ... over to the finalize workflow` step. For each one:
-#
-#   - Still starting (no `e2e-container-id` yet), or launched by a run that follows the test
-#     itself: left alone.
-#   - Container still running: left alone.
-#   - Container exited 0: saves the cached state image when the test saves to disk, starts the
-#     lightwalletd sync when `e2e-trigger-lwd-sync` asks for it, then deletes the instance and
-#     its disks.
-#   - Container exited non-zero, or the instance stopped after its 5-day `--max-run-duration`:
-#     collects diagnostics, reports the failure in the `ci-fail/main` issue, and deletes the
-#     instance. A stopped instance keeps its state disk for inspection, and the daily cleanup
-#     in zfnd-delete-gcp-resources.yml deletes it later.
-#
-# Every step that must not happen twice records itself in the instance metadata first, so a
-# poll that fails part way through can be retried by the next poll. When saving a passed
-# test's disk keeps failing, the instance is reported as an infrastructure failure after
-# MAX_FINALIZE_ATTEMPTS polls, and deleted with its state disk kept.
-#
-# Inputs, as environment variables:
-#   GCP_PROJECT        Optional. The project to search, instead of gcloud's default.
-#   GH_TOKEN           A token that can open issues and dispatch tests-e2e.yml.
-#   GITHUB_REPOSITORY, GITHUB_SERVER_URL, GITHUB_RUN_ID, GITHUB_STEP_SUMMARY
-#                      Set by GitHub Actions.
-#
-# Exits 1 when a test failed and is not allowed to, or when an instance could not be
-# finalized, and 0 otherwise.
+# Polls and finalizes long end-to-end test instances (`long-test=true` with `e2e-*` metadata).
+# Idempotency state is recorded in instance metadata before retries so partial runs can resume safely.
+# Exits 1 if any disallowed test failed or finalization failed after retries.
 
 set -uo pipefail
 
@@ -42,8 +15,7 @@ if [ ! -f "${HOME}/.ssh/google_compute_engine" ] && command -v ssh-keygen >/dev/
 fi
 
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# An instance gets its `e2e-container-id` a few minutes after it is created, once the
-# container is running. Before then it is starting, not stuck.
+# Wait for e2e-container-id to be written during VM startup before treating a VM as unhanded-over.
 STARTUP_GRACE_SECONDS=900
 MAX_FINALIZE_ATTEMPTS=3
 E2E_WORKFLOW_FILE=tests-e2e.yml
@@ -57,25 +29,21 @@ if [[ -z "${PROJECT}" ]]; then
   exit 1
 fi
 
-# The instance being finalized, as gcloud JSON, and the fields every function uses.
 INSTANCE_JSON=""
 NAME=""
 ZONE=""
 
-# Prints the instance's metadata value for key $1, or nothing when it is missing.
 meta() {
   jq -r --arg key "$1" '[.metadata.items // [] | .[] | select(.key == $key) | .value][0] // ""' \
     <<< "${INSTANCE_JSON}"
 }
 
-# Sets instance metadata key $1 to the value $2.
 set_meta() {
   gcloud compute instances add-metadata "${NAME}" --project "${PROJECT}" --zone "${ZONE}" \
     --metadata="$1=$2" < /dev/null
 }
 
-# Runs a command on the instance with a fresh SSH key that gcloud writes only to this
-# instance's metadata (the instance blocks project-wide keys) and that expires after an hour.
+# Instance blocks project-wide SSH keys, so use a per-instance key expiring after 1h.
 instance_ssh() {
   gcloud compute ssh "${NAME}" \
     --project "${PROJECT}" \
@@ -88,7 +56,6 @@ instance_ssh() {
     --command="$1" < /dev/null
 }
 
-# Deletes the instance. `$1` is `all` to delete its state disk too, or `keep-data` to keep it.
 delete_instance() {
   local disks_flag="--delete-disks=all"
   [[ "$1" == "keep-data" ]] && disks_flag="--keep-disks=data"
@@ -100,14 +67,11 @@ delete_instance() {
   fi
 }
 
-# Adds a row to the job summary.
 summary_row() {
   echo "| \`${NAME}\` | ${E2E_TEST_ID:-unknown} | $1 |" >> "${SUMMARY}"
 }
 
-# Opens or updates the failure issue, like the `failure-issue` job in tests-e2e.yml: one open
-# issue per label, and later failures become comments on it. `$1` is `test` or `infra`, and
-# `$2` the issue body.
+# One open issue per failure label; subsequent failures append comments.
 report_issue() {
   local kind="$1" body="$2" label title number
   if [[ "${kind}" == "test" ]]; then
@@ -118,7 +82,7 @@ report_issue() {
     title="${E2E_LAUNCH_REF} branch CI infrastructure failed: ${E2E_LAUNCH_EVENT} in ${E2E_WORKFLOW_NAME}"
   fi
 
-  # tests-e2e.yml leaves pull request failures to the pull request's checks.
+  # Pull request failures are reported on the PR's checks instead of opening an issue.
   if [[ "${E2E_LAUNCH_EVENT}" == "pull_request" ]]; then
     echo "Not opening an issue for a test launched by a pull request"
     return 0
@@ -138,7 +102,6 @@ report_issue() {
   fi
 }
 
-# Prints the body of a failure issue. `$1` is the result, and `$2` optional diagnostics.
 issue_body() {
   local result="$1" diagnostics="${2:-}"
   cat << EOF
@@ -153,16 +116,14 @@ The \`${E2E_TEST_ID}\` long end-to-end test did not finish cleanly, after the ru
 | Finalized by | ${FINALIZE_RUN_URL} |
 EOF
   if [[ -n "${diagnostics}" ]]; then
-    # An issue body is limited to 65536 characters. The backticks are a Markdown code fence.
+    # GitHub issue bodies cap at 65536 characters.
     # shellcheck disable=SC2016
     printf '\n<details><summary>Diagnostics</summary>\n\n```\n%s\n```\n\n</details>\n' \
       "$(tail -c 50000 <<< "${diagnostics}")"
   fi
 }
 
-# Collects instance-level diagnostics for a failed test, like the `Show debug logs` step in
-# zfnd-deploy-integration-tests-gcp.yml. The kernel log and journal are bounded to their last
-# lines; the OOM grep covers the whole kernel log.
+# Grep the full kernel log for OOM kills; tail the rest to bound issue size.
 collect_diagnostics() {
   instance_ssh "
     echo '== Kernel OOM kills';
@@ -178,8 +139,6 @@ collect_diagnostics() {
   " 2>&1
 }
 
-# Handles a test that failed: `$1` describes how, and `$2` is `all` or `keep-data` (see
-# delete_instance).
 finalize_failed_test() {
   local result="$1" disks="$2" diagnostics=""
 
@@ -209,9 +168,7 @@ finalize_failed_test() {
   return 1
 }
 
-# Records a failure to finalize a test that passed. Retries at the next poll until
-# MAX_FINALIZE_ATTEMPTS, then reports it and deletes the instance, keeping its state disk so
-# the image can still be created by hand.
+# Retry until MAX_FINALIZE_ATTEMPTS, then delete the VM while keeping its state disk for manual image creation.
 finalize_error() {
   local problem="$1" attempts
   attempts=$(( $(meta e2e-finalize-attempts || true) + 1 ))
@@ -232,10 +189,9 @@ finalize_error() {
   return 1
 }
 
-# Handles a test that passed.
 finalize_passed_test() {
   local image_file image
-  # Set when an earlier poll saved the image but could not finish.
+  # Skip image creation if an earlier poll already saved it.
   image=$(meta e2e-image-created)
 
   if [[ "${E2E_SAVES_TO_DISK}" == "true" || "${E2E_FORCE_SAVE_TO_DISK}" == "true" ]] \
@@ -267,7 +223,7 @@ finalize_passed_test() {
       return
     fi
     echo "::endgroup::"
-    # `skipped` when the disk was not far enough ahead of the one the test started from.
+    # Record 'skipped' when unchanged so retries do not re-run image creation.
     image=$(cat "${image_file}")
     image="${image:-skipped}"
     if ! set_meta e2e-image-created "${image}"; then
@@ -290,7 +246,6 @@ finalize_passed_test() {
   delete_instance all
 }
 
-# Finalizes the instance in INSTANCE_JSON if its test has ended.
 finalize_instance() {
   local created age state running exit_code oom_killed
 
@@ -302,7 +257,7 @@ finalize_instance() {
 
   E2E_CONTAINER_ID=$(meta e2e-container-id)
   E2E_TEST_ID=$(meta e2e-test-id)
-  # The container id goes into remote commands, so it must be exactly what docker prints.
+  # Validate 64-hex container ID before interpolating into remote shell commands.
   if [[ -n "${E2E_CONTAINER_ID}" && ! "${E2E_CONTAINER_ID}" =~ ^[0-9a-f]{64}$ ]]; then
     echo "::error::${NAME} has an invalid e2e-container-id, so it is left alone: ${E2E_CONTAINER_ID}"
     summary_row "**invalid metadata**"
@@ -313,8 +268,7 @@ finalize_instance() {
       echo "${NAME} is still starting"
       summary_row "starting"
     else
-      # A test launched before tests were handed over is followed by its own job, and a
-      # launch that failed half way is deleted by its run or by the daily cleanup.
+      # Unhanded-over VMs are either short tests watched by their own job or aborted launches left for cleanup.
       echo "${NAME} was not handed over to this workflow, so it is left alone"
       summary_row "not handed over"
     fi
@@ -346,7 +300,7 @@ finalize_instance() {
   case "${STATUS}" in
     RUNNING) ;;
     TERMINATED | STOPPED | SUSPENDED)
-      # The 5-day `--max-run-duration` stopped the instance before the test finished.
+      # Instance hit max-run-duration before finishing; keep the data disk for inspection until daily cleanup.
       finalize_failed_test "the instance was ${STATUS} after $(( age / 3600 ))h, before the test finished" keep-data
       return
       ;;
@@ -402,7 +356,7 @@ fi
 } >> "${SUMMARY}"
 
 EXIT_STATUS=0
-# Indexed rather than piped into `while read`, so nothing in the loop can consume the list.
+# Indexed loop avoids subshell variable scoping and stdin collisions.
 for (( i = 0; i < COUNT; i++ )); do
   INSTANCE_JSON=$(jq -c ".[${i}]" <<< "${INSTANCES}")
   finalize_instance || EXIT_STATUS=1

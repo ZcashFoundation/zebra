@@ -150,16 +150,16 @@ External pull requests from forks and unconfigured forks always use `ubuntu-26.0
 
 #### GCP Test Instances
 
-End-to-end tests run on GCP instances that the jobs create, not on the runners. The jobs run on
-GitHub-hosted runners, authenticate with workload identity, and reach the instances over SSH with a
-key that each job generates and that expires after an hour, so no GCP secret is stored in GitHub.
+End-to-end tests run on GCP instances created by the workflow jobs rather than on the GitHub Actions
+runners themselves. Jobs run on GitHub-hosted runners, authenticate with workload identity, and
+connect over SSH using ephemeral per-job keys, so no GCP secret is stored in GitHub.
 
-- **Short tests** (readers) are followed by their job until they finish, which takes at most 3 hours.
-- **Long tests** (the builders' full syncs) run for hours or days. Their job only launches them and
-  hands them over with `e2e-*` instance metadata. [`zfnd-e2e-long-test-finalize.yml`](zfnd-e2e-long-test-finalize.yml)
-  checks them every 30 minutes, saves the disk image when one passes, reports a failure in the
-  `ci-fail/main` issue, and deletes the instance. An instance stops itself after 5 days.
-  Their logs are in Cloud Logging, linked from the launching job's summary and from any failure issue.
+- **Short tests** are monitored directly by their launching job until completion.
+- **Long tests** (such as full syncs) run for hours or days. Their launching job hands them over to
+  [`zfnd-e2e-long-test-finalize.yml`](zfnd-e2e-long-test-finalize.yml), which periodically polls
+  running instances, saves cached state images on success, reports failures via `ci-fail/main`
+  issues, and deletes finished or timed-out instances. Logs are streamed to Cloud Logging and linked
+  from the launching job summary and any failure issue.
 
 ### 5. Rust build caching
 

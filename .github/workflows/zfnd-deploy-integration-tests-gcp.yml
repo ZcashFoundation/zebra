@@ -221,24 +221,10 @@ jobs:
       disk_suffix: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && inputs.disk_suffix || '' }}
       test_id: ${{ inputs.test_id }}
 
-  # Launch the test on a GCP instance.
-  #
-  # A short test is followed here: show all the test logs, follow the logs of the test we
-  # just launched until it finishes, then check the result of the test. The job times out
-  # after 3 hours.
-  #
-  # A long test (`inputs.is_long_test`) runs for days, longer than a GitHub-hosted job can
-  # wait. This job only launches it and hands it over: it writes everything the rest of this
-  # workflow would need onto the instance as `e2e-*` metadata, and returns.
-  # zfnd-e2e-long-test-finalize.yml then checks the instance every 30 minutes, saves the
-  # cached state image when the test passes, reports a failure, and deletes the instance.
-  # The instance stops itself after 5 days (`--max-run-duration`), so a hung test can't run
-  # forever.
-  #
-  # SSH uses no stored key. Each `gcloud compute ssh` or `scp` call uses a key generated on the
-  # runner, which gcloud writes to this instance's metadata only, because the instance blocks
-  # project-wide keys, and which expires after an hour. Concurrent tests therefore never race
-  # on the project's metadata.
+  # Launch the test on a GCP instance. Short tests wait for completion here; long tests
+  # (`is_long_test`) hand over `e2e-*` instance metadata to zfnd-e2e-long-test-finalize.yml
+  # and return. Ephemeral per-run SSH keys and `block-project-ssh-keys=true` avoid
+  # project-metadata races across concurrent runs.
   test-result:
     name: Run ${{ inputs.test_id }} test
     runs-on: ubuntu-26.04
@@ -252,8 +238,7 @@ jobs:
       state_version: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && needs.get-disk-name.outputs.state_version || '' }}
       container_id: ${{ steps.find-container.outputs.CONTAINER_ID }}
       instance_zone: ${{ steps.create-instance.outputs.instance_zone }}
-      # `true` once a long test belongs to zfnd-e2e-long-test-finalize.yml, so
-      # `delete-instance` must leave its instance alone.
+      # True once zfnd-e2e-long-test-finalize.yml owns the test, so `delete-instance` skips it.
       handed_over: ${{ steps.in-flight.outputs.found == 'true' || steps.hand-over.outputs.handed_over == 'true' }}
     env:
       CACHED_DISK_NAME: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && needs.get-disk-name.outputs.cached_disk_name || '' }}
@@ -301,14 +286,8 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db #v3.0.1
 
-      # Launch at most one copy of each long test per network.
-      #
-      # A long test outlives the run that launched it, so the builder's `concurrency` group in
-      # tests-e2e.yml no longer serializes it: without this check, every `main` push while a
-      # disk is missing would start another multi-day sync on a large instance. It also keeps a
-      # re-run from launching a second copy of its own test.
-      #
-      # When the new run asked for a lightwalletd sync, it is added to the test in flight.
+      # Long tests outlive the workflow run's concurrency group, so guard against duplicate
+      # in-flight instances per network across pushes or re-runs.
       - name: Check for a ${{ inputs.test_id }} test already in flight
         id: in-flight
         if: ${{ inputs.is_long_test }}
@@ -383,9 +362,7 @@ jobs:
           IS_LONG_TEST: ${{ inputs.is_long_test }}
         run: |
 
-          # A long test is followed by zfnd-e2e-long-test-finalize.yml rather than by a job, so
-          # the instance bounds its own run time: after 5 days it stops, keeping the state disk
-          # for inspection, and the finalize workflow reports it as a failure.
+          # Stop (rather than delete) on timeout so the disk stays intact for inspection and finalization.
           LONG_TEST_PARAMS=""
           if [[ "${IS_LONG_TEST}" == "true" ]]; then
             LONG_TEST_PARAMS="--max-run-duration=5d --instance-termination-action=STOP"
@@ -438,8 +415,7 @@ jobs:
             # DISK_ATTACH_PARAMS, CONTAINER_MOUNT_DISKS and LONG_TEST_PARAMS each expand to
             # zero or more separate gcloud arguments, so they are deliberately left unquoted.
             #
-            # `block-project-ssh-keys=true` makes `gcloud compute ssh` write its per-job key to
-            # this instance's metadata instead of the project's.
+            # `block-project-ssh-keys=true` scopes per-job SSH keys to instance metadata, avoiding project-metadata races.
             # shellcheck disable=SC2086
             gcloud compute instances create-with-container "${INSTANCE_NAME}" \
             --machine-type ${{ inputs.is_long_test && vars.GCP_LARGE_MACHINE || vars.GCP_SMALL_MACHINE }} \
@@ -547,17 +523,9 @@ jobs:
           echo "Found running container after ${SECONDS}s: ${CONTAINER_ID}"
           echo "CONTAINER_ID=${CONTAINER_ID}" >> "$GITHUB_OUTPUT"
 
-      # Hand a long test over to zfnd-e2e-long-test-finalize.yml.
-      #
-      # The finalize workflow runs from another run, branch and commit, so it gets everything
-      # this workflow would have used from the instance's `e2e-*` metadata. Metadata, unlike
-      # labels, takes arbitrary strings such as `height_grep_text` and URLs; the `long-test=true`
-      # label stays the way to find the instances. Each value is written from a file, so a
-      # comma or `=` in it can't split the `--metadata` list. Empty values are left out, and the
-      # finalize workflow reads a missing key as empty.
-      #
-      # `e2e-container-id` goes in the same call as the rest: the finalize workflow only takes
-      # over an instance that has it.
+      # Write `e2e-*` metadata for zfnd-e2e-long-test-finalize.yml.
+      # Uses `--metadata-from-file` so `,` or `=` in values (regexes, URLs) cannot split the list,
+      # and sets `e2e-container-id` in the same call since finalization treats it as the handover marker.
       - name: Hand ${{ inputs.test_id }} over to the finalize workflow
         id: hand-over
         if: ${{ inputs.is_long_test && steps.in-flight.outputs.found != 'true' }}
@@ -584,17 +552,16 @@ jobs:
           E2E_TRIGGER_LWD_SYNC: ${{ inputs.trigger_lwd_sync }}
           E2E_LAUNCH_RUN_URL: ${{ format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
           E2E_LAUNCH_SHA: ${{ github.sha }}
-          # The branch to dispatch the lightwalletd sync on, and to name in a failure issue.
+          # Branch for follow-up dispatches and failure reports.
           E2E_LAUNCH_REF: ${{ github.head_ref || github.ref_name }}
           E2E_LAUNCH_EVENT: ${{ github.event_name }}
-          # The image name and labels use the launching run's slugs, not the finalize run's.
+          # Image name and labels must use the launching run's slugs, not the finalize run's.
           E2E_REF_SLUG_URL: ${{ env.GITHUB_REF_SLUG_URL }}
           E2E_REF_POINT_SLUG_URL: ${{ env.GITHUB_REF_POINT_SLUG_URL }}
         run: |
           PROJECT="${GCP_PROJECT:-$(gcloud config get-value project)}"
           INSTANCE_ID=$(gcloud compute instances describe "${INSTANCE_NAME}" --zone "${GCP_ZONE}" --format='value(id)')
-          # The instance id, unlike its name, is never reused, and its logs stay queryable after
-          # the instance is deleted.
+          # Instance ID is never reused and its logs remain queryable after instance deletion.
           LOGS_QUERY="resource.type=\"gce_instance\" AND resource.labels.instance_id=\"${INSTANCE_ID}\""
           E2E_LOGS_URL="https://console.cloud.google.com/logs/query;query=$(jq -rn --arg q "${LOGS_QUERY}" '$q | @uri');duration=P7D?project=${PROJECT}"
 
@@ -604,7 +571,6 @@ jobs:
           for VAR in $(compgen -v E2E_); do
             VALUE="${!VAR}"
             [ -n "${VALUE}" ] || continue
-            # E2E_HEIGHT_GREP_TEXT -> e2e-height-grep-text
             KEY=$(tr '[:upper:]_' '[:lower:]-' <<< "${VAR}")
             printf '%s' "${VALUE}" > "${METADATA_DIR}/${KEY}"
             FILES+=("${KEY}=${METADATA_DIR}/${KEY}")
@@ -642,9 +608,8 @@ jobs:
       # The `failure-issue` job in tests-e2e.yml finds this step by its
       # `Result of ` name prefix to tell a failed test from a failed setup step.
       #
-      # `ssh` exits 255 when it cannot connect or loses the connection, and the remote command
-      # only exits 0 or 1. On 255 the test result is unknown, so this step passes and the next
-      # step fails the job, which reports it as an infrastructure failure.
+      # SSH exits 255 on connection loss; pass here so the next step fails as an infra error
+      # instead of misclassifying an unknown test result as a test failure.
       - name: Result of ${{ inputs.test_id }} test
         id: test-status
         if: ${{ !inputs.is_long_test }}
@@ -852,11 +817,8 @@ jobs:
           path: "*-checkpoints.txt"
           retention-days: 30
 
-  # Create a state image from the instance's state disk, if requested by the caller.
-  #
-  # A long test saves its disk from zfnd-e2e-long-test-finalize.yml instead, when it finishes.
-  # Both run scripts/gcp-create-state-image.sh, which explains how images are named and when
-  # an update is skipped.
+  # Create a state image from the instance's state disk (short tests only; long tests save
+  # their disk via zfnd-e2e-long-test-finalize.yml). Both use scripts/gcp-create-state-image.sh.
   create-state-image:
     name: Create ${{ inputs.test_id }} cached state image
     runs-on: ubuntu-26.04
@@ -901,9 +863,6 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db #v3.0.1
 
-      # Bound here rather than expanded inline in the script: a `${{ }}` expansion is
-      # substituted before the shell parses the line, so a value containing shell
-      # metacharacters would escape its quoting context.
       - name: Create image from state disk
         env:
           INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
@@ -937,8 +896,7 @@ jobs:
     # upload-checkpoint-artifact is included to prevent the instance from being deleted
     # before checkpoint data is extracted from the container logs.
     #
-    # A long test handed over to zfnd-e2e-long-test-finalize.yml keeps running after this run,
-    # and that workflow deletes its instance. A long test that failed to launch is deleted here.
+    # Handed-over long tests are deleted by zfnd-e2e-long-test-finalize.yml; delete failed launches here.
     if: ${{ always() && needs.test-result.outputs.handed_over != 'true' }}
     continue-on-error: true
     permissions:

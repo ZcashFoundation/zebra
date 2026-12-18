@@ -1,13 +1,12 @@
 # Runs the `e2e` test tier: tests that build or read a real chain disk.
 #
 # Builders save a new chain disk, and each builder module holds one test, so each builder
-# module has one job. A builder syncs for hours or days, so its job only launches the sync:
-# zfnd-e2e-long-test-finalize.yml saves the disk when the sync finishes, and reports a
-# failure. Readers start from a disk a builder saved in an earlier run. `list-tests` lists the
-# reader modules with `cargo nextest list`, and each reader job runs one test per matrix
-# entry, on its own copy of the disk. A new test in an existing module gets its own job
-# without a workflow edit. A new module needs a job here and an entry in
-# .github/scripts/e2e-jobs.py, or `list-tests` fails.
+# module has one job. A builder only launches the sync; zfnd-e2e-long-test-finalize.yml
+# saves the disk and reports failures once it finishes. Readers start from a disk saved in
+# an earlier run. `list-tests` lists the reader modules with `cargo nextest list`, and each
+# reader job runs one test per matrix entry, on its own copy of the disk. A new test in an
+# existing module gets its own job without a workflow edit. A new module needs a job here
+# and an entry in .github/scripts/e2e-jobs.py, or `list-tests` fails.
 name: End-to-End Tests
 
 # Ensures that only one workflow task will run at a time. Previous builds, if
@@ -231,11 +230,7 @@ jobs:
     with:
       network: Testnet
 
-  # Builders
-  #
-  # Each builder launches a long test and returns once it is running. The disk it saves
-  # appears when zfnd-e2e-long-test-finalize.yml finishes the test, after this run ends, so
-  # no job in this run waits for a builder's disk.
+  # Builders (launch-only; disks are saved asynchronously by zfnd-e2e-long-test-finalize.yml)
 
   # Saves a checkpoint disk for the selected network.
   #
@@ -269,10 +264,7 @@ jobs:
   #
   # Runs on schedule, when there is no tip disk for the state version in constants.rs or its
   # upgradable previous version, and in Mainnet runs with `run-full-sync`.
-  #
-  # When this run also needs a lightwalletd cache disk, `trigger_lwd_sync` makes the finalize
-  # workflow start `mainnet-lwd-cache-builder` on the new tip disk once it is saved, with a
-  # `run-lwd-sync` run of this workflow.
+  # `trigger_lwd_sync` tells the finalize workflow to dispatch `run-lwd-sync` once saved.
   mainnet-tip-builder:
     name: Mainnet tip disk
     needs: [build, list-tests, get-available-disks]
@@ -291,7 +283,7 @@ jobs:
       test_variables: "ZEBRA_NETWORK__NETWORK=Mainnet,NEXTEST_PROFILE=e2e,NEXTEST_FILTER=test(/^e2e::mainnet::build::tip::/)"
       network: Mainnet
       is_long_test: true
-      # The same condition as `mainnet-lwd-cache-builder`, which can't run in this run.
+      # Mirrors `mainnet-lwd-cache-builder` eligibility when the tip sync runs asynchronously here.
       trigger_lwd_sync: ${{ (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && (github.event_name == 'schedule' || !fromJSON(needs.get-available-disks.outputs.lwd_tip_disk) || inputs.run-lwd-sync) || false }}
       needs_zebra_state: false
       saves_to_disk: true
@@ -328,9 +320,7 @@ jobs:
   # Saves a lightwalletd cache disk, starting lightwalletd with an empty cache on the Mainnet tip disk.
   #
   # Runs on schedule, when there is no lightwalletd disk, and in Mainnet runs with `run-lwd-sync`,
-  # but only on a tip disk that already exists. When `mainnet-tip-builder` launched a new full
-  # sync in this run, it starts this sync from the finalize workflow instead, once the new tip
-  # disk is saved (see `trigger_lwd_sync`).
+  # provided a tip disk already exists (otherwise `mainnet-tip-builder` triggers it via `trigger_lwd_sync`).
   mainnet-lwd-cache-builder:
     name: Mainnet lightwalletd cache disk
     needs: [build, mainnet-tip-builder, get-available-disks]
@@ -361,9 +351,7 @@ jobs:
   # Each reader job runs one test per matrix entry, on its own copy of the disk. Readers
   # skip in runs that only build disks: `regenerate-disks`, `run-full-sync`, and `run-lwd-sync`.
   #
-  # Readers run only on a disk that existed when this run started. A builder in this run saves
-  # its disk after the run ends, so readers don't wait for it: when the disk is missing they
-  # skip, and the next run reads the new disk.
+  # Readers only use disks that already exist at run start (builders finalize asynchronously).
 
   checkpoint-readers:
     name: ${{ matrix.test }}
@@ -461,8 +449,8 @@ jobs:
       height_grep_text: current_height.*=.*Height.*\(
       allow_failure: true
 
-  # Reports a failed run as one of two kinds, each with its own dedup issue (a long test that
-  # fails after its builder launched it is reported by zfnd-e2e-long-test-finalize.yml):
+  # Reports a failed run as one of two kinds, each with its own dedup issue (long-test
+  # failures after launch are reported by zfnd-e2e-long-test-finalize.yml):
   #   - `test`: a test ran and failed, or hung until the job timed out. `main` may be broken.
   #   - `infra`: no test failed, but the run did: the image build, a GCP instance or disk that
   #     could not be created, a container that never started, or a failure after the test

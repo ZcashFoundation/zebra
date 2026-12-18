@@ -1,18 +1,6 @@
-# Finishes the long end-to-end tests: the full syncs that save the checkpoint, tip, and
-# lightwalletd disks.
-#
-# These tests run for hours or days, longer than a GitHub-hosted job can wait, so
-# zfnd-deploy-integration-tests-gcp.yml only launches them and hands them over by writing
-# `e2e-*` metadata onto the test instance. Every 30 minutes this workflow checks each
-# handed-over instance, and when its test has ended it:
-#   - saves the cached state image if the test passed, with the same script the short tests use,
-#   - starts the lightwalletd sync on a new Mainnet tip disk when the launching run asked for it,
-#   - reports a failed or timed-out test in the same `ci-fail/main` issue as tests-e2e.yml, and
-#   - deletes the instance.
-# scripts/gcp-finalize-long-tests.sh has the details.
-#
-# It uses no stored secrets: GCP access is by workload identity, SSH keys are generated per run
-# and expire after an hour, and issues and the lightwalletd sync use the job's GITHUB_TOKEN.
+# Polls and finalizes long end-to-end tests launched by zfnd-deploy-integration-tests-gcp.yml
+# (state image creation, follow-up lightwalletd sync dispatch, failure reporting, and cleanup).
+# See scripts/gcp-finalize-long-tests.sh for details.
 name: Finalize long end-to-end tests
 
 on:
@@ -27,8 +15,7 @@ on:
         required: false
         default: dev
 
-# Two polls must never finalize the same instance at once. A poll that is still saving an
-# image makes the next one wait rather than cancelling it.
+# Serialize polls without cancelling an active run that may be saving an image.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -39,23 +26,18 @@ permissions:
 jobs:
   finalize:
     name: Finalize long end-to-end tests
-    # The same backend check as the `gate` job in tests-e2e.yml, so a fork without its own GCP
-    # setup doesn't fail every scheduled poll.
+    # Skip in forks without GCP setup so scheduled polls don't fail; matches `gate` in tests-e2e.yml.
     if: ${{ (vars.E2E_BACKEND || (github.repository == 'ZcashFoundation/zebra' && 'gcp')) == 'gcp' }}
     runs-on: ubuntu-26.04
-    # Saving a 400 GB state disk as an image can take half an hour, and several tests can end
-    # between two polls.
+    # Accommodate saving large state images for multiple tests ending between polls.
     timeout-minutes: 180
-    # The test instances of every environment share the GCP project that the `dev`
-    # credentials reach, as in zfnd-delete-gcp-resources.yml.
+    # Test instances across environments share the GCP project reached by `dev` credentials.
     environment: ${{ inputs.environment || 'dev' }}
     permissions:
       contents: read
       id-token: write
-      # Opens or comments on the failure issue.
-      issues: write
-      # Dispatches tests-e2e.yml for the lightwalletd sync on a new Mainnet tip disk.
-      actions: write
+      issues: write # Failure reporting
+      actions: write # Dispatches follow-up lightwalletd sync
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
