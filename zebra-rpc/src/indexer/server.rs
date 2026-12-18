@@ -504,6 +504,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for IndexerConnection<S> {
         // h2 reads until there is nothing left to read whenever it isn't waiting to write, so this
         // is polled whenever the write timeout isn't running.
         if this.poll_response_stall(cx).is_ready() {
+            tracing::info!(
+                timeout = ?RESPONSE_STALL_TIMEOUT,
+                "closing an indexer gRPC connection: the client took no response data"
+            );
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "the client didn't take any response data in time",
