@@ -629,11 +629,16 @@ async fn check_orchard_anchors_after_closure_height(closure_height: zebra_chain:
     assert_eq!(restarted.finalized_roots_read_up_to(), None);
     restarted.load_finalized_roots(&db);
     assert_eq!(restarted.finalized_roots_read_up_to(), Some(Height(4)));
+    let below_closure = closure_height
+        .previous()
+        .expect("the closure height is above the genesis block");
     for anchor in [root_3, root_4] {
-        assert!(restarted.rejects(&db, None, &anchor));
+        assert!(restarted.rejects(&db, None, Height(5), &anchor));
+        // The rule doesn't apply to a transaction in a block below the closure height.
+        assert!(!restarted.rejects(&db, None, below_closure, &anchor));
     }
     for anchor in [empty_root, root_1] {
-        assert!(!restarted.rejects(&db, None, &anchor));
+        assert!(!restarted.rejects(&db, None, Height(5), &anchor));
     }
 }
 

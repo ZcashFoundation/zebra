@@ -1380,8 +1380,8 @@ fn orchard_roots_from_the_closure_are_read_after_checkpoint_sync() -> Result<()>
         .expect("the finalized state has the block")
         .root();
     assert_ne!(root, empty_root);
-    assert!(closure.rejects(read_state.db(), None, &root));
-    assert!(!closure.rejects(read_state.db(), None, &empty_root));
+    assert!(closure.rejects(read_state.db(), None, Height(10), &root));
+    assert!(!closure.rejects(read_state.db(), None, Height(10), &empty_root));
 
     Ok(())
 }

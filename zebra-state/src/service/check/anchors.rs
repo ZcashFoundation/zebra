@@ -26,8 +26,9 @@ pub(crate) use closure::OrchardAnchorClosure;
 /// the `parent_chain` or `finalized_state`.
 ///
 /// `orchard_closure` is the rule on Orchard anchors of the note creation closure, if the Orchard
-/// pool has a closure height. From the closure height, the Orchard anchor must also be the final
-/// treestate of a block below that height.
+/// pool has a closure height, with the height of the block that the transaction is in, or of the
+/// next block for a transaction that isn't mined. From the closure height, the Orchard anchor
+/// must also be the final treestate of a block below that height.
 #[tracing::instrument(
     level = "trace",
     skip(finalized_state, parent_chain, transaction, orchard_closure)
@@ -39,7 +40,7 @@ fn sapling_orchard_anchors_refer_to_final_treestates(
     transaction_hash: TransactionHash,
     tx_index_in_block: Option<usize>,
     height: Option<Height>,
-    orchard_closure: Option<&OrchardAnchorClosure>,
+    orchard_closure: Option<(&OrchardAnchorClosure, Height)>,
 ) -> Result<(), ValidateContextError> {
     // Sapling Spends
     //
@@ -123,8 +124,8 @@ fn sapling_orchard_anchors_refer_to_final_treestates(
 
         // Soft fork: from the note creation closure height of the Orchard pool, the anchor is
         // the final Orchard treestate of a block below that height.
-        if let Some(closure) = orchard_closure {
-            if closure.rejects(finalized_state, parent_chain, &anchor) {
+        if let Some((closure, mined_height)) = orchard_closure {
+            if closure.rejects(finalized_state, parent_chain, mined_height, &anchor) {
                 return Err(
                     ValidateContextError::OrchardAnchorAfterNoteCreationClosure {
                         anchor,
@@ -404,7 +405,7 @@ pub(crate) fn block_sapling_orchard_anchors_refer_to_final_treestates(
                 semantically_verified.transaction_hashes[tx_index_in_block],
                 Some(tx_index_in_block),
                 Some(semantically_verified.height),
-                orchard_closure,
+                orchard_closure.map(|closure| (closure, semantically_verified.height)),
             )
         })
 }
@@ -509,7 +510,7 @@ pub(crate) fn block_sprout_anchors_refer_to_treestates(
 ///
 /// This method checks for anchors computed from the final treestate of each block in
 /// the `parent_chain` or `finalized_state`, and applies the rule on Orchard anchors in
-/// `orchard_closure`.
+/// `orchard_closure` at the height of the next block.
 #[tracing::instrument(level = "trace", skip_all)]
 pub(crate) fn tx_anchors_refer_to_final_treestates(
     finalized_state: &ZebraDb,
@@ -517,6 +518,11 @@ pub(crate) fn tx_anchors_refer_to_final_treestates(
     unmined_tx: &UnminedTx,
     orchard_closure: Option<&OrchardAnchorClosure>,
 ) -> Result<(), ValidateContextError> {
+    let next_height = parent_chain
+        .map(|chain| chain.non_finalized_tip_height())
+        .or_else(|| finalized_state.finalized_tip_height())
+        .and_then(|tip_height| tip_height.next().ok());
+
     sapling_orchard_anchors_refer_to_final_treestates(
         finalized_state,
         parent_chain,
@@ -524,7 +530,7 @@ pub(crate) fn tx_anchors_refer_to_final_treestates(
         unmined_tx.id.mined_id(),
         None,
         None,
-        orchard_closure,
+        orchard_closure.zip(next_height),
     )?;
 
     // If there are no sprout transactions in the block, avoid running a rayon scope

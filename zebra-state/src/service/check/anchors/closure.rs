@@ -72,20 +72,23 @@ impl OrchardAnchorClosure {
         self.height
     }
 
-    /// Returns `true` if a transaction breaks the rule with the Orchard `anchor`.
+    /// Returns `true` if a transaction in a block at `height` breaks the rule with the Orchard
+    /// `anchor`. A transaction below the closure height never does.
     ///
     /// The caller checks first that `anchor` is the final Orchard treestate of a block in `chain`
     /// or `db`. `chain` is the non-finalized chain below the transaction's block, if it has
     /// non-finalized blocks below it.
-    ///
-    /// A transaction below the closure height never breaks the rule, because `chain` and `db`
-    /// only have blocks below the transaction's block.
     pub(crate) fn rejects(
         &self,
         db: &ZebraDb,
         chain: Option<&Arc<Chain>>,
+        height: Height,
         anchor: &orchard::tree::Root,
     ) -> bool {
+        if height < self.height {
+            return false;
+        }
+
         let is_root_from_closure = chain.is_some_and(|chain| {
             // The chain's set of anchors has the root of each of its blocks, so a root that
             // isn't in the set isn't the root of one of its blocks from the closure height.
