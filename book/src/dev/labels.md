@@ -60,12 +60,16 @@ one.
 
 | Label | Workflow |
 |---|---|
-| `ci-fail/advisory` | `advisory.yml` — scheduled cargo-deny advisory checks on `main` |
+| `ci-fail/advisory` | `advisory.yml` — a scheduled advisory check failed on `main`. The next passing scheduled run closes the issue |
 | `ci-fail/binaries` | `release-binaries.yml` |
 | `ci-fail/live` | `tests-live.yml` — a scheduled live network test failed |
 | `ci-fail/main` | `tests-e2e.yml` — an end-to-end test failed on `main` |
 | `ci-fail/main-infra` | `tests-e2e.yml` — the end-to-end test infrastructure failed on `main`, such as a GCP instance that could not be created |
 | `ci-fail/release` | `zfnd-deploy-nodes-gcp.yml` — node deployment and health verification |
+
+`advisory.yml` reports through `report-scheduled-run.yml`. Each failure comment lists the failed
+jobs, and the issue is assigned to this week's owner in the `CI_TRIAGE_ROTATION` repository
+variable, a comma-separated list of GitHub logins. Without the variable, the issue stays unassigned.
 
 ## Adding or removing a label
 
