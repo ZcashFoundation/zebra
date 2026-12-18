@@ -178,3 +178,30 @@ fn high_sync_lengths() {
 
     assert!(!status.is_close_to_tip());
 }
+
+/// A syncer can say by itself whether the node is close to the tip.
+#[tokio::test]
+async fn status_can_come_from_the_syncer() {
+    let _init_guard = zebra_test::init();
+
+    let network = zebra_chain::parameters::Network::Mainnet;
+    let (close_to_tip, receiver) = tokio::sync::watch::channel(false);
+    let diagnostics = tokio::sync::watch::channel(Default::default()).1;
+    let mut status = SyncStatus::from_syncer(&network, receiver, diagnostics);
+
+    assert!(!status.is_close_to_tip());
+    close_to_tip.send_replace(true);
+    assert!(status.is_close_to_tip());
+    status
+        .wait_until_close_to_tip()
+        .await
+        .expect("the syncer is running");
+
+    close_to_tip.send_replace(false);
+    assert!(!status.is_close_to_tip());
+    drop(close_to_tip);
+    status
+        .wait_until_close_to_tip()
+        .await
+        .expect_err("the syncer has stopped");
+}
