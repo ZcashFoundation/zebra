@@ -964,7 +964,7 @@ jobs:
     if: ${{ !cancelled() && !failure() && (inputs.saves_to_disk || inputs.force_save_to_disk) && needs.test-result.result == 'success' && needs.test-result.outputs.passed == 'true' }}
     timeout-minutes: 60
     outputs:
-      image_saved: ${{ steps.create-image.outcome == 'success' }}
+      image_saved: ${{ steps.create-image.outputs.created }}
     permissions:
       contents: read
       id-token: write
@@ -1007,7 +1007,15 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
           REF_SLUG_URL: ${{ env.GITHUB_REF_SLUG_URL }}
           REF_POINT_SLUG_URL: ${{ env.GITHUB_REF_POINT_SLUG_URL }}
-        run: ./.github/workflows/scripts/gcp-create-state-image.sh
+        run: |
+          IMAGE_NAME_FILE=$(mktemp)
+          trap 'rm -f "${IMAGE_NAME_FILE}"' EXIT
+          IMAGE_NAME_FILE="${IMAGE_NAME_FILE}" ./.github/workflows/scripts/gcp-create-state-image.sh
+          if [[ -s "${IMAGE_NAME_FILE}" ]]; then
+            echo "created=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "created=false" >> "${GITHUB_OUTPUT}"
+          fi
 
   # Delete the GCP instance and its disks regardless of test outcome.
   delete-instance:
