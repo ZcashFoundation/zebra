@@ -89,38 +89,12 @@ if [ "$downloaded" != "true" ]; then
 fi
 
 # The install reads the package cache, so a stalling mirror cannot hold it up.
-# It is not retried: a timeout here means dpkg hung, and the dpkg it leaves
-# behind would fail the retry anyway.
+# It is not retried: the dpkg that a timeout leaves behind would fail the retry.
 #
-# On a runner with slow disks, dpkg can finish installing every package just
-# before the timeout kills apt-get. So when the install fails, check what dpkg
-# actually recorded before failing the job. Every requested package must be
-# fully installed, and `dpkg --audit` must report nothing unfinished: it also
-# covers dependencies and trigger packages such as libc-bin, which a requested
-# package can look installed without. Its exit status does not always say
-# whether it found problems, so its output must be empty too.
-packages_installed() {
-  local audit package
-
-  if ! audit="$(dpkg --audit 2>&1)" || [ -n "$audit" ]; then
-    echo "dpkg --audit reports unfinished packages:"
-    echo "$audit"
-    return 1
-  fi
-
-  for package in "$@"; do
-    if [ "$(dpkg-query -W -f='${Status}' "$package" 2> /dev/null)" != "install ok installed" ]; then
-      echo "$package is not fully installed"
-      return 1
-    fi
-  done
-}
-
-if ! apt_get 120s -q install -y --no-install-recommends "$@"; then
-  if ! packages_installed "$@"; then
-    echo "::error::apt-get install failed for: $*"
-    exit 1
-  fi
-
-  echo "::warning::apt-get install timed out or failed, but every package is installed: $*"
+# The limit is only a backstop for a dpkg that hung. The install normally takes
+# seconds, but on a runner with a slow disk it has needed more than 2 minutes
+# while still making progress, so keep the limit far above that.
+if ! apt_get 600s -q install -y --no-install-recommends "$@"; then
+  echo "::error::apt-get install failed for: $*"
+  exit 1
 fi
