@@ -841,3 +841,102 @@ fn check_orchard_anchors_after_note_creation_closure_on_competing_chains() {
         }
     }
 }
+
+/// A closure doesn't apply to the blocks that a node already stores. A node that restarts with a
+/// closure height at or below its non-finalized blocks restores them from its backup, even if one
+/// of them has an Orchard anchor that the closure rejects. It applies the closure to the blocks
+/// that it validates after that.
+#[tokio::test]
+async fn note_creation_closure_keeps_blocks_restored_from_backup() {
+    use zebra_chain::{
+        block::Height,
+        orchard,
+        parameters::{Network, ShieldedPoolFreezes},
+        shielded_pool::ShieldedPool,
+        transaction::arbitrary::fake_v5_orchard_spend_transaction,
+    };
+
+    use crate::service::non_finalized_state::NonFinalizedState;
+
+    let _init_guard = zebra_test::init();
+
+    const CLOSURE_HEIGHT: Height = Height(2);
+
+    let (finalized_state, mut non_finalized_state, _genesis) = new_state_with_mainnet_genesis();
+    let db = finalized_state.db.clone();
+
+    // Returns the Mainnet block at `height`, with a transaction that has an Orchard action and
+    // `anchor`.
+    let block = |height: u32, anchor: orchard::tree::Root| {
+        let mut block = Network::Mainnet
+            .block_map()
+            .get(&height)
+            .expect("the Mainnet test vectors have the block")
+            .zcash_deserialize_into::<Block>()
+            .expect("block should deserialize");
+
+        // convert the coinbase transaction to a version that the non-finalized state will accept
+        block.transactions[0] = transaction_v4_from_coinbase(&block.transactions[0]).into();
+        block
+            .transactions
+            .push(Arc::new(fake_v5_orchard_spend_transaction(
+                height.into(),
+                anchor,
+            )));
+
+        Arc::new(block).prepare()
+    };
+    let commit = |non_finalized_state: &mut NonFinalizedState, block| {
+        validate_and_commit_non_finalized(&db, non_finalized_state, block)
+    };
+    let best_chain_root = |non_finalized_state: &NonFinalizedState, height| {
+        *non_finalized_state
+            .best_chain()
+            .expect("the state has a best chain")
+            .orchard_anchors_by_height
+            .get(&Height(height))
+            .expect("the best chain has the block")
+    };
+
+    // Without a closure, block 3 is valid with the root that block 2 changed the Orchard tree to.
+    let empty_root = orchard::tree::NoteCommitmentTree::default().root();
+    commit(&mut non_finalized_state, block(1, empty_root)).expect("block 1 is valid");
+    let root_1 = best_chain_root(&non_finalized_state, 1);
+    commit(&mut non_finalized_state, block(2, root_1)).expect("block 2 is valid");
+    let root_2 = best_chain_root(&non_finalized_state, 2);
+    assert_ne!(root_2, root_1);
+    commit(&mut non_finalized_state, block(3, root_2)).expect("block 3 is valid");
+
+    let backup_dir = tempfile::tempdir().expect("a temporary directory can be created");
+    non_finalized_state.write_to_backup(backup_dir.path());
+
+    // The node restarts with the Orchard pool closed from the height of block 2. The closure
+    // rejects the anchor of block 3 in a new block, but block 3 is restored.
+    let closed = ShieldedPoolFreezes::default()
+        .with_unchecked_note_creation_closure_height(ShieldedPool::Orchard, CLOSURE_HEIGHT);
+    let (mut restored, _sender, _receiver) = NonFinalizedState::new(&Network::Mainnet)
+        .with_backup_and_shielded_pool_freezes(
+            Some(backup_dir.path().to_path_buf()),
+            &db,
+            true,
+            true,
+            closed,
+        )
+        .await;
+    assert_eq!(restored.best_tip(), non_finalized_state.best_tip());
+    assert_eq!(
+        restored.best_tip().map(|(height, _)| height),
+        Some(Height(3))
+    );
+
+    // The restored state applies the closure to the next block.
+    assert!(matches!(
+        commit(&mut restored, block(4, root_2)),
+        Err(ValidateContextError::OrchardAnchorAfterNoteCreationClosure {
+            anchor,
+            closure_height: CLOSURE_HEIGHT,
+            ..
+        }) if anchor == root_2
+    ));
+    commit(&mut restored, block(4, root_1)).expect("block 4 is valid");
+}

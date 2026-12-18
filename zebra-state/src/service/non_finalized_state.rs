@@ -227,9 +227,10 @@ impl NonFinalizedState {
 
     /// Does what [`Self::with_backup`] does, but doesn't restore a block with a component in a
     /// pool that `shielded_pool_freezes` freezes at its height, and applies the rule on Orchard
-    /// anchors of its note creation closure to the blocks that this state validates.
+    /// anchors of its note creation closure to the blocks that this state validates after it has
+    /// restored its backup.
     pub(crate) async fn with_backup_and_shielded_pool_freezes(
-        mut self,
+        self,
         backup_dir_path: Option<PathBuf>,
         finalized_state: &ZebraDb,
         should_restore_backup: bool,
@@ -240,18 +241,21 @@ impl NonFinalizedState {
         watch::Sender<NonFinalizedState>,
         WatchReceiver<NonFinalizedState>,
     ) {
-        self.orchard_anchor_closure =
+        let orchard_anchor_closure =
             check::anchors::OrchardAnchorClosure::new(&shielded_pool_freezes);
         // Read the Orchard roots of the finalized blocks from the closure height now, so that
         // the first check of an Orchard anchor doesn't wait for them.
-        if let Some(closure) = self.orchard_anchor_closure.clone() {
+        if let Some(closure) = orchard_anchor_closure.clone() {
             let db = finalized_state.clone();
             tokio::task::spawn_blocking(move || closure.load_finalized_roots(&db))
                 .wait_for_panics()
                 .await;
         }
 
-        let with_watch_channel = |non_finalized_state: NonFinalizedState| {
+        // The state gets the closure after it has restored its backup, because a closure
+        // doesn't apply to the blocks that a node already stores.
+        let with_watch_channel = move |mut non_finalized_state: NonFinalizedState| {
+            non_finalized_state.orchard_anchor_closure = orchard_anchor_closure;
             let (sender, receiver) = watch::channel(non_finalized_state.clone());
             (non_finalized_state, sender, WatchReceiver::new(receiver))
         };
