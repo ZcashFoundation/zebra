@@ -25,8 +25,8 @@ use crate::{
 
 use super::{
     check_contexts, collect_stale_headers, drop_headers_off_the_checkpoints, reject_header,
-    CommitHeadersError, HeaderRejected, HeaderWriteMessage, HeaderWriter, HeadersCommitted,
-    RejectHeaderError, RejectedHeaders, MAX_QUEUED_HEADER_WRITES, MAX_REJECTED_HEADERS,
+    CommitHeadersError, HeaderWriteMessage, HeaderWriter, HeadersCommitted, RejectHeaderError,
+    RejectedHeaders, MAX_QUEUED_HEADER_WRITES, MAX_REJECTED_HEADERS,
 };
 
 /// Commits `headers` with no rejected headers.
@@ -939,7 +939,7 @@ async fn a_full_queue_refuses_a_batch_without_waiting() {
         StateService::new(Config::ephemeral(), &network, Height::MAX, 0).await;
 
     // A header writer that is stuck: it never takes a batch from its queue.
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(MAX_QUEUED_HEADER_WRITES);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(MAX_QUEUED_HEADER_WRITES);
     state.header_writer = HeaderWriter {
         sender: Some(sender),
         thread: None,
@@ -974,7 +974,7 @@ async fn a_full_queue_refuses_a_batch_without_waiting() {
     assert!(!error.is_misbehavior());
 
     // The writer takes one batch, so there is room for one more.
-    let message = receiver.recv().await.expect("the batches are queued");
+    let message = receiver.try_recv().expect("the batches are queued");
     let HeaderWriteMessage::Commit { rsp_tx, .. } = message else {
         panic!("only batches were queued: {message:?}");
     };
@@ -1017,10 +1017,7 @@ fn a_rejected_header_is_cut_and_not_stored_again() {
     let kept = tip_of(&chain[..3], 3);
     assert_eq!(
         reject_header(db, &network, &mut rejected, chain[3].hash()),
-        Ok(HeaderRejected {
-            tip: Some(kept),
-            removed: 3,
-        })
+        Ok(())
     );
     assert_eq!(db.header_chain_tip(), Some(kept));
     for header in &chain[3..] {
@@ -1072,11 +1069,9 @@ fn a_rejected_header_off_the_chain_is_remembered() {
     let mut rejected = RejectedHeaders::default();
     assert_eq!(
         reject_header(&state.db, &network, &mut rejected, branch[2].hash()),
-        Ok(HeaderRejected {
-            tip: Some(tip_of(&chain, 2)),
-            removed: 0,
-        })
+        Ok(())
     );
+    assert_eq!(state.db.header_chain_tip(), Some(tip_of(&chain, 2)));
     assert_eq!(
         super::commit_headers(&state.db, &network, &rejected, branch.clone()),
         Err(CommitHeadersError::Rejected {
@@ -1170,9 +1165,12 @@ fn a_rejection_drops_headers_off_the_finalized_chain() {
             &network,
             &mut RejectedHeaders::default(),
             chain[3].hash()
-        )
-        .map(|cut| cut.tip),
-        Ok(Some((Height(1), block_1.hash())))
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        state.db.header_chain_tip(),
+        Some((Height(1), block_1.hash()))
     );
 }
 
@@ -1269,10 +1267,7 @@ async fn state_service_rejects_headers() {
             .oneshot(Request::RejectHeader(chain[1].hash()))
             .await
             .expect("the header isn't final"),
-        Response::HeaderRejected(HeaderRejected {
-            tip: Some(tip_of(&chain[..1], 1)),
-            removed: 2,
-        })
+        Response::HeaderRejected
     );
 
     let error = state

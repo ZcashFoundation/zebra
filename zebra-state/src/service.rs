@@ -1821,11 +1821,11 @@ impl Service<Request> for StateService {
                 async move {
                     queued?;
 
-                    let rejected = rsp_rx
+                    rsp_rx
                         .await
                         .map_err(|_recv_error| header_write::RejectHeaderError::WriterStopped)??;
 
-                    Ok(Response::HeaderRejected(rejected))
+                    Ok(Response::HeaderRejected)
                 }
                 .boxed()
             }

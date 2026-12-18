@@ -28,7 +28,7 @@ use crate::{ReadRequest, Request};
 
 use crate::{
     service::{
-        header_write::{HeaderRejected, HeadersCommitted},
+        header_write::HeadersCommitted,
         read::{AddressUtxos, PqKeyUtxos},
     },
     ContextuallyVerifiedBlock, NonFinalizedState, TransactionLocation, WatchReceiver,
@@ -175,8 +175,8 @@ pub enum Response {
     /// Response to [`Request::CommitHeaders`] with the header chain after the commit.
     HeadersCommitted(HeadersCommitted),
 
-    /// Response to [`Request::RejectHeader`] with the header chain after the cut.
-    HeaderRejected(HeaderRejected),
+    /// Response to [`Request::RejectHeader`]: the header is rejected.
+    HeaderRejected,
 
     /// Response to [`Request::HeaderTip`] with the header chain tip, or `None`
     /// before genesis is committed.

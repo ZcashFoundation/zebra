@@ -65,7 +65,7 @@ pub use response::{
     MiningCandidateGuard, NonFinalizedBlocksListener, ReadResponse, Response,
 };
 pub use service::header_write::{
-    CommitHeadersError, HeaderRejected, HeadersCommitted, RejectHeaderError, MAX_COMMIT_HEADERS,
+    CommitHeadersError, HeadersCommitted, RejectHeaderError, MAX_COMMIT_HEADERS,
     MAX_HEADER_LOOKAHEAD, MAX_QUEUED_HEADER_WRITES, MAX_REJECTED_HEADERS,
 };
 pub use service::{

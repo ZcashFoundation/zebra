@@ -75,7 +75,7 @@ impl ZebraDb {
     }
 
     /// The tip of the stored header chain, if it is above the finalized tip.
-    pub fn stored_header_tip(&self) -> Option<(Height, block::Hash)> {
+    pub(crate) fn stored_header_tip(&self) -> Option<(Height, block::Hash)> {
         let (height, header) = self.header_by_height_cf().zs_last_key_value()?;
 
         self.is_authoritative_header_height(height)
