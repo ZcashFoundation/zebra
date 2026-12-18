@@ -19,9 +19,10 @@ env:
   # Delete all resources created before $DELETE_INSTANCE_DAYS days ago.
   # We keep this short to reduce CPU, RAM, and storage costs.
   DELETE_INSTANCE_DAYS: 3
-  # Longer retention for `long-test=true` instances so multi-day syncs are not deleted
-  # mid-test; exceeds `--max-run-duration` in zfnd-deploy-integration-tests-gcp.yml and
-  # acts as a fallback if zfnd-e2e-long-test-finalize.yml fails to delete them.
+  # Instances labelled `long-test=true` get a longer retention instead: they run in
+  # zfnd-deploy-long-test-gcp.yml across chained wait slices (up to 60h, with
+  # `--max-run-duration=3d`), so the default threshold would delete a VM and its state
+  # disk mid-test. This acts as a safety-net fallback if `delete-instance` fails.
   DELETE_LONG_TEST_INSTANCE_DAYS: 6
   # Delete all other resources created before $DELETE_AGE_DAYS days ago.
   # We keep this short to reduce storage costs.

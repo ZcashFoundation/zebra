@@ -59,10 +59,10 @@ graph TB
     IT[tests-e2e.yml]
     FindDisks[zfnd-find-cached-disks.yml]
     Deploy[zfnd-deploy-integration-tests-gcp.yml]
+    DeployLong[zfnd-deploy-long-test-gcp.yml]
     DeployNodes[zfnd-deploy-nodes-gcp.yml]
     DeployPrebuilt[zfnd-deploy-prebuilt-nodes-gcp.yml]
     Cleanup[zfnd-delete-gcp-resources.yml]
-    Finalize[zfnd-e2e-long-test-finalize.yml]
   end
 
   %% Trigger wiring
@@ -70,15 +70,14 @@ graph TB
   Push --> Unit & Lint & Coverage & PRGate & Docs & Security & ReleaseWorkflow
   ReleaseWorkflow --> ReleaseEvent
   ReleaseEvent --> ReleaseBinaries & DeployNodes
-  Schedule --> IT & Live & Finalize
+  Schedule --> IT & Live
   Manual --> IT & Live & DeployNodes & Cleanup
 
   %% Build dependency
   ReleaseBinaries --> BuildDocker & PrepareBinaries
   PrepareBinaries --> AttachBinaries
   BuildDocker --> IT
-  IT --> FindDisks --> Deploy
-  Deploy -. long tests .-> Finalize
+  IT --> FindDisks --> Deploy & DeployLong
   DeployNodes --> BuildDocker
   DeployNodes --> DeployPrebuilt
 
@@ -89,7 +88,7 @@ graph TB
   class BuildDocker,PrepareBinaries,AttachBinaries primary
   class ReleaseWorkflow,ReleaseBinaries primary
   class Unit,Lint,Coverage,DockerCfg,CrateBuild,PRGate,Docs,Security,Live secondary
-  class IT,FindDisks,Deploy,DeployNodes,DeployPrebuilt,Cleanup,Finalize secondary
+  class IT,FindDisks,Deploy,DeployLong,DeployNodes,DeployPrebuilt,Cleanup secondary
   class PR,Push,ReleaseEvent,Schedule,Manual trigger
 ```
 
@@ -150,16 +149,16 @@ External pull requests from forks and unconfigured forks always use `ubuntu-26.0
 
 #### GCP Test Instances
 
-End-to-end tests run on GCP instances created by the workflow jobs rather than on the GitHub Actions
-runners themselves. Jobs run on GitHub-hosted runners, authenticate with workload identity, and
-connect over SSH using ephemeral per-job keys, so no GCP secret is stored in GitHub.
+End-to-end tests run on GCE instances created by GitHub-hosted `ubuntu-26.04` runners using
+Workload Identity Federation and ephemeral per-job SSH keys (`block-project-ssh-keys=true`), so no
+self-hosted runners or static GCP SSH secrets are required.
 
-- **Short tests** are monitored directly by their launching job until completion.
-- **Long tests** (such as full syncs) run for hours or days. Their launching job hands them over to
-  [`zfnd-e2e-long-test-finalize.yml`](zfnd-e2e-long-test-finalize.yml), which periodically polls
-  running instances, saves cached state images on success, reports failures via `ci-fail/main`
-  issues, and deletes finished or timed-out instances. Logs are streamed to Cloud Logging and linked
-  from the launching job summary and any failure issue.
+- **Short tests** (`zfnd-deploy-integration-tests-gcp.yml`): stream container logs and wait in a
+  single job (`timeout-minutes: 180`).
+- **Long tests** (`zfnd-deploy-long-test-gcp.yml`): launch the container and poll it across up to
+  12 chained 5-hour wait slices (60 hours total) inside the same workflow run, skipping remaining
+  slices as soon as the container exits, then save the cached state image and delete the instance.
+  Full container logs stream to Cloud Logging (linked in the launch job summary).
 
 ### 5. Rust build caching
 
@@ -276,11 +275,11 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Prepare release binaries** (`zfnd-release-binaries.yml`): Builds, attests, checksums, signs, and uploads the immutable binary bundle
 - **Attach release binaries** (`zfnd-attach-release-binaries.yml`): Attaches the prepared binary bundle to an existing GitHub Release
 - **Find cached disks** (`zfnd-find-cached-disks.yml`): Discovers GCP disks for stateful tests
-- **Deploy integration tests** (`zfnd-deploy-integration-tests-gcp.yml`): Orchestrates GCP VMs and test runs
+- **Deploy integration tests** (`zfnd-deploy-integration-tests-gcp.yml`): Orchestrates GCP VMs for short end-to-end tests (<3h)
+- **Deploy long tests** (`zfnd-deploy-long-test-gcp.yml`): Orchestrates GCP VMs for multi-hour disk builders using chained 5-hour wait slices
 - **Deploy nodes** (`zfnd-deploy-nodes-gcp.yml`): Build the event-specific image and orchestrate long-lived node deployment
 - **Deploy prebuilt nodes** (`zfnd-deploy-prebuilt-nodes-gcp.yml`): Deploy an explicit immutable GAR image identity
 - **Delete GCP resources** (`zfnd-delete-gcp-resources.yml`): Cleanup utilities
-- **Finalize long end-to-end tests** (`zfnd-e2e-long-test-finalize.yml`): Saves the disks of, reports, and deletes the long tests launched by the integration test deployments
 - Helper scripts in `.github/workflows/scripts/` used by the above
 
 Required-check workflows follow a `changes` (paths-filter) + gated workers + aggregator pattern. File-to-workflow mapping lives in [`.github/path-filters.yml`](../path-filters.yml). The aggregator job ID matches the workflow basename and the GitHub ruleset context (`lint`, `unit-tests`, `test-crates`, ...). See [`book/src/dev/continuous-integration.md`](../../book/src/dev/continuous-integration.md). Workflows that are not required checks filter with native `on.pull_request.paths` instead and have no aggregator.

@@ -20,12 +20,6 @@ On PRs labeled `run-stateful-tests` and on `main` pushes, Zebra runs [these end-
 
 When a PR is merged to the `main` branch, we also run a Zebra full sync test from genesis.
 
-Full syncs take hours or days, so the launching workflow hands them off once started. The
-[finalize workflow](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/zfnd-e2e-long-test-finalize.yml)
-polls running instances on a schedule, saves the new cached state image when a sync passes, and
-reports failures to a `ci-fail/main` issue. Tests that read a disk pick up the newest image
-available when they start, so a disk saved by a full sync is used starting with the next run.
-
 Every PR also runs the lightwalletd Light Wallet gRPC test on a generated Regtest state, in the Tests workflow.
 
 Some of our builds and tests are repeated on the `main` branch, due to:
@@ -353,7 +347,7 @@ To fix duplicate dependencies, follow these steps until the duplicate dependenci
 
 If the Docker cached state disks are full, increase the disk sizes in:
 
-- [zfnd-deploy-integration-tests-gcp.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/zfnd-deploy-integration-tests-gcp.yml)
+- [gcp-create-instance.sh](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/scripts/gcp-create-instance.sh) (used by `zfnd-deploy-integration-tests-gcp.yml` and `zfnd-deploy-long-test-gcp.yml`)
 - [zfnd-deploy-nodes-gcp.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/zfnd-deploy-nodes-gcp.yml)
 
 If the GitHub Actions disks are full, follow these steps until the errors are fixed:

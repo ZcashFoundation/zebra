@@ -1,0 +1,873 @@
+# Runs a long end-to-end test (>6h) on a GCP instance using GitHub-hosted ubuntu-26.04
+# runners, WIF, and ephemeral per-job SSH keys.
+#
+# GitHub-hosted runners cap individual jobs at 6 hours, while a workflow run can last up
+# to 35 days. This workflow launches the GCE container and polls it across up to 12
+# chained 5-hour wait slices (60 hours total), skipping remaining slices as soon as the
+# container exits, then checks the final exit status, saves the cached state image, and
+# deletes the instance within the same workflow run.
+name: Deploy Long Tests to GCP
+
+on:
+  workflow_call:
+    inputs:
+      # Status and logging
+      test_id:
+        required: true
+        type: string
+        description: Unique identifier for the test
+      test_description:
+        required: true
+        type: string
+        description: Explains what the test does
+      height_grep_text:
+        required: false
+        type: string
+        description: Regular expression to find the tip height in test logs, and add it to newly created cached state image metadata
+
+      # Test selection and parameters
+      test_variables:
+        required: true
+        type: string
+        description: Environmental variables used to select and configure the test
+      network:
+        required: false
+        type: string
+        default: Mainnet
+        description: Zcash network to test against
+
+      # Cached state
+      zebra_state_dir:
+        required: false
+        type: string
+        default: /home/zebra/.cache/zebra
+        description: Zebra cached state directory and input image prefix to search in GCP
+      lwd_state_dir:
+        required: false
+        type: string
+        default: /home/zebra/.cache/lwd
+        description: Lightwalletd cached state directory and input image prefix to search in GCP
+      disk_prefix:
+        required: false
+        type: string
+        default: zebrad-cache
+        description: Image name prefix, and `zebra_state_dir` name for newly created cached states
+      disk_suffix:
+        required: false
+        type: string
+        default: tip
+        description: Image name suffix
+      needs_zebra_state:
+        required: true
+        type: boolean
+        description: Does the test use Zebra cached state?
+      needs_lwd_state:
+        required: false
+        type: boolean
+        description: Does the test use Lightwalletd and Zebra cached state?
+      saves_to_disk:
+        required: true
+        type: boolean
+        description: Can this test create new or updated cached state disks?
+      force_save_to_disk:
+        required: false
+        type: boolean
+        default: false
+        description: Force this test to create a new or updated cached state disk
+      app_name:
+        required: false
+        type: string
+        default: zebra
+        description: Application name, used to work out when a job is an update job
+      allow_failure:
+        required: false
+        type: boolean
+        default: false
+        description: If true, test failures won't fail the workflow (shows check mark instead of X)
+
+env:
+  RUST_LOG: ${{ vars.RUST_LOG }}
+  RUST_BACKTRACE: ${{ vars.RUST_BACKTRACE }}
+  RUST_LIB_BACKTRACE: ${{ vars.RUST_LIB_BACKTRACE }}
+  COLORBT_SHOW_HIDDEN: ${{ vars.COLORBT_SHOW_HIDDEN }}
+  CARGO_INCREMENTAL: ${{ vars.CARGO_INCREMENTAL }}
+  # Each wait slice polls for 5h inside a 5.5h job timeout (safely under GitHub's 6h limit).
+  # 12 slices = 60h total wait budget, bounded by `--max-run-duration=3d` (72h) on the VM.
+  WAIT_SLICE_SECONDS: "18000"
+
+permissions:
+  contents: read
+
+jobs:
+  determine-environment:
+    name: Determine environment
+    runs-on: ubuntu-26.04
+    timeout-minutes: 1
+    outputs:
+      environment: ${{ steps.set.outputs.environment }}
+      instance_name: ${{ steps.set.outputs.instance_name }}
+      disk_name: ${{ steps.set.outputs.disk_name }}
+    steps:
+      - id: set
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TEST_ID: ${{ inputs.test_id }}
+          REPO_ID: ${{ github.repository_id }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          case "$EVENT_NAME" in
+            release)      ENV="prod" ;;
+            pull_request) ENV="dev" ;;
+            *)            ENV="stage" ;;
+          esac
+          echo "environment=$ENV" >> "$GITHUB_OUTPUT"
+
+          INSTANCE_NAME="${TEST_ID}-${REPO_ID}-${RUN_ID}"
+          DISK_NAME="${TEST_ID}-dsk-${REPO_ID}-${RUN_ID}"
+
+          REAPER_SELECTOR='-[0-9a-f]{7,}$'
+          for name in "${INSTANCE_NAME}" "${DISK_NAME}"; do
+            if [ "${#name}" -gt 63 ]; then
+              echo "::error::Generated name is ${#name} characters, over the GCE limit of 63 (is test_id too long?): ${name}"
+              exit 1
+            fi
+            if [[ ! "${name}" =~ ^[a-z]([-a-z0-9]*[a-z0-9])?$ ]]; then
+              echo "::error::Generated name is not a valid GCE resource name (check test_id): ${name}"
+              exit 1
+            fi
+            if [[ ! "${name}" =~ ${REAPER_SELECTOR} ]]; then
+              echo "::error::Generated name does not match the daily cleanup selector ${REAPER_SELECTOR} and would leak: ${name}"
+              exit 1
+            fi
+          done
+
+          echo "instance_name=${INSTANCE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "disk_name=${DISK_NAME}" >> "$GITHUB_OUTPUT"
+
+  get-disk-name:
+    name: Get disk name
+    needs: [determine-environment]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/zfnd-find-cached-disks.yml
+    if: ${{ inputs.needs_zebra_state || inputs.needs_lwd_state || inputs.saves_to_disk || inputs.force_save_to_disk }}
+    with:
+      environment: ${{ needs.determine-environment.outputs.environment }}
+      network: ${{ inputs.network || vars.ZCASH_NETWORK }}
+      disk_prefix: ${{ inputs.needs_lwd_state && 'lwd-cache' || inputs.needs_zebra_state && 'zebrad-cache' }}
+      disk_suffix: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && inputs.disk_suffix || '' }}
+      test_id: ${{ inputs.test_id }}
+
+  launch:
+    name: Launch ${{ inputs.test_id }} test
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, get-disk-name]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && (needs.get-disk-name.result == 'success' || needs.get-disk-name.result == 'skipped') }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 30
+    outputs:
+      cached_disk_name: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && needs.get-disk-name.outputs.cached_disk_name || '' }}
+      state_version: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && needs.get-disk-name.outputs.state_version || '' }}
+      container_id: ${{ steps.find-container.outputs.CONTAINER_ID }}
+      instance_zone: ${{ steps.create-instance.outputs.instance_zone }}
+      launched: ${{ steps.find-container.outcome == 'success' }}
+    env:
+      CACHED_DISK_NAME: ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state) && needs.get-disk-name.outputs.cached_disk_name || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: '2'
+
+      - name: Inject slug/short variables
+        uses: rlespinasse/github-slug-action@e6f261660910b273384c5c42b17a0217881b217a #v5.6.0
+        with:
+          short-length: 7
+          slug-maxlength: 23
+
+      - name: Downcase network name for disks and labels
+        env:
+          NETWORK_INPUT: ${{ inputs.network }}
+        run: echo "NETWORK=${NETWORK_INPUT,,}" >> "$GITHUB_ENV"
+
+      - name: Set up Google Cloud and ephemeral SSH key
+        uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+
+      - name: Create ${{ inputs.test_id }} GCP compute instance
+        id: create-instance
+        env:
+          WORKFLOW_ENVIRONMENT: ${{ needs.determine-environment.outputs.environment }}
+          PRIMARY_ZONE: ${{ vars.GCP_ZONE }}
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          DISK_NAME: ${{ needs.determine-environment.outputs.disk_name }}
+          MACHINE_TYPE: ${{ vars.GCP_LARGE_MACHINE }}
+          APP_NAME: ${{ inputs.app_name }}
+          TEST_ID: ${{ inputs.test_id }}
+          IS_LONG_TEST: "true"
+          # Exceeds the 60h wait budget (12 x 5h) so test-result can still inspect and
+          # collect diagnostics on a timeout, while capping orphaned VM cost.
+          MAX_RUN_DURATION: "3d"
+          ZEBRA_STATE_DIR: ${{ inputs.zebra_state_dir }}
+          LWD_STATE_DIR: ${{ inputs.lwd_state_dir }}
+          NEEDS_LWD_STATE: ${{ inputs.needs_lwd_state || false }}
+          GAR_BASE: ${{ vars.GAR_BASE }}
+          CI_IMAGE_NAME: ${{ vars.CI_IMAGE_NAME }}
+          TEST_VARIABLES: ${{ inputs.test_variables }}
+          SENTRY_DSN: ${{ vars.SENTRY_DSN }}
+          CI_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          GCP_SUBNETWORK: ${{ vars.GCP_SUBNETWORK }}
+          GCP_DEPLOYMENTS_SA: ${{ vars.GCP_DEPLOYMENTS_SA }}
+        run: |
+          GAR_BASE_TRIMMED=$(echo "${GAR_BASE}" | xargs)
+          export CONTAINER_IMAGE="${GAR_BASE_TRIMMED}/${CI_IMAGE_NAME}:sha-${GITHUB_SHA_SHORT}"
+          export CONTAINER_ENV="${TEST_VARIABLES},RUST_LOG=${RUST_LOG},RUST_BACKTRACE=${RUST_BACKTRACE},RUST_LIB_BACKTRACE=${RUST_LIB_BACKTRACE},COLORBT_SHOW_HIDDEN=${COLORBT_SHOW_HIDDEN},CARGO_INCREMENTAL=${CARGO_INCREMENTAL},SENTRY_DSN=${SENTRY_DSN},SENTRY_ENVIRONMENT=ci,GITHUB_ACTIONS=${GITHUB_ACTIONS},GITHUB_EVENT_NAME=${GITHUB_EVENT_NAME},GITHUB_REF_POINT_SLUG_URL=${GITHUB_REF_POINT_SLUG_URL},GITHUB_SHA=${GITHUB_SHA},GITHUB_RUN_ID=${GITHUB_RUN_ID},GITHUB_RUN_ATTEMPT=${GITHUB_RUN_ATTEMPT},GITHUB_WORKFLOW=${GITHUB_WORKFLOW},GITHUB_JOB=${GITHUB_JOB},CI_PR_NUMBER=${CI_PR_NUMBER},CI_TEST_ID=${TEST_ID}"
+          ./.github/workflows/scripts/gcp-create-instance.sh
+
+      - name: Find container ID
+        id: find-container
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ steps.create-instance.outputs.instance_zone }}
+        run: ./.github/workflows/scripts/gcp-find-container.sh
+
+      - name: Link Cloud Logging in job summary
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ steps.create-instance.outputs.instance_zone }}
+          CONTAINER_ID: ${{ steps.find-container.outputs.CONTAINER_ID }}
+          TEST_ID: ${{ inputs.test_id }}
+          GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+        run: |
+          PROJECT="${GCP_PROJECT:-$(gcloud config get-value project)}"
+          INSTANCE_ID=$(gcloud compute instances describe "${INSTANCE_NAME}" --zone "${ZONE}" --format='value(id)')
+          LOGS_QUERY="resource.type=\"gce_instance\" AND resource.labels.instance_id=\"${INSTANCE_ID}\""
+          LOGS_URL="https://console.cloud.google.com/logs/query;query=$(jq -rn --arg q "${LOGS_QUERY}" '$q | @uri');duration=P7D?project=${PROJECT}"
+          {
+            echo "### ${TEST_ID} launched"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Instance | \`${INSTANCE_NAME}\` in \`${ZONE}\` |"
+            echo "| Container | \`${CONTAINER_ID}\` |"
+            echo "| Logs | [Cloud Logging](${LOGS_URL}) |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Show debug logs if launch failed or was cancelled
+        if: ${{ (failure() || cancelled()) && steps.create-instance.outputs.instance_zone != '' }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ steps.create-instance.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ steps.find-container.outputs.CONTAINER_ID }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
+
+  wait-1:
+    name: Wait for ${{ inputs.test_id }} (1/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.launch.outputs.launched == 'true' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-2:
+    name: Wait for ${{ inputs.test_id }} (2/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-1]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-1.result == 'success' && needs.wait-1.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-3:
+    name: Wait for ${{ inputs.test_id }} (3/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-2]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-2.result == 'success' && needs.wait-2.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-4:
+    name: Wait for ${{ inputs.test_id }} (4/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-3]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-3.result == 'success' && needs.wait-3.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-5:
+    name: Wait for ${{ inputs.test_id }} (5/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-4]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-4.result == 'success' && needs.wait-4.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-6:
+    name: Wait for ${{ inputs.test_id }} (6/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-5]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-5.result == 'success' && needs.wait-5.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-7:
+    name: Wait for ${{ inputs.test_id }} (7/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-6]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-6.result == 'success' && needs.wait-6.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-8:
+    name: Wait for ${{ inputs.test_id }} (8/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-7]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-7.result == 'success' && needs.wait-7.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-9:
+    name: Wait for ${{ inputs.test_id }} (9/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-8]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-8.result == 'success' && needs.wait-8.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-10:
+    name: Wait for ${{ inputs.test_id }} (10/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-9]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-9.result == 'success' && needs.wait-9.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-11:
+    name: Wait for ${{ inputs.test_id }} (11/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-10]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-10.result == 'success' && needs.wait-10.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  wait-12:
+    name: Wait for ${{ inputs.test_id }} (12/12)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-11]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-11.result == 'success' && needs.wait-11.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+  # Check the final container exit code once waiting stops, and collect diagnostics on failure.
+  test-result:
+    name: Run ${{ inputs.test_id }} test
+    runs-on: ubuntu-26.04
+    needs:
+      - determine-environment
+      - launch
+      - wait-1
+      - wait-2
+      - wait-3
+      - wait-4
+      - wait-5
+      - wait-6
+      - wait-7
+      - wait-8
+      - wait-9
+      - wait-10
+      - wait-11
+      - wait-12
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.launch.outputs.launched == 'true' && needs.wait-1.result == 'success' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 30
+    outputs:
+      passed: ${{ steps.test-status.outcome == 'success' && steps.ssh-check.outcome != 'failure' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Google Cloud and ephemeral SSH key
+        uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+
+      # The `failure-issue` job in tests-e2e.yml matches the `Result of ` step name prefix
+      # to classify test failures as `ci-fail/main` vs setup/SSH/VM failures as `ci-fail/main-infra`.
+      - name: Result of ${{ inputs.test_id }} test
+        id: test-status
+        env:
+          MODE: check-result
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+
+      - name: Check the test instance and SSH connection
+        id: ssh-check
+        if: steps.test-status.outputs.ssh_failed == 'true' || steps.test-status.outputs.vm_stopped == 'true'
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          VM_STOPPED: ${{ steps.test-status.outputs.vm_stopped }}
+          VM_STATUS: ${{ steps.test-status.outputs.vm_status }}
+        run: |
+          if [[ "${VM_STOPPED}" == "true" ]]; then
+            echo "::error::Instance ${INSTANCE_NAME} stopped unexpectedly (${VM_STATUS}) before the test result was known."
+          else
+            echo "::error::The SSH connection to ${INSTANCE_NAME} failed before the test result was known."
+          fi
+          exit 1
+
+      - name: Show debug logs if the test failed, or the job was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
+
+  # Create a cached state image from the instance's state disk once the test passed.
+  create-state-image:
+    name: Create ${{ inputs.test_id }} cached state image
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, test-result]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && (inputs.saves_to_disk || inputs.force_save_to_disk) && needs.test-result.result == 'success' && needs.test-result.outputs.passed == 'true' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: '2'
+
+      - name: Inject slug/short variables
+        uses: rlespinasse/github-slug-action@e6f261660910b273384c5c42b17a0217881b217a #v5.6.0
+        with:
+          short-length: 7
+          slug-maxlength: 23
+
+      - name: Set up Google Cloud and ephemeral SSH key
+        uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+
+      - name: Create image from state disk
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          DISK_NAME: ${{ needs.determine-environment.outputs.disk_name }}
+          NETWORK: ${{ inputs.network }}
+          DISK_PREFIX: ${{ inputs.disk_prefix }}
+          DISK_SUFFIX: ${{ inputs.disk_suffix }}
+          TEST_ID: ${{ inputs.test_id }}
+          APP_NAME: ${{ inputs.app_name }}
+          NEEDS_ZEBRA_STATE: ${{ inputs.needs_zebra_state }}
+          NEEDS_LWD_STATE: ${{ inputs.needs_lwd_state || false }}
+          FORCE_SAVE_TO_DISK: ${{ inputs.force_save_to_disk }}
+          CACHED_DISK_NAME: ${{ needs.launch.outputs.cached_disk_name }}
+          STATE_VERSION: ${{ needs.launch.outputs.state_version }}
+          HEIGHT_GREP_TEXT: ${{ inputs.height_grep_text }}
+          SOURCE_SHA: ${{ github.sha }}
+          REF_SLUG_URL: ${{ env.GITHUB_REF_SLUG_URL }}
+          REF_POINT_SLUG_URL: ${{ env.GITHUB_REF_POINT_SLUG_URL }}
+        run: ./.github/workflows/scripts/gcp-create-state-image.sh
+
+  # Delete the GCP instance and its disks regardless of test outcome.
+  delete-instance:
+    name: Delete ${{ inputs.test_id }} instance
+    runs-on: ubuntu-26.04
+    needs:
+      - determine-environment
+      - launch
+      - wait-1
+      - wait-2
+      - wait-3
+      - wait-4
+      - wait-5
+      - wait-6
+      - wait-7
+      - wait-8
+      - wait-9
+      - wait-10
+      - wait-11
+      - wait-12
+      - test-result
+      - create-state-image
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: always()
+    continue-on-error: true
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Deliberately omits actions/checkout: nothing here reads the working tree.
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 #v3.0.0
+        with:
+          workload_identity_provider: "${{ vars.GCP_WIF }}"
+          service_account: "${{ vars.GCP_DEPLOYMENTS_SA }}"
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db #v3.0.1
+
+      - name: Delete test instance
+        if: ${{ needs.determine-environment.outputs.instance_name != '' }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+        run: |
+          if ! MATCHED=$(gcloud compute instances list \
+            --filter="name=${INSTANCE_NAME}" \
+            --format='value(name,zone.basename())'); then
+            echo "::error::Could not list instances while looking for ${INSTANCE_NAME}; it may still be running"
+            exit 1
+          fi
+
+          if [ -z "${MATCHED}" ]; then
+            echo "No instance to delete"
+          else
+            DELETE_FAILED=0
+            while read -r INSTANCE ZONE; do
+              [ -n "${INSTANCE}" ] || continue
+              echo "Deleting ${INSTANCE} in ${ZONE}"
+              gcloud compute instances delete "${INSTANCE}" --zone "${ZONE}" --delete-disks all --quiet \
+                || { echo "::error::Failed to delete ${INSTANCE} in ${ZONE}"; DELETE_FAILED=1; }
+            done <<< "${MATCHED}"
+
+            [ "${DELETE_FAILED}" -eq 0 ] || exit 1
+          fi
+
+  deployment-success:
+    name: Integration test deployment success
+    runs-on: ubuntu-26.04
+    if: ${{ !cancelled() }}
+    needs:
+      - determine-environment
+      - get-disk-name
+      - launch
+      - wait-1
+      - wait-2
+      - wait-3
+      - wait-4
+      - wait-5
+      - wait-6
+      - wait-7
+      - wait-8
+      - wait-9
+      - wait-10
+      - wait-11
+      - wait-12
+      - test-result
+      - create-state-image
+      - delete-instance
+    timeout-minutes: 1
+    steps:
+      - name: Decide whether the needed jobs succeeded or failed
+        uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
+        with:
+          jobs: ${{ toJSON(needs) }}
+          allowed-skips: >-
+            ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state || inputs.saves_to_disk || inputs.force_save_to_disk) && '' || 'get-disk-name' }},
+            ${{ inputs.allow_failure && 'wait-1, test-result, create-state-image' || '' }},
+            ${{ (inputs.saves_to_disk || inputs.force_save_to_disk) && '' || 'create-state-image' }},
+            wait-2, wait-3, wait-4, wait-5, wait-6, wait-7, wait-8, wait-9, wait-10, wait-11, wait-12
