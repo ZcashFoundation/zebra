@@ -51,7 +51,8 @@ impl<C> fmt::Display for Amount<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let zats = self.zatoshis();
 
-        f.pad_integral(zats > 0, "", &zats.to_string())
+        // `pad_integral` expects unsigned digits plus a separate sign flag.
+        f.pad_integral(zats >= 0, "", &zats.unsigned_abs().to_string())
     }
 }
 
