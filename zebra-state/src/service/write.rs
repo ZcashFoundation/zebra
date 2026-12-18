@@ -532,6 +532,16 @@ impl WriteBlockWorkerTask {
                 NonFinalizedWriteMessage::Reconsider { hash, rsp_tx } => {
                     tracing::info!(?hash, "reconsidering a block in the non-finalized state");
                     let result = non_finalized_state.reconsider_block(hash, &finalized_state.db);
+                    forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
+                    update_latest_chain_channels(
+                        non_finalized_state,
+                        &finalized_state.db,
+                        chain_tip_sender,
+                        non_finalized_state_sender,
+                        backup_dir_path.as_deref(),
+                    );
+                    // The blocks are reported after readers can see them, so a request that waits
+                    // for one of their outputs finds it.
                     for &hash in result.iter().flatten() {
                         // A copy of the block that arrived while it was invalidated was refused.
                         // That no longer holds for the blocks above it.
@@ -543,14 +553,6 @@ impl WriteBlockWorkerTask {
                                 .send(NonFinalizedWriteOutcome::Reconsidered(hash, height));
                         }
                     }
-                    forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
-                    update_latest_chain_channels(
-                        non_finalized_state,
-                        &finalized_state.db,
-                        chain_tip_sender,
-                        non_finalized_state_sender,
-                        backup_dir_path.as_deref(),
-                    );
                     let _ = rsp_tx.send(result);
                     continue;
                 }
