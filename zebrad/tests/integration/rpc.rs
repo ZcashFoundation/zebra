@@ -118,6 +118,130 @@ async fn metrics_endpoint() -> Result<()> {
     Ok(())
 }
 
+/// Test that each JSON-RPC request adds one to its method's request count and request duration
+/// count on the metrics endpoint, and leaves another method's request count unchanged.
+#[tokio::test]
+#[cfg(feature = "prometheus")]
+async fn metrics_endpoint_counts_each_rpc_request() -> Result<()> {
+    use color_eyre::eyre::eyre;
+    use zebra_node_services::rpc_client::RpcRequestClient;
+
+    const GETINFO: &str = r#"method="getinfo""#;
+    const VALIDATEADDRESS: &str = r#"method="validateaddress""#;
+    const SUCCESS: &str = r#"status="success""#;
+
+    /// Returns the value of the `name` series with exactly `labels`, in any order, in the
+    /// exported `metrics`, or zero if the series isn't exported.
+    fn exported_count(metrics: &str, name: &str, labels: &[&str]) -> u64 {
+        let mut labels = labels.to_vec();
+        labels.sort_unstable();
+
+        metrics
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('{')?.split_once("} "))
+            .find(|(series_labels, _)| {
+                let mut series_labels: Vec<&str> = series_labels.split(',').collect();
+                series_labels.sort_unstable();
+                series_labels == labels
+            })
+            .map_or(0, |(_, count)| {
+                count
+                    .parse()
+                    .expect("the exporter renders counters and histogram counts as whole numbers")
+            })
+    }
+
+    /// Returns the metrics that the endpoint at `url` exports.
+    async fn scrape(client: &reqwest::Client, url: &str) -> reqwest::Result<String> {
+        client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await
+    }
+
+    let _init_guard = zebra_test::init();
+
+    // The exporter hides its bound address, so reserve a port for it, like `metrics_endpoint`.
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let metrics_addr = reservation.local_addr()?;
+
+    let mut config = os_assigned_rpc_port_config(false, &Mainnet)?;
+    config.network.cache_dir = false.into();
+    config.metrics.endpoint_addr = Some(metrics_addr);
+
+    let dir = testdir()?.with_config(&mut config)?;
+    drop(reservation);
+    let mut child = dir
+        .spawn_child(args!["start"])?
+        .with_timeout(LAUNCH_DELAY)?;
+
+    // Reading a log line skips the lines before it, and the metrics endpoint opens first.
+    read_listen_addr_from_logs(&mut child, "Opened metrics endpoint at ")?;
+    let rpc_address = read_listen_addr_from_logs(&mut child, OPENED_RPC_ENDPOINT_MSG)?;
+
+    let rpc = RpcRequestClient::new(rpc_address);
+    let client = reqwest::Client::builder().timeout(LAUNCH_DELAY).build()?;
+    let metrics_url = format!("http://{metrics_addr}");
+
+    let checks = async {
+        // Count a request to another method, which the getinfo requests must leave unchanged.
+        rpc.json_result_from_call::<serde_json::Value>("validateaddress", r#"["x"]"#)
+            .await
+            .map_err(|err| eyre!(err))?;
+
+        let metrics = scrape(&client, &metrics_url).await?;
+        let other_requests =
+            exported_count(&metrics, "rpc_requests_total", &[VALIDATEADDRESS, SUCCESS]);
+        assert!(
+            other_requests > 0,
+            "the validateaddress request is counted:\n{metrics}",
+        );
+        let mut requests = exported_count(&metrics, "rpc_requests_total", &[GETINFO, SUCCESS]);
+        let mut durations =
+            exported_count(&metrics, "rpc_request_duration_seconds_count", &[GETINFO]);
+
+        // Send each request on its own, not in a batch.
+        for _ in 0..2 {
+            rpc.json_result_from_call::<serde_json::Value>("getinfo", "[]")
+                .await
+                .map_err(|err| eyre!(err))?;
+            requests += 1;
+            durations += 1;
+
+            let metrics = scrape(&client, &metrics_url).await?;
+            assert_eq!(
+                exported_count(&metrics, "rpc_requests_total", &[GETINFO, SUCCESS]),
+                requests,
+                "each getinfo request adds one to its request count:\n{metrics}",
+            );
+            assert_eq!(
+                exported_count(&metrics, "rpc_request_duration_seconds_count", &[GETINFO]),
+                durations,
+                "each getinfo request adds one to its request duration count:\n{metrics}",
+            );
+            assert_eq!(
+                exported_count(&metrics, "rpc_requests_total", &[VALIDATEADDRESS, SUCCESS]),
+                other_requests,
+                "getinfo requests leave the validateaddress request count unchanged:\n{metrics}",
+            );
+        }
+
+        Ok::<_, color_eyre::Report>(())
+    }
+    .await;
+    let ((), mut child) = child.kill_on_error(checks)?;
+    child.kill(false)?;
+
+    let output = child.wait_with_output()?;
+    let output = output.assert_failure()?;
+    output.assert_was_killed()?;
+
+    Ok(())
+}
+
 #[cfg(feature = "filter-reload")]
 #[tokio::test]
 async fn tracing_endpoint() -> Result<()> {
