@@ -99,7 +99,15 @@ A transaction that entered and left during a gap may never appear.
 
 ### Indexer gRPC streams
 
-The indexer gRPC server applies these limits to each client connection:
+The indexer gRPC server accepts up to `32` connections at once, and closes
+further ones straight away. A new connection has 10 seconds to complete the HTTP/2
+handshake. Once the server has received a request's headers, the request body has
+to arrive and the handler has to start a response within 30 seconds, or the call
+fails with `CANCELLED`. The time taken to send the headers doesn't count, and a
+streaming response can run for longer once it has started. The server runs up to
+`64` block lookups at once across all connections, and further `GetBlock` and
+`GetBlockRange` calls wait for one to finish within the same 30 seconds. It
+applies these limits to each connection:
 
 - **HTTP/2 streams:** up to `64` concurrent streams, so a client can pipeline
   many `GetBlock` requests on one connection.
@@ -110,17 +118,31 @@ The indexer gRPC server applies these limits to each client connection:
 - **Block ranges:** up to `8` active `GetBlockRange` streams, and `16` across all
   connections. Further calls fail with `RESOURCE_EXHAUSTED`. After 60 seconds of
   backpressure, because the client isn't reading fast enough, a stream loses its
-  server-wide slot and ends with `DEADLINE_EXCEEDED`: resume from the height after the last
-  block received. It still counts towards the connection's limit until the client
-  reads to its end or cancels it. A client that takes a block at least every 60
-  seconds keeps its slot. Streams on one connection share its flow-control window,
-  so unread streams can stall the others. `GetBlockRange` is unstable, and can change in the next release.
+  server-wide slot and ends with `DEADLINE_EXCEEDED`: resume from the height
+  after the last block received. It still counts towards the connection's limit
+  until the client reads to its end or cancels it. A client that takes a block at
+  least every 60 seconds keeps its slot. Streams on one connection share its
+  flow-control window, so unread streams can stall the others. `GetBlockRange` is
+  unstable, and can change in the next release.
 - **Request size:** encoded request messages larger than 16 KiB are rejected
   with `OUT_OF_RANGE` before the request is processed.
 
-The server also sends HTTP/2 keepalive pings every 30 seconds to detect dead
-connections. A subscription's slot is released when the client cancels it, reads
-it to the end, or the connection closes.
+The server also sends an HTTP/2 keepalive ping after 30 seconds without a
+request, and closes the connection if the client doesn't answer within 60
+seconds. It closes a connection that accepts no data for 90 seconds while the
+server has some to write. A ping waits behind the data already sent, so a client
+with large HTTP/2 windows needs to read at least about 75 KB/s to answer in time;
+on a slower link, use windows of 1 MiB or less.
+
+These timeouts don't apply to a client that answers pings but leaves its HTTP/2
+flow-control window full. It keeps its connection slot and its unread responses
+in memory: up to about 128 MB of `GetBlock` responses for each connection, or
+about 4 GB for all `32`. Read or cancel every call.
+
+A subscription's slot is released when the client cancels it, reads
+it to the end, or the connection closes. The server has no authentication, so a
+client that can connect can also hold every connection slot: bind it to a
+loopback or private address.
 
 ### Open file descriptors
 

@@ -12,11 +12,12 @@ use std::{
 use futures::Stream;
 use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit};
 use tonic::{Response, Status};
-use tower::util::ServiceExt;
+use tower::{util::ServiceExt, BoxError};
 
-use tracing::Span;
+use tracing::{Instrument, Span};
 use zebra_chain::{
-    block, chain_tip::ChainTip, serialization::BytesInDisplayOrder, transaction::UnminedTxId,
+    block, chain_tip::ChainTip, diagnostic::task::WaitForPanics,
+    serialization::BytesInDisplayOrder, transaction::UnminedTxId,
 };
 use zebra_node_services::mempool::MempoolChangeKind;
 use zebra_state::{
@@ -66,16 +67,30 @@ pub(super) const STREAM_METHODS: &[&str] = &[
     "GetBlockRange",
 ];
 
-/// Records `indexer.grpc.request.duration_seconds` for an indexer RPC handler invocation.
+/// Records `indexer.grpc.request.duration_seconds` for an indexer RPC handler invocation, including
+/// one that is cancelled by its client or by the server's request timeout.
 async fn record_method_duration<T>(
     method: &'static str,
     future: impl Future<Output = Result<T, Status>>,
 ) -> Result<T, Status> {
-    let start = Instant::now();
-    let result = future.await;
-    metrics::histogram!("indexer.grpc.request.duration_seconds", "method" => method)
-        .record(start.elapsed().as_secs_f64());
-    result
+    let _timer = MethodTimer {
+        method,
+        start: Instant::now(),
+    };
+    future.await
+}
+
+/// Records the duration of a handler when it is dropped, because a cancelled handler never returns.
+struct MethodTimer {
+    method: &'static str,
+    start: Instant,
+}
+
+impl Drop for MethodTimer {
+    fn drop(&mut self) {
+        metrics::histogram!("indexer.grpc.request.duration_seconds", "method" => self.method)
+            .record(self.start.elapsed().as_secs_f64());
+    }
 }
 
 /// Stream wrapper that tracks active server streams in `indexer.grpc.streams.active`.
@@ -123,6 +138,43 @@ pub(super) const MAX_BLOCK_RANGE_STREAMS: usize = 16;
 /// The number of `get_block_range` streams one connection can have at once. A stream counts until
 /// the client has read it to its end, or has cancelled it and its state read is done.
 pub(super) const MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION: usize = 8;
+
+/// The number of state reads the server runs at once for `get_block` calls, and to start
+/// `get_block_range` streams. Further reads wait for a slot.
+///
+/// One connection can use all of its [`MAX_CONCURRENT_STREAMS`](super::server::MAX_CONCURRENT_STREAMS)
+/// streams without waiting, and the reads stay well below tokio's 512 blocking threads, which the
+/// rest of the node shares.
+pub(super) const MAX_CALL_READS: usize = 64;
+
+impl<ReadStateService, Tip> IndexerRPC<ReadStateService, Tip>
+where
+    ReadStateService: ReadState,
+    Tip: ChainTip + Clone + Send + Sync + 'static,
+{
+    /// Reads from the state in one of the server's [`MAX_CALL_READS`] slots.
+    ///
+    /// A started read runs to its end on a blocking thread even if its call is cancelled, so it
+    /// keeps its slot until then. Otherwise, clients that retry timed-out calls could pile up reads.
+    async fn read(&self, request: ReadRequest) -> Result<ReadResponse, BoxError> {
+        let permit = self
+            .read_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        let read = self.read_state.clone().oneshot(request);
+        tokio::spawn(
+            async move {
+                let _permit = permit;
+                read.await
+            }
+            .in_current_span(),
+        )
+        .wait_for_panics()
+        .await
+    }
+}
 
 #[tonic::async_trait]
 impl<ReadStateService, Tip> Indexer for IndexerRPC<ReadStateService, Tip>
@@ -409,12 +461,7 @@ where
                 }
             };
 
-            match self
-                .read_state
-                .clone()
-                .oneshot(ReadRequest::RawBlock(hash_or_height))
-                .await
-            {
+            match self.read(ReadRequest::RawBlock(hash_or_height)).await {
                 Ok(ReadResponse::RawBlock(Some(block))) => {
                     let (response, hash) =
                         BlockAndHash::try_from_serialized(block).map_err(|error| {
@@ -490,12 +537,7 @@ where
                 ))
                 })?;
 
-            let finalized_tip = match self
-                .read_state
-                .clone()
-                .oneshot(ReadRequest::FinalizedTip)
-                .await
-            {
+            let finalized_tip = match self.read(ReadRequest::FinalizedTip).await {
                 Ok(ReadResponse::Tip(tip)) => tip.map(|(height, _hash)| height),
                 Ok(_) => unreachable!("unexpected response type from ReadStateService"),
                 Err(error) => {
