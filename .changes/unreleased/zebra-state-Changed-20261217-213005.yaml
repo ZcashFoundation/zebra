@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Changed
+body: 'Changed the database format to 30.1.0, without a migration. Programs that read the database directly with this version can''t create the new column families, so open a 30.0.0 database once with a writer of this version first.'
+time: 2026-12-17T21:30:05Z

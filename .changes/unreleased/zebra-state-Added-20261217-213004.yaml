@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: 'Added a header chain, which holds verified block headers ahead of their bodies, in the new `header_by_height` and `height_by_header_hash` column families. `Request::CommitHeaders` checks a batch of headers against the checkpoints, and above the last one against the previous headers, and stores it if it extends the chain or has more work than the headers it replaces. `Request::RejectHeader` cuts the chain at a header whose block is invalid. `Request::HeaderTip`, `Request::HeaderLocator` and `Request::HeaderChainHashes` read it. Their errors are `CommitHeadersError` and `RejectHeaderError`.'
+time: 2026-12-17T21:30:04Z

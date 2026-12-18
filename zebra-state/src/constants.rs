@@ -46,6 +46,11 @@ const DATABASE_FORMAT_VERSION: u64 = 30;
 /// - breaking changes with compatibility code in all supported Zebra versions.
 ///
 /// Version history:
+/// - 30.1.0: adds the `header_by_height` and `height_by_header_hash` column families, which hold
+///   the block headers that headers-first sync has verified ahead of their bodies, and their
+///   reverse index. They are created empty when the database is opened, and rows at or below the
+///   finalized tip are stale duplicates that the header writer deletes. Older 30.0 readers keep
+///   the new column families when they open the database, and ignore them.
 /// - 30.0.0: reuse v29 caches without rewriting historical value pools or block info.
 ///   New records support the Future Dev and Legal Defense Fund Lockbox. Keep a separate
 ///   v29 backup for rollback because startup moves the network directory to v30.
@@ -69,7 +74,7 @@ const DATABASE_FORMAT_VERSION: u64 = 30;
 ///   the current width). New CFs are created and the wider records are read in place when the
 ///   database is opened, so this is a major bump that is restorable from the previous major
 ///   database format version (no resync, no data migration).
-const DATABASE_FORMAT_MINOR_VERSION: u64 = 0;
+const DATABASE_FORMAT_MINOR_VERSION: u64 = 1;
 
 /// The database format patch version, incremented each time the on-disk database format has a
 /// significant format compatibility fix.

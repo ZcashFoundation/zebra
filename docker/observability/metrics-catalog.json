@@ -1673,6 +1673,19 @@
       }
     },
     {
+      "name": "state.header_chain.tip.height",
+      "kind": "gauge",
+      "unit": "count",
+      "description": "Height of the tip of the verified header chain, which can be ahead of the blocks.",
+      "labels": [],
+      "prometheus": {
+        "type": "gauge",
+        "series": [
+          "state_header_chain_tip_height"
+        ]
+      }
+    },
+    {
       "name": "state.memory.backup.restore.duration_seconds",
       "kind": "gauge",
       "unit": "seconds",
