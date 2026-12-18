@@ -272,25 +272,41 @@ async fn test_get_block(
         .expect_err("mismatched block bytes should fail");
     assert_eq!(status.code(), tonic::Code::Internal);
 
-    // An incomplete/unavailable state read error returns Unavailable.
-    let mut request_client = client.clone();
-    let request_task = tokio::spawn(async move {
-        request_client
-            .get_block(tonic::Request::new(BlockRequest {
-                hash_or_height: height.0.to_be_bytes().to_vec(),
-            }))
+    // A block that can't be read fails with the same statuses as in `GetBlockRange`.
+    let read_errors: [(BoxError, tonic::Code, &str); 3] = [
+        (
+            BlockReadError::BlockBodyUnavailable { height }.into(),
+            tonic::Code::FailedPrecondition,
+            "block body at height 1 is not stored",
+        ),
+        (
+            BlockReadError::CorruptBlock { height }.into(),
+            tonic::Code::DataLoss,
+            "block at height 1 is missing or corrupt",
+        ),
+        (
+            "state is busy".into(),
+            tonic::Code::Unavailable,
+            "state is busy",
+        ),
+    ];
+    for (error, code, message) in read_errors {
+        let mut request_client = client.clone();
+        let request_task = tokio::spawn(async move {
+            request_client
+                .get_block(tonic::Request::new(BlockRequest {
+                    hash_or_height: height.0.to_be_bytes().to_vec(),
+                }))
+                .await
+        });
+        mock_read_service
+            .expect_request(ReadRequest::RawBlock(HashOrHeight::Height(height)))
             .await
-    });
-    mock_read_service
-        .expect_request(ReadRequest::RawBlock(HashOrHeight::Height(height)))
-        .await
-        .respond(Err(BoxError::from(
-            zebra_state::BlockReadError::BlockBodyUnavailable { height },
-        )));
-    let status = request_task
-        .await?
-        .expect_err("incomplete body read error should fail");
-    assert_eq!(status.code(), tonic::Code::Unavailable);
+            .respond_error(error);
+        let status = request_task.await?.expect_err("the read error is reported");
+        assert_eq!(status.code(), code);
+        assert!(status.message().contains(message), "{status:?}");
+    }
 
     Ok(())
 }
