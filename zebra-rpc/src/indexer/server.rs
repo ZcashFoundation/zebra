@@ -30,7 +30,9 @@ use zebra_state::ReadState;
 use crate::{
     indexer::{
         indexer_server::IndexerServer,
-        methods::{MAX_BLOCK_RANGE_STREAMS, MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION},
+        methods::{
+            MAX_BLOCK_RANGE_STREAMS, MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION, MAX_CALL_READS,
+        },
     },
     server::OPENED_RPC_ENDPOINT_MSG,
 };
@@ -67,8 +69,11 @@ const CONNECTION_LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// closes peers that stop answering pings, so an idle HTTP/2 client keeps its slot.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long the server waits for a request to arrive and its handler to start a response. A
-/// streaming response can then run for as long as its own rules allow.
+/// How long the server waits for a request's body to arrive and its handler to start a response,
+/// before it fails the call with `CANCELLED`.
+///
+/// The wait starts once the server has received the request headers, so it doesn't limit how long a
+/// client takes to send them. A streaming response can run for as long as its own rules allow.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The length of the HTTP/2 client connection preface, `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`.
@@ -131,6 +136,9 @@ where
     pub(super) mempool_change: MempoolTxSubscriber,
     /// One permit per `get_block_range` stream the server may serve at once.
     pub(super) block_range_permits: Arc<Semaphore>,
+    /// One permit per state read the server may run at once for `get_block` calls, and to start
+    /// `get_block_range` streams.
+    pub(super) read_permits: Arc<Semaphore>,
 }
 
 impl<ReadStateService, Tip> IndexerRPC<ReadStateService, Tip>
@@ -149,6 +157,7 @@ where
             chain_tip_change,
             mempool_change,
             block_range_permits: Arc::new(Semaphore::new(MAX_BLOCK_RANGE_STREAMS)),
+            read_permits: Arc::new(Semaphore::new(MAX_CALL_READS)),
         }
     }
 }

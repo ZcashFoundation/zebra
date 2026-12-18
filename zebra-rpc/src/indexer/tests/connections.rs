@@ -35,6 +35,7 @@ use zebra_state::{ReadRequest, ReadResponse, ReadState};
 use crate::indexer::{
     self,
     indexer_client::IndexerClient,
+    methods::MAX_CALL_READS,
     server::{ServerLimits, MAX_CONNECTIONS},
     BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty,
 };
@@ -317,6 +318,84 @@ async fn a_stalled_unary_call_is_cancelled_after_30_seconds() {
         .expect_err("the read never finishes");
     assert_eq!(status.code(), Code::Cancelled);
     assert_elapsed(start.elapsed(), 30);
+}
+
+/// Retries calls that time out because state reads are stalled. The reads they leave behind run in
+/// `spawn_blocking` tasks, which can't be cancelled, so they have to keep their slots.
+#[tokio::test]
+async fn timed_out_calls_do_not_pile_up_stalled_reads() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let stalled = Arc::new(std::sync::Mutex::new(stalled));
+    let read_state = {
+        let started = started.clone();
+        tower::service_fn(move |request: ReadRequest| {
+            let (started, stalled) = (started.clone(), stalled.clone());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    // Returns once `release` is dropped.
+                    let _ = stalled.lock().map(|stalled| stalled.recv());
+                })
+                .await?;
+                Ok::<_, BoxError>(match request {
+                    ReadRequest::RawBlock(_) => ReadResponse::RawBlock(None),
+                    ReadRequest::FinalizedTip => ReadResponse::Tip(None),
+                    request => panic!("unexpected read: {request:?}"),
+                })
+            }
+        })
+    };
+    let limits = ServerLimits {
+        request_timeout: Duration::from_millis(500),
+        ..ServerLimits::default()
+    };
+    let server = start(read_state, limits).await;
+    let client = IndexerClient::connect(format!("http://{}", server.addr))
+        .await
+        .expect("connects");
+    let get_block = || {
+        let mut client = client.clone();
+        async move {
+            let hash_or_height = vec![0; 4];
+            client.get_block(BlockRequest { hash_or_height }).await
+        }
+    };
+    let get_block_range = || {
+        let mut client = client.clone();
+        async move {
+            let range = BlockRangeRequest {
+                start_height: 0,
+                end_height: 0,
+            };
+            client.get_block_range(range).await
+        }
+    };
+
+    // Range calls have their own limit of 8 for each connection, and time out just the same.
+    for _ in 0..3 {
+        let blocks = futures::future::join_all((0..40).map(|_| get_block()));
+        let ranges = futures::future::join_all((0..8).map(|_| get_block_range()));
+        let (blocks, ranges) = tokio::join!(blocks, ranges);
+        for result in blocks {
+            let status = result.expect_err("the reads are stalled");
+            assert_eq!(status.code(), Code::Cancelled);
+        }
+        for result in ranges {
+            let status = result.expect_err("the reads are stalled");
+            assert_eq!(status.code(), Code::Cancelled);
+        }
+    }
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        MAX_CALL_READS,
+        "144 calls only start as many reads as there are slots"
+    );
+
+    // The slots are free again once the reads end, not when their calls did.
+    drop(release);
+    let status = get_block().await.expect_err("there is no block");
+    assert_eq!(status.code(), Code::NotFound);
 }
 
 #[tokio::test(start_paused = true)]
