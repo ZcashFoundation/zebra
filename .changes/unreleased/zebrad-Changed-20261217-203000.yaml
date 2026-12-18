@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: "Replaced the `dnsseed.z.cash` and `dnsseed.testnet.z.cash` default DNS seeders with `mainnet.zodl.com` and `dnsseed.testnet.zodl.com`. Configs that still list the z.cash seeders keep working, because those names now resolve to the Zodl seeders, but the `seed` label of `zcash.net.peers.initial` now reports them as `custom`, so update dashboards and alerts that filter on the z.cash seed labels."
+time: 2026-12-17T20:30:00.000000000Z

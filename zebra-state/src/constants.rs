@@ -11,6 +11,7 @@ use crate::{
     constants,
 };
 
+use zebra_chain::block::MAX_BLOCK_BYTES;
 pub use zebra_chain::transparent::MIN_TRANSPARENT_COINBASE_MATURITY;
 
 /// The maximum chain reorganisation height; it bounds the length of the best
@@ -158,6 +159,13 @@ pub const MAX_FIND_BLOCK_HASHES_RESULTS: u32 = 500;
 
 /// The maximum number of block headers allowed in `getheaders` responses in the Zcash network protocol.
 pub const MAX_FIND_BLOCK_HEADERS_RESULTS: u32 = 160;
+
+/// The maximum number of blocks in a [`ReadResponse::RawBlocks`](crate::ReadResponse::RawBlocks).
+pub const MAX_RAW_BLOCKS_RESULTS: u32 = 64;
+
+/// The maximum size in bytes of the blocks in a
+/// [`ReadResponse::RawBlocks`](crate::ReadResponse::RawBlocks): 8 blocks of the maximum size.
+pub const MAX_RAW_BLOCKS_BYTES: u64 = 8 * MAX_BLOCK_BYTES;
 
 /// The maximum number of invalidated block records.
 ///

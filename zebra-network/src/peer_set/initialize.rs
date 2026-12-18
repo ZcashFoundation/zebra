@@ -33,7 +33,7 @@ use zebra_chain::{
 use crate::{
     address_book_updater::{
         AddressBookChangeSender, AddressBookRequest, AddressBookService, AddressBookUpdater,
-        MIN_CHANNEL_SIZE,
+        ReconnectPriority, MIN_CHANNEL_SIZE,
     },
     connection_metrics::{
         network_kind_label, record_connection_attempt_finished, record_connection_attempt_started,
@@ -42,8 +42,8 @@ use crate::{
     constants,
     meta_addr::MetaAddr,
     peer::{
-        self, address_is_valid_for_inbound_listeners, HandshakeRequest, MinimumPeerVersion,
-        OutboundConnectorRequest, PeerPreference,
+        self, address_is_valid_for_inbound_listeners, AttributePreference, HandshakeRequest,
+        MinimumPeerVersion, OutboundConnectorRequest, PeerPreference,
     },
     peer_cache_updater::peer_cache_updater,
     peer_set::{
@@ -52,8 +52,9 @@ use crate::{
         PeerSet,
     },
     protocol::external::{canonical_peer_addr, canonical_socket_addr},
+    types::PeerServices,
     AddressBook, BanList, BoxError, Config, MisbehaviorReport, NetworkService, PeerSocketAddr,
-    Request, Response,
+    Request, Response, SharedPeerError,
 };
 
 #[cfg(test)]
@@ -96,6 +97,7 @@ type DiscoveredPeer = (PeerSocketAddr, peer::Client);
 /// rather than retain an owning network handle.
 ///
 /// Use [`NoChainTip`][1] to explicitly provide no chain tip receiver.
+/// For peer discovery without serving blocks, use [`init_crawler`].
 ///
 /// In addition to returning a service for outbound requests, this method
 /// returns a shared [`AddressBook`] updated with last-seen timestamps for
@@ -164,6 +166,93 @@ where
     S::Future: Send + 'static,
     C: ChainTip + Clone + Send + Sync + 'static,
 {
+    init_peer_set(
+        config,
+        inbound_service,
+        latest_chain_tip,
+        user_agent,
+        block_gossip_peer_ips,
+        PeerServices::NODE_NETWORK,
+    )
+    .await
+}
+
+/// Discover peers without advertising services or sharing local data.
+///
+/// The crawler uses the same peer selection and protocol version checks as [`init`].
+/// It asks peers to skip transaction announcements.
+/// It ignores [`Config::compact_block_relay`] and omits its listener from address gossip.
+/// It returns empty address and mempool lists and reports requested inventory as
+/// missing. It declines `getblocks` and `getheaders` with `reject`. Peers that
+/// ignore this message can still time out waiting for block hashes or headers.
+///
+/// Keep the returned guard alive while using the address book. Dropping the guard
+/// stops the crawler and releases its connections.
+///
+/// ```no_run
+/// # async fn crawl(config: zebra_network::Config) {
+/// use zebra_chain::chain_tip::NoChainTip;
+///
+/// let (address_book, _guard) =
+///     zebra_network::init_crawler(config, NoChainTip, "/crawler:1.0/".to_owned()).await;
+/// # }
+/// ```
+///
+/// # Panics
+///
+/// Panics under the same conditions as [`init`].
+#[must_use = "keep the returned guard alive while discovering peers"]
+pub async fn init_crawler<C>(
+    mut config: Config,
+    latest_chain_tip: C,
+    user_agent: String,
+) -> (Arc<std::sync::Mutex<AddressBook>>, impl Send + 'static)
+where
+    C: ChainTip + Clone + Send + Sync + 'static,
+{
+    config.compact_block_relay = false;
+    let inbound = tower::service_fn(|request| async move {
+        Ok(match request {
+            Request::Peers => Response::Peers(Vec::new()),
+            Request::MempoolTransactionIds => Response::TransactionIds(Vec::new()),
+            // An empty inventory answers `mempool`. Some peers count empty headers as stalls.
+            Request::FindBlocks { .. } | Request::FindHeaders { .. } => {
+                return Err(SharedPeerError::BLOCK_DISCOVERY_UNSUPPORTED.into())
+            }
+            _ => Response::Nil,
+        })
+    });
+    let (network, address_book, misbehavior, _) = init_peer_set(
+        config,
+        inbound,
+        latest_chain_tip,
+        user_agent,
+        Vec::new(),
+        PeerServices::empty(),
+    )
+    .await;
+
+    (address_book, (network, misbehavior))
+}
+
+async fn init_peer_set<S, C>(
+    config: Config,
+    inbound_service: S,
+    latest_chain_tip: C,
+    user_agent: String,
+    block_gossip_peer_ips: Vec<IpAddr>,
+    advertised_services: PeerServices,
+) -> (
+    NetworkService,
+    Arc<std::sync::Mutex<AddressBook>>,
+    mpsc::Sender<MisbehaviorReport>,
+    super::BlockAdvertiser<C>,
+)
+where
+    S: Service<Request, Response = Response, Error = BoxError> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+    C: ChainTip + Clone + Send + Sync + 'static,
+{
     let (tcp_listener, listen_addr) = open_listener(&config.clone()).await;
 
     let (
@@ -173,7 +262,7 @@ where
         address_book_service,
         address_metrics,
         address_book_updater_guard,
-    ) = AddressBookUpdater::spawn(&config, listen_addr);
+    ) = AddressBookUpdater::spawn_with_services(&config, listen_addr, advertised_services);
 
     let (misbehavior_tx, misbehavior_rx) = mpsc::channel::<MisbehaviorReport>(
         // Leave enough room for a misbehaviour update on every peer connection
@@ -208,17 +297,16 @@ where
     let (listen_handshaker, outbound_connector) = {
         use tower::timeout::TimeoutLayer;
         let hs_timeout = TimeoutLayer::new(constants::HANDSHAKE_TIMEOUT);
-        use crate::protocol::external::types::PeerServices;
         let hs = peer::Handshake::builder()
             .with_config(config.clone())
             .with_inbound_service(inbound_service)
             .with_inventory_collector(inv_sender)
             .with_address_book_updater(address_book_updater.clone())
             .with_bans(bans_receiver.clone())
-            .with_advertised_services(PeerServices::NODE_NETWORK)
+            .with_advertised_services(advertised_services)
             .with_user_agent(user_agent)
             .with_latest_chain_tip(latest_chain_tip.clone())
-            .want_transactions(true)
+            .want_transactions(advertised_services.contains(PeerServices::NODE_NETWORK))
             .finish()
             .expect("configured all required parameters");
         (
@@ -298,11 +386,11 @@ where
         crawler_services(address_book_service.clone(), peer_set.background_service());
 
     // Wait for the initial seed peer count
-    let mut active_outbound_connections = initial_peers_join
+    let mut initial_connections = initial_peers_join
         .wait_for_panics()
         .await
         .expect("unexpected error connecting to initial peers");
-    let active_initial_peer_count = active_outbound_connections.update_count();
+    let active_initial_peer_count = initial_connections.active.update_count();
 
     // We need to await the initial crawl here,
     // because zcashd rate-limits `addr`/`addrv2` messages per connection,
@@ -320,7 +408,7 @@ where
     // Compute remaining connections to open.
     let demand_count = config
         .peerset_initial_target_size
-        .saturating_sub(active_outbound_connections.update_count());
+        .saturating_sub(initial_connections.active.update_count());
 
     for _ in 0..demand_count {
         let _ = demand_tx.try_send(MorePeers);
@@ -336,7 +424,7 @@ where
         address_book_service.clone(),
         outbound_connector,
         peerset_tx,
-        active_outbound_connections,
+        initial_connections,
         address_book_updater,
     );
     let crawl_guard = tokio::spawn(crawl_fut.in_current_span());
@@ -360,6 +448,15 @@ where
     (peer_set, address_book, misbehavior_tx, block_advertiser)
 }
 
+/// Outbound connections and untried bootstrap peers passed to the crawler at startup.
+#[derive(Debug)]
+struct InitialConnections {
+    active: ActiveConnectionCounter,
+    untried: ReconnectPriority,
+    /// Startup dials leave no attempt in the address book, so recovery marks these as retries.
+    dialed: HashSet<PeerSocketAddr>,
+}
+
 /// Use the provided `outbound_connector` to connect to the configured DNS seeder and
 /// disk cache initial peers, then send the resulting peer connections over `peerset_tx`.
 ///
@@ -370,7 +467,7 @@ async fn add_initial_peers<S>(
     outbound_connector: S,
     mut peerset_tx: futures::channel::mpsc::Sender<DiscoveredPeer>,
     address_book_service: AddressBookService,
-) -> Result<ActiveConnectionCounter, BoxError>
+) -> Result<InitialConnections, BoxError>
 where
     S: Service<
             OutboundConnectorRequest,
@@ -381,8 +478,7 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
-    let initial_peers = limit_initial_peers(&config, &address_book_service).await;
-
+    let (initial_peers, mut recovery) = select_initial_peers(&config, &address_book_service).await;
     let mut handshake_success_total: usize = 0;
     let mut handshake_error_total: usize = 0;
 
@@ -408,7 +504,7 @@ where
     // Seed attempts belong to this task, including when initialization is cancelled.
     let network = config.network.clone();
     let mut handshakes = JoinSet::new();
-    for (i, addr) in initial_peers.into_iter().enumerate() {
+    for (i, addr) in initial_peers.iter().copied().enumerate() {
         let connection_tracker = active_outbound_connections.track_connection();
         let req = OutboundConnectorRequest {
             addr,
@@ -524,24 +620,46 @@ where
         "finished connecting to initial seed and disk cache peers"
     );
 
-    Ok(active_outbound_connections)
+    let untried = if active_outbound_connections.open_count() == 0 {
+        recovery.retain(|(addr, _)| !initial_peers.contains(addr));
+        recovery
+            .into_iter()
+            .map(|(addr, group)| (addr, group, false))
+            .collect()
+    } else {
+        Arc::default()
+    };
+    Ok(InitialConnections {
+        active: active_outbound_connections,
+        untried,
+        dialed: initial_peers,
+    })
 }
 
-/// Limit the number of `initial_peers` addresses entries to the configured
-/// `peerset_initial_target_size`.
+/// Adds every valid initial peer to the address book, then returns the peers to dial now
+/// and the crawler's reconnection priority list.
 ///
-/// Returns randomly chosen entries from the provided set of addresses,
-/// in a random order.
+/// The selection takes configured peers first, then public seeds and recent responders,
+/// then older cached addresses, up to `peerset_initial_target_size`. It prefers the
+/// network's default P2P port within each group, and picks randomly among equal peers.
 ///
-/// Also adds every initial peer to the address book, before returning.
-async fn limit_initial_peers(
+/// The priority list pairs each selected, configured, or cached peer with the rank of its
+/// group, lowest first. The crawler uses it only while Zebra has no outbound connection:
+/// startup passes the peers it did not dial, and recovery passes the whole list.
+///
+/// Unselected DNS results stay ordinary address book candidates, behind eligible priority
+/// peers. Once the dialed peers have failed, Zebra tries peers it already knows before more
+/// answers from the seeders. DNS answers have no fixed limit, so leaving them out also keeps
+/// the list within the configured peers, the cache, and the target. Priority does not skip
+/// reconnection delays, so the crawler still reaches those DNS results.
+async fn select_initial_peers(
     config: &Config,
     address_book_service: &AddressBookService,
-) -> HashSet<PeerSocketAddr> {
-    let all_peers: HashSet<PeerSocketAddr> = config.initial_peers().await;
-    let mut preferred_peers: BTreeMap<PeerPreference, Vec<PeerSocketAddr>> = BTreeMap::new();
+) -> (HashSet<PeerSocketAddr>, Vec<(PeerSocketAddr, usize)>) {
+    let peers = config.initial_peers_with_sources().await;
+    let mut preferred_peers: BTreeMap<_, Vec<PeerSocketAddr>> = BTreeMap::new();
 
-    let all_peers_count = all_peers.len();
+    let all_peers_count = peers.all.len();
     if all_peers_count > config.peerset_initial_target_size {
         info!(
             "limiting the initial peers list from {} to {}",
@@ -549,14 +667,14 @@ async fn limit_initial_peers(
         );
     }
 
-    // Filter out invalid initial peers, and prioritise valid peers for initial connections.
-    // (This treats initial peers the same way we treat gossiped peers.)
-    for peer_addr in all_peers {
+    for &peer_addr in &peers.all {
+        let source = AttributePreference::preferred_from(peers.configured.contains(&peer_addr));
+        let fallback = peers.fallback.contains(&peer_addr);
         let preference = PeerPreference::new(peer_addr, config.network.clone());
 
         match preference {
             Ok(preference) => preferred_peers
-                .entry(preference)
+                .entry((source, fallback, preference))
                 .or_default()
                 .push(peer_addr),
             Err(error) => info!(
@@ -568,7 +686,6 @@ async fn limit_initial_peers(
     }
 
     // Send every initial peer to the address book, in preferred order.
-    // (This treats initial peers the same way we treat gossiped peers.)
     //
     // # Security
     //
@@ -596,24 +713,28 @@ async fn limit_initial_peers(
         }
     }
 
-    // Split out the `initial_peers` that will be shuffled and returned,
-    // choosing preferred peers first.
-    let mut initial_peers: HashSet<PeerSocketAddr> = HashSet::new();
-    for better_peers in preferred_peers.values() {
-        let mut better_peers = better_peers.clone();
-        let (chosen_peers, _unused_peers) = better_peers.partial_shuffle(
+    let mut selected = HashSet::new();
+    let mut recovery = Vec::new();
+    for (group, mut candidates) in preferred_peers.into_values().enumerate() {
+        let (chosen, _) = candidates.partial_shuffle(
             &mut rand::rng(),
-            config.peerset_initial_target_size - initial_peers.len(),
+            config.peerset_initial_target_size - selected.len(),
         );
+        selected.extend(chosen.iter().copied());
 
-        initial_peers.extend(chosen_peers.iter());
-
-        if initial_peers.len() >= config.peerset_initial_target_size {
-            break;
-        }
+        // Keep configured and cached peers in priority order even outside the first batch.
+        recovery.extend(
+            candidates
+                .into_iter()
+                .filter(|addr| {
+                    selected.contains(addr)
+                        || peers.configured.contains(addr)
+                        || peers.cached.contains(addr)
+                })
+                .map(|addr| (addr, group)),
+        );
     }
-
-    initial_peers
+    (selected, recovery)
 }
 
 /// Batches peer misbehaviour reports from `misbehavior_rx`, and sends them to the address
@@ -1070,7 +1191,7 @@ enum CrawlerAction {
     /// Clear a finished re-add of the initial peers, with the chosen `recovered_peers`
     /// and the number of `ready_candidates` left ready to dial.
     InitialPeersReadded {
-        recovered_peers: HashSet<PeerSocketAddr>,
+        recovered_peers: Vec<(PeerSocketAddr, usize)>,
         ready_candidates: usize,
     },
 }
@@ -1102,7 +1223,7 @@ enum CrawlerAction {
 /// This resolves the DNS seeders and reloads the disk cache again, and makes failed
 /// initial peers eligible for another connection attempt after the usual reconnection delay.
 ///
-/// Uses `active_outbound_connections` to limit the number of active outbound connections
+/// Uses `initial_connections` to limit the number of active outbound connections
 /// across both the initial peers and crawler. The limit is based on `config`.
 #[allow(clippy::too_many_arguments)]
 #[instrument(
@@ -1115,7 +1236,7 @@ enum CrawlerAction {
         address_book_service,
         outbound_connector,
         peerset_tx,
-        active_outbound_connections,
+        initial_connections,
         address_book_updater,
     ),
     fields(
@@ -1131,7 +1252,7 @@ async fn crawl_and_dial<C, S>(
     address_book_service: AddressBookService,
     outbound_connector: C,
     peerset_tx: futures::channel::mpsc::Sender<DiscoveredPeer>,
-    mut active_outbound_connections: ActiveConnectionCounter,
+    initial_connections: InitialConnections,
     address_book_updater: AddressBookChangeSender,
 ) -> Result<(), BoxError>
 where
@@ -1148,6 +1269,7 @@ where
 {
     use CrawlerAction::*;
 
+    let mut active_outbound_connections = initial_connections.active;
     info!(
         crawl_new_peer_interval = ?config.crawl_new_peer_interval,
         outbound_connections = ?active_outbound_connections.update_count(),
@@ -1176,7 +1298,7 @@ where
     let has_initial_peer_sources = !config.initial_peer_hostnames().is_empty()
         || (config.cache_dir.is_enabled() && !config.network.local_initial_peers_only());
     let mut last_initial_peer_readd: Option<Instant> = None;
-    let mut recovered_initial_peers: Arc<HashSet<PeerSocketAddr>> = Arc::default();
+    let mut recovered_initial_peers = initial_connections.untried;
     let mut disconnected_since: Option<Instant> =
         (active_outbound_connections.open_count() == 0).then(Instant::now);
 
@@ -1384,18 +1506,18 @@ where
                             // cached peers, so stop it before the next re-add.
                             let recovered_peers = match tokio::time::timeout(
                                 constants::INITIAL_PEER_RECOVERY_TIMEOUT,
-                                limit_initial_peers(&config, &address_book_service),
+                                select_initial_peers(&config, &address_book_service),
                             )
                             .await
                             {
-                                Ok(peers) => peers,
+                                Ok((_, recovery)) => recovery,
                                 Err(_elapsed) => {
                                     info!(
                                         timeout = ?constants::INITIAL_PEER_RECOVERY_TIMEOUT,
                                         "timed out resolving the initial peers, \
                                          retrying after the next recovery interval",
                                     );
-                                    HashSet::new()
+                                    Vec::new()
                                 }
                             };
 
@@ -1416,7 +1538,10 @@ where
             }) => {
                 // Prioritize eligible recovered initial peers ahead of untried gossiped
                 // peers on subsequent outbound dials until an outbound peer connects.
-                recovered_initial_peers = Arc::new(recovered_peers);
+                recovered_initial_peers = recovered_peers
+                    .into_iter()
+                    .map(|(addr, group)| (addr, group, initial_connections.dialed.contains(&addr)))
+                    .collect();
 
                 // Recompute spare capacity after DNS resolution finishes so dials that
                 // failed while resolving initial peers don't suppress recovery demand.

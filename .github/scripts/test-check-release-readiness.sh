@@ -36,6 +36,13 @@ release() {
   local project="$1" version="$2" changelog="$1/CHANGELOG.md" heading="## [$2]"
 
   if [[ "$project" == "zebrad" ]]; then
+    write_file .github/release-notes/zebrad.md "# Zebra $2
+
+Operator summary.
+
+## Full changelog
+
+- An entry."
     changelog=CHANGELOG.md
     heading="## [Zebra $2]"
   fi
@@ -93,6 +100,15 @@ expect_success() {
   if ! output="$(run_checker)"; then
     echo "expected readiness to pass: $1" >&2
     echo "$output" >&2
+    exit 1
+  fi
+  if git -C "$fixture" diff --quiet base HEAD -- CHANGELOG.md; then
+    if [[ "$output" == *'# Zebra '* ]]; then
+      echo "unexpected zebrad preview: $1" >&2
+      exit 1
+    fi
+  elif [[ "$output" != *"$(cat "${fixture}/.github/release-notes/zebrad.md")"* ]]; then
+    echo "missing zebrad preview: $1" >&2
     exit 1
   fi
   reset_fixture

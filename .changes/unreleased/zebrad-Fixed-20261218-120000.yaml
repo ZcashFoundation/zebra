@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: "Clients of the indexer gRPC server that stopped reading their responses but still answered keepalive pings could hold a connection slot and about 128 MB of unread `GetBlock` responses each, for as long as they liked. The server now closes a connection when it has response data to send but can't send any of it for 90 seconds, even if the client keeps making and cancelling calls."
+time: 2026-12-18T12:00:00.000000000Z

@@ -46,6 +46,7 @@
 //!   that consult the tip before mutating.
 //! * `Request::InvalidateBlock(_)` → `Ok(Response::Invalidated([0u8; 32]))` to
 //!   walk past the state-write await in `invalidateblock`.
+//! * `Request::PreciousBlock(h)` → `Ok(Response::Precious(h))` to echo the requested hash.
 //! * `Request::ReconsiderBlock(_)` → `Ok(Response::Reconsidered(vec![]))`.
 //!
 //! Other variants fall through to `Err(BoxError)`, so any
@@ -204,6 +205,8 @@ enum RpcCall {
     /// then state write request. Same parser as `getblock` hash variant
     /// but exercised through a different dispatch.
     InvalidateBlock(String),
+    /// `preciousblock(block_hash)` — parses the hash, then requests a tip preference.
+    PreciousBlock(String),
     /// `reconsiderblock(block_hash)` — methods.rs. Mirror of
     /// `invalidateblock`, complementary state mutation.
     ReconsiderBlock(String),
@@ -424,6 +427,8 @@ impl Service<zebra_state::ReadRequest> for MockReadState {
             }
             R::UsageInfo => Ok(Resp::UsageInfo(0)),
             R::SolutionRate { .. } => Ok(Resp::SolutionRate(None)),
+            // An Err here would end `getinfo` and `getblockchaininfo` early.
+            R::BestChainNextDifficulty => Ok(Resp::BestChainNextDifficulty(None)),
             R::TipBlockSize => Ok(Resp::TipBlockSize(None)),
             R::BestChainBlockHash(_) => Ok(Resp::BlockHash(None)),
             R::BlockInfo(_) => Ok(Resp::BlockInfo(None)),
@@ -434,11 +439,11 @@ impl Service<zebra_state::ReadRequest> for MockReadState {
             R::SaplingSubtrees { .. } => Ok(Resp::SaplingSubtrees(Default::default())),
             R::OrchardSubtrees { .. } => Ok(Resp::OrchardSubtrees(Default::default())),
             // Fall through for variants that need non-trivial Ok payloads.
-            // NOTE: TipPoolValues / ChainInfo are deliberately NOT mocked Ok —
+            // NOTE: TipPoolValues is deliberately NOT mocked Ok —
             // `get_blockchain_info` already falls back to genesis defaults on
-            // their Err (methods.rs Err arm) and `chain_tip_difficulty` returns
-            // Ok by default, so the formatter is already fully covered; a mock
-            // Ok there would only swap which trivial arm runs. SaplingTree /
+            // its Err (methods.rs Err arm), so the formatter is already fully
+            // covered; a mock Ok there would only swap which trivial arm runs.
+            // SaplingTree /
             // BlockHeader need a `Block(Some(..))` first (the handler gates on a
             // block lookup), which would require fabricating an internally
             // consistent Arc<Block> across every Block-consuming handler — high
@@ -478,6 +483,7 @@ impl Service<zebra_state::Request> for MockState {
             // attempt with a non-zero input hash. This is a mock-contract requirement (mirrors
             // how the real state actually behaves), not a defensive workaround for a real bug.
             R::InvalidateBlock(h) => Ok(Resp::Invalidated(h)),
+            R::PreciousBlock(h) => Ok(Resp::Precious(h)),
             R::ReconsiderBlock(_) => Ok(Resp::Reconsidered(Vec::new())),
             _ => Err::<Resp, BoxError>("fuzz mock: variant not constructed".into()),
         };
@@ -792,6 +798,11 @@ async fn dispatch(rpc: &FuzzRpcImpl, call: RpcCall) {
         // ── Tier-B fork manipulation ───────────────────────────────
         RpcCall::InvalidateBlock(block_hash) => {
             let _ = AssertUnwindSafe(rpc.invalidate_block(block_hash))
+                .catch_unwind()
+                .await;
+        }
+        RpcCall::PreciousBlock(block_hash) => {
+            let _ = AssertUnwindSafe(rpc.precious_block(block_hash))
                 .catch_unwind()
                 .await;
         }

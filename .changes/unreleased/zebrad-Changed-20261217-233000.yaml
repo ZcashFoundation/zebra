@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: "The indexer gRPC server now accepts at most 32 connections at once, closes connections that don't complete the HTTP/2 handshake within 10 seconds or accept no data for 90 seconds while the server has some to write, waits 60 seconds instead of 10 for an answer to a keepalive ping, runs at most 64 block lookups at once, and fails calls with `CANCELLED` if the request body doesn't arrive and the handler doesn't start a response within 30 seconds of the server receiving the request headers."
+time: 2026-12-17T23:30:00.000000000Z

@@ -40,7 +40,7 @@ pub enum AttributePreference {
 /// The first field determines the overall order, then later fields sort equal first field values.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PeerPreference {
-    /// Is the peer using the canonical Zcash port for the configured [`Network`]?
+    /// Is the peer using the default P2P port for the configured [`Network`]?
     canonical_port: AttributePreference,
 }
 
@@ -67,21 +67,22 @@ impl AttributePreference {
 impl PeerPreference {
     /// Return a preference for the peer at `peer_addr` on `network`.
     ///
-    /// Use the [`PeerPreference`] [`Ord`] implementation to sort preferred peers first.
+    /// Without a network, valid ports rank equally so they do not affect address book order.
     pub fn new(
         peer_addr: impl Into<PeerSocketAddr>,
         network: impl Into<Option<Network>>,
     ) -> Result<PeerPreference, &'static str> {
         let peer_addr = peer_addr.into();
+        let network = network.into();
+        let uses_default_port = network
+            .as_ref()
+            .is_some_and(|network| peer_addr.port() == network.default_port());
 
         address_is_valid_for_outbound_connections(peer_addr, network)?;
 
-        // This check only prefers the configured network, because
-        // address_is_valid_for_outbound_connections() rejects the port used by the other network.
-        let canonical_port =
-            AttributePreference::preferred_from([8232, 18232].contains(&peer_addr.port()));
-
-        Ok(PeerPreference { canonical_port })
+        Ok(PeerPreference {
+            canonical_port: AttributePreference::preferred_from(uses_default_port),
+        })
     }
 }
 

@@ -7,7 +7,7 @@ use crate::parameters::{
     network::{Amount, Height, NonNegative},
     subsidy::{
         constants::POST_NU6_FUNDING_STREAM_NUM_BLOCKS, funding_stream_address_period,
-        nu7_funding_stream_end_height, FundingStreamReceiver, FundingStreamRecipient,
+        post_nu7_funding_stream_end_height, FundingStreamReceiver, FundingStreamRecipient,
         FundingStreams,
     },
     Network, NetworkUpgrade,
@@ -172,12 +172,12 @@ pub(crate) const POST_NU6_FUNDING_STREAM_FPF_ADDRESSES: [&str;
     POST_NU6_FUNDING_STREAMS_NUM_ADDRESSES] =
     ["t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow"; POST_NU6_FUNDING_STREAMS_NUM_ADDRESSES];
 
-/// Number of addresses for each post-NU6.1 funding stream on Mainnet.
+/// Number of ZCG address periods from Mainnet NU6.1 through the last block before NU8.
 /// In the spec ([protocol specification §7.10][7.10]) this is defined as: `fs.addressindex(fs.endheight - 1)`
 /// however we know this value beforehand so we prefer to make it a constant instead.
 ///
 /// [7.10]: https://zips.z.cash/protocol/protocol.pdf#fundingstreams
-pub(crate) const POST_NU6_1_FUNDING_STREAMS_NUM_ADDRESSES: usize = 36;
+pub(crate) const POST_NU6_1_FUNDING_STREAMS_NUM_ADDRESSES: usize = 13;
 
 /// ZIP 2008 rotates only periods following the one containing the last pre-NU7 block.
 fn post_nu6_1_funding_stream_fpf_addresses(
@@ -248,10 +248,7 @@ lazy_static! {
 
         FundingStreams {
             height_range: activation_heights::mainnet::NU6_1
-                ..nu7_funding_stream_end_height(
-                    Height(4_406_400),
-                    NetworkUpgrade::Nu7.activation_height(&Network::Mainnet),
-                ),
+                ..activation_heights::mainnet::NU8,
             recipients: [
                 (
                     FundingStreamReceiver::Deferred,
@@ -263,6 +260,25 @@ lazy_static! {
                         8,
                         post_nu6_1_funding_stream_fpf_addresses(&Network::Mainnet),
                     ),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        },
+        FundingStreams {
+            height_range: activation_heights::mainnet::NU8
+                ..post_nu7_funding_stream_end_height(
+                    Height(4_406_400),
+                    NetworkUpgrade::Nu7.activation_height(&Network::Mainnet),
+                ),
+            recipients: [
+                (
+                    FundingStreamReceiver::Deferred,
+                    FundingStreamRecipient::new::<[&str; 0], &str>(12, []),
+                ),
+                (
+                    FundingStreamReceiver::FutureDevAndLegalDefenseFund,
+                    FundingStreamRecipient::new::<[&str; 0], &str>(8, []),
                 ),
             ]
             .into_iter()

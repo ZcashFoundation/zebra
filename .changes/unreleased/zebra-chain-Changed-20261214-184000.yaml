@@ -1,4 +1,0 @@
-project: zebra-chain
-kind: Changed
-body: 'Counted one logical action per 800 post-quantum input bytes instead of 160 in `transaction::zip317::conventional_actions` (and the `conventional_fee` and `unpaid_actions` values derived from it), combining V7 legacy (`T`) and post-quantum (`P`) transparent input bytes before rounding as `ceiling((5 * T + P) / 800)` per [ZIP 273](https://zips.z.cash/zip-0273) and [ZIP 317](https://zips.z.cash/zip-0317) Revision 3 ([zcash/zips#1559](https://github.com/zcash/zips/pull/1559)). A single-key Bonsai spend now counts 10 logical actions (4,000 zatoshis conventional fee) instead of 50 (20,000 zatoshis).'
-time: 2026-12-14T18:40:00.000000000Z

@@ -29,6 +29,34 @@ Cache images come from `zfnd-deploy-integration-tests-gcp.yml`'s `create-state-i
 
 Each `deploy-nodes` cell holds its per-MIG concurrency lock through template rollout and optional application-health verification. See the [runbook](gcp-deployment-operations.md#deploy-success-has-two-stages) for details.
 
+## Edge image
+
+Every push to `main` also publishes a release image to the GitHub Container Registry, built with the same Dockerfile target and features as a release for `linux/amd64` and `linux/arm64`. Use it to deploy or test the tip of `main` on any host:
+
+```bash
+docker pull ghcr.io/zcashfoundation/zebra:edge
+```
+
+While the package is private, first run `docker login ghcr.io` with your GitHub username and a personal access token (classic) that has the `read:packages` scope.
+
+`edge` always points to the tip of `main`, as soon as its build finishes. To see which commit an image contains, read its version, or its `org.opencontainers.image.revision` label for the full hash:
+
+```bash
+docker run --rm ghcr.io/zcashfoundation/zebra:edge zebrad --version
+docker image inspect ghcr.io/zcashfoundation/zebra:edge \
+  --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
+
+The image is for internal testing and is never published on Docker Hub. `edge` moves, so deploy from its digest (`ghcr.io/zcashfoundation/zebra@sha256:...`) when every node must run the same commit.
+
+To rebuild it on request, run the [edge image workflow](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/edge-image.yml) from `main`:
+
+```bash
+gh workflow run edge-image.yml -R ZcashFoundation/zebra --ref main
+```
+
+It is not the image that the stage nodes run, which is in Google Artifact Registry, also has the test features, and is only built when a push changes code.
+
 ## Triggers
 
 The workflow runs on:

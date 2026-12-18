@@ -150,6 +150,13 @@ pub enum Response {
     /// of block hashes that were reconsidered in the state and successfully re-committed.
     Reconsidered(Vec<block::Hash>),
 
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    /// Response to [`Request::PreciousBlock`] with the hash whose preference was processed.
+    /// Finalized blocks and known non-tip blocks succeed without changing the state.
+    Precious(block::Hash),
+
     /// Response to [`Request::Depth`] with the depth of the specified block.
     Depth(Option<u32>),
 
@@ -427,6 +434,11 @@ impl NonFinalizedBlocksListener {
             //
             // See the `NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE` documentation for more details.
             loop {
+                if sender.is_closed() {
+                    tracing::debug!("non-finalized blocks receiver closed, ending task");
+                    break;
+                }
+
                 let non_finalized_state = non_finalized_state_receiver.cloned_watch_data();
 
                 // Send blocks that weren't in the last seen copy of the non-finalized state. The
@@ -443,13 +455,23 @@ impl NonFinalizedBlocksListener {
 
                 prev_non_finalized_state = non_finalized_state;
 
-                // Wait for the next update to the non-finalized state.
-                if let Err(error) = non_finalized_state_receiver.changed().await {
-                    warn!(
-                        ?error,
-                        "non-finalized state receiver closed, is Zebra shutting down?"
-                    );
-                    break;
+                // Wait for the next update to the non-finalized state, or exit promptly if the
+                // receiver has been dropped.
+                tokio::select! {
+                    biased;
+                    () = sender.closed() => {
+                        tracing::debug!("non-finalized blocks receiver closed, ending task");
+                        break;
+                    }
+                    result = non_finalized_state_receiver.changed() => {
+                        if let Err(error) = result {
+                            warn!(
+                                ?error,
+                                "non-finalized state receiver closed, is Zebra shutting down?"
+                            );
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -482,7 +504,7 @@ impl Eq for NonFinalizedBlocksListener {}
 /// A response to a read-only
 /// [`ReadStateService`](crate::service::ReadStateService)'s [`ReadRequest`].
 pub enum ReadResponse {
-    /// Response to [`ReadRequest::UsageInfo`] with the current best chain tip.
+    /// Response to [`ReadRequest::UsageInfo`] with the estimated disk space usage in bytes.
     UsageInfo(u64),
 
     /// Response to [`ReadRequest::Tip`] with the current best chain tip.
@@ -515,6 +537,10 @@ pub enum ReadResponse {
 
     /// Response to [`ReadRequest::RawBlock`] with the specified serialized block.
     RawBlock(Option<SerializedBlock>),
+
+    /// Response to [`ReadRequest::RawBlocksByHeightRange`] with each block's height and raw Zcash
+    /// consensus serialization, in ascending height order.
+    RawBlocks(Vec<(block::Height, SerializedBlock)>),
 
     /// Response to [`ReadRequest::SpentOutputs`] with the outputs spent by the
     /// non-coinbase legacy and post-quantum inputs of the specified block, keyed by the spending
@@ -678,6 +704,11 @@ pub enum ReadResponse {
     /// Contains the median-time-past for the *next* block on the best chain.
     BestChainNextMedianTimePast(DateTime32),
 
+    /// Response to [`ReadRequest::BestChainNextDifficulty`] with the standard proof-of-work
+    /// difficulty threshold for the *next* block on the best chain, or `None` if the state
+    /// is empty or the tip is at [`block::Height::MAX`].
+    BestChainNextDifficulty(Option<CompactDifficulty>),
+
     /// Response to [`ReadRequest::BestChainBlockHash`] with the specified block hash.
     BlockHash(Option<block::Hash>),
 
@@ -807,6 +838,7 @@ impl TryFrom<ReadResponse> for Response {
             ReadResponse::UsageInfo(_)
             | ReadResponse::TipPoolValues { .. }
             | ReadResponse::BlockInfo(_)
+            | ReadResponse::RawBlocks(_)
             | ReadResponse::TransactionIdsForBlock(_)
             | ReadResponse::RawBlock(_)
             | ReadResponse::RawTransaction(_)
@@ -827,6 +859,7 @@ impl TryFrom<ReadResponse> for Response {
             | ReadResponse::ChainInfo(_)
             | ReadResponse::MiningCandidate(_)
             | ReadResponse::MiningCandidateChanges(_)
+            | ReadResponse::BestChainNextDifficulty(_)
             | ReadResponse::NonFinalizedBlocksListener(_)
             | ReadResponse::IsTransparentOutputSpent(_)
             | ReadResponse::ForkPoint(_) => {

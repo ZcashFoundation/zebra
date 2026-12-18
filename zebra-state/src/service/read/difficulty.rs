@@ -15,7 +15,7 @@ use zebra_chain::{
 
 use crate::{
     service::{
-        block_iter::any_chain_ancestor_iter,
+        block_iter::{any_chain_ancestor_iter, known_chain_ancestor_iter},
         check::{
             block_commitment_is_valid_for_chain_history,
             difficulty::{
@@ -24,6 +24,7 @@ use crate::{
             difficulty_threshold_and_time_are_valid, AdjustedDifficulty,
         },
         finalized_state::ZebraDb,
+        non_finalized_state::Chain,
         precomputed_trees::PrecomputedTrees,
         read::{
             self, find::calculate_median_time_past, tree::history_tree,
@@ -33,6 +34,86 @@ use crate::{
     },
     BoxError, GetBlockTemplateChainInfo,
 };
+
+/// Computes the next block's standard difficulty threshold directly from an in-memory
+/// non-finalized [`Chain`], returning `None` if the chain doesn't hold enough blocks
+/// for the difficulty averaging window (or if the tip is at `Height::MAX`).
+pub(crate) fn next_difficulty_from_chain(
+    chain: &Chain,
+    network: &Network,
+) -> Option<CompactDifficulty> {
+    let tip_block = chain.tip_block()?;
+    let tip_height = tip_block.height;
+    let candidate_height = tip_height.next().ok()?;
+    let block_span = pow_adjustment_block_span(network, candidate_height);
+    if chain.len() < block_span {
+        return None;
+    }
+
+    let relevant_data = chain.blocks.values().rev().take(block_span).map(|block| {
+        (
+            block.block.header.difficulty_threshold,
+            block.block.header.time,
+        )
+    });
+
+    Some(
+        AdjustedDifficulty::new_from_header_time(
+            tip_block.block.header.time,
+            tip_height,
+            network,
+            relevant_data,
+        )
+        .standard_difficulty_threshold(),
+    )
+}
+
+/// Returns the standard proof-of-work difficulty threshold for the next block on the best
+/// chain, or `None` if the state is empty or the tip is at `Height::MAX`.
+///
+/// Matches `zcashd`'s `GetNetworkDifficulty()` (`GetNextWorkRequired(tip, nullptr)`),
+/// skipping the wall-clock Testnet minimum-difficulty override, history tree lookup, and
+/// value pool lookup used by `getblocktemplate`.
+///
+/// Returns an error if the tip's ancestor headers are still incomplete after retrying.
+pub fn next_difficulty(
+    best_chain: Option<Arc<Chain>>,
+    db: &ZebraDb,
+    network: &Network,
+) -> Result<Option<CompactDifficulty>, BoxError> {
+    for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
+        let Some((tip_height, _tip_hash)) = read::tip(best_chain.as_ref(), db) else {
+            return Ok(None);
+        };
+        let Ok(candidate_height) = tip_height.next() else {
+            return Ok(None);
+        };
+        let block_span = pow_adjustment_block_span(network, candidate_height);
+
+        let relevant_data: Vec<(CompactDifficulty, DateTime<Utc>)> =
+            known_chain_ancestor_iter::<block::Header>(best_chain.clone(), db, tip_height.into())
+                .take(block_span)
+                .map(|header| (header.difficulty_threshold, header.time))
+                .collect();
+
+        // Secondary catch-up is not atomic across column families, so a known tip can briefly
+        // lack its own or its ancestors' headers. Retargeting a partial window would be wrong.
+        if relevant_data.len() < block_span.min(tip_height.as_usize() + 1) {
+            continue;
+        }
+
+        let (_, tip_time) = relevant_data[0];
+
+        return Ok(Some(
+            AdjustedDifficulty::new_from_header_time(tip_time, tip_height, network, relevant_data)
+                .standard_difficulty_threshold(),
+        ));
+    }
+
+    Err("the difficulty adjustment headers are incomplete, \
+         wait until the state finishes catching up"
+        .into())
+}
 
 /// Returns the [`GetBlockTemplateChainInfo`] for the current best chain.
 ///

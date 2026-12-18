@@ -1,4 +1,0 @@
-project: zebra-consensus
-kind: Added
-body: Added `with_shielded_pool_freezes` to `transaction::BlockTxVerifier` and `transaction::MempoolTxVerifier`, which sets the shielded pool freeze heights that they apply. By default they apply the freeze heights built into the release for their network.
-time: 2026-12-10T22:35:54.105406863Z

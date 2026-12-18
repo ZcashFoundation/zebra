@@ -61,6 +61,17 @@ impl TransparentSigningKey {
         Self { secret, public }
     }
 
+    /// Returns the key whose secret is `bytes`, or `None` if they aren't a valid secp256k1
+    /// secret key.
+    ///
+    /// For tests and seed generators that must produce the same transactions on every run.
+    pub fn from_secret_bytes(bytes: [u8; 32]) -> Option<Self> {
+        let secret = SecretKey::from_secret_bytes(bytes).ok()?;
+        let public = PublicKey::from_secret_key(&secret);
+
+        Some(Self { secret, public })
+    }
+
     /// Returns the pay-to-public-key-hash address of this key.
     pub fn address(&self, network_kind: NetworkKind) -> transparent::Address {
         match TransparentAddress::from_pubkey(&self.public) {

@@ -290,16 +290,20 @@ fn v4_sapling_deposit_from_nu8_has_no_mempool_score() {
     }
 }
 
-/// An NU8 branch ID has no peer score where NU8 has no height, such as on Mainnet in this release,
+/// An NU8 branch ID has no peer score where NU8 has no height,
 /// so a peer that relays a transaction from a network where another node activated NU8 first
 /// isn't banned. A v7 transaction always has the NU8 branch ID.
 #[test]
 fn nu8_branch_id_without_nu8_height_has_no_mempool_score() {
-    let network = Network::Mainnet;
+    let network =
+        zebra_chain::parameters::test_networks::with_activations(ConfiguredActivationHeights {
+            nu7: Some(10),
+            ..Default::default()
+        });
     assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), None);
     let tip = NetworkUpgrade::Nu7
         .activation_height(&network)
-        .expect("NU7 has a mainnet activation height");
+        .expect("the fixture schedules NU7");
 
     for height in [tip, Height(10_000_000)] {
         assert_eq!(

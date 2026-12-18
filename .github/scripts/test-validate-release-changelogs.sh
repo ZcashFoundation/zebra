@@ -81,15 +81,45 @@ write_file zebra-example/CHANGELOG.md '# Changelog
 ## [2.0.0]
 
 - Initial release.'
+write_file .github/release-notes/zebrad.md '# Zebra 1.1.0
+
+Release summary.
+
+## Full changelog
+
+- Fixed release behavior.'
 commit_fixture valid-release
 
 (
   cd "$fixture"
   "$validator" HEAD^ HEAD "${output}/notes.md" "${output}/expected.tsv"
 )
-grep -q '^## \[Zebra 1\.1\.0\]' "${output}/notes.md"
+diff -u "${fixture}/.github/release-notes/zebrad.md" "${output}/notes.md"
 diff -u <(printf 'zebra-example\t2.0.1\nzebrad\t1.1.0\n') "${output}/expected.tsv"
 
+write_file zebrad/Cargo.toml '[package]
+name = "zebrad"
+version = "1.1.1"'
+write_file CHANGELOG.md '## [Zebra 1.1.1]
+
+- Another fix.'
+commit_fixture stale-notes
+expect_failure "previous release notes left on a new version"
+
+git -C "$fixture" reset --quiet --soft HEAD^
+write_file .github/release-notes/zebrad.md '# Zebra 1.1.1
+
+Release summary.
+
+# Another heading
+
+## Full changelog
+
+- Another fix.'
+commit_fixture truncated-notes
+expect_failure "Cargo Release stops at the second top-level heading"
+
+git -C "$fixture" reset --hard --quiet HEAD^
 write_file zebrad/Cargo.toml '[package]
 name = "zebrad"
 version = "1.1.1"'

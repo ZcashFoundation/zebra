@@ -157,8 +157,9 @@ pub enum Request {
     ///
     /// # Returns
     ///
-    /// Returns
-    /// [`Response::BlockHashes`](super::Response::BlockHashes).
+    /// Returns [`Response::BlockHashes`](super::Response::BlockHashes).
+    /// If a crawler explicitly declines the request, the caller receives an
+    /// error and can retry with another peer. The connection stays open.
     ///
     /// # Warning
     ///
@@ -187,8 +188,9 @@ pub enum Request {
     ///
     /// # Returns
     ///
-    /// Returns
-    /// [`Response::BlockHeaders`](super::Response::BlockHeaders).
+    /// Returns [`Response::BlockHeaders`](super::Response::BlockHeaders).
+    /// As with [`Request::FindBlocks`], a crawler can decline the request
+    /// without closing the connection.
     FindHeaders {
         /// Hashes of known blocks, ordered from highest height to lowest height.
         //

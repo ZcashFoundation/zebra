@@ -17,7 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 use chrono::{DateTime, Utc};
 
 use zebra_chain::{
-    block::{self, Block, Height, SerializedBlock},
+    block::{self, Block, Height, SerializedBlock, MAX_BLOCK_BYTES},
     block_info::BlockInfo,
     serialization::ZcashSerialize as _,
     transaction::{self, SerializedTransaction, Transaction},
@@ -25,6 +25,7 @@ use zebra_chain::{
 };
 
 use crate::{
+    constants::MAX_RAW_BLOCKS_RESULTS,
     response::{AnyTx, MinedTx},
     service::{
         finalized_state::ZebraDb,
@@ -121,6 +122,49 @@ where
     }
 
     db.serialized_block(hash_or_height)
+}
+
+/// Returns contiguous finalized blocks from `start`, for
+/// [`ReadRequest::RawBlocksByHeightRange`](crate::ReadRequest::RawBlocksByHeightRange): at most
+/// `count`, [`MAX_RAW_BLOCKS_RESULTS`], and `max_bytes` unless the first block is larger.
+#[allow(clippy::unwrap_in_result)]
+pub fn raw_blocks_by_height_range(
+    db: &ZebraDb,
+    start: Height,
+    count: u32,
+    max_bytes: u64,
+) -> Result<Vec<(Height, SerializedBlock)>, BlockReadError> {
+    let count = usize::try_from(count.min(MAX_RAW_BLOCKS_RESULTS))
+        .expect("Zebra only supports 32-bit or wider usize");
+    let mut blocks = Vec::new();
+    let mut bytes = 0;
+    // Read the tip first, so a block committed during the reads isn't mistaken for a missing one.
+    let Some(tip) = db.finalized_tip_height() else {
+        return Ok(blocks);
+    };
+    for height in (start.0..=tip.0).take(count).map(Height) {
+        // Stop before reading a block that might not fit.
+        if !blocks.is_empty() && bytes + MAX_BLOCK_BYTES > max_bytes {
+            break;
+        }
+        match db.serialized_block(height.into()) {
+            Ok(Some(block)) => {
+                // A `usize` length always fits in a `u64` on the platforms Zebra supports.
+                bytes += block.as_ref().len() as u64;
+                blocks.push((height, block));
+            }
+            // A secondary can see the tip before the rest of its blocks.
+            Ok(None) if db.is_read_only() => break,
+            Ok(None) if blocks.is_empty() => return Err(BlockReadError::CorruptBlock { height }),
+            Ok(None) => break,
+            // Fail only at `start`, so the caller keeps the blocks before a missing
+            // one and gets the error when it requests that height next.
+            Err(error) if blocks.is_empty() => return Err(error),
+            Err(_) => break,
+        }
+    }
+
+    Ok(blocks)
 }
 
 /// Returns the [`block::Header`] with [`block::Hash`] or

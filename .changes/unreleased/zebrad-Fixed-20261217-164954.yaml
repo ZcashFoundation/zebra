@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: Stopped logging that Zebra has not synced to the chain tip once a second at info level during initial sync
+time: 2026-12-17T16:49:54.096926125Z

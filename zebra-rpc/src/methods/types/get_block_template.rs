@@ -1304,7 +1304,9 @@ where
     if !sync_status.is_close_to_tip()
         || (matches!(network, Network::Mainnet) && time_since_tip > MAX_TIME_SINCE_CHAIN_TIP)
     {
-        tracing::info!(
+        // The returned error carries the same details, and the template precompute task polls
+        // this check every second until Zebra is synced, so this can't be logged at info.
+        tracing::debug!(
             ?time_since_tip,
             ?local_tip_height,
             "Zebra has not synced to the chain tip. \

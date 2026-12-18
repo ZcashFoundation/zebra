@@ -125,8 +125,19 @@ while IFS= read -r -d '' manifest; do
     continue
   fi
 
-  if [[ "$package" == "zebrad" && -n "$zebrad_notes_output" ]]; then
-    cp "$temporary_section" "$zebrad_notes_output"
+  if [[ "$package" == "zebrad" ]]; then
+    notes=.github/release-notes/zebrad.md
+    if ! git show "${release_revision}:${notes}" > "$temporary_section" ||
+      [[ "$(head -n 1 "$temporary_section")" != "# Zebra ${version}" ]] ||
+      [[ "$(grep -c '^#[[:space:]]' "$temporary_section")" != 1 ]] ||
+      ! grep -qx '## Full changelog' "$temporary_section"; then
+      echo "::error title=Missing release notes::Expected ${notes} for Zebra ${version}. Regenerate the release plan." >&2
+      failed=true
+      continue
+    fi
+    if [[ -n "$zebrad_notes_output" ]]; then
+      cp "$temporary_section" "$zebrad_notes_output"
+    fi
   fi
 
   echo "Validated ${package} ${version} in ${changelog}."

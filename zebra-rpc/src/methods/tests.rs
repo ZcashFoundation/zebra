@@ -5,6 +5,7 @@
 mod first_template;
 mod get_address_balance;
 mod get_address_tx_ids;
+mod get_blockchain_info;
 mod lockboxes;
 mod pq_address;
 mod prop;

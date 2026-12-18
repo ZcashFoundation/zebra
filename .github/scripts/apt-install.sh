@@ -89,9 +89,12 @@ if [ "$downloaded" != "true" ]; then
 fi
 
 # The install reads the package cache, so a stalling mirror cannot hold it up.
-# It is not retried: a timeout here means dpkg hung, and the dpkg it leaves
-# behind would fail the retry anyway.
-if ! apt_get 120s -q install -y --no-install-recommends "$@"; then
+# It is not retried: the dpkg that a timeout leaves behind would fail the retry.
+#
+# The limit is only a backstop for a dpkg that hung. The install normally takes
+# seconds, but on a runner with a slow disk it has needed more than 2 minutes
+# while still making progress, so keep the limit far above that.
+if ! apt_get 600s -q install -y --no-install-recommends "$@"; then
   echo "::error::apt-get install failed for: $*"
   exit 1
 fi

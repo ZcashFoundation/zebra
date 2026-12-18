@@ -650,6 +650,65 @@ async fn cancelled_mempool_reply_does_not_complete_find_blocks() {
     assert!(connection_task.await.unwrap_err().is_cancelled());
 }
 
+/// An unrelated rejection or a rejection from a block-serving peer cannot finish a locator.
+#[tokio::test(start_paused = true)]
+async fn getblocks_ignores_unrelated_rejections() {
+    use crate::types::PeerServices;
+
+    let _init_guard = zebra_test::init();
+    for (services, command, object_hash) in [
+        (PeerServices::empty(), "getheaders", None),
+        (PeerServices::empty(), "getblocks", Some([4; 32])),
+        (PeerServices::NODE_NETWORK, "getblocks", None),
+        (
+            PeerServices::NODE_NETWORK | PeerServices::NODE_PRUNED,
+            "getblocks",
+            None,
+        ),
+    ] {
+        let (mut connection, mut client, _inbound, mut outbound, _) = new_test_connection();
+        Arc::make_mut(&mut connection.connection_info)
+            .remote
+            .services = services;
+        let (mut peer, messages) = mpsc::channel(1);
+        let task = tokio::spawn(connection.run(messages));
+        let (tx, rx) = oneshot::channel();
+        client
+            .try_send(ClientRequest {
+                request: Request::FindBlocks {
+                    known_blocks: vec![],
+                    stop: None,
+                },
+                tx,
+                span: Span::current(),
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(matches!(
+                outbound.next().await,
+                Some(Message::GetBlocks { .. })
+            ));
+            let mut reject = Message::reject_block_discovery(command);
+            if let Message::Reject { data, .. } = &mut reject {
+                *data = object_hash;
+            }
+            peer.send(Ok(reject)).await.unwrap();
+            let hash = block::Hash([1; 32]);
+            peer.send(Ok(Message::Inv(vec![InventoryHash::Block(hash)])))
+                .await
+                .unwrap();
+            assert_eq!(
+                rx.await.unwrap().unwrap(),
+                Response::BlockHashes(vec![hash])
+            );
+        })
+        .await
+        .unwrap();
+        task.abort();
+    }
+}
+
 /// An empty `getblocks` result sends nothing, so peers can't take it for an empty mempool reply,
 /// while a nonempty result is still sent as an inventory.
 #[tokio::test(start_paused = true)]

@@ -1,4 +1,0 @@
-project: zebrad
-kind: Fixed
-body: 'Fixed address parsing to reject Sapling, TEX and unified addresses whose Bech32 or Bech32m encoding has invalid padding, as ZIP 173, ZIP 316 and ZIP 320 require. This applies to `mining.miner_address` and to RPCs such as `z_validateaddress`.'
-time: 2026-12-14T19:55:04.000000000Z

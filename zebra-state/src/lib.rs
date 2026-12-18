@@ -45,12 +45,12 @@ pub use config::{
 pub use constants::{
     state_database_format_version_in_code, MAX_BLOCK_REORG_HEIGHT, MAX_NON_FINALIZED_CHAIN_FORKS,
     MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS, MAX_NON_FINALIZED_INDEX_ENTRIES,
-    MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS,
+    MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS, MAX_RAW_BLOCKS_BYTES, MAX_RAW_BLOCKS_RESULTS,
 };
 pub use error::{
     AwaitUtxoError, BlockReadError, BoxError, CloneError, CommitBlockError,
     CommitCheckpointVerifiedError, CommitSemanticallyVerifiedError, DuplicateNullifierError,
-    StateInitError, ValidateContextError,
+    PreciousError, StateInitError, ValidateContextError,
 };
 pub use request::{
     AwaitUtxoRequest, CheckpointVerifiedBlock, CommitSemanticallyVerifiedBlockRequest,
