@@ -1015,6 +1015,90 @@ fn a_subscriber_with_a_used_up_window_is_only_closed_once_it_has_messages() {
     });
 }
 
+/// An idle reflection stream has nothing to send, but it doesn't hide the unsent data of the
+/// connection's other streams.
+#[test]
+fn an_idle_reflection_stream_with_a_zero_window_stays_connected() {
+    run_paused(async {
+        let server = start(unread_state(), one_connection()).await;
+        let socket = TcpStream::connect(server.addr).await.expect("connects");
+        let (mut requests, connection) = h2_handshake(socket, 0).await;
+        let connection = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let mut request = grpc_request(server.addr, "");
+        *request.uri_mut() = format!(
+            "http://{}/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+            server.addr
+        )
+        .parse()
+        .expect("the URI is valid");
+        // The client never sends a message, and keeps its side of the stream open.
+        let (reflection, _reflection_request) = requests
+            .send_request(request, false)
+            .expect("the request is sent");
+        let reflection = reflection.await.expect("the server responds");
+        assert_eq!(reflection.status(), 200);
+        assert!(
+            !reflection.headers().contains_key("grpc-status"),
+            "the stream is open"
+        );
+        sleep(Duration::from_secs(600)).await;
+        assert!(!connection.is_finished(), "there is nothing to send");
+
+        let (subscription, mut request) = requests
+            .send_request(grpc_request(server.addr, "ChainTipChange"), false)
+            .expect("the request is sent");
+        request
+            .send_data(grpc_frame(Empty {}), true)
+            .expect("the message is sent");
+        let _subscription = subscription.await.expect("the server responds");
+        server.tip.send_best_tip_height(block::Height(1));
+        assert_closes_after(connection, 90).await;
+        subscribe(server.addr).await.expect("its slot is free");
+    });
+}
+
+/// The server's reflection service still answers requests.
+#[tokio::test]
+async fn reflection_lists_the_indexer_service() {
+    use tonic_reflection::pb::v1::{
+        server_reflection_client::ServerReflectionClient,
+        server_reflection_request::MessageRequest, server_reflection_response::MessageResponse,
+        ServerReflectionRequest,
+    };
+
+    let server = start_default().await;
+    let channel = Channel::from_shared(format!("http://{}", server.addr))
+        .expect("the URI is valid")
+        .connect()
+        .await
+        .expect("connects");
+    let mut client = ServerReflectionClient::new(channel);
+    let request = ServerReflectionRequest {
+        host: String::new(),
+        message_request: Some(MessageRequest::ListServices(String::new())),
+    };
+    let mut responses = client
+        .server_reflection_info(tokio_stream::iter([request]))
+        .await
+        .expect("the server responds")
+        .into_inner();
+    let response = timeout(Duration::from_secs(5), responses.next())
+        .await
+        .expect("the response arrives")
+        .expect("the stream is open")
+        .expect("the stream has no error");
+    let Some(MessageResponse::ListServicesResponse(list)) = response.message_response else {
+        panic!("unexpected response: {response:?}");
+    };
+    assert!(list
+        .service
+        .iter()
+        .any(|service| service.name == "zebra.indexer.rpc.Indexer"));
+}
+
 #[test]
 fn a_block_range_that_stalls_between_blocks_is_closed_after_90_seconds() {
     run_paused(async {

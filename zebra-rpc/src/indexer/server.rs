@@ -21,13 +21,13 @@ use tokio::{
 };
 use tokio_stream::StreamExt;
 use tonic::{
-    service::Routes,
+    service::{LayerExt as _, Routes},
     transport::{
         server::{Connected, TcpIncoming},
         Server,
     },
 };
-use tower::{BoxError, ServiceExt as _};
+use tower::{util::MapResponseLayer, BoxError, ServiceExt as _};
 use zebra_chain::chain_tip::ChainTip;
 use zebra_node_services::mempool::MempoolTxSubscriber;
 use zebra_state::ReadState;
@@ -38,7 +38,7 @@ use crate::{
         methods::{
             MAX_BLOCK_RANGE_STREAMS, MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION, MAX_CALL_READS,
         },
-        unsent::{TrackedBody, UnsentResponses, WrittenFrames},
+        unsent::{TrackedBody, TracksQueue, UnsentResponses, WrittenFrames},
     },
     server::OPENED_RPC_ENDPOINT_MSG,
 };
@@ -144,6 +144,14 @@ const WRITE_STALL_TIMEOUT: Duration =
 /// Writing any response data to the socket restarts the wait. While there is nothing to send, because
 /// a subscription is quiet or every call was cancelled, the wait is paused but not restarted. So it
 /// doesn't close slow readers or quiet subscribers, and cancelling calls doesn't avoid it.
+///
+/// Reflection responses only count once hyper polls them, because tonic doesn't show whether a
+/// reflection stream has messages queued. So a client can hold the ones that are queued behind a
+/// full window for as long as it stays connected. That is acceptable because they are small: a
+/// stream stops handling requests after two unread responses, which repeat the request and add about
+/// 4 KB of descriptors at most. With [`MAX_DECODING_MESSAGE_SIZE`], that is about 100 KB for each
+/// stream, or 6 MB for all [`MAX_CONCURRENT_STREAMS`], compared to 128 MB of `GetBlock` responses. It
+/// doesn't hold a connection slot for longer either, because an idle connection also keeps its slot.
 const RESPONSE_STALL_TIMEOUT: Duration = WRITE_STALL_TIMEOUT;
 
 /// The shortest time between two checks of [`RESPONSE_STALL_TIMEOUT`]. The wait can be paused just
@@ -248,6 +256,13 @@ where
         .build_v1()
         .unwrap()
         .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
+    // An idle reflection stream has nothing to send, see `RESPONSE_STALL_TIMEOUT`.
+    let reflection_service =
+        MapResponseLayer::new(|mut response: http::Response<tonic::body::Body>| {
+            response.extensions_mut().insert(TracksQueue);
+            response
+        })
+        .named_layer(reflection_service);
 
     tracing::info!("Trying to open indexer RPC endpoint at {}...", listen_addr,);
 

@@ -119,6 +119,9 @@ impl AsRef<[u8]> for Chunk {
 ///
 /// Without it, a response counts as unsent until hyper first polls it, which is wrong for a stream
 /// that has no messages yet.
+///
+/// Reflection streams have it too, although their queue isn't tracked: tonic doesn't give access to
+/// it. The server's `RESPONSE_STALL_TIMEOUT` explains why that is acceptable.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TracksQueue;
 
