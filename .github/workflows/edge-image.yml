@@ -99,9 +99,11 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     # One run at a time, so a stalled run can't overwrite `edge` after a newer one moved it.
+    # `queue: max` keeps every waiting run: by default, an older commit's run could replace the
+    # waiting run for the tip, and `edge` would miss it.
     concurrency:
       group: ${{ github.workflow }}-publish
-      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write # push the tags
