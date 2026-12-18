@@ -581,6 +581,96 @@ mod tests {
             .expect("finalized commit should succeed");
     }
 
+    /// Commits blocks 1 to 5 to the finalized state, and 6 and 7 to a non-finalized chain. Then reads
+    /// the tx IDs of `addresses`, finalizing `blocks` after the first index read, between its two
+    /// tip reads. The retries don't see a non-finalized chain.
+    fn read_with_chain_and_blocks_finalized_during_read(
+        addresses: HashSet<transparent::Address>,
+        blocks: &[Arc<Block>],
+    ) -> ReadOutcome {
+        let (mut finalized_state, mut non_finalized_state, _genesis) =
+            new_state_with_mainnet_genesis();
+        commit_finalized_mainnet_blocks(&mut finalized_state, 1..=5);
+        non_finalized_state
+            .commit_new_chain(mainnet_block(6).prepare(), &finalized_state.db)
+            .expect("block 6 extends the finalized tip");
+        non_finalized_state
+            .commit_block(mainnet_block(7).prepare(), &finalized_state.db)
+            .expect("block 7 extends the chain");
+
+        let mut chain = non_finalized_state.best_chain().cloned();
+        let db = finalized_state.db.clone();
+        let mut reads = 0;
+        let result = best_chain_tx_ids_with_finalized_read(
+            || chain.take(),
+            |addresses, range, limit, pin_to_start_tip| {
+                reads += 1;
+                finalized_tx_ids_with(&db, range, pin_to_start_tip, |range| {
+                    let tx_ids = db.partial_finalized_transparent_tx_ids(addresses, range, limit);
+                    if reads == 1 {
+                        for block in blocks {
+                            commit_block(&mut finalized_state, block.clone());
+                        }
+                    }
+                    tx_ids
+                })
+            },
+            &addresses,
+            ADDRESS_HEIGHTS_FULL_RANGE,
+            None,
+        );
+
+        (result, reads)
+    }
+
+    /// Returns the coinbase tx IDs of `blocks`.
+    fn coinbase_tx_ids(blocks: &[Arc<Block>]) -> Vec<transaction::Hash> {
+        blocks
+            .iter()
+            .map(|block| block.transactions[0].hash())
+            .collect()
+    }
+
+    #[test]
+    fn chain_that_ends_below_the_finalized_tip_after_the_read_is_retried() {
+        let _init_guard = zebra_test::init();
+
+        let blocks: Vec<_> = (1..=8).map(mainnet_block).collect();
+        let addresses = HashSet::from([coinbase_output_1_addr(&blocks[0])]);
+
+        let (result, reads) =
+            read_with_chain_and_blocks_finalized_during_read(addresses, &blocks[5..]);
+        let (tx_ids, tip) = result.expect("the retry reads a consistent snapshot");
+
+        assert_eq!(reads, 2);
+        assert_eq!(tip, Some((Height(8), blocks[7].hash())));
+        assert_eq!(
+            tx_ids.into_values().collect::<Vec<_>>(),
+            coinbase_tx_ids(&blocks)
+        );
+    }
+
+    #[test]
+    fn chain_on_a_fork_that_is_dropped_during_the_read_is_retried() {
+        let _init_guard = zebra_test::init();
+
+        let rival_address = transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [9; 20]);
+        let mut blocks: Vec<_> = (1..=5).map(mainnet_block).collect();
+        blocks.push(make_rival_block(&mainnet_block(6), rival_address, None));
+        let addresses = HashSet::from([coinbase_output_1_addr(&blocks[0]), rival_address]);
+
+        let (result, reads) =
+            read_with_chain_and_blocks_finalized_during_read(addresses, &blocks[5..]);
+        let (tx_ids, tip) = result.expect("the retry reads a consistent snapshot");
+
+        assert_eq!(reads, 2);
+        assert_eq!(tip, Some((Height(6), blocks[5].hash())));
+        assert_eq!(
+            tx_ids.into_values().collect::<Vec<_>>(),
+            coinbase_tx_ids(&blocks)
+        );
+    }
+
     #[test]
     fn empty_to_populated_during_finalized_read_is_retried() {
         let _init_guard = zebra_test::init();
