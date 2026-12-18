@@ -7,6 +7,7 @@ instance_ssh() {
   timeout --kill-after=10s "${SSH_COMMAND_TIMEOUT_SECONDS:-60}" \
     gcloud compute ssh "${INSTANCE_NAME}" \
       --zone "${ZONE}" \
+      --tunnel-through-iap \
       --quiet \
       --ssh-key-expire-after="${SSH_KEY_EXPIRE_AFTER:-1h}" \
       --ssh-flag="-o ServerAliveInterval=5" \
