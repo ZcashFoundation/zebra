@@ -624,6 +624,8 @@ fn incompatible_testnet_rejects_public_seed_aliases() {
         "DNSSEED.TESTNET.Z.CASH:18233",
         "dnsseed.testnet.z.cash.:18233",
         "DNSSEED.Z.CASH.:8233",
+        "MAINNET.ZODL.COM:8233",
+        "dnsseed.testnet.zodl.com.:18233",
     ] {
         let config = format!(
             "network = 'Testnet'\n\
@@ -879,7 +881,7 @@ fn configured_peers_keep_priority_regardless_of_dns_response_order() {
     let shared = crate::PeerSocketAddr::from(([127, 0, 0, 1], 8233));
     let public_only = crate::PeerSocketAddr::from(([127, 0, 0, 2], 8233));
     let custom_port = crate::PeerSocketAddr::from(([127, 0, 0, 3], 9000));
-    let public = ("dnsseed.z.cash:8233", [shared, public_only].into());
+    let public = ("mainnet.zodl.com:8233", [shared, public_only].into());
     let configured = ("seed.example:8233", [shared].into());
 
     for seeds in [[public.clone(), configured.clone()], [configured, public]] {
@@ -887,10 +889,33 @@ fn configured_peers_keep_priority_regardless_of_dns_response_order() {
         for (seed, addresses) in seeds {
             peers.add_seed(seed, addresses);
         }
-        peers.add_seed("dnsseed.z.cash:9000", [custom_port].into());
+        peers.add_seed("mainnet.zodl.com:9000", [custom_port].into());
 
         assert_eq!(peers.all, [shared, public_only, custom_port].into());
         assert_eq!(peers.configured, [shared, custom_port].into());
+    }
+}
+
+#[test]
+fn retired_seeds_in_older_configs_keep_public_priority() {
+    use super::super::InitialPeers;
+
+    let retired_mainnet = crate::PeerSocketAddr::from(([127, 0, 0, 1], 8233));
+    let retired_testnet = crate::PeerSocketAddr::from(([127, 0, 0, 2], 18233));
+    let custom_port = crate::PeerSocketAddr::from(([127, 0, 0, 3], 9000));
+
+    let mut peers = InitialPeers::default();
+    peers.add_seed("dnsseed.z.cash:8233", [retired_mainnet].into());
+    peers.add_seed("dnsseed.testnet.z.cash:18233", [retired_testnet].into());
+    peers.add_seed("dnsseed.z.cash:9000", [custom_port].into());
+
+    assert_eq!(
+        peers.all,
+        [retired_mainnet, retired_testnet, custom_port].into()
+    );
+    assert_eq!(peers.configured, [custom_port].into());
+    for retired in ["dnsseed.z.cash:8233", "dnsseed.testnet.z.cash:18233"] {
+        assert_eq!(super::super::seed_metric_label(retired), "custom");
     }
 }
 
@@ -899,8 +924,8 @@ fn initial_peer_metric_labels_only_name_default_seeders() {
     use super::super::seed_metric_label;
 
     assert_eq!(
-        seed_metric_label("dnsseed.z.cash:8233"),
-        "dnsseed.z.cash:8233"
+        seed_metric_label("mainnet.zodl.com:8233"),
+        "mainnet.zodl.com:8233"
     );
     assert_eq!(
         seed_metric_label("testnet.seeder.zfnd.org:18233"),
@@ -911,10 +936,10 @@ fn initial_peer_metric_labels_only_name_default_seeders() {
 
     // Near misses of a default seeder are custom entries too.
     for near_miss in [
-        "DNSSEED.Z.CASH:8233",
-        "dnsseed.z.cash.:8233",
-        "dnsseed.z.cash:18233",
-        "dnsseed.z.cash:8233x",
+        "MAINNET.ZODL.COM:8233",
+        "mainnet.zodl.com.:8233",
+        "mainnet.zodl.com:18233",
+        "mainnet.zodl.com:8233x",
     ] {
         assert_eq!(seed_metric_label(near_miss), "custom", "{near_miss}");
     }

@@ -322,6 +322,6 @@ a `seed` label counts the addresses from the peer cache.
 The `seed` label of `zcash.net.peers.initial` names an entry from
 `network.initial_mainnet_peers` or `network.initial_testnet_peers` only when it
 is one of the default DNS seeders that Zebra ships, such as
-`dnsseed.z.cash:8233`. Every other entry, including a custom host name or an IP
+`mainnet.zodl.com:8233`. Every other entry, including a custom host name or an IP
 address and port, has the value `custom`, so private peer addresses don't reach
 metrics in Prometheus or [Sentry](tracing.md#sentry-production-monitoring).
