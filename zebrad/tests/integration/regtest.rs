@@ -22,7 +22,7 @@ use crate::common::{
         default_test_config, os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir,
     },
     launch::{kill_and_assert_stopped, wait_for_mempool_activation, ZebradTestDirExt},
-    regtest::MiningRpcMethods,
+    regtest::{Miner, MiningRpcMethods},
 };
 
 mod compact_relay;
@@ -226,6 +226,9 @@ async fn getblocktemplate_long_poll_returns_submit_old_false_on_new_tip() -> Res
 
     Ok(())
 }
+
+/// The longest that the block verifier can take to answer in the tests that call it directly.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Extra coinbase data the same-hash forging helper edits.
 const FORGED_BODY_EXTRA_COINBASE_DATA: &str = "zebra-chain-stall-poc";
@@ -751,6 +754,88 @@ async fn forged_block_body_is_attributed_and_does_not_block_the_honest_body() ->
     commit(child)
         .await
         .expect("the honest body's child must not inherit the forgery's rejection");
+
+    Ok(())
+}
+
+/// Above the last checkpoint, a second copy of a block is refused as a duplicate while the first
+/// one waits in the state for its parent. The first one is not disturbed, and commits after its
+/// parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_copy_of_a_queued_block_is_refused_as_a_duplicate() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu5: Some(1),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let miner = Miner::start(&network).await?;
+    let chain = miner.mine(2).await?;
+    miner.stop()?;
+
+    let state = zebra_state::init_test(&network).await;
+    let (verifier, _tx_verifier, _task_handles, _max_checkpoint_height) =
+        zebra_consensus::router::init_test(
+            zebra_consensus::Config::default(),
+            &network,
+            state.clone(),
+        )
+        .await;
+    let commit = |block: &Arc<Block>| {
+        tokio::spawn(tokio::time::timeout(
+            COMMIT_TIMEOUT,
+            verifier
+                .clone()
+                .oneshot(zebra_consensus::Request::Commit(block.clone())),
+        ))
+    };
+
+    commit(&chain[0]).await??.map_err(|error| eyre!(error))?;
+
+    let first_copy = commit(&chain[2]);
+    let location = tokio::time::timeout(COMMIT_TIMEOUT, async {
+        loop {
+            let response = state
+                .clone()
+                .oneshot(zebra_state::Request::KnownBlock(chain[2].hash()))
+                .await
+                .map_err(|error| eyre!(error))?;
+            if let zebra_state::Response::KnownBlock(Some(location)) = response {
+                return Ok::<_, color_eyre::Report>(location);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| eyre!("the first copy must reach the state"))??;
+    assert_eq!(
+        location,
+        zebra_state::KnownBlock::Queue,
+        "the first copy must wait for its parent",
+    );
+
+    let error = commit(&chain[2])
+        .await??
+        .expect_err("the second copy must be refused")
+        .downcast::<zebra_consensus::RouterError>()
+        .expect("the block verifier router's errors must stay downcastable to `RouterError`");
+    assert!(
+        error.is_duplicate_request(),
+        "the second copy must be refused as a duplicate: got {error:?}",
+    );
+    assert!(
+        !first_copy.is_finished(),
+        "the first copy must still wait for its parent",
+    );
+
+    commit(&chain[1]).await??.map_err(|error| eyre!(error))?;
+    let hash = first_copy
+        .await??
+        .map_err(|error| eyre!("the first copy must commit after its parent: {error:?}"))?;
+    assert_eq!(hash, chain[2].hash());
 
     Ok(())
 }

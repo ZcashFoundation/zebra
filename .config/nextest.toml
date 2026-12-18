@@ -38,7 +38,7 @@ path = "junit.xml"
 filter = 'test(=integration::network::disconnects_from_misbehaving_peers)'
 retries = 2
 
-# These tests sync Mainnet and Testnet genesis from a local `GenesisPeer`. A failed initial
+# These tests sync Mainnet and Testnet genesis from a local `ChainPeer`. A failed initial
 # localhost handshake is not retried by `zebrad` (#11504), so retry the whole
 # attempt once; nextest still reports it as FLAKY. Keep this in sync with the
 # 'profile.default' copy below. The profile backstop leaves room for the child
@@ -93,7 +93,7 @@ test-group = 'serial-zcashd-compat'
 
 # Start the slowest tests first, so they overlap the rest of the run instead of extending it.
 [[profile.ci.overrides]]
-filter = 'test(=integration::network::disconnects_from_misbehaving_peers) or test(=integration::network::synced_node_keeps_upstream_peer_connected) or test(=integration::config::persistent_mode_peer_cache) or test(=methods::types::get_block_template::tests::coinbase)'
+filter = 'test(=integration::network::disconnects_from_misbehaving_peers) or test(=integration::network::synced_node_keeps_upstream_peer_connected) or test(=integration::config::persistent_mode_peer_cache) or test(=integration::block_sync::chain_sync::syncs_across_the_last_checkpoint) or test(=methods::types::get_block_template::tests::coinbase)'
 priority = 100
 
 # Limit concurrent proving and verifier-key generation while other tests run.

@@ -6,8 +6,8 @@ use zebra_chain::{
 };
 
 use crate::common::sync::{
-    sync_until_with_peers, GenesisPeer, MempoolBehavior, STOP_AT_HEIGHT_REGEX,
-    STOP_ON_LOAD_TIMEOUT, TINY_CHECKPOINT_TEST_HEIGHT, TINY_CHECKPOINT_TIMEOUT,
+    sync_until_with_peers, ChainPeer, MempoolBehavior, STOP_AT_HEIGHT_REGEX, STOP_ON_LOAD_TIMEOUT,
+    TINY_CHECKPOINT_TEST_HEIGHT, TINY_CHECKPOINT_TIMEOUT,
 };
 
 /// Test if `zebrad` can sync the first checkpoint on mainnet.
@@ -19,7 +19,7 @@ use crate::common::sync::{
 fn sync_one_checkpoint_mainnet() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    let genesis_peer = GenesisPeer::spawn(&Mainnet)?;
+    let genesis_peer = ChainPeer::spawn_with_genesis(&Mainnet)?;
 
     sync_until_with_peers(
         TINY_CHECKPOINT_TEST_HEIGHT,
@@ -46,7 +46,7 @@ fn sync_one_checkpoint_testnet() -> Result<()> {
     let _init_guard = zebra_test::init();
 
     let network = Network::new_default_testnet();
-    let genesis_peer = GenesisPeer::spawn(&network)?;
+    let genesis_peer = ChainPeer::spawn_with_genesis(&network)?;
 
     sync_until_with_peers(
         TINY_CHECKPOINT_TEST_HEIGHT,
@@ -80,7 +80,7 @@ fn restart_stop_at_height() -> Result<()> {
 }
 
 fn restart_stop_at_height_for_network(network: Network, height: block::Height) -> Result<()> {
-    let genesis_peer = GenesisPeer::spawn(&network)?;
+    let genesis_peer = ChainPeer::spawn_with_genesis(&network)?;
 
     let reuse_tempdir = sync_until_with_peers(
         height,

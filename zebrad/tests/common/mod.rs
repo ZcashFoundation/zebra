@@ -21,5 +21,6 @@ pub mod launch;
 pub mod lightwalletd;
 pub mod regtest;
 pub mod sync;
+pub mod sync_node;
 pub mod test_type;
 pub mod zcashd_compat;
