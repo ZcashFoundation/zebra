@@ -242,6 +242,7 @@ jobs:
           SSH_STATUS=0
           gcloud compute ssh "${INSTANCE_NAME}" \
             --zone "${ZONE}" \
+            --tunnel-through-iap \
             --quiet \
             --ssh-key-expire-after=4h \
             --ssh-flag="-o ServerAliveInterval=5" \
@@ -338,6 +339,7 @@ jobs:
 
           gcloud compute scp \
             --zone "${ZONE}" \
+            --tunnel-through-iap \
             --quiet \
             --ssh-key-expire-after=1h \
             "${INSTANCE_NAME}:/tmp/checkpoints.txt" \
