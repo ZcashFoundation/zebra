@@ -1486,6 +1486,85 @@ fn queued_children_of_final_checkpoint_commit_after_any_request() -> Result<()> 
     Ok(())
 }
 
+/// A block that was invalidated is not a block that the state has. The state doesn't know it, and
+/// refuses a new copy as invalidated, not as a duplicate. After the block is reconsidered, the
+/// state knows it again, and commits a block above it.
+#[test]
+fn an_invalidated_block_is_not_known_until_it_is_reconsidered() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let blocks: Vec<Arc<Block>> = network
+        .blockchain_map()
+        .range(0..=10)
+        .map(|(_height, bytes)| bytes.zcash_deserialize_into().map(Arc::new))
+        .collect::<Result<_, _>>()?;
+    let invalidated = blocks[9].hash();
+
+    let runtime = Runtime::new()?;
+    let (mut state, _, _, _) = runtime.block_on(StateService::new(
+        Config::ephemeral(),
+        &network,
+        Height(7),
+        0,
+    ));
+
+    for block in &blocks[..=7] {
+        state
+            .queue_and_commit_to_finalized_state(CheckpointVerifiedBlock::from(block.clone()))
+            .blocking_recv()
+            .expect("write task responds")
+            .expect("checkpoint verified block commits");
+    }
+    let commit = |state: &mut StateService, height: usize| {
+        let rx =
+            state.queue_and_commit_to_non_finalized_state(blocks[height].clone().prepare(), None);
+        runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(30), rx).await })
+            .expect("the block is answered in time")
+            .expect("the block is answered")
+    };
+    let call = |state: &mut StateService, request: Request| {
+        runtime
+            .block_on(async { state.ready().await?.call(request).await })
+            .expect("the state answers")
+    };
+    let is_known = |state: &mut StateService| match call(state, Request::KnownBlock(invalidated)) {
+        Response::KnownBlock(location) => location.is_some(),
+        response => panic!("unexpected response to KnownBlock: {response:?}"),
+    };
+
+    assert_eq!(commit(&mut state, 8)?, blocks[8].hash());
+    assert_eq!(commit(&mut state, 9)?, invalidated);
+    assert!(is_known(&mut state));
+
+    call(&mut state, Request::InvalidateBlock(invalidated));
+    assert!(
+        !is_known(&mut state),
+        "no chain of the state has an invalidated block"
+    );
+    let error = commit(&mut state, 9).expect_err("an invalidated block is refused");
+    assert!(
+        matches!(
+            error.inner(),
+            CommitBlockError::ValidateContextError(error)
+                if matches!(**error, ValidateContextError::BlockPreviouslyInvalidated { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(!is_known(&mut state), "a refused block is not known either");
+
+    call(&mut state, Request::ReconsiderBlock(invalidated));
+    assert!(is_known(&mut state));
+    assert_eq!(
+        commit(&mut state, 10)?,
+        blocks[10].hash(),
+        "a block above a reconsidered block commits"
+    );
+
+    Ok(())
+}
+
 /// A same-hash replacement must commit its own body, not the first caller's authorizing data.
 #[test]
 fn queued_replacement_commits_its_own_body() -> Result<()> {
