@@ -139,7 +139,9 @@ has response data to send but the client's HTTP/2 flow-control window stays full
 so that it can't send any response data on the connection for 90 seconds, the
 server closes the connection. Cancelling calls doesn't restart the wait, even if
 you cancel all of them. Slow readers and quiet subscriptions are not affected,
-and neither are reflection calls that are waiting for room in the window. If your
+and neither is an idle reflection stream that hasn't sent anything yet. Once
+part of a reflection response is sent and the rest is blocked by a full window,
+the same 90-second limit applies. If your
 indexer can pause for that long, be ready to reconnect. Until it is closed, a
 connection can hold about 128 MB of unread `GetBlock` responses in memory, or
 about 4 GB for all `32`. Read or cancel every call.
