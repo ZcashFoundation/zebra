@@ -425,7 +425,7 @@ where
 
             // Correctness: some finalized tx IDs might come from different heights,
             // but we've just checked they can be corrected by merging the non-finalized
-            // chain, once we verify below that the chain matches the finalized fork.
+            // chain, and the caller checked that the chain is on the finalized fork.
             assert!(
                 required_non_finalized_overlap
                     .clone()
