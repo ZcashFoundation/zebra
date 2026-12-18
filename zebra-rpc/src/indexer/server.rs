@@ -54,6 +54,10 @@ pub(super) const MAX_CONCURRENT_STREAMS: u32 = 64;
 /// The per-connection limits only bound the whole server together with this one. Unread
 /// `GetBlock` responses can hold about 128 MB on one connection, so about 4 GB on all of them.
 /// The server closes connections over the limit as soon as it accepts them.
+///
+/// Nothing times out those unread responses while the client answers pings. If its HTTP/2 window is
+/// full, the server has nothing to write, so neither [`HTTP2_KEEPALIVE_TIMEOUT`] nor
+/// [`WRITE_STALL_TIMEOUT`] applies.
 pub(super) const MAX_CONNECTIONS: usize = 32;
 
 /// How often the server logs that it is closing connections over the limit.
@@ -97,7 +101,22 @@ pub(super) const MAX_DECODING_MESSAGE_SIZE: usize = 16 * 1024;
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Timeout for HTTP/2 keepalive pings before the connection is closed.
-const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// A ping waits behind the response data already in the socket buffers, about 4 MB for a slow
+/// client with large HTTP/2 windows, such as tonic's defaults. This leaves a client that reads
+/// 75 KB/s or more enough time to reach the ping and answer it.
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the server waits for the client's socket to accept more data before it closes the
+/// connection.
+///
+/// Keepalive can't close a connection whose socket buffers are full: the HTTP/2 connection waits to
+/// write its final frames first. This gives that client as long as keepalive gives a silent one.
+/// Any write restarts the wait, so a client that keeps reading slowly isn't closed. The kernel only
+/// accepts more data once about a third of its send buffer is free, so on Linux, with the default
+/// 4 MiB maximum buffer, "slowly" means at least about 16 KB/s.
+const WRITE_STALL_TIMEOUT: Duration =
+    HTTP2_KEEPALIVE_INTERVAL.saturating_add(HTTP2_KEEPALIVE_TIMEOUT);
 
 type ServerTask = JoinHandle<Result<(), BoxError>>;
 
@@ -277,6 +296,8 @@ struct IndexerConnection {
     handshake_deadline: Option<Pin<Box<Sleep>>>,
     /// The number of bytes read before the handshake deadline was cleared.
     handshake_bytes: usize,
+    /// Fires if the socket doesn't accept any data in time. `None` unless a write is waiting.
+    write_deadline: Option<Pin<Box<Sleep>>>,
     /// One of the server's connection slots, freed when the connection closes.
     _permit: OwnedSemaphorePermit,
 }
@@ -288,8 +309,31 @@ impl IndexerConnection {
             limits: ConnectionLimits::new(),
             handshake_deadline: Some(Box::pin(tokio::time::sleep(handshake_timeout))),
             handshake_bytes: 0,
+            write_deadline: None,
             _permit: permit,
         }
+    }
+
+    /// Returns the `result` of a write, or an error if writes have made no progress for
+    /// [`WRITE_STALL_TIMEOUT`].
+    fn check_write_progress(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if result.is_ready() {
+            self.write_deadline = None;
+            return result;
+        }
+        let deadline = self
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_STALL_TIMEOUT)));
+        deadline.as_mut().poll(cx).map(|()| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the client didn't read any data in time",
+            ))
+        })
     }
 }
 
@@ -336,7 +380,9 @@ impl AsyncWrite for IndexerConnection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().socket).poll_write(cx, buf)
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.socket).poll_write(cx, buf);
+        this.check_write_progress(cx, result)
     }
 
     fn poll_write_vectored(
@@ -344,7 +390,9 @@ impl AsyncWrite for IndexerConnection {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().socket).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.socket).poll_write_vectored(cx, bufs);
+        this.check_write_progress(cx, result)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -363,14 +411,21 @@ impl AsyncWrite for IndexerConnection {
 #[cfg(test)]
 mod tests {
     use std::{
+        io,
         net::{Ipv4Addr, SocketAddr},
+        sync::Arc,
         time::Duration,
     };
 
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpSocket, TcpStream},
+        sync::Semaphore,
+        time::{sleep, timeout, Instant},
+    };
     use tokio_stream::StreamExt;
 
-    use super::tcp_incoming;
+    use super::{tcp_incoming, IndexerConnection, HANDSHAKE_TIMEOUT};
 
     #[tokio::test]
     async fn indexer_grpc_tcp_incoming_enables_nodelay() {
@@ -398,6 +453,65 @@ mod tests {
                 .nodelay()
                 .expect("accepted TCP stream supports reading TCP_NODELAY"),
             "indexer gRPC server must enable TCP_NODELAY on accepted sockets"
+        );
+    }
+
+    /// A client that reads a little every 30 seconds keeps its connection for as long as it does
+    /// that, and loses it 90 seconds after it stops.
+    #[tokio::test(start_paused = true)]
+    async fn only_writes_without_any_progress_time_out() {
+        const READS: u32 = 10;
+        const READ_INTERVAL: Duration = Duration::from_secs(30);
+
+        // Small buffers, so each read makes room for another write.
+        let socket = TcpSocket::new_v4().expect("sockets are available");
+        socket.set_send_buffer_size(8 * 1024).expect("valid size");
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("ephemeral loopback port is bindable");
+        let listener = socket.listen(1).expect("the socket is bound");
+        let addr = listener.local_addr().expect("the listener is bound");
+        let client = TcpSocket::new_v4().expect("sockets are available");
+        client.set_recv_buffer_size(8 * 1024).expect("valid size");
+        let (client, accepted) = tokio::join!(client.connect(addr), listener.accept());
+        let (mut client, (socket, _)) = (client.expect("connects"), accepted.expect("accepts"));
+
+        let permit = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("a new semaphore has a free permit");
+        let mut connection = IndexerConnection::new(socket, permit, HANDSHAKE_TIMEOUT);
+
+        let start = Instant::now();
+        let write = async {
+            loop {
+                if let Err(error) = connection.write_all(&[0; 1024]).await {
+                    return (error.kind(), start.elapsed());
+                }
+            }
+        };
+        let read = async {
+            let mut data = vec![0; 32 * 1024];
+            for _ in 0..READS {
+                sleep(READ_INTERVAL).await;
+                client.read_exact(&mut data).await.expect("still open");
+            }
+            // Keep the socket open without reading from it.
+            std::future::pending::<()>().await;
+        };
+        let (kind, elapsed) = timeout(Duration::from_secs(3600), async {
+            tokio::select! {
+                result = write => result,
+                () = read => unreachable!("the reader never finishes"),
+            }
+        })
+        .await
+        .expect("a write that makes no progress fails");
+
+        assert_eq!(kind, io::ErrorKind::TimedOut);
+        let expected = READ_INTERVAL * READS + Duration::from_secs(90);
+        assert!(
+            elapsed >= expected && elapsed <= expected + Duration::from_secs(1),
+            "expected {expected:?}, got {elapsed:?}"
         );
     }
 }

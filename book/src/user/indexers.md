@@ -123,8 +123,19 @@ connection:
 - **Request size:** encoded request messages larger than 16 KiB are rejected
   with `OUT_OF_RANGE` before the request is processed.
 
-The server also sends HTTP/2 keepalive pings every 30 seconds to detect dead
-connections. A subscription's slot is released when the client cancels it, reads
+The server also sends an HTTP/2 keepalive ping after 30 seconds without a
+request, and closes the connection if the client doesn't answer within 60
+seconds. It closes a connection that accepts no data for 90 seconds while the
+server has some to write. A ping waits behind the data already sent, so a client
+with large HTTP/2 windows needs to read at least about 75 KB/s to answer in time;
+on a slower link, use windows of 1 MiB or less.
+
+These timeouts don't apply to a client that answers pings but leaves its HTTP/2
+flow-control window full. It keeps its connection slot and its unread responses
+in memory: up to about 128 MB of `GetBlock` responses for each connection, or
+about 4 GB for all `32`. Read or cancel every call.
+
+A subscription's slot is released when the client cancels it, reads
 it to the end, or the connection closes. The server has no authentication, so a
 client that can connect can also hold every connection slot: bind it to a
 loopback or private address.

@@ -1,0 +1,561 @@
+//! Timing tests for the indexer gRPC server's connection limits, using its production limits.
+//!
+//! Most tests run on a paused clock over loopback sockets, so they check the real 10 to 90 second
+//! limits without waiting for them.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures::StreamExt as _;
+use h2::client::SendRequest;
+use hyper::http;
+use prost::Message;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
+    net::TcpStream,
+    task::JoinHandle,
+    time::{sleep, timeout, Instant},
+};
+use tonic::{transport::Channel, Code};
+use tower::BoxError;
+use zebra_chain::{
+    block,
+    chain_tip::mock::{MockChainTip, MockChainTipSender},
+};
+use zebra_node_services::mempool::MempoolTxSubscriber;
+use zebra_state::{ReadRequest, ReadResponse, ReadState};
+
+use crate::indexer::{
+    self,
+    indexer_client::IndexerClient,
+    server::{ServerLimits, MAX_CONNECTIONS},
+    BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty,
+};
+
+/// The HTTP/2 client connection preface.
+const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// An empty HTTP/2 SETTINGS frame.
+const EMPTY_SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+
+/// The length, type and flags of an HTTP/2 PING frame that isn't an answer.
+const PING_HEADER: [u8; 5] = [0, 0, 8, 6, 0];
+
+struct Server {
+    _task: JoinHandle<Result<(), BoxError>>,
+    addr: SocketAddr,
+    tip: MockChainTipSender,
+}
+
+async fn start<S: ReadState>(read_state: S, limits: ServerLimits) -> Server {
+    let (chain_tip, tip) = MockChainTip::new();
+    let (mempool_tx, _) = tokio::sync::broadcast::channel(1);
+    let (_task, addr) = indexer::server::init_with_limits(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        read_state,
+        chain_tip,
+        MempoolTxSubscriber::new(mempool_tx),
+        limits,
+    )
+    .await
+    .expect("the server binds to an ephemeral loopback port");
+    // Tip changes need a hash. It is only sent here, because the mock reports a changed height and
+    // a changed hash separately.
+    tip.send_best_tip_hash(block::Hash([1; 32]));
+    Server { _task, addr, tip }
+}
+
+/// Starts a server with its production limits, whose state must not be read.
+async fn start_default() -> Server {
+    start(unread_state(), ServerLimits::default()).await
+}
+
+fn one_connection() -> ServerLimits {
+    ServerLimits {
+        max_connections: 1,
+        ..ServerLimits::default()
+    }
+}
+
+fn unread_state() -> impl ReadState {
+    tower::service_fn(|request: ReadRequest| async move {
+        Err::<ReadResponse, BoxError>(format!("unexpected read: {request:?}").into())
+    })
+}
+
+/// Opens a connection that holds a subscription. tonic reconnects a closed channel on the next
+/// call, so only the subscription shows that the original connection is still open.
+async fn subscribe(
+    addr: SocketAddr,
+) -> Result<(IndexerClient<Channel>, tonic::Streaming<BlockHashAndHeight>), BoxError> {
+    let mut client = IndexerClient::connect(format!("http://{addr}")).await?;
+    let stream = client.chain_tip_change(Empty {}).await?.into_inner();
+    Ok((client, stream))
+}
+
+/// Sends a tip change and checks that `stream` gets it.
+async fn assert_stream_works(
+    server: &Server,
+    stream: &mut tonic::Streaming<BlockHashAndHeight>,
+    height: u32,
+) {
+    server.tip.send_best_tip_height(block::Height(height));
+    let tip = timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("the tip change arrives")
+        .expect("the stream is open")
+        .expect("the stream has no error");
+    assert_eq!(tip.height, height);
+}
+
+/// Reads until the server closes `socket`. Returns what it sent, and how long it took.
+async fn read_until_closed(socket: &mut (impl AsyncRead + Unpin)) -> (Vec<u8>, Duration) {
+    let start = Instant::now();
+    let mut received = Vec::new();
+    // A reset is as good as an orderly close.
+    let _ = timeout(Duration::from_secs(300), socket.read_to_end(&mut received))
+        .await
+        .expect("the server closes the connection");
+    (received, start.elapsed())
+}
+
+/// Asserts that `elapsed` is at most a second more than `expected` seconds.
+fn assert_elapsed(elapsed: Duration, expected: u64) {
+    let expected = Duration::from_secs(expected);
+    assert!(
+        elapsed >= expected && elapsed <= expected + Duration::from_secs(1),
+        "expected {expected:?}, got {elapsed:?}"
+    );
+}
+
+/// Opens an HTTP/2 connection with the largest flow-control windows, so only the socket buffers
+/// limit what the server can send.
+async fn open_h2(
+    addr: SocketAddr,
+) -> (SendRequest<Bytes>, h2::client::Connection<TcpStream, Bytes>) {
+    h2_handshake(TcpStream::connect(addr).await.expect("connects")).await
+}
+
+async fn h2_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
+    io: IO,
+) -> (SendRequest<Bytes>, h2::client::Connection<IO, Bytes>) {
+    h2::client::Builder::new()
+        .initial_window_size((1 << 31) - 1)
+        .initial_connection_window_size((1 << 31) - 1)
+        .handshake(io)
+        .await
+        .expect("the HTTP/2 handshake succeeds")
+}
+
+fn grpc_request(addr: SocketAddr, method: &str) -> http::Request<()> {
+    http::Request::post(format!("http://{addr}/zebra.indexer.rpc.Indexer/{method}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .expect("the request is valid")
+}
+
+/// Prefixes `message` with its gRPC frame header.
+fn grpc_frame(message: impl Message) -> Bytes {
+    let message = message.encode_to_vec();
+    let len = u32::try_from(message.len()).expect("the message is small");
+    let mut frame = vec![0];
+    frame.extend(len.to_be_bytes());
+    frame.extend(message);
+    frame.into()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_33rd_connection_is_closed_until_a_slot_is_free() {
+    assert_eq!(MAX_CONNECTIONS, 32);
+    let server = start_default().await;
+
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(subscribe(server.addr).await.expect("within the limit"));
+    }
+
+    let mut extra = TcpStream::connect(server.addr).await.expect("connects");
+    let (received, elapsed) = read_until_closed(&mut extra).await;
+    assert!(received.is_empty(), "the server doesn't serve the 33rd");
+    assert_elapsed(elapsed, 0);
+
+    server.tip.send_best_tip_height(block::Height(1));
+    for (_, stream) in &mut held {
+        let tip = timeout(Duration::from_secs(5), stream.next()).await;
+        tip.expect("the tip change arrives")
+            .expect("the held connection is still open")
+            .expect("the stream has no error");
+    }
+
+    drop(held.pop());
+    timeout(Duration::from_secs(5), async {
+        while subscribe(server.addr).await.is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the freed slot is accepted again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_socket_is_closed_after_10_seconds() {
+    let server = start(unread_state(), one_connection()).await;
+    let mut socket = TcpStream::connect(server.addr).await.expect("connects");
+    let (_, elapsed) = read_until_closed(&mut socket).await;
+    assert_elapsed(elapsed, 10);
+    subscribe(server.addr).await.expect("its slot is free");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_that_drips_the_preface_is_closed_after_10_seconds() {
+    let server = start(unread_state(), one_connection()).await;
+    let socket = TcpStream::connect(server.addr).await.expect("connects");
+    let (mut read, mut write) = socket.into_split();
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counter = sent.clone();
+    let drip = tokio::spawn(async move {
+        for byte in PREFACE {
+            if write.write_all(&[*byte]).await.is_err() {
+                break;
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            sleep(Duration::from_secs(3)).await;
+        }
+    });
+    let (_, elapsed) = read_until_closed(&mut read).await;
+    assert_elapsed(elapsed, 10);
+    assert_eq!(
+        sent.load(Ordering::SeqCst),
+        4,
+        "bytes sent at 0, 3, 6 and 9 s"
+    );
+    drip.abort();
+    subscribe(server.addr).await.expect("its slot is free");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_subscriber_stays_connected() {
+    let server = start_default().await;
+    let (_client, mut stream) = subscribe(server.addr).await.expect("connects");
+    for height in 1..=3 {
+        sleep(Duration::from_secs(90)).await;
+        assert_stream_works(&server, &mut stream, height).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_connection_without_calls_stays_connected() {
+    let server = start_default().await;
+    let (_requests, connection) = open_h2(server.addr).await;
+    // Polling the connection answers pings.
+    timeout(Duration::from_secs(300), connection)
+        .await
+        .expect_err("the connection stays open");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_block_range_outlives_the_request_timeout() {
+    // Every block takes longer to read than the request timeout.
+    let read_state = tower::service_fn(|request: ReadRequest| async move {
+        Ok::<_, BoxError>(match request {
+            ReadRequest::FinalizedTip => {
+                ReadResponse::Tip(Some((block::Height(2), block::Hash([0; 32]))))
+            }
+            ReadRequest::RawBlocksByHeightRange { start, .. } => {
+                sleep(Duration::from_secs(35)).await;
+                ReadResponse::RawBlocks(vec![(start, vec![0; 8].into())])
+            }
+            request => panic!("unexpected read: {request:?}"),
+        })
+    });
+    let server = start(read_state, ServerLimits::default()).await;
+    let mut client = IndexerClient::connect(format!("http://{}", server.addr))
+        .await
+        .expect("connects");
+
+    let start = Instant::now();
+    let blocks: Vec<_> = client
+        .get_block_range(BlockRangeRequest {
+            start_height: 0,
+            end_height: 2,
+        })
+        .await
+        .expect("the stream starts")
+        .into_inner()
+        .map(|block| block.expect("the stream has no error").height)
+        .collect()
+        .await;
+    assert_eq!(blocks, [0, 1, 2]);
+    assert_elapsed(start.elapsed(), 105);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_unary_call_is_cancelled_after_30_seconds() {
+    let read_state = tower::service_fn(|_: ReadRequest| {
+        std::future::pending::<Result<ReadResponse, BoxError>>()
+    });
+    let server = start(read_state, ServerLimits::default()).await;
+    let mut client = IndexerClient::connect(format!("http://{}", server.addr))
+        .await
+        .expect("connects");
+    let start = Instant::now();
+    let call = client.get_block(BlockRequest {
+        hash_or_height: vec![0; 4],
+    });
+    let status = timeout(Duration::from_secs(300), call)
+        .await
+        .expect("the server ends the call")
+        .expect_err("the read never finishes");
+    assert_eq!(status.code(), Code::Cancelled);
+    assert_elapsed(start.elapsed(), 30);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_message_never_arrives_is_cancelled_after_30_seconds() {
+    let server = start_default().await;
+    let (mut requests, connection) = open_h2(server.addr).await;
+    tokio::spawn(connection);
+
+    let start = Instant::now();
+    let (response, _body) = requests
+        .send_request(grpc_request(server.addr, "GetBlock"), false)
+        .expect("the request is sent");
+    let response = timeout(Duration::from_secs(300), response)
+        .await
+        .expect("the server ends the call")
+        .expect("the server responds");
+    assert_eq!(response.headers()["grpc-status"], "1");
+    assert_elapsed(start.elapsed(), 30);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_ignores_pings_is_closed_after_90_seconds() {
+    for opening in [
+        // The preface is enough to pass the handshake timeout.
+        PREFACE.to_vec(),
+        [PREFACE.as_slice(), &EMPTY_SETTINGS].concat(),
+    ] {
+        let server = start(unread_state(), one_connection()).await;
+        let mut socket = TcpStream::connect(server.addr).await.expect("connects");
+        socket
+            .write_all(&opening)
+            .await
+            .expect("the socket is open");
+        let (received, elapsed) = read_until_closed(&mut socket).await;
+        assert!(
+            received.windows(5).any(|bytes| bytes == PING_HEADER),
+            "the server sends a ping first"
+        );
+        assert_elapsed(elapsed, 90);
+        subscribe(server.addr).await.expect("its slot is free");
+    }
+}
+
+/// Downloads a block range at 100 KB/s. The server's pings wait behind the data in the socket
+/// buffers, so this client can need about 40 seconds to answer one.
+async fn slow_block_range_stays_connected(duration: Duration) {
+    const BLOCKS_PER_READ: u32 = 4;
+    let read_state = tower::service_fn(|request: ReadRequest| async move {
+        Ok::<_, BoxError>(match request {
+            ReadRequest::FinalizedTip => {
+                ReadResponse::Tip(Some((block::Height(1_000_000), block::Hash([0; 32]))))
+            }
+            ReadRequest::RawBlocksByHeightRange { start, .. } => ReadResponse::RawBlocks(
+                (start.0..start.0 + BLOCKS_PER_READ)
+                    .map(|height| (block::Height(height), vec![0; 2_000_000].into()))
+                    .collect(),
+            ),
+            request => panic!("unexpected read: {request:?}"),
+        })
+    });
+    let server = start(read_state, ServerLimits::default()).await;
+
+    // Pass on what the server sends at the slow rate, and what the client sends straight away.
+    let socket = TcpStream::connect(server.addr).await.expect("connects");
+    let (mut from_server, mut to_server) = socket.into_split();
+    let (client, link) = tokio::io::duplex(16 * 1024);
+    let (mut from_client, mut to_client) = tokio::io::split(link);
+    tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+    tokio::spawn(async move {
+        let mut data = vec![0; 10_000];
+        while let Ok(len @ 1..) = from_server.read(&mut data).await {
+            if to_client.write_all(&data[..len]).await.is_err() {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        let _ = to_client.shutdown().await;
+    });
+
+    let (mut requests, connection) = h2_handshake(client).await;
+    let connection = tokio::spawn(connection);
+    let (response, mut request) = requests
+        .send_request(grpc_request(server.addr, "GetBlockRange"), false)
+        .expect("the request is sent");
+    request
+        .send_data(
+            grpc_frame(BlockRangeRequest {
+                start_height: 0,
+                end_height: 1_000_000,
+            }),
+            true,
+        )
+        .expect("the message is sent");
+    let mut body = response.await.expect("the server responds").into_body();
+
+    let mut received = 0;
+    let _ = timeout(duration, async {
+        while let Some(data) = body.data().await {
+            let len = data.expect("the server keeps the connection open").len();
+            received += len;
+            body.flow_control()
+                .release_capacity(len)
+                .expect("the data was received");
+        }
+        panic!("the range ended early");
+    })
+    .await;
+    assert!(!connection.is_finished(), "the connection is still open");
+    assert!(received > 10_000_000, "only received {received} bytes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_reader_that_keeps_reading_stays_connected() {
+    slow_block_range_stays_connected(Duration::from_secs(600)).await;
+}
+
+/// Confirms the paused-clock result against real kernel timers.
+#[tokio::test]
+#[ignore = "waits 5 minutes"]
+async fn a_slow_reader_that_keeps_reading_stays_connected_in_real_time() {
+    slow_block_range_stays_connected(Duration::from_secs(300)).await;
+}
+
+/// Opens a connection, requests `calls` 2 MB blocks, and stops reading after the first response.
+/// Returns whether its slot is free `wait` later.
+async fn slot_is_free_after_a_client_stops_reading(calls: usize, wait: Duration) -> bool {
+    const BLOCK_SIZE: usize = 2_000_000;
+    let read_state = tower::service_fn(|request: ReadRequest| async move {
+        Ok::<_, BoxError>(match request {
+            ReadRequest::RawBlock(_) => {
+                let mut block = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES.to_vec();
+                block.resize(BLOCK_SIZE, 0);
+                ReadResponse::RawBlock(Some(block.into()))
+            }
+            request => panic!("unexpected read: {request:?}"),
+        })
+    });
+    let server = start(read_state, one_connection()).await;
+
+    let (mut requests, mut connection) = open_h2(server.addr).await;
+    let mut responses = Vec::new();
+    for _ in 0..calls {
+        let (response, mut body) = requests
+            .send_request(grpc_request(server.addr, "GetBlock"), false)
+            .expect("the request is sent");
+        body.send_data(
+            grpc_frame(BlockRequest {
+                hash_or_height: vec![0; 4],
+            }),
+            true,
+        )
+        .expect("the message is sent");
+        responses.push((response, body));
+    }
+    // Send the requests and read until the first response, then never poll the connection again.
+    let (first, _body) = responses.remove(0);
+    tokio::select! {
+        response = first => assert_eq!(response.expect("a response").status(), 200),
+        result = &mut connection => panic!("the connection ended: {result:?}"),
+    }
+
+    sleep(wait).await;
+    let free = subscribe(server.addr).await.is_ok();
+    // Closing the socket always frees the slot, so a held slot is this connection's.
+    drop((connection, requests, responses, _body));
+    sleep(Duration::from_secs(1)).await;
+    subscribe(server.addr).await.expect("the slot is free");
+    free
+}
+
+/// The server can still write to this client, so it can send its ping and close the connection.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_stops_reading_with_room_in_its_buffers_is_closed() {
+    assert!(slot_is_free_after_a_client_stops_reading(1, Duration::from_secs(120)).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_stops_reading_with_full_buffers_is_closed() {
+    assert!(
+        slot_is_free_after_a_client_stops_reading(60, Duration::from_secs(600)).await,
+        "keepalive frees the slot of a peer that can't receive pings"
+    );
+}
+
+/// Confirms the paused-clock result against real kernel timers.
+#[tokio::test]
+#[ignore = "waits 2 minutes"]
+async fn a_client_that_stops_reading_with_full_buffers_is_closed_in_real_time() {
+    assert!(
+        slot_is_free_after_a_client_stops_reading(60, Duration::from_secs(120)).await,
+        "keepalive frees the slot of a peer that can't receive pings"
+    );
+}
+
+/// Counts the warnings about the connection limit.
+struct LimitWarnings(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for LimitWarnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().fields().field("max_connections").is_some() {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_connections_are_logged_at_most_once_a_minute() {
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(LimitWarnings(warnings.clone()));
+    let server = start(unread_state(), one_connection()).await;
+    let _held = subscribe(server.addr).await.expect("within the limit");
+
+    let reject = || async {
+        let mut extra = TcpStream::connect(server.addr).await.expect("connects");
+        read_until_closed(&mut extra).await;
+    };
+    for _ in 0..5 {
+        reject().await;
+    }
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+
+    sleep(Duration::from_secs(61)).await;
+    reject().await;
+    reject().await;
+    assert_eq!(warnings.load(Ordering::SeqCst), 2);
+}
