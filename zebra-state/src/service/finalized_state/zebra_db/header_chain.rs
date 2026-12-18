@@ -75,7 +75,7 @@ impl ZebraDb {
     }
 
     /// The tip of the stored header chain, if it is above the finalized tip.
-    pub fn stored_header_tip(&self) -> Option<(Height, block::Hash)> {
+    pub(crate) fn stored_header_tip(&self) -> Option<(Height, block::Hash)> {
         let (height, header) = self.header_by_height_cf().zs_last_key_value()?;
 
         self.is_authoritative_header_height(height)
@@ -157,17 +157,12 @@ impl DiskWriteBatch {
         first_height: Height,
         headers: &[Arc<block::Header>],
     ) {
-        let mut height = first_height;
-
-        for header in headers {
+        for (header, height) in headers.iter().zip(first_height.0..) {
+            let height = Height(height);
             let hash = header.hash();
 
             let _ = self.header_rows(db).zs_insert(&height, header);
             let _ = self.reverse_header_rows(db).zs_insert(&hash, &height);
-
-            height = height
-                .next()
-                .expect("header heights are checked against the maximum before commit");
         }
     }
 

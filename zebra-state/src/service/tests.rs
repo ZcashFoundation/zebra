@@ -1488,7 +1488,8 @@ fn queued_children_of_final_checkpoint_commit_after_any_request() -> Result<()> 
 
 /// A block that was invalidated is not a block that the state has. The state doesn't know it, and
 /// refuses a new copy as invalidated, not as a duplicate. After the block is reconsidered, the
-/// state knows it again, and commits a block above it.
+/// state knows it again. A block that was queued above it then commits, and a request that waited
+/// for one of its outputs is answered.
 #[test]
 fn an_invalidated_block_is_not_known_until_it_is_reconsidered() -> Result<()> {
     let _init_guard = zebra_test::init();
@@ -1554,13 +1555,44 @@ fn an_invalidated_block_is_not_known_until_it_is_reconsidered() -> Result<()> {
     );
     assert!(!is_known(&mut state), "a refused block is not known either");
 
+    // A block above the invalidated block waits for it, and so does a request for its output.
+    let mut child_rx =
+        state.queue_and_commit_to_non_finalized_state(blocks[10].clone().prepare(), None);
+    let outpoint = transparent::OutPoint::from_usize(blocks[9].transactions[0].hash(), 0);
+    runtime
+        .block_on(async { state.ready().await.map(|_state| ()) })
+        .expect("the state is ready");
+    let mut utxo = {
+        let _runtime = runtime.enter();
+        state.call(Request::AwaitUtxo(outpoint))
+    };
+    runtime.block_on(async {
+        // The request looks in the chains before it waits.
+        let waits = tokio::time::timeout(Duration::from_millis(500), &mut utxo).await;
+        assert!(waits.is_err(), "no chain has the output: {waits:?}");
+    });
+    assert!(
+        child_rx.try_recv().is_err(),
+        "the block waits for its parent"
+    );
+
     call(&mut state, Request::ReconsiderBlock(invalidated));
     assert!(is_known(&mut state));
-    assert_eq!(
-        commit(&mut state, 10)?,
-        blocks[10].hash(),
-        "a block above a reconsidered block commits"
-    );
+    runtime.block_on(async {
+        let utxo = tokio::time::timeout(Duration::from_secs(30), &mut utxo).await;
+        assert!(
+            matches!(utxo, Ok(Ok(Response::Utxo(_)))),
+            "the waiting request is answered: {utxo:?}"
+        );
+        let committed = tokio::time::timeout(Duration::from_secs(30), &mut child_rx)
+            .await
+            .expect("the block is answered in time")
+            .expect("the block is answered");
+        assert_eq!(
+            committed.expect("a block that waited for a reconsidered block commits"),
+            blocks[10].hash()
+        );
+    });
 
     Ok(())
 }
