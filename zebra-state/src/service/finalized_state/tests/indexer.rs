@@ -146,6 +146,31 @@ mod with_indexer {
         }
     }
 
+    /// Opening an empty database that was created without the `indexer` feature has to mark it as
+    /// indexed, because every block added from then on is.
+    #[test]
+    fn reopening_an_empty_database_marks_it_as_indexed() {
+        let _init_guard = zebra_test::init();
+
+        let network = Network::Mainnet;
+        let cache_dir = tempfile::tempdir().expect("creating a temporary directory should succeed");
+        let config = Config {
+            cache_dir: cache_dir.path().to_path_buf(),
+            ephemeral: false,
+            ..Config::default()
+        };
+        write_empty_state(&config, &network);
+        let mut version = state_database_format_version_in_code();
+        version.build = semver::BuildMetadata::EMPTY;
+        write_state_database_format_version_to_disk(&config, &version, &network)
+            .expect("the version file is writable");
+
+        // Reopens the database, and waits for the startup format task.
+        write_empty_state(&config, &network);
+
+        init_read_only(config, &network).expect("the reopened database is marked as indexed");
+    }
+
     #[test]
     fn finalized_spend_index_tracks_and_resolves_spending_tx_id() {
         let _init_guard = zebra_test::init();
@@ -286,13 +311,45 @@ mod with_indexer {
 
 #[cfg(not(feature = "indexer"))]
 mod without_indexer {
-    use zebra_chain::block::Height;
+    use zebra_chain::{block::Height, parameters::Network};
 
     use super::new_mainnet_state_with_genesis;
     use crate::{
-        service::finalized_state::disk_format::upgrade::drop_tx_locs_by_spends, OutputLocation,
-        TransactionLocation,
+        service::{
+            finalized_state::disk_format::upgrade::drop_tx_locs_by_spends, tests::write_empty_state,
+        },
+        state_database_format_version_in_code, state_database_format_version_on_disk,
+        write_state_database_format_version_to_disk, Config, OutputLocation, TransactionLocation,
     };
+
+    /// Opening an empty database that was created with the `indexer` feature has to remove its index
+    /// marker, because the blocks added from then on aren't indexed.
+    #[test]
+    fn reopening_an_empty_database_unmarks_it_as_indexed() {
+        let _init_guard = zebra_test::init();
+
+        let network = Network::Mainnet;
+        let cache_dir = tempfile::tempdir().expect("creating a temporary directory should succeed");
+        let config = Config {
+            cache_dir: cache_dir.path().to_path_buf(),
+            ephemeral: false,
+            ..Config::default()
+        };
+        write_empty_state(&config, &network);
+        let mut version = state_database_format_version_in_code();
+        version.build = semver::BuildMetadata::new("indexer").expect("valid build metadata");
+        write_state_database_format_version_to_disk(&config, &version, &network)
+            .expect("the version file is writable");
+
+        // Reopens the database, and waits for the startup format task.
+        write_empty_state(&config, &network);
+
+        assert_eq!(
+            state_database_format_version_on_disk(&config, &network)
+                .expect("the version file is readable"),
+            Some(state_database_format_version_in_code()),
+        );
+    }
 
     #[test]
     fn drop_tx_locs_by_spends_clears_outpoint_spend_indexes() {
