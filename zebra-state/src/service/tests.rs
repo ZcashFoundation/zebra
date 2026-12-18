@@ -1057,14 +1057,15 @@ fn read_only_open_with_missing_column_family_returns_error() {
 
 /// Writes an empty state database in the current format to the cache directory in `config`.
 pub(crate) fn write_empty_state(config: &Config, network: &Network) {
-    let _state = FinalizedState::new(config, network).expect("opening a new state should succeed");
+    let mut state =
+        FinalizedState::new(config, network).expect("opening a new state should succeed");
     // The startup format task writes the version file.
-    while crate::state_database_format_version_on_disk(config, network)
-        .expect("the version file is readable")
-        .is_none_or(|version| version != state_database_format_version_in_code())
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        state
+            .db
+            .wait_for_format_change_exit(Duration::from_secs(30)),
+        "the format task exits"
+    );
 }
 
 /// Returns a copy of `block` with one byte of its coinbase miner data flipped.
@@ -1949,9 +1950,8 @@ async fn read_state_usage_info_and_next_difficulty_on_primary_and_secondary() {
         );
 
         // Wait until the startup format task writes the version file before opening a secondary.
-        while crate::state_database_format_version_on_disk(&config, &network)
-            .unwrap()
-            .is_none()
+        while crate::state_database_format_version_on_disk(&config, &network).unwrap()
+            != Some(state_database_format_version_in_code())
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
