@@ -290,6 +290,8 @@ jobs:
         run: .github/scripts/test-validate-pr-changelogs.sh
       - name: Test checkpoint artifact merging
         run: .github/scripts/test-merge-checkpoint-artifact.sh
+      - name: Test apt install failure handling
+        run: .github/scripts/test-apt-install.sh
       - name: Test GCP container wait and result helpers
         run: .github/scripts/test-gcp-wait-container.sh
       - name: Test GCP instance and state image helpers
