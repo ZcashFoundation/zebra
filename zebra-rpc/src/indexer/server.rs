@@ -61,8 +61,9 @@ pub(super) const MAX_CONCURRENT_STREAMS: u32 = 64;
 ///
 /// The per-connection limits only bound the whole server together with this one. Unread
 /// `GetBlock` responses can hold about 128 MB on one connection, so about 4 GB on all of them.
-/// The server closes connections over the limit as soon as it accepts them, and
-/// [`RESPONSE_STALL_TIMEOUT`] bounds how long a client that stops reading can hold that memory.
+/// The server closes connections over the limit as soon as it accepts them.
+/// [`RESPONSE_STALL_TIMEOUT`] closes a connection that takes no response data at all, but a client
+/// that keeps reading one stream can hold its other unread responses for as long as it likes.
 pub(super) const MAX_CONNECTIONS: usize = 32;
 
 /// How often the server logs that it is closing connections over the limit.
@@ -149,7 +150,7 @@ const WRITE_STALL_TIMEOUT: Duration =
 /// reflection stream has messages queued. So a client can hold the ones that are queued behind a
 /// full window for as long as it stays connected. That is acceptable because they are small: a
 /// stream stops handling requests after two unread responses, which repeat the request and add about
-/// 4 KB of descriptors at most. With [`MAX_DECODING_MESSAGE_SIZE`], that is about 100 KB for each
+/// 10 KB of descriptors at most. With [`MAX_DECODING_MESSAGE_SIZE`], that is about 100 KB for each
 /// stream, or 6 MB for all [`MAX_CONCURRENT_STREAMS`], compared to 128 MB of `GetBlock` responses. It
 /// doesn't hold a connection slot for longer either, because an idle connection also keeps its slot.
 const RESPONSE_STALL_TIMEOUT: Duration = WRITE_STALL_TIMEOUT;
