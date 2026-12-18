@@ -337,6 +337,72 @@ fn the_careful_rules_reject_a_header_after_two_rejections() {
     );
 }
 
+/// Before NU5, a body that matches its header is all that the header commits to. So its header is
+/// rejected after two rejections, like the header of a block whose commitments were checked.
+#[test]
+fn the_careful_rules_reject_a_header_before_nu5() {
+    let _init_guard = zebra_test::init();
+
+    let now = Instant::now();
+    let blocks = blocks(1, 0);
+    let mut pipeline = pipeline(CAREFUL, &blocks, 1, now);
+    pipeline.steps(now);
+    deliver(&mut pipeline, &blocks, 1..=1, 100, now);
+    pipeline.steps(now);
+    pipeline.checked(Height(1), Checked::BeforeNu5, now);
+
+    for attempt in 1..=2 {
+        let attempts = handed_down(&pipeline.steps(now));
+        assert_eq!(heights(&attempts), [1], "attempt {attempt}");
+        pipeline.answered(attempts[0], Answer::Rejected, now);
+    }
+    let steps = pipeline.steps(now);
+    assert!(
+        matches!(
+            &steps[..],
+            [Step::RejectHeader { hash }, Step::ReadLine] if *hash == blocks[0].hash()
+        ),
+        "{steps:?}"
+    );
+}
+
+/// A header that commits to another height than its place on the header chain is rejected at
+/// once: no copy of its block is valid there. Below the last checkpoint that can't happen, and
+/// nothing is rejected.
+#[test]
+fn a_header_that_commits_to_another_height_is_rejected() {
+    let _init_guard = zebra_test::init();
+
+    let now = Instant::now();
+    let blocks = blocks(2, 0);
+    for (rules, is_rejected) in [(CAREFUL, true), (BULK, false)] {
+        let mut pipeline = pipeline(rules, &blocks, 2, now);
+        let asked = pipeline.steps(now);
+        let Some(Step::Fetch { unit, .. }) = asked.first() else {
+            panic!("the blocks are asked for: {asked:?}");
+        };
+        pipeline.fetched(unit.clone(), Vec::new(), Some(1), Some(1), now);
+        pipeline.wrong_height(Height(1), blocks[0].hash(), now);
+        // A block that is not on the line changes nothing.
+        pipeline.wrong_height(Height(1), blocks[1].hash(), now);
+
+        let rejected: Vec<_> = pipeline
+            .steps(now)
+            .into_iter()
+            .filter_map(|step| match step {
+                Step::RejectHeader { hash } => Some(hash),
+                _ => None,
+            })
+            .collect();
+        let expected = if is_rejected {
+            vec![blocks[0].hash()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(rejected, expected, "careful: {}", rules.careful);
+    }
+}
+
 /// A call for the lowest missing block that takes too long isn't made again: the block is asked for
 /// alone, every 5 seconds. If a call fails, its blocks are asked for one by one.
 #[test]

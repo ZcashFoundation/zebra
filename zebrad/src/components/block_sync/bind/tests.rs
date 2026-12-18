@@ -22,22 +22,9 @@ fn real_blocks_match_their_headers() {
         .chain(zebra_test::vectors::TESTNET_BLOCKS.iter())
     {
         let block = block(bytes);
-        bind(&block, block.hash(), Height(*height))
+        bind(&block, Height(*height))
             .unwrap_or_else(|error| panic!("block {height} matches its header: {error}"));
     }
-}
-
-#[test]
-fn another_block_does_not_match() {
-    let _init_guard = zebra_test::init();
-
-    let first = block(&zebra_test::vectors::BLOCK_MAINNET_1_BYTES);
-    let second = block(&zebra_test::vectors::BLOCK_MAINNET_2_BYTES);
-
-    assert!(matches!(
-        bind(&second, first.hash(), Height(1)),
-        Err(BindError::Hash { .. })
-    ));
 }
 
 #[test]
@@ -52,10 +39,7 @@ fn other_transactions_do_not_match() {
             header: real.header.clone(),
             transactions,
         };
-        assert!(matches!(
-            bind(&forged, real.hash(), Height(1)),
-            Err(BindError::Body(_))
-        ));
+        assert!(matches!(bind(&forged, Height(1)), Err(BindError::Body(_))));
     }
 }
 
@@ -72,9 +56,10 @@ fn repeated_transactions_do_not_match() {
     let hash = forged.hash();
     let last = forged.transactions.last().expect("not empty").clone();
     forged.transactions.push(last);
+    assert_eq!(forged.hash(), hash);
 
     assert!(matches!(
-        bind(&forged, hash, Height(height)),
+        bind(&forged, Height(height)),
         Err(BindError::RepeatedTransaction)
     ));
 }
@@ -86,7 +71,7 @@ fn a_header_at_another_height_does_not_match() {
     let block = block(&zebra_test::vectors::BLOCK_MAINNET_1_BYTES);
 
     assert!(matches!(
-        bind(&block, block.hash(), Height(2)),
+        bind(&block, Height(2)),
         Err(BindError::Height {
             expected: Height(2),
             actual: Some(Height(1)),

@@ -35,6 +35,7 @@ use tower::{Service, ServiceExt};
 use zebra_chain::{
     block::{self, Block, Height},
     chain_tip::ChainTip,
+    diagnostic::task::CheckForPanics,
     parameters::Network,
 };
 use zebra_state as zs;
@@ -52,7 +53,7 @@ pub mod headers;
 pub mod net;
 pub mod pipeline;
 
-use commit::{classify, commit_request};
+use commit::classify;
 use fetch::{fetch, CallSizes, Fetched};
 use headers::HeaderSync;
 use net::SyncNet;
@@ -353,15 +354,20 @@ where
             let deadline = pipeline.next_deadline().map(Instant::from_std);
             tokio::select! {
                 Some(fetched) = calls.join_next() => {
-                    if let Some(Fetched { unit, bound, bad, from }) = finished(fetched) {
+                    // A call that a restart of the round dropped has no result.
+                    if let Ok(fetched) = fetched.panic_if_task_has_panicked() {
+                        let Fetched { unit, bound, wrong_height, bad, from } = fetched;
                         sizes.add(unit.hashes.len(), bound.iter().map(|body| body.wire_bytes));
                         let call_size = self.net.call_size(sizes.mean());
                         pipeline.set_call_size(call_size.min(sizes.call_limit()));
                         pipeline.fetched(unit, bound, bad, from, now());
+                        for (height, hash) in wrong_height {
+                            pipeline.wrong_height(height, hash, now());
+                        }
                     }
                 }
 
-                Some(event) = work.join_next() => match finished(event).flatten() {
+                Some(event) = work.join_next() => match event.panic_if_task_has_panicked().ok().flatten() {
                     Some(Event::Line(Line { first, hashes, lowest_range_end })) => {
                         pipeline.line(first, hashes, lowest_range_end, now());
                         is_reading = false;
@@ -422,15 +428,6 @@ fn now() -> std::time::Instant {
     Instant::now().into_std()
 }
 
-/// Returns the result of a task, or `None` if the task was cancelled.
-fn finished<T>(result: Result<T, tokio::task::JoinError>) -> Option<T> {
-    match result {
-        Ok(result) => Some(result),
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(_cancelled) => None,
-    }
-}
-
 /// Hands `block` to `verifier`, and returns its answer, or `None` if it doesn't answer.
 ///
 /// This also waits until the verifier has room for the block, so the engine's loop doesn't.
@@ -439,9 +436,12 @@ where
     V: Service<zebra_consensus::Request, Response = block::Hash, Error = BoxError>,
 {
     let height = block.coinbase_height();
-    let result = timeout(ANSWER_TIMEOUT, verifier.oneshot(commit_request(block)))
-        .await
-        .ok()?;
+    let result = timeout(
+        ANSWER_TIMEOUT,
+        verifier.oneshot(zebra_consensus::Request::Commit(block)),
+    )
+    .await
+    .ok()?;
     let answer = classify(&result);
 
     match (&result, answer) {

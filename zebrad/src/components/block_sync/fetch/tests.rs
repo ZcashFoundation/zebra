@@ -107,6 +107,30 @@ async fn bodies_are_matched_to_their_headers() {
     assert_eq!(fetched.from, Some("peer"));
 }
 
+/// A block whose header commits to another height than its place on the header chain is left
+/// out, and reported: no copy of it is valid there.
+#[tokio::test]
+async fn a_block_at_another_height_is_reported() {
+    let _init_guard = zebra_test::init();
+
+    let chain = chain(2);
+    let net = OneAnswer(Some(vec![chain[2].clone(), chain[1].clone()]));
+    // The header chain has the two blocks the other way around.
+    let unit = Unit {
+        first: Height(1),
+        hashes: [chain[2].hash(), chain[1].hash()].into(),
+    };
+
+    let fetched = fetch(net, unit, Vec::new()).await;
+
+    assert!(fetched.bound.is_empty());
+    assert_eq!(
+        fetched.wrong_height,
+        [(Height(1), chain[2].hash()), (Height(2), chain[1].hash())]
+    );
+    assert_eq!(fetched.bad, Some("peer"));
+}
+
 /// A call that delivers nothing takes some time, so the engine doesn't ask in a tight loop.
 #[tokio::test(start_paused = true)]
 async fn an_empty_call_takes_some_time() {
