@@ -838,6 +838,74 @@ fn cancelling_calls_does_not_keep_a_stalled_connection_open() {
     });
 }
 
+/// Lets the client and the server handle everything they have sent each other, without letting the
+/// paused clock skip ahead. The clock only skips when every task is waiting.
+async fn settle() {
+    for _ in 0..10_000 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Requests blocks with a zero window, and cancels all of them after `held`. Then waits for `idle`
+/// and does it again. Returns how long the server keeps the connection.
+async fn time_until_replaced_calls_are_closed(held: Duration, idle: Duration) -> Duration {
+    let server = start(large_blocks(), one_connection()).await;
+    let socket = TcpStream::connect(server.addr).await.expect("connects");
+    // Otherwise the kernel can hold back small writes for longer than `settle` takes.
+    socket.set_nodelay(true).expect("the socket is open");
+    let (mut requests, connection) = h2_handshake(socket, 0).await;
+    let start = Instant::now();
+    let addr = server.addr;
+    let replace = async move {
+        loop {
+            let calls = request_blocks(addr, &mut requests, 32);
+            settle().await;
+            // Once the responses have started, dropping them cancels calls with unsent data.
+            let Ok(responses) = futures::future::try_join_all(calls).await else {
+                return std::future::pending().await;
+            };
+            sleep(held).await;
+            drop(responses);
+            settle().await;
+            sleep(idle).await;
+        }
+    };
+    timeout(Duration::from_secs(1200), async {
+        tokio::select! {
+            _ = connection => {}
+            () = replace => unreachable!("the client never stops replacing calls"),
+        }
+    })
+    .await
+    .expect("the server closes the connection");
+    let elapsed = start.elapsed();
+    subscribe(server.addr).await.expect("its slot is free");
+    elapsed
+}
+
+/// A client with a full window can't restart the wait by cancelling all its calls at once, even just
+/// before the wait ends.
+#[test]
+fn replacing_every_call_does_not_keep_a_stalled_connection_open() {
+    run_paused(async {
+        for held in [10, 40, 89] {
+            let held = Duration::from_secs(held);
+            let elapsed = time_until_replaced_calls_are_closed(held, Duration::ZERO).await;
+            assert_elapsed(elapsed, 90);
+        }
+    });
+}
+
+/// The wait is paused while the client has no calls. The server has data to send for 40 seconds of
+/// every 100, so it reaches 90 seconds in the third round.
+#[test]
+fn time_without_calls_does_not_count_as_a_stall() {
+    run_paused(async {
+        let (held, idle) = (Duration::from_secs(40), Duration::from_secs(60));
+        assert_elapsed(time_until_replaced_calls_are_closed(held, idle).await, 210);
+    });
+}
+
 /// Calls a streaming `method` with a flow-control window of `window`, on a connection that answers
 /// pings in the background. Returns the body of the response, and the connection's task.
 async fn open_stream(

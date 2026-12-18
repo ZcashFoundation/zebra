@@ -141,9 +141,14 @@ const WRITE_STALL_TIMEOUT: Duration =
 ///
 /// [`WRITE_STALL_TIMEOUT`] doesn't cover a client that leaves its HTTP/2 flow-control window full:
 /// the server isn't allowed to write any response data, and the pings it does write are answered.
-/// Writing any response data to the socket restarts the wait, but cancelling a call doesn't. The wait
-/// only runs while there is data to send, so it doesn't close slow readers or quiet subscribers.
+/// Writing any response data to the socket restarts the wait. While there is nothing to send, because
+/// a subscription is quiet or every call was cancelled, the wait is paused but not restarted. So it
+/// doesn't close slow readers or quiet subscribers, and cancelling calls doesn't avoid it.
 const RESPONSE_STALL_TIMEOUT: Duration = WRITE_STALL_TIMEOUT;
+
+/// The shortest time between two checks of [`RESPONSE_STALL_TIMEOUT`]. The wait can be paused just
+/// before it ends, and this keeps the server from checking it all the time until it continues.
+const MIN_RESPONSE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 type ServerTask = JoinHandle<Result<(), BoxError>>;
 
@@ -423,15 +428,15 @@ impl<S> IndexerConnection<S> {
     /// without sending any.
     fn poll_response_stall(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         while self.response_check.as_mut().poll(cx).is_ready() {
-            let now = Instant::now();
-            let stalled_since = self.limits.unsent_responses.stalled_since();
-            // Responses don't wake the connection when they stall. Checking again this often is
-            // enough, because a stall that starts after this check can't time out before the next.
-            let deadline = stalled_since.unwrap_or(now) + RESPONSE_STALL_TIMEOUT;
-            if deadline <= now {
+            let stalled_for = self.limits.unsent_responses.stalled_for();
+            let left = RESPONSE_STALL_TIMEOUT.saturating_sub(stalled_for);
+            if left.is_zero() {
                 return Poll::Ready(());
             }
-            self.response_check.as_mut().reset(deadline);
+            // Responses don't wake the connection when they stall, but the wait can't end before
+            // this, even if it is paused now and continues straight away.
+            let next_check = Instant::now() + left.max(MIN_RESPONSE_CHECK_INTERVAL);
+            self.response_check.as_mut().reset(next_check);
         }
         Poll::Pending
     }

@@ -10,12 +10,14 @@
 //! [`TracksQueue`].
 //!
 //! The data can also be dropped because its call was cancelled, so only the DATA frames written to
-//! the socket show that the client is taking its responses.
+//! the socket show that the client is taking its responses. Once there is nothing left to send, the
+//! time the client has stalled for stops growing, but only a written DATA frame sets it back to zero.
 
 use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{ready, Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -33,36 +35,48 @@ pub(super) struct UnsentResponses(Mutex<State>);
 struct State {
     /// The number of [`Unsent`] guards.
     count: usize,
-    /// When response data was last written to the socket, or when the first guard was created if that
-    /// is later.
-    last_progress: Instant,
+    /// When response data was last written to the socket, moved forward by the time since then that
+    /// the server had nothing to send.
+    stalled_since: Instant,
+    /// When the server last ran out of data to send. Only used while `count` is zero.
+    idle_since: Instant,
 }
 
 impl UnsentResponses {
     pub(super) fn new() -> Arc<Self> {
+        let now = Instant::now();
         Arc::new(Self(Mutex::new(State {
             count: 0,
-            last_progress: Instant::now(),
+            stalled_since: now,
+            idle_since: now,
         })))
     }
 
-    /// Returns when the server last made progress on sending its response data, or `None` if it has
-    /// nothing to send.
-    pub(super) fn stalled_since(&self) -> Option<Instant> {
+    /// Returns how long the server has had response data to send since it last wrote any to the
+    /// socket. Time when it had nothing to send doesn't count.
+    pub(super) fn stalled_for(&self) -> Duration {
         let state = self.state();
-        (state.count > 0).then_some(state.last_progress)
+        let end = if state.count > 0 {
+            Instant::now()
+        } else {
+            state.idle_since
+        };
+        end.saturating_duration_since(state.stalled_since)
     }
 
     /// Records that some response data was written to the socket.
     pub(super) fn record_progress(&self) {
-        self.state().last_progress = Instant::now();
+        let mut state = self.state();
+        state.stalled_since = Instant::now();
+        state.idle_since = state.stalled_since;
     }
 
     /// Tracks some response data until the returned guard is dropped.
     pub(super) fn track(self: &Arc<Self>) -> Unsent {
         let mut state = self.state();
         if state.count == 0 {
-            state.last_progress = Instant::now();
+            let idle = state.idle_since.elapsed();
+            state.stalled_since += idle;
         }
         state.count += 1;
         Unsent(self.clone())
@@ -81,7 +95,11 @@ pub(super) struct Unsent(Arc<UnsentResponses>);
 
 impl Drop for Unsent {
     fn drop(&mut self) {
-        self.0.state().count -= 1;
+        let mut state = self.0.state();
+        state.count -= 1;
+        if state.count == 0 {
+            state.idle_since = Instant::now();
+        }
     }
 }
 
@@ -201,7 +219,7 @@ impl WrittenFrames {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, convert::Infallible, time::Duration};
+    use std::{collections::VecDeque, convert::Infallible};
 
     use futures::FutureExt as _;
     use http_body_util::{BodyExt as _, StreamBody};
@@ -222,6 +240,13 @@ mod tests {
         }))
     }
 
+    /// Waits a second, and returns whether the server had response data to send in that time.
+    async fn has_unsent(responses: &UnsentResponses) -> bool {
+        let before = responses.stalled_for();
+        advance(Duration::from_secs(1)).await;
+        responses.stalled_for() > before
+    }
+
     fn track<B: Body>(body: B, responses: &Arc<UnsentResponses>) -> TrackedBody<B> {
         TrackedBody::wrap(Response::new(body), responses.clone()).into_body()
     }
@@ -229,13 +254,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn data_is_unsent_until_it_is_dropped() {
         let responses = UnsentResponses::new();
-        assert_eq!(responses.stalled_since(), None);
+        assert!(!has_unsent(&responses).await);
 
-        advance(Duration::from_secs(1)).await;
-        let created = Instant::now();
         let data = [Bytes::from_static(b"first"), Bytes::from_static(b"second")];
         let mut tracked = track(body(data.clone()), &responses);
-        assert_eq!(responses.stalled_since(), Some(created), "not polled yet");
+        assert!(has_unsent(&responses).await, "not polled yet");
 
         let mut next = || {
             tracked.frame().now_or_never().map(|frame| {
@@ -250,16 +273,46 @@ mod tests {
 
         // h2 can still hold data after hyper has finished with its body.
         drop(tracked);
+        drop(first);
+        assert!(has_unsent(&responses).await);
+        drop(second);
+        assert!(!has_unsent(&responses).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_progress_resets_the_stall() {
+        const SECOND: Duration = Duration::from_secs(1);
+
+        let responses = UnsentResponses::new();
+        for cancelled in 1..=3 {
+            // Time without anything to send doesn't count.
+            advance(SECOND * 100).await;
+            let data = responses.track();
+            advance(SECOND).await;
+            drop(data);
+            assert_eq!(responses.stalled_for(), SECOND * cancelled);
+        }
+
+        let _data = responses.track();
+        responses.record_progress();
+        assert_eq!(responses.stalled_for(), Duration::ZERO);
+        advance(SECOND).await;
+        assert_eq!(responses.stalled_for(), SECOND);
+    }
+
+    /// h2 copies small chunks and drops them before it writes them.
+    #[tokio::test(start_paused = true)]
+    async fn data_can_be_written_after_it_is_dropped() {
+        let responses = UnsentResponses::new();
+        let data = responses.track();
+        advance(Duration::from_secs(1)).await;
+        drop(data);
         advance(Duration::from_secs(1)).await;
         responses.record_progress();
-        let progress = Instant::now();
         advance(Duration::from_secs(1)).await;
-
-        // Cancelled calls drop their data too.
-        drop(first);
-        assert_eq!(responses.stalled_since(), Some(progress), "not progress");
-        drop(second);
-        assert_eq!(responses.stalled_since(), None);
+        assert_eq!(responses.stalled_for(), Duration::ZERO);
+        let _data = responses.track();
+        assert_eq!(responses.stalled_for(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
@@ -267,26 +320,26 @@ mod tests {
         let responses = UnsentResponses::new();
         let mut tracked = track(body([]), &responses);
         assert!(tracked.frame().now_or_never().is_none());
-        assert_eq!(responses.stalled_since(), None);
+        assert!(!has_unsent(&responses).await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stream_that_tracks_its_queue_has_nothing_unsent_until_it_has_data() {
         let responses = UnsentResponses::new();
         let mut response = Response::new(body([Bytes::from_static(b"data")]));
         response.extensions_mut().insert(TracksQueue);
         let mut tracked = TrackedBody::wrap(response, responses.clone()).into_body();
-        assert_eq!(responses.stalled_since(), None, "not polled yet");
+        assert!(!has_unsent(&responses).await, "not polled yet");
 
         let _data = tracked.frame().now_or_never().expect("has data");
-        assert!(responses.stalled_since().is_some());
+        assert!(has_unsent(&responses).await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_response_without_a_body_has_nothing_unsent() {
         let responses = UnsentResponses::new();
         let _tracked = track(tonic::body::Body::empty(), &responses);
-        assert_eq!(responses.stalled_since(), None);
+        assert!(!has_unsent(&responses).await);
     }
 
     #[test]
