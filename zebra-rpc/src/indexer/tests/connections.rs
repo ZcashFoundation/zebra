@@ -157,7 +157,7 @@ async fn h2_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
 fn grpc_request(addr: SocketAddr, method: &str) -> http::Request<()> {
     http::Request::post(format!("http://{addr}/zebra.indexer.rpc.Indexer/{method}"))
         .header("content-type", "application/grpc")
-        .header("te", "trailers")
+        .header("te", "trailers") // codespell:ignore te
         .body(())
         .expect("the request is valid")
 }
