@@ -127,13 +127,13 @@ env:
   COLORBT_SHOW_HIDDEN: 1
 
 jobs:
-  # Decides whether this run tests anything. It skips forked PRs, which don't get the GCP
-  # credentials and are tested by the `main` push after they merge, PRs without the
+  # Decides whether this run tests anything. It skips cross-repository PRs, which don't get
+  # the GCP credentials and are tested by the `main` push after they merge, PRs without the
   # `run-stateful-tests` label, and repositories whose `E2E_BACKEND` isn't `gcp`. Every
   # other job needs this one, so they skip with it.
   gate:
     name: Decide whether to run end-to-end tests
-    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && contains(github.event.pull_request.labels.*.name, 'run-stateful-tests'))) && (vars.E2E_BACKEND || (github.repository == 'ZcashFoundation/zebra' && 'gcp')) == 'gcp' }}
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'run-stateful-tests'))) && (vars.E2E_BACKEND || (github.repository == 'ZcashFoundation/zebra' && 'gcp')) == 'gcp' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

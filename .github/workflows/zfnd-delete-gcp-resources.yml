@@ -37,7 +37,9 @@ permissions:
 jobs:
   delete-resources:
     name: Delete old GCP resources
-    if: github.repository == 'ZcashFoundation/zebra'
+    # Runs for any ZcashFoundation repository with GCP configured, so private
+    # repositories that run stateful tests can clean up their own resources.
+    if: github.repository_owner == 'ZcashFoundation' && vars.GCP_WIF != ''
     runs-on: ubuntu-26.04
     permissions:
       contents: read
