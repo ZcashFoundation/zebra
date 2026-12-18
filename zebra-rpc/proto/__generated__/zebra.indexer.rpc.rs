@@ -153,6 +153,16 @@ pub mod indexer_client {
     /// Each request message must encode to at most 16 KiB. The server rejects a
     /// larger request with `OUT_OF_RANGE` before decoding it.
     ///
+    /// The server accepts at most 32 connections, and closes further ones straight
+    /// away. It runs at most 64 block lookups at once, for `GetBlock` and to start
+    /// `GetBlockRange`, and further calls wait. A call fails with `CANCELLED` if its
+    /// response hasn't started 30 seconds after the server received its headers.
+    ///
+    /// The server closes the whole connection, including its other streams, if it has
+    /// response data to send but can't send any of it for 90 seconds, because the
+    /// client isn't reading. This can happen before a stalled stream gets the
+    /// `DEADLINE_EXCEEDED` described below.
+    ///
     /// The server allows at most 20 active streaming subscriptions per connection across
     /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all
     /// slots on a connection are in use, a new subscription
@@ -601,6 +611,16 @@ pub mod indexer_server {
     ///
     /// Each request message must encode to at most 16 KiB. The server rejects a
     /// larger request with `OUT_OF_RANGE` before decoding it.
+    ///
+    /// The server accepts at most 32 connections, and closes further ones straight
+    /// away. It runs at most 64 block lookups at once, for `GetBlock` and to start
+    /// `GetBlockRange`, and further calls wait. A call fails with `CANCELLED` if its
+    /// response hasn't started 30 seconds after the server received its headers.
+    ///
+    /// The server closes the whole connection, including its other streams, if it has
+    /// response data to send but can't send any of it for 90 seconds, because the
+    /// client isn't reading. This can happen before a stalled stream gets the
+    /// `DEADLINE_EXCEEDED` described below.
     ///
     /// The server allows at most 20 active streaming subscriptions per connection across
     /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all

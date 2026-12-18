@@ -755,7 +755,7 @@ fn a_client_that_stops_reading_with_full_buffers_is_closed() {
     run_paused(async {
         assert!(
             slot_is_free_after_a_client_stops_reading(60, Duration::from_secs(600)).await,
-            "keepalive frees the slot of a peer that can't receive pings"
+            "the write timeout frees the slot of a client that stopped reading"
         );
     });
 }
@@ -766,7 +766,7 @@ fn a_client_that_stops_reading_with_full_buffers_is_closed() {
 async fn a_client_that_stops_reading_with_full_buffers_is_closed_in_real_time() {
     assert!(
         slot_is_free_after_a_client_stops_reading(60, Duration::from_secs(120)).await,
-        "keepalive frees the slot of a peer that can't receive pings"
+        "the write timeout frees the slot of a client that stopped reading"
     );
 }
 
