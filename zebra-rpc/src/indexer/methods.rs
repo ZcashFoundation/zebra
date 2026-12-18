@@ -66,16 +66,30 @@ pub(super) const STREAM_METHODS: &[&str] = &[
     "GetBlockRange",
 ];
 
-/// Records `indexer.grpc.request.duration_seconds` for an indexer RPC handler invocation.
+/// Records `indexer.grpc.request.duration_seconds` for an indexer RPC handler invocation, including
+/// one that is cancelled by its client or by the server's request timeout.
 async fn record_method_duration<T>(
     method: &'static str,
     future: impl Future<Output = Result<T, Status>>,
 ) -> Result<T, Status> {
-    let start = Instant::now();
-    let result = future.await;
-    metrics::histogram!("indexer.grpc.request.duration_seconds", "method" => method)
-        .record(start.elapsed().as_secs_f64());
-    result
+    let _timer = MethodTimer {
+        method,
+        start: Instant::now(),
+    };
+    future.await
+}
+
+/// Records the duration of a handler when it is dropped, because a cancelled handler never returns.
+struct MethodTimer {
+    method: &'static str,
+    start: Instant,
+}
+
+impl Drop for MethodTimer {
+    fn drop(&mut self) {
+        metrics::histogram!("indexer.grpc.request.duration_seconds", "method" => self.method)
+            .record(self.start.elapsed().as_secs_f64());
+    }
 }
 
 /// Stream wrapper that tracks active server streams in `indexer.grpc.streams.active`.

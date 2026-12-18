@@ -18,8 +18,8 @@ use zebra_test::{
 
 use crate::{
     indexer::{
-        self, indexer_client::IndexerClient, BlockAndHash, BlockRangeRequest, BlockRequest, Empty,
-        NonFinalizedStateChangeRequest,
+        self, indexer_client::IndexerClient, server::ServerLimits, BlockAndHash, BlockRangeRequest,
+        BlockRequest, Empty, NonFinalizedStateChangeRequest,
     },
     metrics::tests::TestMetricsRecorder,
 };
@@ -31,13 +31,19 @@ const STREAM_METHODS: [&str; 4] = [
     "GetBlockRange",
 ];
 
-async fn start_indexer_server() -> Result<(
+async fn start_indexer_server() -> Result<IndexerServer> {
+    start_indexer_server_with_limits(ServerLimits::default()).await
+}
+
+type IndexerServer = (
     tokio::task::JoinHandle<Result<(), BoxError>>,
     IndexerClient<tonic::transport::Channel>,
     MockService<ReadRequest, ReadResponse, PanicAssertion, BoxError>,
     MockChainTipSender,
     broadcast::Sender<MempoolChange>,
-)> {
+);
+
+async fn start_indexer_server_with_limits(limits: ServerLimits) -> Result<IndexerServer> {
     let listen_addr: std::net::SocketAddr = "127.0.0.1:0"
         .parse()
         .expect("hard-coded IP and u16 port should parse");
@@ -48,11 +54,12 @@ async fn start_indexer_server() -> Result<(
     let (mempool_tx_sender, _) = broadcast::channel(1);
     let mempool_tx_subscriber = MempoolTxSubscriber::new(mempool_tx_sender.clone());
 
-    let (server_task, addr) = indexer::server::init(
+    let (server_task, addr) = indexer::server::init_with_limits(
         listen_addr,
         mock_read_service.clone(),
         mock_chain_tip,
         mempool_tx_subscriber,
+        limits,
     )
     .await
     .map_err(|err| eyre!(err))?;
@@ -177,6 +184,44 @@ async fn indexer_grpc_get_block_records_duration_for_valid_and_invalid_requests(
             )
             .len(),
         2
+    );
+
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexer_grpc_get_block_records_duration_when_it_times_out() -> Result<()> {
+    const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
+
+    let _init_guard = zebra_test::init();
+    let recorder = TestMetricsRecorder::default();
+    let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+
+    // The mock read service never answers.
+    let (server_task, mut client, _read_state, _tip_sender, _mempool_tx) =
+        start_indexer_server_with_limits(ServerLimits {
+            request_timeout: REQUEST_TIMEOUT,
+            ..ServerLimits::default()
+        })
+        .await?;
+
+    let err = client
+        .get_block(tonic::Request::new(BlockRequest {
+            hash_or_height: vec![0; 4],
+        }))
+        .await
+        .expect_err("the read never finishes");
+    assert_eq!(err.code(), tonic::Code::Cancelled);
+
+    let durations = recorder.histogram(
+        "indexer.grpc.request.duration_seconds",
+        &[("method", "GetBlock")],
+    );
+    assert_eq!(durations.len(), 1);
+    assert!(
+        durations[0] >= REQUEST_TIMEOUT.as_secs_f64() / 2.0,
+        "got {durations:?}"
     );
 
     server_task.abort();
