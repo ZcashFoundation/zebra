@@ -1344,8 +1344,7 @@ impl Ord for MetaAddr {
         // First, try states that are more likely to work
         let more_reliable_state = self.last_connection_state.cmp(&other.last_connection_state);
 
-        // Then, try addresses that are more likely to be valid.
-        // Currently, this prefers addresses with canonical Zcash ports.
+        // Address book ordering has no network context, so valid ports rank equally.
         let more_likely_valid = self.peer_preference().cmp(&other.peer_preference());
 
         // # Security and Correctness

@@ -9,6 +9,8 @@ use zebra_chain::{
     primitives::Address,
 };
 
+use crate::methods::types::validate_address::parse_zcash_address;
+
 /// `z_validateaddress` response
 #[derive(
     Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Getters, new,
@@ -82,7 +84,7 @@ pub fn z_validate_address(
     network: Network,
     raw_address: String,
 ) -> RpcResult<ZValidateAddressResponse> {
-    let Ok(address) = raw_address.parse::<zcash_address::ZcashAddress>() else {
+    let Ok(address) = parse_zcash_address(&raw_address) else {
         return Ok(ZValidateAddressResponse::invalid());
     };
 

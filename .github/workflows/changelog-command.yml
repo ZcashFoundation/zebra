@@ -96,16 +96,15 @@ jobs:
             ```
 
             Rules:
-            - `kind` is exactly one of: breaking, Added, Changed, Deprecated, Removed, Fixed,
-              Security. Note `breaking` is lowercase: it is the kind's key, and changie renders
-              it as the `Breaking Changes` section.
+            - Use `breaking`, Added, Changed, Deprecated, Removed, Fixed, or Security.
+              Reserve `network-upgrade` for a zebrad network activation.
             - `body` is a single entry ending with the PR link shown above, and it is a YAML
               scalar: single-quote it and double any apostrophe inside it when it contains a
               colon followed by a space, or starts with a character YAML treats specially.
             - One fragment per distinct user-visible change per project. Do not split one change
               into several fragments for the same project, but a PR with independent changes gets
               one fragment each, and a change that affects several projects gets one fragment per
-              project with the same body.
+              project, written for that project's users.
             - File names only have to be unique and end in `.yaml`; use
               `<project>-<kind>-<n>.yaml`.
             - For crate fragments only: a change that is both breaking and additive (for example, a new variant on an
@@ -114,6 +113,30 @@ jobs:
             - The `zebrad` project is for node operators: config, CLI, RPC, and behavior, framed
               by what an operator observes. Omit it when the PR has no operator-visible effect
               (pure library API, internal refactor, CI, tests, non-security dependency bumps).
+            - For zebrad, can each existing setup start, serve clients, and recover after
+              replacing the binary or image and restarting? Keep the body short enough for
+              the impact table. Put any required step in the same fragment, even for a fix.
+
+              ```yaml
+              custom:
+                Area: mining
+                Setup: Miners with Sapling-only payout addresses
+                Impact: before
+                Action: >-
+                  If you mine with a Sapling-only address, set `mining.miner_address` to a
+                  transparent address or a Unified Address with an Orchard receiver before restarting.
+              ```
+            - Use before for a setup or recovery step, integration when the node can restart
+              and a client needs an update. Name the affected Setup and make Action a
+              standalone instruction with timing. Use Impact: none only with evidence that
+              configuration, state, and clients need no changes. The diff may be truncated.
+              Never treat missing context as evidence. Omit unknown fields.
+            - Write a concise Highlight for a notable benefit. Use Notice for a shared deadline
+              and Upgrade for instructions that name the starting version. Both carry over
+              to the stable release. Use CandidateNotice for advice specific to this candidate.
+              Never infer dates or compatibility.
+              Choose Area from mining, rpc-grpc, network-mempool, observability, state,
+              build-packaging, or node. Omit custom on crate fragments.
             - Add a fragment for each crate whose public API the PR changes, describing the API
               change for Rust consumers of that crate.
             - Breaking for a crate (`kind: breaking`): a removal, a signature, field,
@@ -164,9 +187,7 @@ jobs:
             echo "<!-- changelog-command -->"
             echo
             if [ -n "${draft}" ]; then
-              echo "Proposed change fragments for this PR. Review them, then create these files"
-              echo "under \`.changes/unreleased/\` and commit them, or write the same entries with"
-              echo "\`changie new\`:"
+              echo "Review these fragments and include them in this PR under \`.changes/unreleased/\`."
               echo
               # The draft carries its own yaml fences, so it is not fenced again here.
               printf '%s\n' "${draft}"

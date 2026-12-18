@@ -31,6 +31,7 @@ graph TB
   %% Reusable build
   subgraph Build
     BuildDocker[zfnd-build-docker-image.yml]
+    EdgeImage[edge-image.yml]
     PrepareBinaries[zfnd-release-binaries.yml]
     AttachBinaries[zfnd-attach-release-binaries.yml]
   end
@@ -59,6 +60,7 @@ graph TB
     IT[tests-e2e.yml]
     FindDisks[zfnd-find-cached-disks.yml]
     Deploy[zfnd-deploy-integration-tests-gcp.yml]
+    DeployLong[zfnd-deploy-long-test-gcp.yml]
     DeployNodes[zfnd-deploy-nodes-gcp.yml]
     DeployPrebuilt[zfnd-deploy-prebuilt-nodes-gcp.yml]
     Cleanup[zfnd-delete-gcp-resources.yml]
@@ -66,17 +68,17 @@ graph TB
 
   %% Trigger wiring
   PR --> Unit & Lint & DockerCfg & CrateBuild & PRGate & IT & Security & Live
-  Push --> Unit & Lint & Coverage & PRGate & Docs & Security & ReleaseWorkflow
+  Push --> Unit & Lint & Coverage & PRGate & Docs & Security & ReleaseWorkflow & EdgeImage
   ReleaseWorkflow --> ReleaseEvent
   ReleaseEvent --> ReleaseBinaries & DeployNodes
   Schedule --> IT & Live
-  Manual --> IT & Live & DeployNodes & Cleanup
+  Manual --> IT & Live & DeployNodes & Cleanup & EdgeImage
 
   %% Build dependency
   ReleaseBinaries --> BuildDocker & PrepareBinaries
   PrepareBinaries --> AttachBinaries
   BuildDocker --> IT
-  IT --> FindDisks --> Deploy
+  IT --> FindDisks --> Deploy & DeployLong
   DeployNodes --> BuildDocker
   DeployNodes --> DeployPrebuilt
 
@@ -84,10 +86,10 @@ graph TB
   classDef primary fill:#2374ab,stroke:#2374ab,color:white
   classDef secondary fill:#48a9a6,stroke:#48a9a6,color:white
   classDef trigger fill:#95a5a6,stroke:#95a5a6,color:white
-  class BuildDocker,PrepareBinaries,AttachBinaries primary
+  class BuildDocker,EdgeImage,PrepareBinaries,AttachBinaries primary
   class ReleaseWorkflow,ReleaseBinaries primary
   class Unit,Lint,Coverage,DockerCfg,CrateBuild,PRGate,Docs,Security,Live secondary
-  class IT,FindDisks,Deploy,DeployNodes,DeployPrebuilt,Cleanup secondary
+  class IT,FindDisks,Deploy,DeployLong,DeployNodes,DeployPrebuilt,Cleanup secondary
   class PR,Push,ReleaseEvent,Schedule,Manual trigger
 ```
 
@@ -126,6 +128,7 @@ _The diagram above illustrates the parallel execution patterns in our CI/CD syst
 #### Container Registries
 
 - Google Cloud Registry: Internal CI artifacts
+- GitHub Container Registry: Internal [edge image](../../book/src/dev/continuous-delivery.md#edge-image) from the tip of `main`
 - [Docker Hub](https://hub.docker.com/): Public release artifacts
 - Ensures proper artifact distribution
 
@@ -137,14 +140,27 @@ _The diagram above illustrates the parallel execution patterns in our CI/CD syst
 - Standard CI/CD operations
 - Limited to 6-hour runtime
 
-#### Self-hosted Runners (GKE)
+#### Configurable Fast CI Runner
 
-- All Integration Tests jobs (deployed to GCP)
-- Support for tests exceeding 6 hours
-- Extended logging capabilities
-- Full GitHub Actions console integration
+Set the repository variable `CI_FAST_RUNNER` (in **Settings > Secrets and variables > Actions > Variables**) to a Linux runner label to accelerate the slowest CI jobs on pushes, the merge queue, and internal pull requests:
 
-**Note**: Self-hosted Runners are just used to keep the logs running in the GitHub Actions UI for over 6 hours, the Integration Tests are not run in the Self-hosted Runner itself, but in the deployed VMs in GCP through GitHub Actions.
+- `run-unit-tests` in `tests-unit.yml` (defaults to `ubuntu-latest-xl` on `ZcashFoundation`, `ubuntu-26.04` on forks)
+- `Clippy` part `2/2` and `Check library crates with MSRV` in `test-crates.yml` (default to `ubuntu-26.04`)
+
+External pull requests from forks and unconfigured forks always use `ubuntu-26.04`. Release and publishing workflows stay on explicit GitHub-hosted runner labels and do not read `CI_FAST_RUNNER`.
+
+#### GCP Test Instances
+
+End-to-end tests run on GCE instances created by GitHub-hosted `ubuntu-26.04` runners using
+Workload Identity Federation and ephemeral per-job SSH keys (`block-project-ssh-keys=true`), so no
+self-hosted runners or static GCP SSH secrets are required.
+
+- **Short tests** (`zfnd-deploy-integration-tests-gcp.yml`): stream container logs and wait in a
+  single job (`timeout-minutes: 180`).
+- **Long tests** (`zfnd-deploy-long-test-gcp.yml`): launch the container and poll it across up to
+  15 chained 5-hour wait slices (75 hours total) inside the same workflow run, skipping remaining
+  slices as soon as the container exits, then save the cached state image and delete the instance.
+  Full container logs stream to Cloud Logging (linked in the launch job summary).
 
 ### 5. Rust build caching
 
@@ -166,8 +182,10 @@ Three rules keep the quota usable:
 2. **Jobs that run the same build share keys.** The `test-crates.yml` clippy
    jobs use `cache-shared-key`: one key for each feature set. Each feature set
    is split into two partitions, and only the first, which checks `zebrad` and
-   so compiles nearly every dependency, writes the key. The link jobs and the
-   MSRV job have keys of their own.
+   so compiles nearly every dependency, writes the key by default. When
+   `CI_FAST_RUNNER` is set, the second partition writes its own `-part2` key on
+   `main` so it can populate a separate cache service if needed. The link jobs
+   and the MSRV job have keys of their own.
 3. **Jobs that don't build don't cache.** `fmt` and `no-test-deps` set `cache: false`.
 
 Release jobs never cache. The `zebrad` binary build in `zfnd-release-binaries.yml` and the crate
@@ -231,7 +249,9 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
   cross-crate LTO disabled and build scripts and proc-macros kept at optimisation level 0.
   Nextest runs at most two of the grouped proof-heavy tests at a time. The `zebrad` build
   script tracks Git HEAD for version diagnostics, so a new revision can rebuild `zebrad` while
-  reusing dependency artifacts.
+  reusing dependency artifacts. A parallel job runs the `zebra-state` tests that need the
+  `indexer` feature: that build resolves features differently and shares few artifacts with
+  the workspace build.
 - **Live Network Tests** (`tests-live.yml`): the `live` test tier, via `cargo test-live`. Runs weekly,
   on request, and on PRs that change `zebrad/tests/live/`. It never blocks a merge, because the result
   depends on public peers. A scheduled failure opens a `ci-fail/live` issue.
@@ -247,6 +267,7 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Security Analysis** (`zizmor.yml`): GitHub Actions security lint (SARIF)
 - **Release** (`release.yml`): Creates or updates Release PRs with release-plz, then uses `ZcashFoundation/cargo-release` and native Cargo to reconcile crates, tags, and one `zebrad` GitHub Release. See the [release process](../../book/src/dev/release-process.md#release-candidate--release-process) for operational instructions.
 - **Release Binaries** (`release-binaries.yml`): Orchestrates release images, prepares and attaches downloadable binaries, and supports manual preparation validation without release attachment
+- **Edge image** (`edge-image.yml`): Publishes the tip of `main` as a release image in the GitHub Container Registry, after each merge and on request. See [Edge image](../../book/src/dev/continuous-delivery.md#edge-image).
 - **End-to-End Tests** (`tests-e2e.yml`): the `e2e` tier, with one job for each test that builds or reads a chain disk. The `E2E_BACKEND` variable chooses where the jobs run.
 - **Sync main to next** (`sync-next.yml`): Keeps the `sync/main-to-next` branch at `main` and opens its pull request into the [`next` branch](../../book/src/dev/next-branch.md)
 
@@ -257,13 +278,14 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Prepare release binaries** (`zfnd-release-binaries.yml`): Builds, attests, checksums, signs, and uploads the immutable binary bundle
 - **Attach release binaries** (`zfnd-attach-release-binaries.yml`): Attaches the prepared binary bundle to an existing GitHub Release
 - **Find cached disks** (`zfnd-find-cached-disks.yml`): Discovers GCP disks for stateful tests
-- **Deploy integration tests** (`zfnd-deploy-integration-tests-gcp.yml`): Orchestrates GCP VMs and test runs
+- **Deploy integration tests** (`zfnd-deploy-integration-tests-gcp.yml`): Orchestrates GCP VMs for short end-to-end tests (<3h)
+- **Deploy long tests** (`zfnd-deploy-long-test-gcp.yml`): Orchestrates GCP VMs for multi-hour disk builders using chained 5-hour wait slices
 - **Deploy nodes** (`zfnd-deploy-nodes-gcp.yml`): Build the event-specific image and orchestrate long-lived node deployment
 - **Deploy prebuilt nodes** (`zfnd-deploy-prebuilt-nodes-gcp.yml`): Deploy an explicit immutable GAR image identity
 - **Delete GCP resources** (`zfnd-delete-gcp-resources.yml`): Cleanup utilities
 - Helper scripts in `.github/workflows/scripts/` used by the above
 
-Required-check workflows follow a `changes` (paths-filter) + gated workers + aggregator pattern. File-to-workflow mapping lives in [`.github/path-filters.yml`](../path-filters.yml). The aggregator job ID matches the workflow basename and the GitHub ruleset context (`lint`, `unit-tests`, `test-crates`, ...). See [`book/src/dev/continuous-integration.md`](../../book/src/dev/continuous-integration.md).
+Required-check workflows follow a `changes` (paths-filter) + gated workers + aggregator pattern. File-to-workflow mapping lives in [`.github/path-filters.yml`](../path-filters.yml). The aggregator job ID matches the workflow basename and the GitHub ruleset context (`lint`, `unit-tests`, `test-crates`, ...). See [`book/src/dev/continuous-integration.md`](../../book/src/dev/continuous-integration.md). Workflows that are not required checks filter with native `on.pull_request.paths` instead and have no aggregator.
 
 ## Test Execution Strategy
 

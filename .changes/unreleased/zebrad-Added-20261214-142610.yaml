@@ -1,4 +1,0 @@
-project: zebrad
-kind: Added
-body: 'Added mining to a post-quantum (PQ) receiver, such as a Bonsai key: from NU8, block templates pay the PQ receiver of `mining.miner_address` with a PQ output in the V7 coinbase transaction when the address has no Orchard receiver that the coinbase can pay. Zebra refuses to start with an address whose only payable receiver is a PQ receiver on a network with no NU8 activation height.'
-time: 2026-12-14T14:26:10.739591038Z

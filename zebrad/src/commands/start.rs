@@ -1600,10 +1600,8 @@ mod tests {
         );
         assert!(!pools.contains(&Orchard), "{pools:?}");
 
-        // On Mainnet the Orchard receiver is paid into Ironwood. The config or the flag alone
-        // leaves this address a receiver, and the two together leave it none.
+        // The Orchard receiver can still be paid into Ironwood until the flag rejects it.
         assert!(start("start", SHIELDED, &[Sapling]).is_ok());
-        assert!(start("start --reject-shielded-pool ironwood", SHIELDED, &[]).is_ok());
         let error = start(
             "start --reject-shielded-pool ironwood",
             SHIELDED,

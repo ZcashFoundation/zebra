@@ -11,11 +11,10 @@ use zebra_chain::{
     block::{Hash, Height},
     chain_tip::NoChainTip,
     parameters::Network,
-    serialization::DateTime32,
     value_balance::ValueBalance,
     work::difficulty::{ExpandedDifficulty, U256},
 };
-use zebra_state::{GetBlockTemplateChainInfo, ReadRequest, ReadResponse};
+use zebra_state::{ReadRequest, ReadResponse};
 
 use super::prop::mock_services;
 use crate::methods::{GetBlockchainInfoResponse, RpcServer};
@@ -69,7 +68,6 @@ async fn read_chain_info(
     balances: ValueBalance<NonNegative>,
 ) -> GetBlockchainInfoResponse {
     let (_mempool, mut state, rpc, _queue) = mock_services(network, NoChainTip);
-    let now = DateTime32::now();
 
     let requests = async {
         state
@@ -89,19 +87,12 @@ async fn read_chain_info(
             });
 
         state
-            .expect_request(ReadRequest::ChainInfo)
+            .expect_request(ReadRequest::BestChainNextDifficulty)
             .await
             .unwrap()
-            .respond(ReadResponse::ChainInfo(GetBlockTemplateChainInfo {
-                tip_height,
-                tip_hash,
-                chain_history_root: None,
-                expected_difficulty: ExpandedDifficulty::from(U256::from(target)).to_compact(),
-                cur_time: now,
-                min_time: now,
-                max_time: now,
-                chain_value_pools: balances,
-            }));
+            .respond(ReadResponse::BestChainNextDifficulty(Some(
+                ExpandedDifficulty::from(U256::from(target)).to_compact(),
+            )));
     };
 
     let (response, ()) = tokio::join!(rpc.get_blockchain_info(), requests);

@@ -10,8 +10,8 @@
 # own, so one is written for it, the way release-plz used to add a mechanical
 # dependency entry under `[Unreleased]`.
 #
-# The result is a pure function of the base revision's fragments and the release
-# set, so re-running after release-plz refreshes the branch is safe.
+# The fragments come from the base revision. The support height comes from
+# the release checkout, so the notes describe the binary being published.
 
 set -euo pipefail
 
@@ -21,6 +21,7 @@ if [[ $# -ne 2 ]]; then
   exit 2
 fi
 
+scripts="$(cd "$(dirname "$0")" && pwd)"
 base_revision="$1"
 releases_tsv="$2"
 repository_root="$(git rev-parse --show-toplevel)"
@@ -135,6 +136,7 @@ git checkout "$base_revision" -- .changes
 
 failed=false
 
+# shellcheck disable=SC2094 # Both the loop and the renderer only read the plan.
 while IFS=$'\t' read -r package version; do
   if [[ -z "$package" || -z "$version" ]]; then
     continue
@@ -166,7 +168,21 @@ while IFS=$'\t' read -r package version; do
     write_dependency_fragment "$package" "$(updated_local_packages "$directory")"
   fi
 
-  changie batch "v${version}" --project "$package"
+  batch=(changie batch "v${version}" --project "$package")
+  if [[ "$package" == "zebrad" ]]; then
+    mkdir -p .github/release-notes
+    python3 "${scripts}/render-release-notes.py" "$version" --plan "$releases_tsv" > .github/release-notes/zebrad.md
+
+    # Keep candidate fragments out of the next version plan, but available
+    # to the operator notes for users going straight to the stable release.
+    if [[ "$version" == *-rc.* ]]; then
+      batch+=(--move-dir "rc/${version}")
+    else
+      git rm --quiet --force --ignore-unmatch -- ".changes/rc/${version}-rc.*/*.yaml"
+    fi
+  fi
+
+  "${batch[@]}"
   printf 'Batched %s %s into .changes/%s/v%s.md\n' "$package" "$version" "$package" "$version"
 done < "$releases_tsv"
 

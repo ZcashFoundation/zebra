@@ -1,6 +1,6 @@
 [package]
 name = "zebra-rpc"
-version = "24.0.0"
+version = "25.0.0"
 authors.workspace = true
 description = "A Zebra JSON Remote Procedure Call (JSON-RPC) interface"
 license.workspace = true
@@ -43,6 +43,8 @@ proptest-impl = [
 [dependencies]
 chrono = { workspace = true }
 futures = { workspace = true }
+# Only sets a minimum h2 version for hyper and tonic, see the workspace manifest.
+h2 = { workspace = true }
 
 jsonrpsee = { workspace = true, features = ["server"] }
 jsonrpsee-types = { workspace = true }
@@ -110,12 +112,12 @@ zcash_transparent = { workspace = true }
 # Test-only feature proptest-impl
 proptest = { workspace = true, optional = true }
 
-zebra-chain = { path = "../zebra-chain", version = "19.0.0" }
-zebra-consensus = { path = "../zebra-consensus", version = "23.0.0" }
-zebra-network = { path = "../zebra-network", version = "20.0.0" }
-zebra-node-services = { path = "../zebra-node-services", version = "18.0.0" }
-zebra-script = { path = "../zebra-script", version = "19.0.0" }
-zebra-state = { path = "../zebra-state", version = "21.0.0" }
+zebra-chain = { path = "../zebra-chain", version = "20.0.0" }
+zebra-consensus = { path = "../zebra-consensus", version = "24.0.0" }
+zebra-network = { path = "../zebra-network", version = "21.0.0" }
+zebra-node-services = { path = "../zebra-node-services", version = "19.0.0" }
+zebra-script = { path = "../zebra-script", version = "20.0.0" }
+zebra-state = { path = "../zebra-state", version = "22.0.0" }
 
 [build-dependencies]
 openrpsee = { workspace = true }
@@ -149,3 +151,7 @@ zebra-test = { path = "../zebra-test" }
 
 [lints]
 workspace = true
+
+[package.metadata.cargo-udeps.ignore]
+# Only sets a minimum version for the h2 that hyper and tonic use.
+normal = ["h2"]

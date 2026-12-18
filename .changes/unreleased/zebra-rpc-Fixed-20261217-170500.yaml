@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Fixed
+body: Indexer gRPC streams now end with an `INTERNAL` status instead of a clean end of stream when the server task feeding them exits or panics without reporting a status
+time: 2026-12-17T17:05:00.000000000Z

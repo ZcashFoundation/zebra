@@ -20,7 +20,7 @@ use crate::{
 /// Maximum concurrent HTTP/2 streams per connection.
 ///
 /// Must be set explicitly: tonic defaults it to `None`, which removes hyper's own
-/// 200-stream default rather than applying it. Matches the indexer server.
+/// 200-stream default rather than applying it.
 const MAX_CONCURRENT_STREAMS: u32 = 20;
 
 /// Interval between HTTP/2 keepalive pings sent to detect dead connections.

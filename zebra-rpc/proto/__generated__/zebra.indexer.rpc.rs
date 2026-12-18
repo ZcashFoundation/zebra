@@ -25,6 +25,17 @@ pub struct BlockAndHash {
     #[prost(bytes = "vec", tag = "2")]
     pub data: ::prost::alloc::vec::Vec<u8>,
 }
+/// An encoded block and its height.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BlockAndHeight {
+    /// The height of the block in the chain.
+    #[prost(uint32, tag = "1")]
+    pub height: u32,
+    /// The encoded block data, in the same encoding as `BlockAndHash.data`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+}
 /// A request for a single block by hash or height from the best chain.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -36,6 +47,20 @@ pub struct BlockRequest {
     /// rejected.
     #[prost(bytes = "vec", tag = "1")]
     pub hash_or_height: ::prost::alloc::vec::Vec<u8>,
+}
+/// A request for a range of finalized blocks by height.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BlockRangeRequest {
+    /// The height of the first block in the range.
+    #[prost(uint32, tag = "1")]
+    pub start_height: u32,
+    /// The height of the last block in the range, inclusive.
+    ///
+    /// Must be at least `start_height`. The served range ends at the finalized tip
+    /// when the request was made, if that is lower.
+    #[prost(uint32, tag = "2")]
+    pub end_height: u32,
 }
 /// A request to subscribe to non-finalized state changes.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -123,6 +148,19 @@ pub mod indexer_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
+    /// Zebra's indexer API.
+    ///
+    /// Each request message must encode to at most 16 KiB. The server rejects a
+    /// larger request with `OUT_OF_RANGE` before decoding it.
+    ///
+    /// The server allows at most 20 active streaming subscriptions per connection across
+    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all
+    /// slots on a connection are in use, a new subscription
+    /// fails with `RESOURCE_EXHAUSTED`. A subscription holds its slot until the
+    /// client has received the end of the stream, cancels the call, or closes its
+    /// connection. A client that stops reading keeps its slot, even after the
+    /// server stops sending to it, until the stream or connection is dropped.
+    /// `GetBlock` calls do not use a subscription slot.
     #[derive(Debug, Clone)]
     pub struct IndexerClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -204,6 +242,13 @@ pub mod indexer_client {
             self
         }
         /// Notifies listeners of chain tip changes
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server stops tracking the chain tip, for example during shutdown, the stream
+        /// ends with `UNAVAILABLE`. When the client cancels the call or disconnects,
+        /// the server stops the subscription promptly and releases its resources.
         pub async fn chain_tip_change(
             &mut self,
             request: impl tonic::IntoRequest<super::Empty>,
@@ -233,6 +278,14 @@ pub mod indexer_client {
         /// Callers may provide the hashes of the chain tips they already have so the
         /// server only streams blocks after those tips. An empty request streams every
         /// block currently in the non-finalized state.
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server cannot subscribe to, or stops publishing, non-finalized state
+        /// changes, for example during shutdown, the stream ends with `UNAVAILABLE`.
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         pub async fn non_finalized_state_change(
             &mut self,
             request: impl tonic::IntoRequest<super::NonFinalizedStateChangeRequest>,
@@ -262,7 +315,23 @@ pub mod indexer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
-        /// Notifies listeners of mempool changes
+        /// Streams changes since subscription. There is no initial snapshot or replay.
+        ///
+        /// If the subscriber falls behind and misses updates, the stream ends with
+        /// `ABORTED`. On startup or reconnect, subscribe first and buffer changes
+        /// while fetching a fresh snapshot with JSON-RPC `getrawmempool` from the
+        /// same node. Apply buffered changes in order. Refresh the snapshot on tip
+        /// changes because a chain reset can clear the mempool without reporting
+        /// individual removals.
+        ///
+        /// If the server stops publishing mempool changes, for example during
+        /// shutdown, the stream ends with `UNAVAILABLE`. If the client does not accept
+        /// the next message within 60 seconds, the server drops the subscription as a
+        /// slow consumer and the stream ends with `DEADLINE_EXCEEDED`. In each case,
+        /// the client receives the status after any messages already buffered for it.
+        ///
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         pub async fn mempool_change(
             &mut self,
             request: impl tonic::IntoRequest<super::Empty>,
@@ -312,6 +381,69 @@ pub mod indexer_client {
                 .insert(GrpcMethod::new("zebra.indexer.rpc.Indexer", "GetBlock"));
             self.inner.unary(req, path, codec).await
         }
+        /// Streams the finalized blocks in the requested height range, in ascending
+        /// height order, each in the same encoding as `GetBlock`.
+        ///
+        /// Used by indexers to backfill finalized history without a request round
+        /// trip per block. Non-finalized blocks are never included.
+        ///
+        /// The stream ends with `OK` after the block at `end_height`, or at the
+        /// finalized tip when the request was made, if that is lower. `OK` means the
+        /// server sent every block, not that the client application has read them.
+        ///
+        /// Before streaming, the server rejects a range whose end is below its start,
+        /// or a height above the maximum block height, with `INVALID_ARGUMENT`. It
+        /// rejects a start above the finalized tip, or any start if there is no
+        /// finalized tip yet, with `NOT_FOUND`, and a stream over the limits below
+        /// with `RESOURCE_EXHAUSTED`.
+        ///
+        /// The stream ends early, after the blocks before it, with
+        /// `FAILED_PRECONDITION` at a block whose body is not stored, or with
+        /// `DATA_LOSS` at a block that is otherwise missing from the finalized state,
+        /// or corrupt. Both name the height, and retrying won't help.
+        ///
+        /// It ends with `UNAVAILABLE` if the state cannot be read yet, such as a block
+        /// that a secondary database can't see until it catches up, with
+        /// `INTERNAL` if the server fails, and with `DEADLINE_EXCEEDED` if the server
+        /// waits 60 seconds to queue a block, because the client isn't reading fast
+        /// enough. The blocks already received are contiguous, so resume from the
+        /// height after the last one. Streams on one connection share its flow-control
+        /// window, so unread streams can stall the others.
+        ///
+        /// zebrad serves at most 8 of these streams at once on each connection, and 16
+        /// across all connections. A stream holds its server-wide slot until its last
+        /// block is queued, or it ends with an error, and counts towards its
+        /// connection's limit until the client reads to its end or cancels it. A
+        /// cancelled stream can keep both briefly, while the server finishes a read.
+        /// A client that takes a block at least every 60 seconds keeps its slot. These
+        /// streams do not use a subscription slot.
+        ///
+        /// This method is unstable: its messages, limits and status codes can change
+        /// in the next release.
+        pub async fn get_block_range(
+            &mut self,
+            request: impl tonic::IntoRequest<super::BlockRangeRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::BlockAndHeight>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/zebra.indexer.rpc.Indexer/GetBlockRange",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("zebra.indexer.rpc.Indexer", "GetBlockRange"));
+            self.inner.server_streaming(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -334,6 +466,13 @@ pub mod indexer_server {
             + std::marker::Send
             + 'static;
         /// Notifies listeners of chain tip changes
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server stops tracking the chain tip, for example during shutdown, the stream
+        /// ends with `UNAVAILABLE`. When the client cancels the call or disconnects,
+        /// the server stops the subscription promptly and releases its resources.
         async fn chain_tip_change(
             &self,
             request: tonic::Request<super::Empty>,
@@ -352,6 +491,14 @@ pub mod indexer_server {
         /// Callers may provide the hashes of the chain tips they already have so the
         /// server only streams blocks after those tips. An empty request streams every
         /// block currently in the non-finalized state.
+        ///
+        /// The server buffers a bounded number of messages for each subscriber. If the
+        /// client does not accept the next message within 60 seconds, the server ends
+        /// the stream with `DEADLINE_EXCEEDED` after the buffered messages. If the
+        /// server cannot subscribe to, or stops publishing, non-finalized state
+        /// changes, for example during shutdown, the stream ends with `UNAVAILABLE`.
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         async fn non_finalized_state_change(
             &self,
             request: tonic::Request<super::NonFinalizedStateChangeRequest>,
@@ -365,7 +512,23 @@ pub mod indexer_server {
             >
             + std::marker::Send
             + 'static;
-        /// Notifies listeners of mempool changes
+        /// Streams changes since subscription. There is no initial snapshot or replay.
+        ///
+        /// If the subscriber falls behind and misses updates, the stream ends with
+        /// `ABORTED`. On startup or reconnect, subscribe first and buffer changes
+        /// while fetching a fresh snapshot with JSON-RPC `getrawmempool` from the
+        /// same node. Apply buffered changes in order. Refresh the snapshot on tip
+        /// changes because a chain reset can clear the mempool without reporting
+        /// individual removals.
+        ///
+        /// If the server stops publishing mempool changes, for example during
+        /// shutdown, the stream ends with `UNAVAILABLE`. If the client does not accept
+        /// the next message within 60 seconds, the server drops the subscription as a
+        /// slow consumer and the stream ends with `DEADLINE_EXCEEDED`. In each case,
+        /// the client receives the status after any messages already buffered for it.
+        ///
+        /// When the client cancels the call or disconnects, the server stops the
+        /// subscription promptly and releases its resources.
         async fn mempool_change(
             &self,
             request: tonic::Request<super::Empty>,
@@ -381,7 +544,72 @@ pub mod indexer_server {
             &self,
             request: tonic::Request<super::BlockRequest>,
         ) -> std::result::Result<tonic::Response<super::BlockAndHash>, tonic::Status>;
+        /// Server streaming response type for the GetBlockRange method.
+        type GetBlockRangeStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<super::BlockAndHeight, tonic::Status>,
+            >
+            + std::marker::Send
+            + 'static;
+        /// Streams the finalized blocks in the requested height range, in ascending
+        /// height order, each in the same encoding as `GetBlock`.
+        ///
+        /// Used by indexers to backfill finalized history without a request round
+        /// trip per block. Non-finalized blocks are never included.
+        ///
+        /// The stream ends with `OK` after the block at `end_height`, or at the
+        /// finalized tip when the request was made, if that is lower. `OK` means the
+        /// server sent every block, not that the client application has read them.
+        ///
+        /// Before streaming, the server rejects a range whose end is below its start,
+        /// or a height above the maximum block height, with `INVALID_ARGUMENT`. It
+        /// rejects a start above the finalized tip, or any start if there is no
+        /// finalized tip yet, with `NOT_FOUND`, and a stream over the limits below
+        /// with `RESOURCE_EXHAUSTED`.
+        ///
+        /// The stream ends early, after the blocks before it, with
+        /// `FAILED_PRECONDITION` at a block whose body is not stored, or with
+        /// `DATA_LOSS` at a block that is otherwise missing from the finalized state,
+        /// or corrupt. Both name the height, and retrying won't help.
+        ///
+        /// It ends with `UNAVAILABLE` if the state cannot be read yet, such as a block
+        /// that a secondary database can't see until it catches up, with
+        /// `INTERNAL` if the server fails, and with `DEADLINE_EXCEEDED` if the server
+        /// waits 60 seconds to queue a block, because the client isn't reading fast
+        /// enough. The blocks already received are contiguous, so resume from the
+        /// height after the last one. Streams on one connection share its flow-control
+        /// window, so unread streams can stall the others.
+        ///
+        /// zebrad serves at most 8 of these streams at once on each connection, and 16
+        /// across all connections. A stream holds its server-wide slot until its last
+        /// block is queued, or it ends with an error, and counts towards its
+        /// connection's limit until the client reads to its end or cancels it. A
+        /// cancelled stream can keep both briefly, while the server finishes a read.
+        /// A client that takes a block at least every 60 seconds keeps its slot. These
+        /// streams do not use a subscription slot.
+        ///
+        /// This method is unstable: its messages, limits and status codes can change
+        /// in the next release.
+        async fn get_block_range(
+            &self,
+            request: tonic::Request<super::BlockRangeRequest>,
+        ) -> std::result::Result<
+            tonic::Response<Self::GetBlockRangeStream>,
+            tonic::Status,
+        >;
     }
+    /// Zebra's indexer API.
+    ///
+    /// Each request message must encode to at most 16 KiB. The server rejects a
+    /// larger request with `OUT_OF_RANGE` before decoding it.
+    ///
+    /// The server allows at most 20 active streaming subscriptions per connection across
+    /// `ChainTipChange`, `NonFinalizedStateChange`, and `MempoolChange`. While all
+    /// slots on a connection are in use, a new subscription
+    /// fails with `RESOURCE_EXHAUSTED`. A subscription holds its slot until the
+    /// client has received the end of the stream, cancels the call, or closes its
+    /// connection. A client that stops reading keeps its slot, even after the
+    /// server stops sending to it, until the stream or connection is dropped.
+    /// `GetBlock` calls do not use a subscription slot.
     #[derive(Debug)]
     pub struct IndexerServer<T> {
         inner: Arc<T>,
@@ -635,6 +863,52 @@ pub mod indexer_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/zebra.indexer.rpc.Indexer/GetBlockRange" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetBlockRangeSvc<T: Indexer>(pub Arc<T>);
+                    impl<
+                        T: Indexer,
+                    > tonic::server::ServerStreamingService<super::BlockRangeRequest>
+                    for GetBlockRangeSvc<T> {
+                        type Response = super::BlockAndHeight;
+                        type ResponseStream = T::GetBlockRangeStream;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::BlockRangeRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Indexer>::get_block_range(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetBlockRangeSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.server_streaming(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

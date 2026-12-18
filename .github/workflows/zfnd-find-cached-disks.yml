@@ -102,7 +102,7 @@ jobs:
       # Disk image names in GCP are limited to 63 characters, so the cache scope is
       # limited to 12. The scope is the branch slug in ZcashFoundation/zebra and
       # `r<repository id>` elsewhere, so a copy of the repository never writes `main` images.
-      # Check the `create-state-image` in `zfnd-deploy-integration-tests-gcp.yml` for more details in image names.
+      # Check `scripts/gcp-create-state-image.sh` for more details in image names.
       # More info: https://cloud.google.com/compute/docs/naming-resources#resource-name-format
       #
       # Passes ${{ inputs.network }} to subsequent steps using $NETWORK env variable.
