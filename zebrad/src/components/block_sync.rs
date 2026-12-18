@@ -103,15 +103,8 @@ pub struct Line {
 
 /// The headers-first block sync engine. See the [module docs](self).
 pub struct BlockSync<N, V, S, T> {
-    network: Network,
-    max_checkpoint_height: Height,
-    net: N,
-    verifier: V,
-    state: S,
-    read_state: ReadState,
-    chain_tip: T,
-    close_to_tip: watch::Sender<bool>,
-    diagnostics: watch::Sender<SyncDiagnostics>,
+    engine: Engine<N, V, S, T>,
+    header_sync: HeaderSync<N, S>,
 }
 
 impl<N, V, S, T> BlockSync<N, V, S, T>
@@ -150,8 +143,16 @@ where
         let (close_to_tip, close_to_tip_receiver) = watch::channel(false);
         let sync_status =
             SyncStatus::from_syncer(network, close_to_tip_receiver, diagnostics_receiver);
+        let (progress_sender, header_progress) = watch::channel(HeaderProgress::default());
 
-        let block_sync = Self {
+        let header_sync = HeaderSync::new(
+            network,
+            net.clone(),
+            state.clone(),
+            headers::DEFAULT_HEADER_SYNC_CONCURRENCY,
+            progress_sender,
+        );
+        let engine = Engine {
             network: network.clone(),
             max_checkpoint_height,
             net,
@@ -159,46 +160,36 @@ where
             state,
             read_state: BoxCloneService::new(read_state),
             chain_tip,
+            header_progress,
+            restart_headers: watch::Sender::default(),
             close_to_tip,
             diagnostics,
         };
 
-        (block_sync, sync_status)
+        (
+            Self {
+                engine,
+                header_sync,
+            },
+            sync_status,
+        )
     }
 
     /// Syncs the chain, and keeps it synced.
     ///
     /// Only returns if the state or the header task fails.
     pub async fn sync(self) -> Result<(), Report> {
-        let (progress_sender, header_progress) = watch::channel(HeaderProgress::default());
-        let (restart_headers, restart) = watch::channel(());
-
-        let header_sync = HeaderSync::new(
-            &self.network,
-            self.net.clone(),
-            self.state.clone(),
-            headers::DEFAULT_HEADER_SYNC_CONCURRENCY,
-            progress_sender,
-        );
-        let mut engine = Engine {
-            network: self.network,
-            max_checkpoint_height: self.max_checkpoint_height,
-            net: self.net,
-            verifier: self.verifier,
-            state: self.state,
-            read_state: self.read_state,
-            chain_tip: self.chain_tip,
-            header_progress,
-            restart_headers,
-            close_to_tip: self.close_to_tip,
-            diagnostics: self.diagnostics,
-        };
+        let Self {
+            mut engine,
+            header_sync,
+        } = self;
 
         // The first headers link to the genesis block.
         engine.commit_genesis().await?;
 
         // Dropping the set stops the task.
         let mut header_task = JoinSet::new();
+        let restart = engine.restart_headers.subscribe();
         header_task.spawn(header_sync.run(engine.chain_tip.clone(), restart));
 
         tokio::select! {

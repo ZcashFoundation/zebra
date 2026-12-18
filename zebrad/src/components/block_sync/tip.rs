@@ -149,14 +149,7 @@ pub(super) async fn check_commitments<P>(read_state: ReadState, bound: Bound<P>)
     });
 
     let error: BoxError = match timeout(STATE_TIMEOUT, call).await {
-        Ok(Ok(zs::ReadResponse::ParentBlockCommitments(answer))) => {
-            return match answer {
-                zs::BlockCommitments::Valid => Checked::Valid,
-                zs::BlockCommitments::Mismatch => Checked::Mismatch,
-                zs::BlockCommitments::ParentUnknown => Checked::ParentUnknown,
-                zs::BlockCommitments::BeforeNu5 => Checked::BeforeNu5,
-            }
-        }
+        Ok(Ok(zs::ReadResponse::ParentBlockCommitments(answer))) => return answer,
         Ok(Ok(response)) => {
             unreachable!("unexpected response to CheckParentBlockCommitments: {response:?}")
         }

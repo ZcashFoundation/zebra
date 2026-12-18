@@ -122,17 +122,7 @@ pub enum Answer {
 }
 
 /// The answer of the check that a header commits to its body and to the chain below it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Checked {
-    /// The header commits to all of the body.
-    Valid,
-    /// The body's authorizing data isn't what the header commits to, so its sender lied.
-    Mismatch,
-    /// The state doesn't have the block's parent.
-    ParentUnknown,
-    /// The header is too old to commit to authorizing data.
-    BeforeNu5,
-}
+pub use zebra_state::BlockCommitments as Checked;
 
 /// What a sync that makes no progress is waiting for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

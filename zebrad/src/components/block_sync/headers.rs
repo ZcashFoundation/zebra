@@ -432,10 +432,7 @@ where
             match result {
                 Ok(answer) if answer.stored > 0 => return Ok(answer),
                 Ok(answer) => {
-                    let round = round.get_or_insert(Round {
-                        quiet: true,
-                        ..Round::default()
-                    });
+                    let round = round.get_or_insert(Round::no_news());
                     round.at_limit |= answer.at_limit;
                     round.quiet &= answer.quiet;
                 }
@@ -553,14 +550,7 @@ where
         first_height: Height,
         headers: Vec<Arc<block::Header>>,
     ) -> Result<Round, Report> {
-        verify_headers(&self.network, first_height, headers.clone(), Utc::now())
-            .await
-            .map_err(|error| {
-                if error.is_misbehavior() {
-                    metrics::counter!("sync.headers.invalid.count").increment(1);
-                }
-                eyre!("a peer sent invalid headers: {error}")
-            })?;
+        checked_hashes(&self.network, first_height, headers.clone()).await?;
 
         match self.commit(headers.clone()).await {
             Ok(committed) => Ok(Round::stored(committed.added)),
@@ -641,14 +631,7 @@ where
 
             // The fork fits in a commit batch, so its length fits in a u32.
             let next_height = Height(first_height.0 + headers.len() as u32);
-            verify_headers(&self.network, next_height, response.clone(), Utc::now())
-                .await
-                .map_err(|error| {
-                    if error.is_misbehavior() {
-                        metrics::counter!("sync.headers.invalid.count").increment(1);
-                    }
-                    eyre!("a peer sent invalid fork headers: {error}")
-                })?;
+            checked_hashes(&self.network, next_height, response.clone()).await?;
             headers.extend(response);
 
             match self.commit(headers.clone()).await {
@@ -837,13 +820,9 @@ async fn fetch_span(
 
         // The span is shorter than the gap between two checkpoints, so this fits in a u32.
         let first_height = Height(span.first_height().0 + base_len as u32);
-        let hashes = match verify_headers(network, first_height, response.clone(), Utc::now()).await
-        {
+        let hashes = match checked_hashes(network, first_height, response.clone()).await {
             Ok(hashes) => hashes,
             Err(error) => {
-                if error.is_misbehavior() {
-                    metrics::counter!("sync.headers.invalid.count").increment(1);
-                }
                 debug!(
                     ?error,
                     ?span,
@@ -890,6 +869,23 @@ async fn fetch_span(
     Err(eyre!(
         "no peer continued the checkpoint span {span:?} in {MAX_SPAN_FAILURES} requests"
     ))
+}
+
+/// Checks `headers`, which start at `first_height`, and returns their hashes. Counts the headers
+/// that their sender is to blame for.
+async fn checked_hashes(
+    network: &Network,
+    first_height: Height,
+    headers: Vec<Arc<block::Header>>,
+) -> Result<Vec<block::Hash>, Report> {
+    verify_headers(network, first_height, headers, Utc::now())
+        .await
+        .map_err(|error| {
+            if error.is_misbehavior() {
+                metrics::counter!("sync.headers.invalid.count").increment(1);
+            }
+            eyre!("a peer sent invalid headers: {error}")
+        })
 }
 
 /// Requests the headers after the first of `known_blocks` that a peer has, up
