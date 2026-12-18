@@ -37,6 +37,7 @@ use crate::indexer::{
     indexer_client::IndexerClient,
     methods::MAX_CALL_READS,
     server::{ServerLimits, MAX_CONCURRENT_STREAMS, MAX_CONNECTIONS},
+    tests::run_paused,
     BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty,
 };
 
@@ -179,37 +180,39 @@ fn grpc_frame(message: impl Message) -> Bytes {
     frame.into()
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_33rd_connection_is_closed_until_a_slot_is_free() {
-    assert_eq!(MAX_CONNECTIONS, 32);
-    let server = start_default().await;
+#[test]
+fn the_33rd_connection_is_closed_until_a_slot_is_free() {
+    run_paused(async {
+        assert_eq!(MAX_CONNECTIONS, 32);
+        let server = start_default().await;
 
-    let mut held = Vec::new();
-    for _ in 0..32 {
-        held.push(subscribe(server.addr).await.expect("within the limit"));
-    }
-
-    let mut extra = TcpStream::connect(server.addr).await.expect("connects");
-    let (received, elapsed) = read_until_closed(&mut extra).await;
-    assert!(received.is_empty(), "the server doesn't serve the 33rd");
-    assert_elapsed(elapsed, 0);
-
-    server.tip.send_best_tip_height(block::Height(1));
-    for (_, stream) in &mut held {
-        let tip = timeout(Duration::from_secs(5), stream.next()).await;
-        tip.expect("the tip change arrives")
-            .expect("the held connection is still open")
-            .expect("the stream has no error");
-    }
-
-    drop(held.pop());
-    timeout(Duration::from_secs(5), async {
-        while subscribe(server.addr).await.is_err() {
-            sleep(Duration::from_millis(10)).await;
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            held.push(subscribe(server.addr).await.expect("within the limit"));
         }
-    })
-    .await
-    .expect("the freed slot is accepted again");
+
+        let mut extra = TcpStream::connect(server.addr).await.expect("connects");
+        let (received, elapsed) = read_until_closed(&mut extra).await;
+        assert!(received.is_empty(), "the server doesn't serve the 33rd");
+        assert_elapsed(elapsed, 0);
+
+        server.tip.send_best_tip_height(block::Height(1));
+        for (_, stream) in &mut held {
+            let tip = timeout(Duration::from_secs(5), stream.next()).await;
+            tip.expect("the tip change arrives")
+                .expect("the held connection is still open")
+                .expect("the stream has no error");
+        }
+
+        drop(held.pop());
+        timeout(Duration::from_secs(5), async {
+            while subscribe(server.addr).await.is_err() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the freed slot is accepted again");
+    });
 }
 
 /// The calls that fill the connection never send their messages, so they don't reach a handler or
@@ -271,62 +274,68 @@ async fn one_connection_serves_exactly_64_streams_at_once() {
         .expect("the server responds");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_silent_socket_is_closed_after_10_seconds() {
-    let server = start(unread_state(), one_connection()).await;
-    let mut socket = TcpStream::connect(server.addr).await.expect("connects");
-    let (_, elapsed) = read_until_closed(&mut socket).await;
-    assert_elapsed(elapsed, 10);
-    subscribe(server.addr).await.expect("its slot is free");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_socket_that_drips_the_preface_is_closed_after_10_seconds() {
-    let server = start(unread_state(), one_connection()).await;
-    let socket = TcpStream::connect(server.addr).await.expect("connects");
-    let (mut read, mut write) = socket.into_split();
-
-    let sent = Arc::new(AtomicUsize::new(0));
-    let counter = sent.clone();
-    let drip = tokio::spawn(async move {
-        for byte in PREFACE {
-            if write.write_all(&[*byte]).await.is_err() {
-                break;
-            }
-            counter.fetch_add(1, Ordering::SeqCst);
-            sleep(Duration::from_secs(3)).await;
-        }
-    });
-    let (_, elapsed) = read_until_closed(&mut read).await;
-    assert_elapsed(elapsed, 10);
-    assert_eq!(
-        sent.load(Ordering::SeqCst),
-        4,
-        "bytes sent at 0, 3, 6 and 9 s"
-    );
-    drip.abort();
-    subscribe(server.addr).await.expect("its slot is free");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_socket_that_stalls_before_its_settings_is_closed_after_10_seconds() {
-    for after_preface in [
-        [].as_slice(),
-        // Part of a frame header, part of the settings, and another frame.
-        &EMPTY_SETTINGS[..8],
-        &ONE_SETTING[..14],
-        &WINDOW_UPDATE,
-    ] {
+#[test]
+fn a_silent_socket_is_closed_after_10_seconds() {
+    run_paused(async {
         let server = start(unread_state(), one_connection()).await;
         let mut socket = TcpStream::connect(server.addr).await.expect("connects");
-        socket
-            .write_all(&[PREFACE.as_slice(), after_preface].concat())
-            .await
-            .expect("the socket is open");
         let (_, elapsed) = read_until_closed(&mut socket).await;
         assert_elapsed(elapsed, 10);
         subscribe(server.addr).await.expect("its slot is free");
-    }
+    });
+}
+
+#[test]
+fn a_socket_that_drips_the_preface_is_closed_after_10_seconds() {
+    run_paused(async {
+        let server = start(unread_state(), one_connection()).await;
+        let socket = TcpStream::connect(server.addr).await.expect("connects");
+        let (mut read, mut write) = socket.into_split();
+
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = sent.clone();
+        let drip = tokio::spawn(async move {
+            for byte in PREFACE {
+                if write.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                sleep(Duration::from_secs(3)).await;
+            }
+        });
+        let (_, elapsed) = read_until_closed(&mut read).await;
+        assert_elapsed(elapsed, 10);
+        assert_eq!(
+            sent.load(Ordering::SeqCst),
+            4,
+            "bytes sent at 0, 3, 6 and 9 s"
+        );
+        drip.abort();
+        subscribe(server.addr).await.expect("its slot is free");
+    });
+}
+
+#[test]
+fn a_socket_that_stalls_before_its_settings_is_closed_after_10_seconds() {
+    run_paused(async {
+        for after_preface in [
+            [].as_slice(),
+            // Part of a frame header, part of the settings, and another frame.
+            &EMPTY_SETTINGS[..8],
+            &ONE_SETTING[..14],
+            &WINDOW_UPDATE,
+        ] {
+            let server = start(unread_state(), one_connection()).await;
+            let mut socket = TcpStream::connect(server.addr).await.expect("connects");
+            socket
+                .write_all(&[PREFACE.as_slice(), after_preface].concat())
+                .await
+                .expect("the socket is open");
+            let (_, elapsed) = read_until_closed(&mut socket).await;
+            assert_elapsed(elapsed, 10);
+            subscribe(server.addr).await.expect("its slot is free");
+        }
+    });
 }
 
 /// Uses real time, because the server can miss data that arrives in pieces on a paused clock.
@@ -356,81 +365,89 @@ async fn a_handshake_that_arrives_in_pieces_is_accepted() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_quiet_subscriber_stays_connected() {
-    let server = start_default().await;
-    let (_client, mut stream) = subscribe(server.addr).await.expect("connects");
-    for height in 1..=3 {
-        sleep(Duration::from_secs(90)).await;
-        assert_stream_works(&server, &mut stream, height).await;
-    }
+#[test]
+fn a_quiet_subscriber_stays_connected() {
+    run_paused(async {
+        let server = start_default().await;
+        let (_client, mut stream) = subscribe(server.addr).await.expect("connects");
+        for height in 1..=3 {
+            sleep(Duration::from_secs(90)).await;
+            assert_stream_works(&server, &mut stream, height).await;
+        }
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_quiet_connection_without_calls_stays_connected() {
-    let server = start_default().await;
-    let (_requests, connection) = open_h2(server.addr).await;
-    // Polling the connection answers pings.
-    timeout(Duration::from_secs(300), connection)
-        .await
-        .expect_err("the connection stays open");
+#[test]
+fn a_quiet_connection_without_calls_stays_connected() {
+    run_paused(async {
+        let server = start_default().await;
+        let (_requests, connection) = open_h2(server.addr).await;
+        // Polling the connection answers pings.
+        timeout(Duration::from_secs(300), connection)
+            .await
+            .expect_err("the connection stays open");
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_slow_block_range_outlives_the_request_timeout() {
-    // Every block takes longer to read than the request timeout.
-    let read_state = tower::service_fn(|request: ReadRequest| async move {
-        Ok::<_, BoxError>(match request {
-            ReadRequest::FinalizedTip => {
-                ReadResponse::Tip(Some((block::Height(2), block::Hash([0; 32]))))
-            }
-            ReadRequest::RawBlocksByHeightRange { start, .. } => {
-                sleep(Duration::from_secs(35)).await;
-                ReadResponse::RawBlocks(vec![(start, vec![0; 8].into())])
-            }
-            request => panic!("unexpected read: {request:?}"),
-        })
-    });
-    let server = start(read_state, ServerLimits::default()).await;
-    let mut client = IndexerClient::connect(format!("http://{}", server.addr))
-        .await
-        .expect("connects");
+#[test]
+fn a_slow_block_range_outlives_the_request_timeout() {
+    run_paused(async {
+        // Every block takes longer to read than the request timeout.
+        let read_state = tower::service_fn(|request: ReadRequest| async move {
+            Ok::<_, BoxError>(match request {
+                ReadRequest::FinalizedTip => {
+                    ReadResponse::Tip(Some((block::Height(2), block::Hash([0; 32]))))
+                }
+                ReadRequest::RawBlocksByHeightRange { start, .. } => {
+                    sleep(Duration::from_secs(35)).await;
+                    ReadResponse::RawBlocks(vec![(start, vec![0; 8].into())])
+                }
+                request => panic!("unexpected read: {request:?}"),
+            })
+        });
+        let server = start(read_state, ServerLimits::default()).await;
+        let mut client = IndexerClient::connect(format!("http://{}", server.addr))
+            .await
+            .expect("connects");
 
-    let start = Instant::now();
-    let blocks: Vec<_> = client
-        .get_block_range(BlockRangeRequest {
-            start_height: 0,
-            end_height: 2,
-        })
-        .await
-        .expect("the stream starts")
-        .into_inner()
-        .map(|block| block.expect("the stream has no error").height)
-        .collect()
-        .await;
-    assert_eq!(blocks, [0, 1, 2]);
-    assert_elapsed(start.elapsed(), 105);
+        let start = Instant::now();
+        let blocks: Vec<_> = client
+            .get_block_range(BlockRangeRequest {
+                start_height: 0,
+                end_height: 2,
+            })
+            .await
+            .expect("the stream starts")
+            .into_inner()
+            .map(|block| block.expect("the stream has no error").height)
+            .collect()
+            .await;
+        assert_eq!(blocks, [0, 1, 2]);
+        assert_elapsed(start.elapsed(), 105);
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_stalled_unary_call_is_cancelled_after_30_seconds() {
-    let read_state = tower::service_fn(|_: ReadRequest| {
-        std::future::pending::<Result<ReadResponse, BoxError>>()
+#[test]
+fn a_stalled_unary_call_is_cancelled_after_30_seconds() {
+    run_paused(async {
+        let read_state = tower::service_fn(|_: ReadRequest| {
+            std::future::pending::<Result<ReadResponse, BoxError>>()
+        });
+        let server = start(read_state, ServerLimits::default()).await;
+        let mut client = IndexerClient::connect(format!("http://{}", server.addr))
+            .await
+            .expect("connects");
+        let start = Instant::now();
+        let call = client.get_block(BlockRequest {
+            hash_or_height: vec![0; 4],
+        });
+        let status = timeout(Duration::from_secs(300), call)
+            .await
+            .expect("the server ends the call")
+            .expect_err("the read never finishes");
+        assert_eq!(status.code(), Code::Cancelled);
+        assert_elapsed(start.elapsed(), 30);
     });
-    let server = start(read_state, ServerLimits::default()).await;
-    let mut client = IndexerClient::connect(format!("http://{}", server.addr))
-        .await
-        .expect("connects");
-    let start = Instant::now();
-    let call = client.get_block(BlockRequest {
-        hash_or_height: vec![0; 4],
-    });
-    let status = timeout(Duration::from_secs(300), call)
-        .await
-        .expect("the server ends the call")
-        .expect_err("the read never finishes");
-    assert_eq!(status.code(), Code::Cancelled);
-    assert_elapsed(start.elapsed(), 30);
 }
 
 /// Retries calls that time out because state reads are stalled. The reads they leave behind run in
@@ -511,42 +528,46 @@ async fn timed_out_calls_do_not_pile_up_stalled_reads() {
     assert_eq!(status.code(), Code::NotFound);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_request_whose_message_never_arrives_is_cancelled_after_30_seconds() {
-    let server = start_default().await;
-    let (mut requests, connection) = open_h2(server.addr).await;
-    tokio::spawn(connection);
+#[test]
+fn a_request_whose_message_never_arrives_is_cancelled_after_30_seconds() {
+    run_paused(async {
+        let server = start_default().await;
+        let (mut requests, connection) = open_h2(server.addr).await;
+        tokio::spawn(connection);
 
-    let start = Instant::now();
-    let (response, _body) = requests
-        .send_request(grpc_request(server.addr, "GetBlock"), false)
-        .expect("the request is sent");
-    let response = timeout(Duration::from_secs(300), response)
-        .await
-        .expect("the server ends the call")
-        .expect("the server responds");
-    assert_eq!(response.headers()["grpc-status"], "1");
-    assert_elapsed(start.elapsed(), 30);
+        let start = Instant::now();
+        let (response, _body) = requests
+            .send_request(grpc_request(server.addr, "GetBlock"), false)
+            .expect("the request is sent");
+        let response = timeout(Duration::from_secs(300), response)
+            .await
+            .expect("the server ends the call")
+            .expect("the server responds");
+        assert_eq!(response.headers()["grpc-status"], "1");
+        assert_elapsed(start.elapsed(), 30);
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_peer_that_ignores_pings_is_closed_after_90_seconds() {
-    // The preface and a SETTINGS frame are enough to pass the handshake timeout.
-    for settings in [EMPTY_SETTINGS.as_slice(), &ONE_SETTING] {
-        let server = start(unread_state(), one_connection()).await;
-        let mut socket = TcpStream::connect(server.addr).await.expect("connects");
-        socket
-            .write_all(&[PREFACE.as_slice(), settings].concat())
-            .await
-            .expect("the socket is open");
-        let (received, elapsed) = read_until_closed(&mut socket).await;
-        assert!(
-            received.windows(5).any(|bytes| bytes == PING_HEADER),
-            "the server sends a ping first"
-        );
-        assert_elapsed(elapsed, 90);
-        subscribe(server.addr).await.expect("its slot is free");
-    }
+#[test]
+fn a_peer_that_ignores_pings_is_closed_after_90_seconds() {
+    run_paused(async {
+        // The preface and a SETTINGS frame are enough to pass the handshake timeout.
+        for settings in [EMPTY_SETTINGS.as_slice(), &ONE_SETTING] {
+            let server = start(unread_state(), one_connection()).await;
+            let mut socket = TcpStream::connect(server.addr).await.expect("connects");
+            socket
+                .write_all(&[PREFACE.as_slice(), settings].concat())
+                .await
+                .expect("the socket is open");
+            let (received, elapsed) = read_until_closed(&mut socket).await;
+            assert!(
+                received.windows(5).any(|bytes| bytes == PING_HEADER),
+                "the server sends a ping first"
+            );
+            assert_elapsed(elapsed, 90);
+            subscribe(server.addr).await.expect("its slot is free");
+        }
+    });
 }
 
 /// Downloads a block range at 100 KB/s. The server's pings wait behind the data in the socket
@@ -571,16 +592,16 @@ async fn slow_block_range_stays_connected(duration: Duration) {
     // Pass on what the server sends at the slow rate, and what the client sends straight away.
     let socket = TcpStream::connect(server.addr).await.expect("connects");
     let (mut from_server, mut to_server) = socket.into_split();
-    let (client, link) = tokio::io::duplex(16 * 1024);
+    let (client, link) = tokio::io::duplex(64 * 1024);
     let (mut from_client, mut to_client) = tokio::io::split(link);
     tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
     tokio::spawn(async move {
-        let mut data = vec![0; 10_000];
+        let mut data = vec![0; 50_000];
         while let Ok(len @ 1..) = from_server.read(&mut data).await {
             if to_client.write_all(&data[..len]).await.is_err() {
                 break;
             }
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(500)).await;
         }
         let _ = to_client.shutdown().await;
     });
@@ -617,9 +638,11 @@ async fn slow_block_range_stays_connected(duration: Duration) {
     assert!(received > 10_000_000, "only received {received} bytes");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_slow_reader_that_keeps_reading_stays_connected() {
-    slow_block_range_stays_connected(Duration::from_secs(600)).await;
+#[test]
+fn a_slow_reader_that_keeps_reading_stays_connected() {
+    run_paused(async {
+        slow_block_range_stays_connected(Duration::from_secs(600)).await;
+    });
 }
 
 /// Confirms the paused-clock result against real kernel timers.
@@ -677,17 +700,21 @@ async fn slot_is_free_after_a_client_stops_reading(calls: usize, wait: Duration)
 }
 
 /// The server can still write to this client, so it can send its ping and close the connection.
-#[tokio::test(start_paused = true)]
-async fn a_client_that_stops_reading_with_room_in_its_buffers_is_closed() {
-    assert!(slot_is_free_after_a_client_stops_reading(1, Duration::from_secs(120)).await);
+#[test]
+fn a_client_that_stops_reading_with_room_in_its_buffers_is_closed() {
+    run_paused(async {
+        assert!(slot_is_free_after_a_client_stops_reading(1, Duration::from_secs(120)).await);
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_client_that_stops_reading_with_full_buffers_is_closed() {
-    assert!(
-        slot_is_free_after_a_client_stops_reading(60, Duration::from_secs(600)).await,
-        "keepalive frees the slot of a peer that can't receive pings"
-    );
+#[test]
+fn a_client_that_stops_reading_with_full_buffers_is_closed() {
+    run_paused(async {
+        assert!(
+            slot_is_free_after_a_client_stops_reading(60, Duration::from_secs(600)).await,
+            "keepalive frees the slot of a peer that can't receive pings"
+        );
+    });
 }
 
 /// Confirms the paused-clock result against real kernel timers.
@@ -727,24 +754,26 @@ impl tracing::Subscriber for LimitWarnings {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-#[tokio::test(start_paused = true)]
-async fn rejected_connections_are_logged_at_most_once_a_minute() {
-    let warnings = Arc::new(AtomicUsize::new(0));
-    let _guard = tracing::subscriber::set_default(LimitWarnings(warnings.clone()));
-    let server = start(unread_state(), one_connection()).await;
-    let _held = subscribe(server.addr).await.expect("within the limit");
+#[test]
+fn rejected_connections_are_logged_at_most_once_a_minute() {
+    run_paused(async {
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _guard = tracing::subscriber::set_default(LimitWarnings(warnings.clone()));
+        let server = start(unread_state(), one_connection()).await;
+        let _held = subscribe(server.addr).await.expect("within the limit");
 
-    let reject = || async {
-        let mut extra = TcpStream::connect(server.addr).await.expect("connects");
-        read_until_closed(&mut extra).await;
-    };
-    for _ in 0..5 {
+        let reject = || async {
+            let mut extra = TcpStream::connect(server.addr).await.expect("connects");
+            read_until_closed(&mut extra).await;
+        };
+        for _ in 0..5 {
+            reject().await;
+        }
+        assert_eq!(warnings.load(Ordering::SeqCst), 1);
+
+        sleep(Duration::from_secs(61)).await;
         reject().await;
-    }
-    assert_eq!(warnings.load(Ordering::SeqCst), 1);
-
-    sleep(Duration::from_secs(61)).await;
-    reject().await;
-    reject().await;
-    assert_eq!(warnings.load(Ordering::SeqCst), 2);
+        reject().await;
+        assert_eq!(warnings.load(Ordering::SeqCst), 2);
+    });
 }

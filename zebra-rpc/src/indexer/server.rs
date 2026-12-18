@@ -355,8 +355,8 @@ impl ClientHandshake {
     }
 }
 
-struct IndexerConnection {
-    socket: TcpStream,
+struct IndexerConnection<S = TcpStream> {
+    socket: S,
     limits: ConnectionLimits,
     /// `None` once the client has sent its side of the HTTP/2 handshake.
     handshake: Option<ClientHandshake>,
@@ -366,8 +366,8 @@ struct IndexerConnection {
     _permit: OwnedSemaphorePermit,
 }
 
-impl IndexerConnection {
-    fn new(socket: TcpStream, permit: OwnedSemaphorePermit, handshake_timeout: Duration) -> Self {
+impl<S> IndexerConnection<S> {
+    fn new(socket: S, permit: OwnedSemaphorePermit, handshake_timeout: Duration) -> Self {
         Self {
             socket,
             limits: ConnectionLimits::new(),
@@ -400,7 +400,7 @@ impl IndexerConnection {
     }
 }
 
-impl Connected for IndexerConnection {
+impl<S> Connected for IndexerConnection<S> {
     type ConnectInfo = ConnectionLimits;
 
     fn connect_info(&self) -> Self::ConnectInfo {
@@ -408,7 +408,7 @@ impl Connected for IndexerConnection {
     }
 }
 
-impl AsyncRead for IndexerConnection {
+impl<S: AsyncRead + Unpin> AsyncRead for IndexerConnection<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -436,7 +436,7 @@ impl AsyncRead for IndexerConnection {
     }
 }
 
-impl AsyncWrite for IndexerConnection {
+impl<S: AsyncWrite + Unpin> AsyncWrite for IndexerConnection<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -480,8 +480,8 @@ mod tests {
     };
 
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpSocket, TcpStream},
+        io::{duplex, AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
         sync::Semaphore,
         time::{sleep, timeout, Instant},
     };
@@ -525,18 +525,9 @@ mod tests {
         const READS: u32 = 10;
         const READ_INTERVAL: Duration = Duration::from_secs(30);
 
-        // Small buffers, so each read makes room for another write.
-        let socket = TcpSocket::new_v4().expect("sockets are available");
-        socket.set_send_buffer_size(8 * 1024).expect("valid size");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .expect("ephemeral loopback port is bindable");
-        let listener = socket.listen(1).expect("the socket is bound");
-        let addr = listener.local_addr().expect("the listener is bound");
-        let client = TcpSocket::new_v4().expect("sockets are available");
-        client.set_recv_buffer_size(8 * 1024).expect("valid size");
-        let (client, accepted) = tokio::join!(client.connect(addr), listener.accept());
-        let (mut client, (socket, _)) = (client.expect("connects"), accepted.expect("accepts"));
+        // An in-memory socket, because the paused clock doesn't wait for the kernel's TCP timers. Its
+        // buffer is smaller than a read, so each read makes room for another write.
+        let (mut client, socket) = duplex(8 * 1024);
 
         let permit = Arc::new(Semaphore::new(1))
             .try_acquire_owned()
