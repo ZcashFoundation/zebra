@@ -198,8 +198,8 @@ pub use crate::{
     meta_addr::{PeerAddrState, PeerSocketAddr},
     peer::{Client, ConnectedAddr, ConnectionInfo, HandshakeError, PeerError, SharedPeerError},
     peer_set::{
-        init, init_with_block_gossip_peer_ips, BlockAdvertiser, NetworkResponseFuture,
-        NetworkService,
+        init, init_crawler, init_with_block_gossip_peer_ips, BlockAdvertiser,
+        NetworkResponseFuture, NetworkService,
     },
     policies::RetryLimit,
     protocol::{

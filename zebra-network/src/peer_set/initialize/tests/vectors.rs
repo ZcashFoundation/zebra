@@ -3167,6 +3167,75 @@ async fn add_initial_peers_deadlock() {
         .expect("should not timeout");
 }
 
+#[tokio::test]
+async fn crawler_does_not_advertise_block_services() {
+    async fn handshake_services(network: &Network, addr: SocketAddr) -> PeerServices {
+        let client = tokio::time::timeout(
+            LISTENER_TEST_TIMEOUT,
+            crate::connect_isolated_tcp_direct(network, addr, String::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let version = &client.connection_info.remote;
+        assert_eq!(version.address_from.untrusted_services(), version.services);
+        version.services
+    }
+
+    let _init_guard = zebra_test::init();
+
+    for network in test_networks::public() {
+        let config = Config {
+            network: network.clone(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            initial_mainnet_peers: IndexSet::new(),
+            initial_testnet_peers: IndexSet::new(),
+            cache_dir: CacheDir::disabled(),
+            compact_block_relay: true,
+            ..Config::default()
+        };
+        let (_node, node_book, _sender, _) = init(
+            config.clone(),
+            service_fn(|_| async { Ok(Response::Nil) }),
+            NoChainTip,
+            "/node/".to_owned(),
+        )
+        .await;
+        let node_addr = node_book.lock().unwrap().local_listener_socket_addr();
+        assert_eq!(
+            handshake_services(&network, node_addr).await,
+            PeerServices::NODE_NETWORK | PeerServices::NODE_COMPACT_BLOCKS
+        );
+
+        let (book, crawler) = crate::init_crawler(config, NoChainTip, "/crawler/".to_owned()).await;
+        let addr = book.lock().unwrap().local_listener_socket_addr();
+        assert_eq!(
+            handshake_services(&network, addr).await,
+            PeerServices::empty()
+        );
+        {
+            let book = book.lock().unwrap();
+            assert_eq!(
+                book.local_listener_meta_addr(Utc::now()).services(),
+                Some(PeerServices::empty())
+            );
+            assert!(book
+                .fresh_get_addr_response()
+                .iter()
+                .all(|peer| peer.addr() != addr.into()));
+        }
+
+        drop(crawler);
+        tokio::time::timeout(LISTENER_TEST_TIMEOUT, async {
+            while tokio::net::TcpStream::connect(addr).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping the guard closes the listener even while the address book is held");
+    }
+}
+
 /// Open a local listener on `listen_addr` for `network`.
 /// Asserts that the local listener address works as expected.
 async fn local_listener_port_with(listen_addr: SocketAddr, network: Network) {

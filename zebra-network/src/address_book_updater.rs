@@ -22,6 +22,7 @@ use tracing::{Instrument, Level, Span};
 use crate::{
     address_book::AddressMetrics,
     meta_addr::{MetaAddr, MetaAddrChange},
+    types::PeerServices,
     AddressBook, BanList, BoxError, Config, PeerSocketAddr,
 };
 
@@ -266,9 +267,23 @@ impl Service<AddressBookRequest> for AddressBookHandler {
 pub type AddressBookService =
     Buffer<BoxService<AddressBookRequest, AddressBookResponse, BoxError>, AddressBookRequest>;
 
+type AddressBookHandles = (
+    Arc<std::sync::Mutex<AddressBook>>,
+    watch::Receiver<BanList>,
+    AddressBookChangeSender,
+    AddressBookService,
+    watch::Receiver<AddressMetrics>,
+    JoinHandle<Result<(), BoxError>>,
+);
+
 impl AddressBookUpdater {
+    #[cfg(test)]
+    pub fn spawn(config: &Config, local_listener: SocketAddr) -> AddressBookHandles {
+        Self::spawn_with_services(config, local_listener, PeerServices::NODE_NETWORK)
+    }
+
     /// Spawn a new [`AddressBookUpdater`] task, updating a new [`AddressBook`]
-    /// configured with Zebra's actual `local_listener` address.
+    /// configured with the bound listener's address and services.
     ///
     /// Returns handles for:
     /// - the address book, which should only be used for hot reads,
@@ -280,23 +295,18 @@ impl AddressBookUpdater {
     ///
     /// The task exits with an error when all the returned
     /// [`AddressBookChangeSender`]s and [`AddressBookService`]s are closed.
-    pub fn spawn(
+    pub fn spawn_with_services(
         config: &Config,
         local_listener: SocketAddr,
-    ) -> (
-        Arc<std::sync::Mutex<AddressBook>>,
-        watch::Receiver<BanList>,
-        AddressBookChangeSender,
-        AddressBookService,
-        watch::Receiver<AddressMetrics>,
-        JoinHandle<Result<(), BoxError>>,
-    ) {
+        local_services: PeerServices,
+    ) -> AddressBookHandles {
         let address_book = AddressBook::new(
             local_listener,
             &config.network,
             config.max_connections_per_ip,
             span!(Level::TRACE, "address book"),
-        );
+        )
+        .with_local_services(local_services);
 
         // Use an update channel and buffer based on the maximum number of
         // inbound and outbound peers.
@@ -308,18 +318,11 @@ impl AddressBookUpdater {
     /// Spawn a new [`AddressBookUpdater`] task for an existing `address_book`,
     /// using `channel_size` for the update channel and service buffer.
     ///
-    /// See [`AddressBookUpdater::spawn`] for details.
+    /// See [`AddressBookUpdater::spawn_with_services`] for details.
     pub fn spawn_with_address_book(
         address_book: AddressBook,
         channel_size: usize,
-    ) -> (
-        Arc<std::sync::Mutex<AddressBook>>,
-        watch::Receiver<BanList>,
-        AddressBookChangeSender,
-        AddressBookService,
-        watch::Receiver<AddressMetrics>,
-        JoinHandle<Result<(), BoxError>>,
-    ) {
+    ) -> AddressBookHandles {
         // Create an mpsc channel for fire-and-forget address book update events.
         // Service requests are queued separately by the `Buffer` below.
         let (worker_tx, mut worker_rx) = mpsc::channel::<AddressBookCall>(channel_size);
