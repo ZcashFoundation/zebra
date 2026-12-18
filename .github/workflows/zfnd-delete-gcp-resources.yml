@@ -39,6 +39,7 @@ jobs:
   # applied, so the GCP check has to run in a step rather than a job-level `if`.
   check-gcp:
     name: Check GCP configuration
+    if: github.repository_owner == 'ZcashFoundation'
     runs-on: ubuntu-26.04
     environment: dev
     outputs:
