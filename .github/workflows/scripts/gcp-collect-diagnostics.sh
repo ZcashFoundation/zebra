@@ -19,19 +19,11 @@ if [[ -n "${CONTAINER_ID}" && ! "${CONTAINER_ID}" =~ ^[0-9a-f]{64}$ ]]; then
   CONTAINER_ID=""
 fi
 
-SSH_KEY_EXPIRE_AFTER="${SSH_KEY_EXPIRE_AFTER:-1h}"
-SSH_COMMAND_TIMEOUT_SECONDS="${SSH_COMMAND_TIMEOUT_SECONDS:-120}"
+export SSH_COMMAND_TIMEOUT_SECONDS="${SSH_COMMAND_TIMEOUT_SECONDS:-120}"
+# shellcheck source=.github/workflows/scripts/gcp-ssh.sh
+source "$(dirname "${BASH_SOURCE[0]}")/gcp-ssh.sh"
 
-timeout --kill-after=10s "${SSH_COMMAND_TIMEOUT_SECONDS}" \
-  gcloud compute ssh "${INSTANCE_NAME}" \
-    --zone "${ZONE}" \
-    --quiet \
-    --ssh-key-expire-after="${SSH_KEY_EXPIRE_AFTER}" \
-    --ssh-flag="-o ServerAliveInterval=5" \
-    --ssh-flag="-o ServerAliveCountMax=3" \
-    --ssh-flag="-o ConnectionAttempts=20" \
-    --ssh-flag="-o ConnectTimeout=5" \
-    --command="
+instance_ssh "
 echo '::group::Kernel OOM kills';
 sudo dmesg -T | grep -iE 'out of memory|oom-kill|killed process' || echo 'no OOM kills in the kernel log';
 echo '::endgroup::';
@@ -60,4 +52,4 @@ echo '::endgroup::';
 echo '::group::System journal (last 2000 lines)';
 sudo journalctl -b --no-pager -n 2000;
 echo '::endgroup::';
-" < /dev/null
+"

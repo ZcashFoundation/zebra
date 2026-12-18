@@ -5,13 +5,11 @@
 #
 # In `MODE=wait`, writes `done=true` to GITHUB_OUTPUT once the container reaches a
 # terminal state (`exited` or `dead`) or the instance stops, or `done=false` when
-# SLICE_SECONDS elapses while still active so the next chained workflow job continues
-# waiting. Exits non-zero only on persistent infrastructure/SSH failures.
+# SLICE_SECONDS elapses while still active. Exits non-zero only on persistent SSH loss.
 #
-# In `MODE=check-result`, exits 0 only when the container status is `exited` with
-# ExitCode 0, exits 1 when the test failed, never started, or timed out (still running),
-# and sets `ssh_failed=true` or `vm_stopped=true` (exiting 0) so the caller's follow-up
-# step can fail as an infrastructure error.
+# In `MODE=check-result`, exits 0 only when status is `exited` with ExitCode 0, exits 1
+# when the test failed, never started, or timed out, and sets `infra_failed=true`
+# (exiting 0) so the caller's follow-up step fails as an infrastructure error.
 
 set -uo pipefail
 
@@ -33,22 +31,12 @@ SLICE_SECONDS="${SLICE_SECONDS:-18000}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-90}"
 LOG_TAIL_INTERVAL_SECONDS="${LOG_TAIL_INTERVAL_SECONDS:-600}"
 MAX_CONSECUTIVE_SSH_FAILURES="${MAX_CONSECUTIVE_SSH_FAILURES:-10}"
-SSH_KEY_EXPIRE_AFTER="${SSH_KEY_EXPIRE_AFTER:-6h}"
-SSH_COMMAND_TIMEOUT_SECONDS="${SSH_COMMAND_TIMEOUT_SECONDS:-60}"
+export SSH_KEY_EXPIRE_AFTER="${SSH_KEY_EXPIRE_AFTER:-6h}"
+export SSH_COMMAND_TIMEOUT_SECONDS="${SSH_COMMAND_TIMEOUT_SECONDS:-60}"
 OUTPUT_FILE="${GITHUB_OUTPUT:-/dev/null}"
 
-instance_ssh() {
-  timeout --kill-after=10s "${SSH_COMMAND_TIMEOUT_SECONDS}" \
-    gcloud compute ssh "${INSTANCE_NAME}" \
-      --zone "${ZONE}" \
-      --quiet \
-      --ssh-key-expire-after="${SSH_KEY_EXPIRE_AFTER}" \
-      --ssh-flag="-o ServerAliveInterval=5" \
-      --ssh-flag="-o ServerAliveCountMax=3" \
-      --ssh-flag="-o ConnectionAttempts=20" \
-      --ssh-flag="-o ConnectTimeout=5" \
-      --command="$1" < /dev/null
-}
+# shellcheck source=.github/workflows/scripts/gcp-ssh.sh
+source "$(dirname "${BASH_SOURCE[0]}")/gcp-ssh.sh"
 
 describe_vm_status() {
   timeout --kill-after=10s "${SSH_COMMAND_TIMEOUT_SECONDS}" \
@@ -62,28 +50,31 @@ inspect_container() {
     | tr -d '\r' | tail -n 1
 }
 
+valid_state() {
+  [[ "$1" =~ ^(created|running|paused|restarting|removing|exited|dead)$ && "$2" =~ ^(true|false)$ && "$3" =~ ^[0-9]+$ ]]
+}
+
 if [[ "${MODE}" == "check-result" ]]; then
   if ! vm_status=$(describe_vm_status) || [[ -z "${vm_status}" ]]; then
     echo "::warning::Could not describe instance ${INSTANCE_NAME} in ${ZONE}"
-    echo "ssh_failed=true" >> "${OUTPUT_FILE}"
+    echo "infra_failed=true" >> "${OUTPUT_FILE}"
     exit 0
   fi
   if [[ "${vm_status}" != "RUNNING" ]]; then
-    echo "::warning::Instance ${INSTANCE_NAME} is ${vm_status} before the test result could be inspected"
-    echo "vm_stopped=true" >> "${OUTPUT_FILE}"
-    echo "vm_status=${vm_status}" >> "${OUTPUT_FILE}"
+    echo "::warning::Instance ${INSTANCE_NAME} stopped unexpectedly (${vm_status}) before the test result was known"
+    echo "infra_failed=true" >> "${OUTPUT_FILE}"
     exit 0
   fi
 
   if ! state=$(inspect_container); then
     echo "::warning::Could not inspect container ${CONTAINER_ID} on ${INSTANCE_NAME} over SSH"
-    echo "ssh_failed=true" >> "${OUTPUT_FILE}"
+    echo "infra_failed=true" >> "${OUTPUT_FILE}"
     exit 0
   fi
   read -r container_status running exit_code oom_killed <<< "${state}"
-  if [[ ! "${container_status}" =~ ^(created|running|paused|restarting|removing|exited|dead)$ || ! "${running}" =~ ^(true|false)$ || ! "${exit_code}" =~ ^[0-9]+$ ]]; then
+  if ! valid_state "${container_status}" "${running}" "${exit_code}"; then
     echo "::warning::Unexpected container inspect output on ${INSTANCE_NAME}: ${state}"
-    echo "ssh_failed=true" >> "${OUTPUT_FILE}"
+    echo "infra_failed=true" >> "${OUTPUT_FILE}"
     exit 0
   fi
 
@@ -95,8 +86,7 @@ if [[ "${MODE}" == "check-result" ]]; then
     echo "::error::Container ${CONTAINER_ID} on ${INSTANCE_NAME} never started (status=created)"
     exit 1
   fi
-
-  if [[ "${running}" == "true" || "${container_status}" != "exited" && "${container_status}" != "dead" ]]; then
+  if [[ "${running}" == "true" || ( "${container_status}" != "exited" && "${container_status}" != "dead" ) ]]; then
     echo "::error::Test ${TEST_ID} on ${INSTANCE_NAME} did not finish after all wait slices elapsed (status=${container_status}, timed out)"
     exit 1
   fi
@@ -123,13 +113,10 @@ while true; do
   if state=$(inspect_container); then
     read -r container_status running exit_code oom_killed <<< "${state}"
   else
-    container_status=""
-    running=""
-    exit_code=""
-    oom_killed=""
+    container_status="" running="" exit_code="" oom_killed=""
   fi
 
-  if [[ "${container_status}" =~ ^(created|running|paused|restarting|removing|exited|dead)$ && "${running}" =~ ^(true|false)$ && "${exit_code}" =~ ^[0-9]+$ ]]; then
+  if valid_state "${container_status}" "${running}" "${exit_code}"; then
     consecutive_ssh_failures=0
     if [[ "${container_status}" == "exited" || "${container_status}" == "dead" ]]; then
       echo "Container ${CONTAINER_ID} reached terminal status=${container_status} after ${SECONDS}s in this slice (ExitCode=${exit_code}, OOMKilled=${oom_killed})"
@@ -168,12 +155,5 @@ while true; do
     exit 0
   fi
 
-  remaining=$(( SLICE_SECONDS - SECONDS ))
-  sleep_for="${POLL_INTERVAL_SECONDS}"
-  if [[ "${remaining}" -lt "${sleep_for}" ]]; then
-    sleep_for="${remaining}"
-  fi
-  if [[ "${sleep_for}" -gt 0 ]]; then
-    sleep "${sleep_for}"
-  fi
+  [[ "${POLL_INTERVAL_SECONDS}" -gt 0 ]] && sleep "${POLL_INTERVAL_SECONDS}"
 done

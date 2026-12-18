@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 #
-# Creates a cached state image from an integration test's state disk.
-# Asynchronous finalization runs on a different branch and commit than the
-# launching run, so image naming and labels rely on explicit inputs rather than
-# the caller's GitHub context.
+# Creates a cached state image from an integration test's state disk and writes
+# `image_name=<name>` to GITHUB_OUTPUT when an image is created.
 
 set -euo pipefail
 
@@ -11,8 +9,8 @@ set -euo pipefail
 CACHED_STATE_UPDATE_LIMIT="${CACHED_STATE_UPDATE_LIMIT:-576}"
 
 for var in INSTANCE_NAME ZONE CONTAINER_ID DISK_NAME NETWORK DISK_PREFIX DISK_SUFFIX TEST_ID \
-  APP_NAME HEIGHT_GREP_TEXT SOURCE_SHA REF_SLUG_URL REF_POINT_SLUG_URL GITHUB_REPOSITORY \
-  GITHUB_REPOSITORY_ID; do
+  APP_NAME HEIGHT_GREP_TEXT GITHUB_SHA GITHUB_REF_SLUG_URL GITHUB_REF_POINT_SLUG_URL \
+  GITHUB_REPOSITORY GITHUB_REPOSITORY_ID; do
   if [[ -z "${!var:-}" ]]; then
     echo "ERROR: ${var} is not set"
     exit 1
@@ -21,17 +19,8 @@ done
 CACHED_DISK_NAME="${CACHED_DISK_NAME:-}"
 STATE_VERSION="${STATE_VERSION:-}"
 
-# Instance blocks project-wide SSH keys, so use a per-instance key expiring after 1h.
-instance_ssh() {
-  gcloud compute ssh "${INSTANCE_NAME}" \
-    --zone "${ZONE}" \
-    --quiet \
-    --ssh-key-expire-after=1h \
-    --ssh-flag="-o ServerAliveInterval=5" \
-    --ssh-flag="-o ConnectionAttempts=20" \
-    --ssh-flag="-o ConnectTimeout=5" \
-    --command="$1" < /dev/null
-}
+# shellcheck source=.github/workflows/scripts/gcp-ssh.sh
+source "$(dirname "${BASH_SOURCE[0]}")/gcp-ssh.sh"
 
 last_number_after() {
   { grep --extended-regexp --only-matching "$1[0-9]+" || true; } \
@@ -41,12 +30,12 @@ last_number_after() {
 
 # GCP image names must be lowercase.
 NETWORK="${NETWORK,,}"
-COMMIT_SHORT="${SOURCE_SHA:0:7}"
+COMMIT_SHORT="${GITHUB_SHA:0:7}"
 
 # GCP image names cap at 63 chars; forks use r<repo-id> so they never write main images
 # (must match the disk lookup workflow).
 if [[ "${GITHUB_REPOSITORY}" == "ZcashFoundation/zebra" ]]; then
-  SCOPE="${REF_POINT_SLUG_URL}"
+  SCOPE="${GITHUB_REF_POINT_SLUG_URL}"
 else
   SCOPE="r${GITHUB_REPOSITORY_ID}"
 fi
@@ -189,9 +178,9 @@ gcloud compute images create "${IMAGE_NAME}" \
   --source-disk-zone="${ZONE}" \
   --storage-location=us \
   --description="Created from commit ${COMMIT_SHORT} with height ${SYNC_HEIGHT} and database format ${DB_VERSION_SUMMARY}" \
-  --labels="height=${SYNC_HEIGHT},purpose=${DISK_PREFIX},branch=${REF_SLUG_URL},commit=${COMMIT_SHORT},state-version=${IMAGE_VERSION_FOR_NAME},state-running-version=${RUNNING_DB_VERSION},initial-state-disk-version=${INITIAL_DISK_DB_VERSION},network=${NETWORK},target-height-kind=${DISK_SUFFIX},update-flag=${UPDATE_SUFFIX},force-save=${FORCE_SAVE_TO_DISK:-false},updated-from-height=${ORIGINAL_HEIGHT},updated-from-disk=${ORIGINAL_DISK_NAME},test-id=${TEST_ID},app-name=${APP_NAME},repository=${REPOSITORY_LABEL}"
+  --labels="height=${SYNC_HEIGHT},purpose=${DISK_PREFIX},branch=${GITHUB_REF_SLUG_URL},commit=${COMMIT_SHORT},state-version=${IMAGE_VERSION_FOR_NAME},state-running-version=${RUNNING_DB_VERSION},initial-state-disk-version=${INITIAL_DISK_DB_VERSION},network=${NETWORK},target-height-kind=${DISK_SUFFIX},update-flag=${UPDATE_SUFFIX},force-save=${FORCE_SAVE_TO_DISK:-false},updated-from-height=${ORIGINAL_HEIGHT},updated-from-disk=${ORIGINAL_DISK_NAME},test-id=${TEST_ID},app-name=${APP_NAME},repository=${REPOSITORY_LABEL}"
 
 echo "Created cached state image ${IMAGE_NAME}"
-if [[ -n "${IMAGE_NAME_FILE:-}" ]]; then
-  printf '%s' "${IMAGE_NAME}" > "${IMAGE_NAME_FILE}"
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "image_name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
 fi

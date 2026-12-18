@@ -1,5 +1,5 @@
 name: Set up Google Cloud and ephemeral SSH key
-description: Authenticates to Google Cloud via WIF, sets up gcloud, and optionally pre-generates a quiet per-job SSH key.
+description: Pre-generates a quiet per-job SSH key, authenticates to Google Cloud via WIF, and sets up gcloud.
 
 inputs:
   workload_identity_provider:
@@ -8,10 +8,6 @@ inputs:
   service_account:
     description: GCP service account email to impersonate
     required: true
-  setup_ssh:
-    description: Whether to ensure openssh-client is installed and pre-generate an ephemeral SSH key
-    required: false
-    default: "true"
 
 runs:
   using: composite
@@ -19,7 +15,6 @@ runs:
     # `gcloud compute ssh` invokes `ssh-keygen` to stdout on first use if no key exists,
     # which would pollute captured command output. Pre-generate an ephemeral key quietly.
     - name: Install the SSH client and generate an ephemeral key
-      if: ${{ inputs.setup_ssh == 'true' }}
       shell: bash
       run: |
         command -v ssh-keygen > /dev/null || .github/scripts/apt-install.sh openssh-client
@@ -30,7 +25,6 @@ runs:
         fi
 
     - name: Authenticate to Google Cloud
-      id: auth
       uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 #v3.0.0
       with:
         workload_identity_provider: ${{ inputs.workload_identity_provider }}

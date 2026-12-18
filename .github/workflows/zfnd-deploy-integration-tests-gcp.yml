@@ -208,7 +208,6 @@ jobs:
           MACHINE_TYPE: ${{ vars.GCP_SMALL_MACHINE }}
           APP_NAME: ${{ inputs.app_name }}
           TEST_ID: ${{ inputs.test_id }}
-          IS_LONG_TEST: "false"
           ZEBRA_STATE_DIR: ${{ inputs.zebra_state_dir }}
           LWD_STATE_DIR: ${{ inputs.lwd_state_dir }}
           NEEDS_LWD_STATE: ${{ inputs.needs_lwd_state || false }}
@@ -219,11 +218,7 @@ jobs:
           CI_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
           GCP_SUBNETWORK: ${{ vars.GCP_SUBNETWORK }}
           GCP_DEPLOYMENTS_SA: ${{ vars.GCP_DEPLOYMENTS_SA }}
-        run: |
-          GAR_BASE_TRIMMED=$(echo "${GAR_BASE}" | xargs)
-          export CONTAINER_IMAGE="${GAR_BASE_TRIMMED}/${CI_IMAGE_NAME}:sha-${GITHUB_SHA_SHORT}"
-          export CONTAINER_ENV="${TEST_VARIABLES},RUST_LOG=${RUST_LOG},RUST_BACKTRACE=${RUST_BACKTRACE},RUST_LIB_BACKTRACE=${RUST_LIB_BACKTRACE},COLORBT_SHOW_HIDDEN=${COLORBT_SHOW_HIDDEN},CARGO_INCREMENTAL=${CARGO_INCREMENTAL},SENTRY_DSN=${SENTRY_DSN},SENTRY_ENVIRONMENT=ci,GITHUB_ACTIONS=${GITHUB_ACTIONS},GITHUB_EVENT_NAME=${GITHUB_EVENT_NAME},GITHUB_REF_POINT_SLUG_URL=${GITHUB_REF_POINT_SLUG_URL},GITHUB_SHA=${GITHUB_SHA},GITHUB_RUN_ID=${GITHUB_RUN_ID},GITHUB_RUN_ATTEMPT=${GITHUB_RUN_ATTEMPT},GITHUB_WORKFLOW=${GITHUB_WORKFLOW},GITHUB_JOB=${GITHUB_JOB},CI_PR_NUMBER=${CI_PR_NUMBER},CI_TEST_ID=${TEST_ID}"
-          ./.github/workflows/scripts/gcp-create-instance.sh
+        run: ./.github/workflows/scripts/gcp-create-instance.sh
 
       - name: Find container ID
         id: find-container
@@ -302,17 +297,11 @@ jobs:
           INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
           ZONE: ${{ steps.create-instance.outputs.instance_zone }}
         run: |
-          gcloud compute ssh "${INSTANCE_NAME}" \
-            --zone "${ZONE}" \
-            --quiet \
-            --ssh-key-expire-after=1h \
-            --ssh-flag="-o ServerAliveInterval=5" \
-            --ssh-flag="-o ConnectionAttempts=20" \
-            --ssh-flag="-o ConnectTimeout=5" \
-            --command="
+          source ./.github/workflows/scripts/gcp-ssh.sh
+          instance_ssh "
             sudo docker logs '${CONTAINER_ID}' 2>&1 | grep -oE '[0-9]+ [0-9a-f]{64}' > /tmp/checkpoints.txt;
             echo \"Captured \$(wc -l < /tmp/checkpoints.txt) checkpoint lines\";
-            "
+          "
 
   # Upload the checkpoint file captured in test-result as a workflow artifact for checkpoint-update.yml.
   upload-checkpoint-artifact:
@@ -414,9 +403,6 @@ jobs:
           CACHED_DISK_NAME: ${{ needs.test-result.outputs.cached_disk_name }}
           STATE_VERSION: ${{ needs.test-result.outputs.state_version }}
           HEIGHT_GREP_TEXT: ${{ inputs.height_grep_text }}
-          SOURCE_SHA: ${{ github.sha }}
-          REF_SLUG_URL: ${{ env.GITHUB_REF_SLUG_URL }}
-          REF_POINT_SLUG_URL: ${{ env.GITHUB_REF_POINT_SLUG_URL }}
         run: ./.github/workflows/scripts/gcp-create-state-image.sh
 
   # Delete the GCP instance and its disks regardless of test outcome.
@@ -434,7 +420,6 @@ jobs:
     steps:
       # Deliberately omits actions/checkout: nothing here reads the working tree.
       - name: Authenticate to Google Cloud
-        id: auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 #v3.0.0
         with:
           workload_identity_provider: "${{ vars.GCP_WIF }}"
