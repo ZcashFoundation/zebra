@@ -137,7 +137,7 @@ use crate::{
     },
     peer::{ConnectionInfo, LoadTrackedClient, MinimumPeerVersion},
     peer_set::{
-        stall_tracker::FindResponseStallTracker,
+        stall_tracker::{FindResponseStallTracker, StallOutcome},
         unready_service::{Error as UnreadyError, UnreadyService},
         InventoryChange, InventoryRegistry,
     },
@@ -233,15 +233,7 @@ fn not_found_registry_error(hash: InventoryHash) -> BoxError {
     SharedPeerError::from(PeerError::NotFoundRegistry(vec![hash])).into()
 }
 
-/// Classification of a `FindBlocks`/`FindHeaders` response, sent from a
-/// response-wrapping future to [`PeerSet::poll_ready`] via an mpsc channel so
-/// the stall tracker can be updated and the peer disconnected if needed.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum StallOutcome {
-    Stall,
-    Clear,
-}
-
+/// Sent from a discovery response future to [`PeerSet::poll_ready`] for the same connection.
 type StallEvent = (PeerSocketAddr, Arc<ConnectionInfo>, StallOutcome);
 
 /// How a routed block request ended, for the [`InventoryRegistry`].
@@ -265,18 +257,6 @@ type InvOutcomeEvent = (
     InventoryHash,
     InvOutcome,
 );
-
-/// Empty replies are valid when the locator reaches the remote tip. Neither a local wall-clock
-/// estimate nor an untrusted, frozen handshake height proves otherwise. Fair discovery routing
-/// prevents fast empty replies from monopolizing requests.
-fn classify_find_response(result: &Result<Response, SharedPeerError>) -> Option<StallOutcome> {
-    match result {
-        Ok(Response::BlockHashes(_) | Response::BlockHeaders(_)) => Some(StallOutcome::Clear),
-        Ok(_) => None,
-        Err(error) if error.is_block_discovery_unsupported() => None,
-        Err(_) => Some(StallOutcome::Stall),
-    }
-}
 
 /// A [`tower::Service`] that abstractly represents "the rest of the network".
 ///
@@ -1866,7 +1846,7 @@ where
                 // Cancellation is not evidence of failure: a caught-up peer can
                 // legitimately send no getblocks reply before the caller times out.
                 let result = fut.await;
-                if let Some(outcome) = classify_find_response(&result) {
+                if let Some(outcome) = StallOutcome::from_find_response(&result) {
                     let _ = stall_tx.send((key, connection_info, outcome));
                 }
                 result.map_err(Into::into)

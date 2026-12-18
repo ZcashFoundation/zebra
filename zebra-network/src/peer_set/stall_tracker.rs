@@ -2,8 +2,9 @@
 //! responses, so the peer set can disconnect them.
 //!
 //! Successful responses, including empty ones, reset the per-peer counter.
-//! Empty replies can be legitimate when a peer has no blocks beyond our locator;
-//! fair request routing prevents them from monopolizing discovery.
+//! Empty replies can be legitimate when a peer has no blocks beyond our locator.
+//! Fair request routing prevents them from monopolizing discovery.
+//! An explicit refusal leaves the counter unchanged.
 //!
 //! Only applies to `FindBlocks` and `FindHeaders`. An empty response to
 //! `BlocksByHash`/`TransactionsById` is a legitimate "I don't have this
@@ -11,11 +12,31 @@
 
 use std::collections::HashMap;
 
-use crate::PeerSocketAddr;
+use crate::{PeerSocketAddr, Response, SharedPeerError};
 
 /// Consecutive failed `FindBlocks`/`FindHeaders` responses tolerated
 /// before the peer set disconnects a peer.
 pub(super) const FIND_RESPONSE_STALL_THRESHOLD: usize = 3;
+
+/// How a completed discovery request changes the peer's stall count.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum StallOutcome {
+    Stall,
+    Clear,
+}
+
+impl StallOutcome {
+    /// Neither a local clock estimate nor a peer's handshake height can prove
+    /// that an empty reply at the remote tip is a stall.
+    pub(super) fn from_find_response(result: &Result<Response, SharedPeerError>) -> Option<Self> {
+        match result {
+            Ok(Response::BlockHashes(_) | Response::BlockHeaders(_)) => Some(Self::Clear),
+            Ok(_) => None,
+            Err(error) if error.is_block_discovery_unsupported() => None,
+            Err(_) => Some(Self::Stall),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct FindResponseStallTracker {
