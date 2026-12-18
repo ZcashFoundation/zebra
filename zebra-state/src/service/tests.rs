@@ -32,12 +32,15 @@ use zebra_test::{prelude::*, transcript::Transcript};
 
 use crate::{
     arbitrary::Prepare,
+    constants::STATE_DATABASE_KIND,
     init_test,
     service::{
         arbitrary::{populated_state, populated_state_with_debug, PreparedChain},
         chain_tip::TipAction,
+        finalized_state::FinalizedState,
         StateService,
     },
+    state_database_format_version_in_code,
     tests::setup::{partial_nu5_chain_strategy, transaction_v4_from_coinbase},
     BoxError, CheckpointVerifiedBlock, CommitBlockError, Config, PreciousError, ReadRequest,
     Request, Response, SemanticallyVerifiedBlock, ValidateContextError,
@@ -1007,6 +1010,60 @@ fn read_only_open_with_ephemeral_config_returns_error() {
         Ok(_) => {
             panic!("expected an error when opening a read-only state with an ephemeral config")
         }
+    }
+}
+
+/// Opening a read-only state on a database without one of the column families this version reads
+/// must fail with [`StateInitError::ReadOnlyMissingColumnFamilies`] rather than panicking.
+#[test]
+fn read_only_open_with_missing_column_family_returns_error() {
+    const NEW_COLUMN_FAMILY: &str = "balance_by_pq_key";
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let cache_dir = tempfile::tempdir().expect("creating a temporary directory should succeed");
+    let config = Config {
+        cache_dir: cache_dir.path().to_path_buf(),
+        ephemeral: false,
+        ..Config::default()
+    };
+    write_empty_state(&config, &network);
+
+    super::init_read_only(config.clone(), &network)
+        .expect("a database with every column family opens");
+
+    // An older Zebra version's database doesn't have the column families added since.
+    let path = config.db_path(
+        STATE_DATABASE_KIND,
+        state_database_format_version_in_code().major,
+        &network,
+    );
+    let options = rocksdb::Options::default();
+    let column_families = rocksdb::DB::list_cf(&options, &path).expect("the database exists");
+    let mut db = rocksdb::DB::open_cf(&options, &path, column_families).expect("nothing locks it");
+    db.drop_cf(NEW_COLUMN_FAMILY)
+        .expect("the column family exists");
+    drop(db);
+
+    match super::init_read_only(config, &network) {
+        Err(crate::StateInitError::ReadOnlyMissingColumnFamilies { missing, .. }) => {
+            assert_eq!(missing, [NEW_COLUMN_FAMILY]);
+        }
+        Err(other) => panic!("expected ReadOnlyMissingColumnFamilies, got: {other:?}"),
+        Ok(_) => panic!("expected an error when a column family is missing"),
+    }
+}
+
+/// Writes an empty state database in the current format to the cache directory in `config`.
+pub(crate) fn write_empty_state(config: &Config, network: &Network) {
+    let _state = FinalizedState::new(config, network).expect("opening a new state should succeed");
+    // The startup format task writes the version file.
+    while crate::state_database_format_version_on_disk(config, network)
+        .expect("the version file is readable")
+        .is_none_or(|version| version != state_database_format_version_in_code())
+    {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

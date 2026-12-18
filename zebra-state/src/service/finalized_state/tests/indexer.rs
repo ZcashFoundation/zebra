@@ -42,10 +42,11 @@ mod with_indexer {
     use crate::{
         arbitrary::Prepare,
         service::{
-            finalized_state::disk_format::upgrade::track_tx_locs_by_spends,
-            non_finalized_state::Chain, read,
+            finalized_state::disk_format::upgrade::track_tx_locs_by_spends, init_read_only,
+            non_finalized_state::Chain, read, tests::write_empty_state,
         },
-        CheckpointVerifiedBlock, ContextuallyVerifiedBlock,
+        state_database_format_version_in_code, write_state_database_format_version_to_disk,
+        CheckpointVerifiedBlock, Config, ContextuallyVerifiedBlock, StateInitError,
     };
 
     struct SyntheticSpendBlock {
@@ -112,6 +113,36 @@ mod with_indexer {
             unspent_outpoint,
             spending_tx_hash,
             spent_utxos,
+        }
+    }
+
+    /// A read-only state must not open a database that was written without the spend index,
+    /// because every spend would look unspent.
+    #[test]
+    fn read_only_open_without_the_spend_index_returns_error() {
+        let _init_guard = zebra_test::init();
+
+        let network = Network::Mainnet;
+        let cache_dir = tempfile::tempdir().expect("creating a temporary directory should succeed");
+        let config = Config {
+            cache_dir: cache_dir.path().to_path_buf(),
+            ephemeral: false,
+            ..Config::default()
+        };
+        write_empty_state(&config, &network);
+
+        init_read_only(config.clone(), &network).expect("a database with the index opens");
+
+        // Zebra without the `indexer` feature doesn't write the build metadata.
+        let mut version = state_database_format_version_in_code();
+        version.build = semver::BuildMetadata::EMPTY;
+        write_state_database_format_version_to_disk(&config, &version, &network)
+            .expect("the version file is writable");
+
+        match init_read_only(config, &network) {
+            Err(StateInitError::ReadOnlySpendIndexNotFound { .. }) => {}
+            Err(other) => panic!("expected ReadOnlySpendIndexNotFound, got: {other:?}"),
+            Ok(_) => panic!("expected an error when the spend index is missing"),
         }
     }
 
