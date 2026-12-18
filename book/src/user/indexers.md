@@ -134,9 +134,12 @@ server has some to write. A ping waits behind the data already sent, so a client
 with large HTTP/2 windows needs to read at least about 75 KB/s to answer in time;
 on a slower link, use windows of 1 MiB or less.
 
-These timeouts don't apply to a client that answers pings but leaves its HTTP/2
-flow-control window full. It keeps its connection slot and its unread responses
-in memory: up to about 128 MB of `GetBlock` responses for each connection, or
+A client that answers pings also has to keep taking its responses. If the server
+has response data to send but the client's HTTP/2 flow-control window stays full,
+so that no response on the connection makes progress for 90 seconds, the server
+closes the connection. Slow readers and quiet subscriptions are not affected. If
+your indexer can pause for that long, be ready to reconnect. Until it is closed,
+a connection can hold about 128 MB of unread `GetBlock` responses in memory, or
 about 4 GB for all `32`. Read or cancel every call.
 
 A subscription's slot is released when the client cancels it, reads

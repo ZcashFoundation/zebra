@@ -14,11 +14,11 @@ use std::{
 
 use bytes::Bytes;
 use futures::StreamExt as _;
-use h2::client::SendRequest;
+use h2::client::{ResponseFuture, SendRequest};
 use hyper::http;
 use prost::Message;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream},
     net::TcpStream,
     task::JoinHandle,
     time::{sleep, timeout, Instant},
@@ -148,15 +148,28 @@ fn assert_elapsed(elapsed: Duration, expected: u64) {
 async fn open_h2(
     addr: SocketAddr,
 ) -> (SendRequest<Bytes>, h2::client::Connection<TcpStream, Bytes>) {
-    h2_handshake(TcpStream::connect(addr).await.expect("connects")).await
+    h2_handshake(
+        TcpStream::connect(addr).await.expect("connects"),
+        MAX_WINDOW,
+    )
+    .await
 }
 
+/// The largest HTTP/2 flow-control window.
+const MAX_WINDOW: u32 = (1 << 31) - 1;
+
+/// The initial HTTP/2 flow-control window of a connection, which clients can't make smaller.
+const DEFAULT_WINDOW: u32 = 65_535;
+
+/// Starts an HTTP/2 connection whose streams have a flow-control window of `window`. The whole
+/// connection has the same window, or the default one if that is larger.
 async fn h2_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
     io: IO,
+    window: u32,
 ) -> (SendRequest<Bytes>, h2::client::Connection<IO, Bytes>) {
     h2::client::Builder::new()
-        .initial_window_size((1 << 31) - 1)
-        .initial_connection_window_size((1 << 31) - 1)
+        .initial_window_size(window)
+        .initial_connection_window_size(window.max(DEFAULT_WINDOW))
         .handshake(io)
         .await
         .expect("the HTTP/2 handshake succeeds")
@@ -378,6 +391,17 @@ fn a_quiet_subscriber_stays_connected() {
 }
 
 #[test]
+fn a_subscriber_that_is_quiet_after_a_message_stays_connected() {
+    run_paused(async {
+        let server = start_default().await;
+        let (_client, mut stream) = subscribe(server.addr).await.expect("connects");
+        assert_stream_works(&server, &mut stream, 1).await;
+        sleep(Duration::from_secs(600)).await;
+        assert_stream_works(&server, &mut stream, 2).await;
+    });
+}
+
+#[test]
 fn a_quiet_connection_without_calls_stays_connected() {
     run_paused(async {
         let server = start_default().await;
@@ -570,6 +594,27 @@ fn a_peer_that_ignores_pings_is_closed_after_90_seconds() {
     });
 }
 
+/// Connects over a link that passes on what the server sends at 100 KB/s, and what the client sends
+/// straight away.
+async fn connect_slowly(addr: SocketAddr) -> DuplexStream {
+    let socket = TcpStream::connect(addr).await.expect("connects");
+    let (mut from_server, mut to_server) = socket.into_split();
+    let (client, link) = tokio::io::duplex(64 * 1024);
+    let (mut from_client, mut to_client) = tokio::io::split(link);
+    tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+    tokio::spawn(async move {
+        let mut data = vec![0; 50_000];
+        while let Ok(len @ 1..) = from_server.read(&mut data).await {
+            if to_client.write_all(&data[..len]).await.is_err() {
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        let _ = to_client.shutdown().await;
+    });
+    client
+}
+
 /// Downloads a block range at 100 KB/s. The server's pings wait behind the data in the socket
 /// buffers, so this client can need about 40 seconds to answer one.
 async fn slow_block_range_stays_connected(duration: Duration) {
@@ -589,24 +634,8 @@ async fn slow_block_range_stays_connected(duration: Duration) {
     });
     let server = start(read_state, ServerLimits::default()).await;
 
-    // Pass on what the server sends at the slow rate, and what the client sends straight away.
-    let socket = TcpStream::connect(server.addr).await.expect("connects");
-    let (mut from_server, mut to_server) = socket.into_split();
-    let (client, link) = tokio::io::duplex(64 * 1024);
-    let (mut from_client, mut to_client) = tokio::io::split(link);
-    tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
-    tokio::spawn(async move {
-        let mut data = vec![0; 50_000];
-        while let Ok(len @ 1..) = from_server.read(&mut data).await {
-            if to_client.write_all(&data[..len]).await.is_err() {
-                break;
-            }
-            sleep(Duration::from_millis(500)).await;
-        }
-        let _ = to_client.shutdown().await;
-    });
-
-    let (mut requests, connection) = h2_handshake(client).await;
+    let client = connect_slowly(server.addr).await;
+    let (mut requests, connection) = h2_handshake(client, MAX_WINDOW).await;
     let connection = tokio::spawn(connection);
     let (response, mut request) = requests
         .send_request(grpc_request(server.addr, "GetBlockRange"), false)
@@ -652,11 +681,10 @@ async fn a_slow_reader_that_keeps_reading_stays_connected_in_real_time() {
     slow_block_range_stays_connected(Duration::from_secs(300)).await;
 }
 
-/// Opens a connection, requests `calls` 2 MB blocks, and stops reading after the first response.
-/// Returns whether its slot is free `wait` later.
-async fn slot_is_free_after_a_client_stops_reading(calls: usize, wait: Duration) -> bool {
+/// A state where every block is 2 MB.
+fn large_blocks() -> impl ReadState {
     const BLOCK_SIZE: usize = 2_000_000;
-    let read_state = tower::service_fn(|request: ReadRequest| async move {
+    tower::service_fn(|request: ReadRequest| async move {
         Ok::<_, BoxError>(match request {
             ReadRequest::RawBlock(_) => {
                 let mut block = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES.to_vec();
@@ -665,26 +693,41 @@ async fn slot_is_free_after_a_client_stops_reading(calls: usize, wait: Duration)
             }
             request => panic!("unexpected read: {request:?}"),
         })
-    });
-    let server = start(read_state, one_connection()).await;
+    })
+}
+
+/// Requests `calls` blocks at once.
+fn request_blocks(
+    addr: SocketAddr,
+    requests: &mut SendRequest<Bytes>,
+    calls: usize,
+) -> Vec<ResponseFuture> {
+    (0..calls)
+        .map(|_| {
+            let (response, mut body) = requests
+                .send_request(grpc_request(addr, "GetBlock"), false)
+                .expect("the request is sent");
+            body.send_data(
+                grpc_frame(BlockRequest {
+                    hash_or_height: vec![0; 4],
+                }),
+                true,
+            )
+            .expect("the message is sent");
+            response
+        })
+        .collect()
+}
+
+/// Opens a connection, requests `calls` 2 MB blocks, and stops reading after the first response.
+/// Returns whether its slot is free `wait` later.
+async fn slot_is_free_after_a_client_stops_reading(calls: usize, wait: Duration) -> bool {
+    let server = start(large_blocks(), one_connection()).await;
 
     let (mut requests, mut connection) = open_h2(server.addr).await;
-    let mut responses = Vec::new();
-    for _ in 0..calls {
-        let (response, mut body) = requests
-            .send_request(grpc_request(server.addr, "GetBlock"), false)
-            .expect("the request is sent");
-        body.send_data(
-            grpc_frame(BlockRequest {
-                hash_or_height: vec![0; 4],
-            }),
-            true,
-        )
-        .expect("the message is sent");
-        responses.push((response, body));
-    }
+    let mut responses = request_blocks(server.addr, &mut requests, calls);
     // Send the requests and read until the first response, then never poll the connection again.
-    let (first, _body) = responses.remove(0);
+    let first = responses.remove(0);
     tokio::select! {
         response = first => assert_eq!(response.expect("a response").status(), 200),
         result = &mut connection => panic!("the connection ended: {result:?}"),
@@ -693,7 +736,7 @@ async fn slot_is_free_after_a_client_stops_reading(calls: usize, wait: Duration)
     sleep(wait).await;
     let free = subscribe(server.addr).await.is_ok();
     // Closing the socket always frees the slot, so a held slot is this connection's.
-    drop((connection, requests, responses, _body));
+    drop((connection, requests, responses));
     sleep(Duration::from_secs(1)).await;
     subscribe(server.addr).await.expect("the slot is free");
     free
@@ -725,6 +768,81 @@ async fn a_client_that_stops_reading_with_full_buffers_is_closed_in_real_time() 
         slot_is_free_after_a_client_stops_reading(60, Duration::from_secs(120)).await,
         "keepalive frees the slot of a peer that can't receive pings"
     );
+}
+
+/// Requests 64 blocks of 2 MB with a flow-control window of `window`, never makes room in it, and
+/// answers pings. Returns how long the server keeps the connection.
+async fn time_until_a_full_window_is_closed(window: u32) -> Duration {
+    let server = start(large_blocks(), one_connection()).await;
+    let socket = TcpStream::connect(server.addr).await.expect("connects");
+    let (mut requests, connection) = h2_handshake(socket, window).await;
+    let start = Instant::now();
+    // Dropping the responses would cancel the calls.
+    let _responses = request_blocks(server.addr, &mut requests, 64);
+    // Polling the connection answers pings.
+    let _ = timeout(Duration::from_secs(600), connection)
+        .await
+        .expect("the server closes the connection");
+    let elapsed = start.elapsed();
+    subscribe(server.addr).await.expect("its slot is free");
+    elapsed
+}
+
+#[test]
+fn a_client_that_answers_pings_with_a_full_window_is_closed_after_90_seconds() {
+    run_paused(async {
+        for window in [0, DEFAULT_WINDOW] {
+            assert_elapsed(time_until_a_full_window_is_closed(window).await, 90);
+        }
+    });
+}
+
+/// Confirms the paused-clock result against real kernel timers.
+#[tokio::test]
+#[ignore = "waits 90 seconds"]
+async fn a_client_that_answers_pings_with_a_full_window_is_closed_in_real_time() {
+    assert_elapsed(time_until_a_full_window_is_closed(0).await, 90);
+}
+
+/// Downloads 64 blocks of 2 MB at 100 KB/s at the same time, so no block finishes for minutes.
+async fn slow_blocks_stay_connected(window: u32, duration: Duration) {
+    let server = start(large_blocks(), ServerLimits::default()).await;
+    let client = connect_slowly(server.addr).await;
+    let (mut requests, connection) = h2_handshake(client, window).await;
+    let connection = tokio::spawn(connection);
+
+    let received = AtomicUsize::new(0);
+    let reads = request_blocks(server.addr, &mut requests, 64)
+        .into_iter()
+        .map(|response| async {
+            let mut body = response.await.expect("the server responds").into_body();
+            while let Some(data) = body.data().await {
+                let len = data.expect("the server keeps the connection open").len();
+                received.fetch_add(len, Ordering::SeqCst);
+                body.flow_control()
+                    .release_capacity(len)
+                    .expect("the data was received");
+            }
+        });
+    let _ = timeout(duration, futures::future::join_all(reads)).await;
+    assert!(!connection.is_finished(), "the connection is still open");
+    let received = received.into_inner();
+    assert!(received > 10_000_000, "only received {received} bytes");
+}
+
+#[test]
+fn a_slow_reader_of_many_blocks_stays_connected() {
+    run_paused(async {
+        slow_blocks_stay_connected(MAX_WINDOW, Duration::from_secs(600)).await;
+    });
+}
+
+/// Uses a small window, which can only be tested in real time: the paused clock skips ahead while
+/// the client's window updates are on their way to the server.
+#[tokio::test]
+#[ignore = "waits 5 minutes"]
+async fn a_slow_reader_of_many_blocks_stays_connected_in_real_time() {
+    slow_blocks_stay_connected(DEFAULT_WINDOW, Duration::from_secs(300)).await;
 }
 
 /// Counts the warnings about the connection limit.

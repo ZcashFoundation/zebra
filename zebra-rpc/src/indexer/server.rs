@@ -1,6 +1,7 @@
 //! A tonic RPC server for Zebra's indexer API.
 
 use std::{
+    convert::Infallible,
     future::Future,
     io,
     net::SocketAddr,
@@ -10,19 +11,23 @@ use std::{
     time::Duration,
 };
 
+use hyper::http;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
-    time::Sleep,
+    time::{Instant, Sleep},
 };
 use tokio_stream::StreamExt;
-use tonic::transport::{
-    server::{Connected, TcpIncoming},
-    Server,
+use tonic::{
+    service::Routes,
+    transport::{
+        server::{Connected, TcpIncoming},
+        Server,
+    },
 };
-use tower::BoxError;
+use tower::{BoxError, ServiceExt as _};
 use zebra_chain::chain_tip::ChainTip;
 use zebra_node_services::mempool::MempoolTxSubscriber;
 use zebra_state::ReadState;
@@ -33,6 +38,7 @@ use crate::{
         methods::{
             MAX_BLOCK_RANGE_STREAMS, MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION, MAX_CALL_READS,
         },
+        unsent::{TrackedBody, UnsentResponses},
     },
     server::OPENED_RPC_ENDPOINT_MSG,
 };
@@ -55,11 +61,8 @@ pub(super) const MAX_CONCURRENT_STREAMS: u32 = 64;
 ///
 /// The per-connection limits only bound the whole server together with this one. Unread
 /// `GetBlock` responses can hold about 128 MB on one connection, so about 4 GB on all of them.
-/// The server closes connections over the limit as soon as it accepts them.
-///
-/// Nothing times out those unread responses while the client answers pings. If its HTTP/2 window is
-/// full, the server has nothing to write, so neither [`HTTP2_KEEPALIVE_TIMEOUT`] nor
-/// [`WRITE_STALL_TIMEOUT`] applies.
+/// The server closes connections over the limit as soon as it accepts them, and
+/// [`RESPONSE_STALL_TIMEOUT`] bounds how long a client that stops reading can hold that memory.
 pub(super) const MAX_CONNECTIONS: usize = 32;
 
 /// How often the server logs that it is closing connections over the limit.
@@ -132,6 +135,15 @@ const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 4 MiB maximum buffer, "slowly" means at least about 16 KB/s.
 const WRITE_STALL_TIMEOUT: Duration =
     HTTP2_KEEPALIVE_INTERVAL.saturating_add(HTTP2_KEEPALIVE_TIMEOUT);
+
+/// How long the server waits for a client to take more of its responses before it closes the
+/// connection.
+///
+/// [`WRITE_STALL_TIMEOUT`] doesn't cover a client that leaves its HTTP/2 flow-control window full:
+/// the server isn't allowed to write any response data, and the pings it does write are answered.
+/// Progress on any response restarts the wait, and it only runs while there is data to send, so it
+/// doesn't close slow readers or quiet subscribers.
+const RESPONSE_STALL_TIMEOUT: Duration = WRITE_STALL_TIMEOUT;
 
 type ServerTask = JoinHandle<Result<(), BoxError>>;
 
@@ -273,6 +285,7 @@ where
             .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
             .timeout(limits.request_timeout)
+            .layer(tower::layer::layer_fn(track_unsent_responses))
             .add_service(reflection_service)
             .add_service(
                 IndexerServer::new(indexer_service)
@@ -292,11 +305,33 @@ fn tcp_incoming(tcp_listener: tokio::net::TcpListener) -> TcpIncoming {
     TcpIncoming::from(tcp_listener).with_nodelay(Some(true))
 }
 
+/// Wraps `routes` so that each response's data is tracked in its connection's [`UnsentResponses`].
+fn track_unsent_responses(
+    routes: Routes,
+) -> impl tower::Service<
+    http::Request<tonic::body::Body>,
+    Response = http::Response<TrackedBody<tonic::body::Body>>,
+    Error = Infallible,
+    Future: Send,
+> + Clone {
+    tower::service_fn(move |request: http::Request<tonic::body::Body>| {
+        let unsent = request
+            .extensions()
+            .get::<ConnectionLimits>()
+            .expect("tonic adds the connect info of `IndexerConnection` to every request")
+            .unsent_responses
+            .clone();
+        let response = routes.clone().oneshot(request);
+        async move { Ok(response.await?.map(|body| TrackedBody::new(body, unsent))) }
+    })
+}
+
 /// Shared by the RPC requests on a single accepted transport connection.
 #[derive(Clone)]
 pub(super) struct ConnectionLimits {
     pub(super) subscriptions: Arc<Semaphore>,
     pub(super) block_ranges: Arc<Semaphore>,
+    unsent_responses: Arc<UnsentResponses>,
 }
 
 impl ConnectionLimits {
@@ -304,6 +339,7 @@ impl ConnectionLimits {
         Self {
             subscriptions: Arc::new(Semaphore::new(MAX_ACTIVE_SUBSCRIPTIONS)),
             block_ranges: Arc::new(Semaphore::new(MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION)),
+            unsent_responses: UnsentResponses::new(),
         }
     }
 }
@@ -362,6 +398,8 @@ struct IndexerConnection<S = TcpStream> {
     handshake: Option<ClientHandshake>,
     /// Fires if the socket doesn't accept any data in time. `None` unless a write is waiting.
     write_deadline: Option<Pin<Box<Sleep>>>,
+    /// When to next check whether the client has stopped taking its responses.
+    response_check: Pin<Box<Sleep>>,
     /// One of the server's connection slots, freed when the connection closes.
     _permit: OwnedSemaphorePermit,
 }
@@ -373,8 +411,26 @@ impl<S> IndexerConnection<S> {
             limits: ConnectionLimits::new(),
             handshake: Some(ClientHandshake::new(handshake_timeout)),
             write_deadline: None,
+            response_check: Box::pin(tokio::time::sleep(RESPONSE_STALL_TIMEOUT)),
             _permit: permit,
         }
+    }
+
+    /// Completes once the server has had response data to send for [`RESPONSE_STALL_TIMEOUT`]
+    /// without sending any.
+    fn poll_response_stall(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        while self.response_check.as_mut().poll(cx).is_ready() {
+            let now = Instant::now();
+            let stalled_since = self.limits.unsent_responses.stalled_since();
+            // Responses don't wake the connection when they stall. Checking again this often is
+            // enough, because a stall that starts after this check can't time out before the next.
+            let deadline = stalled_since.unwrap_or(now) + RESPONSE_STALL_TIMEOUT;
+            if deadline <= now {
+                return Poll::Ready(());
+            }
+            self.response_check.as_mut().reset(deadline);
+        }
+        Poll::Pending
     }
 
     /// Returns the `result` of a write, or an error if writes have made no progress for
@@ -415,6 +471,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for IndexerConnection<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // h2 reads until there is nothing left to read whenever it isn't waiting to write, so this
+        // is polled whenever the write timeout isn't running.
+        if this.poll_response_stall(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the client didn't take any response data in time",
+            )));
+        }
         let Some(handshake) = this.handshake.as_mut() else {
             return Pin::new(&mut this.socket).poll_read(cx, buf);
         };
