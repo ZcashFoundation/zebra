@@ -53,12 +53,6 @@ pub fn describe() {
         "Blocks committed to the state, by either verifier."
     );
 
-    describe_gauge!(
-        "state.header_chain.tip.height",
-        Unit::Count,
-        "Height of the tip of the verified header chain, which can be ahead of the blocks."
-    );
-
     // Checkpoint-verified blocks
     describe_gauge!(
         "state.checkpoint.queued.max.height",

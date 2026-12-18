@@ -4,10 +4,13 @@ use std::{collections::VecDeque, time::Duration};
 
 use tokio::time::{sleep_until, Instant};
 
-use zebra_chain::{block::Height, serialization::ZcashSerialize};
+use zebra_chain::{
+    block::{self, Height},
+    serialization::ZcashSerialize,
+};
 
 use super::{
-    bind::bind,
+    bind::{bind, BindError},
     net::SyncNet,
     pipeline::{Bound, Unit},
 };
@@ -34,6 +37,9 @@ pub struct Fetched<S> {
     pub unit: Unit,
     /// The bodies that match their stored headers.
     pub bound: Vec<Bound<S>>,
+    /// The blocks whose headers commit to another height than their place on the header chain.
+    /// No copy of them is valid there.
+    pub wrong_height: Vec<(Height, block::Hash)>,
     /// The sender of a body that doesn't.
     pub bad: Option<S>,
     /// The peer that answered, if it is known.
@@ -48,6 +54,7 @@ pub async fn fetch<N: SyncNet>(net: N, unit: Unit, avoid: Vec<N::Sender>) -> Fet
 
     let mut fetched = Fetched {
         bound: Vec::with_capacity(unit.hashes.len()),
+        wrong_height: Vec::new(),
         bad: None,
         from: None,
         unit,
@@ -57,15 +64,16 @@ pub async fn fetch<N: SyncNet>(net: N, unit: Unit, avoid: Vec<N::Sender>) -> Fet
             for block in got.items {
                 let hash = block.hash();
                 let asked_for = fetched.unit.hashes.iter().zip(fetched.unit.first.0..);
-                let result = match asked_for.into_iter().find(|(asked, _)| **asked == hash) {
-                    Some((_, height)) => bind(&block, hash, Height(height)).map(|()| height),
-                    // The network only returns blocks that were asked for.
-                    None => continue,
+                // The network only returns blocks that were asked for.
+                let Some((_, height)) = asked_for.into_iter().find(|(asked, _)| **asked == hash)
+                else {
+                    continue;
                 };
+                let height = Height(height);
 
-                match result {
-                    Ok(height) => fetched.bound.push(Bound {
-                        height: Height(height),
+                match bind(&block, height) {
+                    Ok(()) => fetched.bound.push(Bound {
+                        height,
                         // Sizes fit in a u64.
                         wire_bytes: block.zcash_serialized_size() as u64,
                         block,
@@ -73,6 +81,15 @@ pub async fn fetch<N: SyncNet>(net: N, unit: Unit, avoid: Vec<N::Sender>) -> Fet
                     }),
                     Err(error) => {
                         info!(?error, from = ?got.from, "dropped a body that doesn't match its header");
+                        if matches!(
+                            error,
+                            BindError::Height {
+                                actual: Some(_),
+                                ..
+                            }
+                        ) {
+                            fetched.wrong_height.push((height, hash));
+                        }
                         fetched.bad = got.from.clone();
                     }
                 }

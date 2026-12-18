@@ -211,10 +211,12 @@ pub enum Place {
     Waiting,
 }
 
-/// Shows that the commitment check passed: the header commits to all of the block's body.
+/// Shows that the header commits to what the block is judged by: to all of its body, or to a
+/// height that isn't its place on the header chain.
 ///
-/// Only [`Pipeline::checked`] makes one. [`Pipeline::reject_header`] takes one, so a header can't
-/// be rejected for a body that someone changed, or for any block below the last checkpoint.
+/// Only [`Pipeline::checked`] and [`Pipeline::wrong_height`] make one. [`Pipeline::reject_header`]
+/// takes one, so a header can't be rejected for a body that someone changed, or for any block
+/// below the last checkpoint.
 #[derive(Copy, Clone, Debug)]
 struct FullyBound(());
 
@@ -580,12 +582,11 @@ impl<P: Clone + Eq> Pipeline<P> {
         };
 
         match answer {
-            Checked::Valid => {
+            // Before NU5, the hash and the Merkle root already bind the whole body.
+            Checked::Valid | Checked::BeforeNu5 => {
                 body.fully_bound = Some(FullyBound(()));
                 *check = Check::Done;
             }
-            // The hash and the Merkle root already bind the whole body.
-            Checked::BeforeNu5 => *check = Check::Done,
             // The block is only checked once the state has every block below it on the line, so the
             // line or the best chain has changed.
             Checked::ParentUnknown => {
@@ -594,6 +595,22 @@ impl<P: Clone + Eq> Pipeline<P> {
             }
             Checked::Mismatch => self.blame_for_auth_data(height, now),
         }
+    }
+
+    /// The header of the block with `hash` commits to another height than `height`, its place on
+    /// the header chain. So no copy of the block is valid, and one body is enough to know it.
+    pub fn wrong_height(&mut self, height: Height, hash: block::Hash, now: Instant) {
+        // Below the last checkpoint the header is the one of a valid block, so this can't happen.
+        if !self.rules.careful {
+            return;
+        }
+        let Some(index) = self.index(height).filter(|index| {
+            let slot = &self.slots[*index];
+            slot.hash == hash && !slot.is_in_the_state()
+        }) else {
+            return;
+        };
+        self.reject_header(index, FullyBound(()), now);
     }
 
     /// The verifier answered an attempt.

@@ -750,6 +750,126 @@ async fn write_worker_publishes_state_before_invalidate_and_reconsider_reply() {
     join_write_worker(sender, worker).await;
 }
 
+/// A copy of a block can reach the block write task just after that block was reconsidered. The
+/// copy is refused, but the state still has the block: it is not reported as rejected, and a
+/// block above it commits.
+#[tokio::test]
+async fn refused_copy_of_a_reconsidered_block_leaves_the_block_in_the_state() {
+    use zebra_chain::{
+        transaction::{self, LockTime, Transaction},
+        transparent,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let (finalized, state, _genesis) = new_state_with_mainnet_genesis();
+    let [block1, block2, block3]: [Block; 3] = [
+        &zebra_test::vectors::BLOCK_MAINNET_1_BYTES[..],
+        &zebra_test::vectors::BLOCK_MAINNET_2_BYTES[..],
+        &zebra_test::vectors::BLOCK_MAINNET_3_BYTES[..],
+    ]
+    .map(|bytes| bytes.zcash_deserialize_into().expect("block is valid"));
+
+    let (tip_sender, _latest, _change) = ChainTipSender::new(None, &network);
+    let (state_sender, state_receiver) = watch::channel(state.clone());
+    let db = finalized.db.clone();
+    let (sender, _resets, mut outcomes, worker) =
+        BlockWriteSender::spawn(finalized, state, tip_sender, state_sender, false, None);
+    let tx = sender.non_finalized.as_ref().unwrap();
+
+    // Gives `block` a header that is contextually valid on the best tip, as a block template has.
+    let on_best_tip = |mut block: Block| {
+        let snapshot = state_receiver.borrow().clone();
+        let context = read::difficulty::get_block_template_chain_info(&snapshot, &db, &network)
+            .expect("the state has a context for the next block");
+        let header = Arc::make_mut(&mut block.header);
+        header.previous_block_hash = context.tip_hash;
+        header.time = context.min_time.into();
+        header.difficulty_threshold = context.expected_difficulty;
+        Arc::new(block)
+    };
+    let send = |block: Arc<Block>| {
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+        tx.send(NonFinalizedWriteMessage::Commit((
+            block.prepare(),
+            rsp_tx,
+            None,
+        )))
+        .unwrap();
+        async {
+            tokio::time::timeout(Duration::from_secs(10), rsp_rx)
+                .await
+                .expect("the write task answers")
+                .expect("the write task is running")
+        }
+    };
+
+    let block1 = on_best_tip(block1);
+    assert_eq!(send(block1.clone()).await.ok(), Some(block1.hash()));
+    let block2 = on_best_tip(block2);
+    assert_eq!(send(block2.clone()).await.ok(), Some(block2.hash()));
+    let block3 = on_best_tip(block3);
+
+    // The copy has the block's header, and spends an output that doesn't exist.
+    let mut copy = (*block2).clone();
+    copy.transactions.push(Arc::new(Transaction::test_v4(
+        vec![transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint::from_usize(transaction::Hash([0xab; 32]), 0),
+            unlock_script: transparent::Script::new(&[]),
+            sequence: 0,
+        }],
+        Vec::new(),
+        LockTime::min_lock_time_timestamp(),
+        Height(0),
+    )));
+    assert_eq!(copy.hash(), block2.hash());
+
+    let (rsp_tx, invalidated) = oneshot::channel();
+    tx.send(NonFinalizedWriteMessage::Invalidate {
+        hash: block2.hash(),
+        rsp_tx,
+    })
+    .unwrap();
+    // The task takes these in order, so the copy is checked after the block is back.
+    let (rsp_tx, reconsidered) = oneshot::channel();
+    tx.send(NonFinalizedWriteMessage::Reconsider {
+        hash: block2.hash(),
+        rsp_tx,
+    })
+    .unwrap();
+    let copy_committed = send(Arc::new(copy));
+    let block3_committed = send(block3.clone());
+
+    assert_eq!(invalidated.await.unwrap().ok(), Some(block2.hash()));
+    assert_eq!(reconsidered.await.unwrap().ok(), Some(vec![block2.hash()]));
+    let copy_committed = copy_committed.await;
+    assert!(copy_committed.is_err(), "{copy_committed:?}");
+    assert_eq!(
+        block3_committed.await.ok(),
+        Some(block3.hash()),
+        "a block above the reconsidered block commits"
+    );
+
+    let mut reported = Vec::new();
+    while let Ok(outcome) = outcomes.try_recv() {
+        reported.push(outcome);
+    }
+    // The block is reported as rejected when it is invalidated, and never after it is back.
+    let back = reported
+        .iter()
+        .position(|outcome| {
+            matches!(outcome, NonFinalizedWriteOutcome::Reconsidered(hash, _) if *hash == block2.hash())
+        })
+        .expect("the reconsidered block is reported");
+    assert!(
+        !reported[back..].contains(&NonFinalizedWriteOutcome::Rejected(block2.hash())),
+        "{reported:?}"
+    );
+
+    join_write_worker(sender, worker).await;
+}
+
 #[test]
 fn precious_response_follows_tip_and_snapshot_publication() {
     use std::{

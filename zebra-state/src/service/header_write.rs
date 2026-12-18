@@ -36,10 +36,15 @@
 //! The header chain only chooses which bodies to download. The block chain is
 //! still chosen by the block writer, from validated blocks.
 
-use std::{collections::VecDeque, sync::Arc, thread::JoinHandle, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{mpsc, Arc},
+    thread::JoinHandle,
+    time::Duration,
+};
 
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tracing::Span;
 
 use zebra_chain::{
@@ -184,11 +189,11 @@ pub enum CommitHeadersError {
     WriterStopped,
 }
 
-impl<T> From<mpsc::error::TrySendError<T>> for CommitHeadersError {
-    fn from(error: mpsc::error::TrySendError<T>) -> Self {
+impl<T> From<mpsc::TrySendError<T>> for CommitHeadersError {
+    fn from(error: mpsc::TrySendError<T>) -> Self {
         match error {
-            mpsc::error::TrySendError::Full(_) => CommitHeadersError::QueueFull,
-            mpsc::error::TrySendError::Closed(_) => CommitHeadersError::WriterStopped,
+            mpsc::TrySendError::Full(_) => CommitHeadersError::QueueFull,
+            mpsc::TrySendError::Disconnected(_) => CommitHeadersError::WriterStopped,
         }
     }
 }
@@ -207,17 +212,6 @@ impl CommitHeadersError {
                 | CommitHeadersError::InvalidContext { .. }
         )
     }
-}
-
-/// The header chain after a header was rejected.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct HeaderRejected {
-    /// The header chain tip, or `None` before genesis is committed.
-    pub tip: Option<(Height, block::Hash)>,
-
-    /// How many stored headers were deleted: the rejected header and those above
-    /// it, or zero if it wasn't on the header chain.
-    pub removed: usize,
 }
 
 /// A header the header writer didn't reject.
@@ -240,11 +234,11 @@ pub enum RejectHeaderError {
     WriterStopped,
 }
 
-impl<T> From<mpsc::error::TrySendError<T>> for RejectHeaderError {
-    fn from(error: mpsc::error::TrySendError<T>) -> Self {
+impl<T> From<mpsc::TrySendError<T>> for RejectHeaderError {
+    fn from(error: mpsc::TrySendError<T>) -> Self {
         match error {
-            mpsc::error::TrySendError::Full(_) => RejectHeaderError::QueueFull,
-            mpsc::error::TrySendError::Closed(_) => RejectHeaderError::WriterStopped,
+            mpsc::TrySendError::Full(_) => RejectHeaderError::QueueFull,
+            mpsc::TrySendError::Disconnected(_) => RejectHeaderError::WriterStopped,
         }
     }
 }
@@ -286,7 +280,7 @@ pub(crate) enum HeaderWriteMessage {
     /// Cut the header chain at a header whose block is invalid.
     Reject {
         hash: block::Hash,
-        rsp_tx: oneshot::Sender<Result<HeaderRejected, RejectHeaderError>>,
+        rsp_tx: oneshot::Sender<Result<(), RejectHeaderError>>,
     },
 
     /// Forget that a header was rejected, because the operator wants its block to be checked
@@ -301,7 +295,7 @@ pub(crate) enum HeaderWriteMessage {
 #[derive(Debug)]
 pub(crate) struct HeaderWriter {
     /// Only `None` while this is dropped.
-    sender: Option<mpsc::Sender<HeaderWriteMessage>>,
+    sender: Option<mpsc::SyncSender<HeaderWriteMessage>>,
     /// Only `None` while this is dropped, and in tests.
     thread: Option<JoinHandle<()>>,
 }
@@ -310,11 +304,11 @@ impl HeaderWriter {
     /// Queues `message`, or returns an error at once if the queue is full.
     pub(crate) fn try_send<E>(&self, message: HeaderWriteMessage) -> Result<(), E>
     where
-        E: From<mpsc::error::TrySendError<HeaderWriteMessage>>,
+        E: From<mpsc::TrySendError<HeaderWriteMessage>>,
     {
         match &self.sender {
             Some(sender) => sender.try_send(message).map_err(E::from),
-            None => Err(mpsc::error::TrySendError::Closed(message).into()),
+            None => Err(mpsc::TrySendError::Disconnected(message).into()),
         }
     }
 }
@@ -349,56 +343,26 @@ pub(crate) fn spawn(db: ZebraDb, network: Network) -> HeaderWriter {
     collect_stale_headers(&db);
     drop_headers_off_the_checkpoints(&db, &network);
 
-    let (sender, mut receiver) = mpsc::channel::<HeaderWriteMessage>(MAX_QUEUED_HEADER_WRITES);
+    let (sender, receiver) = mpsc::sync_channel::<HeaderWriteMessage>(MAX_QUEUED_HEADER_WRITES);
 
     let span = Span::current();
     let thread = std::thread::Builder::new()
         .name("header-writer".to_string())
         .spawn(move || {
-            // Only for the receive timeout: the writes stay on this thread.
-            let timer = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .expect("a current-thread runtime only fails if the OS is out of resources");
-
             span.in_scope(|| {
                 let mut rejected = RejectedHeaders::default();
 
                 loop {
-                    let message = timer.block_on(async {
-                        tokio::time::timeout(HEADER_GC_INTERVAL, receiver.recv()).await
-                    });
-                    let message = match message {
-                        Ok(Some(message)) => message,
-                        Ok(None) => break,
-                        Err(_elapsed) => {
-                            collect_stale_headers(&db);
-                            continue;
+                    match receiver.recv_timeout(HEADER_GC_INTERVAL) {
+                        Ok(HeaderWriteMessage::Commit { headers, rsp_tx }) => {
+                            let _ = rsp_tx.send(commit_headers(&db, &network, &rejected, headers));
                         }
-                    };
-
-                    let tip = match message {
-                        HeaderWriteMessage::Commit { headers, rsp_tx } => {
-                            let result = commit_headers(&db, &network, &rejected, headers);
-                            let tip = result.as_ref().ok().map(|committed| committed.tip);
-                            let _ = rsp_tx.send(result);
-                            tip
+                        Ok(HeaderWriteMessage::Reject { hash, rsp_tx }) => {
+                            let _ = rsp_tx.send(reject_header(&db, &network, &mut rejected, hash));
                         }
-                        HeaderWriteMessage::Reject { hash, rsp_tx } => {
-                            let result = reject_header(&db, &network, &mut rejected, hash);
-                            let tip = result.as_ref().ok().and_then(|cut| cut.tip);
-                            let _ = rsp_tx.send(result);
-                            tip
-                        }
-                        HeaderWriteMessage::Forget { hash } => {
-                            rejected.remove(&hash);
-                            None
-                        }
-                    };
-
-                    if let Some((height, _hash)) = tip {
-                        // Heights fit in an f64 without loss.
-                        metrics::gauge!("state.header_chain.tip.height").set(f64::from(height.0));
+                        Ok(HeaderWriteMessage::Forget { hash }) => rejected.remove(&hash),
+                        Err(mpsc::RecvTimeoutError::Timeout) => collect_stale_headers(&db),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
             })
@@ -463,38 +427,22 @@ pub(crate) fn drop_headers_off_the_checkpoints(db: &ZebraDb, network: &Network) 
         if height <= finalized_tip {
             continue;
         }
-        if height > header_tip {
-            if last_match < header_tip {
-                let Ok(from) = last_match.next() else {
-                    return;
-                };
-                tracing::info!(
-                    checkpoint = ?height,
-                    "stored headers stop below a checkpoint: dropping the headers above the last match"
-                );
-                let mut batch = DiskWriteBatch::new();
-                batch.prepare_header_chain_truncate(db, from);
-                db.write_batch(batch)
-                    .expect("unexpected rocksdb error while deleting headers below a checkpoint");
-            }
-            return;
-        }
-        if db.header_chain_hash(height) == Some(hash) {
+        if height <= header_tip && db.header_chain_hash(height) == Some(hash) {
             last_match = height;
             continue;
         }
 
-        let Ok(from) = last_match.next() else {
-            return;
-        };
-        tracing::info!(
-            checkpoint = ?height,
-            "stored headers don't match a checkpoint: dropping the headers above the last match"
-        );
-        let mut batch = DiskWriteBatch::new();
-        batch.prepare_header_chain_truncate(db, from);
-        db.write_batch(batch)
-            .expect("unexpected rocksdb error while deleting headers off the checkpoints");
+        // The stored headers have another hash at this checkpoint, or stop below it.
+        if let Some(from) = last_match.next().ok().filter(|_| last_match < header_tip) {
+            tracing::info!(
+                checkpoint = ?height,
+                "stored headers don't reach or match a checkpoint: dropping the headers above the last match"
+            );
+            let mut batch = DiskWriteBatch::new();
+            batch.prepare_header_chain_truncate(db, from);
+            db.write_batch(batch)
+                .expect("unexpected rocksdb error while deleting headers off the checkpoints");
+        }
         return;
     }
 }
@@ -527,8 +475,7 @@ pub(crate) fn reject_header(
     network: &Network,
     rejected: &mut RejectedHeaders,
     hash: block::Hash,
-) -> Result<HeaderRejected, RejectHeaderError> {
-    // The tip in the response must be on the finalized chain.
+) -> Result<(), RejectHeaderError> {
     collect_stale_headers(db);
 
     // Header sync may not have reached the checkpoint with this hash yet.
@@ -565,16 +512,15 @@ pub(crate) fn reject_header(
             .expect("unexpected rocksdb error while deleting rejected headers");
     }
 
-    let tip = db.header_chain_tip();
     tracing::info!(
         ?hash,
         ?height,
         removed,
-        ?tip,
+        tip = ?db.header_chain_tip(),
         "rejected a header, because its block is invalid"
     );
 
-    Ok(HeaderRejected { tip, removed })
+    Ok(())
 }
 
 /// Checks `headers` and stores them on the header chain of `db`, up to the
@@ -731,22 +677,8 @@ pub(crate) fn commit_headers(
         // The fork and the stored headers are compared up to the lookahead
         // limit, the same heights, so two chains that both cross it can't
         // replace each other in turn. The stored chain wins ties.
-        let new_work: u128 = new_headers
-            .iter()
-            .map(|header| header_work(header))
-            .fold(0, u128::saturating_add);
-
-        // Stop reading stored headers once they have at least the fork's work.
-        // Headers above the limit don't count: a Zebra version with a higher
-        // last checkpoint can have stored some.
-        let mut stored_work: u128 = 0;
-        for height in first_height.0..=tip.0 .0.min(limit.0) {
-            if let Some(header) = db.any_header(Height(height)) {
-                stored_work = stored_work.saturating_add(header_work(&header));
-            }
-            if stored_work >= new_work {
-                return Err(CommitHeadersError::LessWork { fork_parent });
-            }
+        if !has_more_work(db, new_headers, first_height.0..=tip.0 .0.min(limit.0)) {
+            return Err(CommitHeadersError::LessWork { fork_parent });
         }
 
         tracing::info!(
@@ -834,6 +766,33 @@ fn check_contexts(
     }
 
     Ok(())
+}
+
+/// Returns whether `new_headers` have more work than the stored headers of `db` at `heights`.
+fn has_more_work(
+    db: &ZebraDb,
+    new_headers: &[Arc<block::Header>],
+    heights: std::ops::RangeInclusive<u32>,
+) -> bool {
+    let new_work: u128 = new_headers
+        .iter()
+        .map(|header| header_work(header))
+        .fold(0, u128::saturating_add);
+
+    // Stop reading stored headers once they have at least the new headers' work.
+    // Headers above the limit don't count: a Zebra version with a higher
+    // last checkpoint can have stored some.
+    let mut stored_work: u128 = 0;
+    for height in heights {
+        if let Some(header) = db.any_header(Height(height)) {
+            stored_work = stored_work.saturating_add(header_work(&header));
+        }
+        if stored_work >= new_work {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// The height `offset + 1` above `parent`.

@@ -1,20 +1,13 @@
 //! Hands blocks to the block verifier, and reads its answers.
 
-use std::sync::Arc;
-
-use zebra_chain::block::{self, Block};
-use zebra_consensus::{Request, RouterError};
+use zebra_chain::block;
+use zebra_consensus::RouterError;
 
 use super::pipeline::Answer;
 use crate::BoxError;
 
 #[cfg(test)]
 mod tests;
-
-/// The verifier request that checks and commits `block`.
-pub fn commit_request(block: Arc<Block>) -> Request {
-    Request::Commit(block)
-}
 
 /// What the verifier's answer means for the pipeline.
 pub fn classify(result: &Result<block::Hash, BoxError>) -> Answer {

@@ -16,11 +16,11 @@ use crate::BoxError;
 #[cfg(test)]
 mod tests;
 
-/// Items that a peer sent, and the peer, if it is known.
+/// Blocks that a peer sent, and the peer, if it is known.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Got<T, S> {
-    /// The items.
-    pub items: Vec<T>,
+pub struct Got<S> {
+    /// The blocks.
+    pub items: Vec<Arc<Block>>,
     /// The peer.
     pub from: Option<S>,
 }
@@ -40,7 +40,7 @@ pub trait SyncNet: Clone + Send + 'static {
         &self,
         locator: Vec<block::Hash>,
         stop: Option<block::Hash>,
-    ) -> BoxFuture<'static, Result<Got<Arc<block::Header>, Self::Sender>, BoxError>>;
+    ) -> BoxFuture<'static, Result<Vec<Arc<block::Header>>, BoxError>>;
 
     /// Asks one peer for the blocks with these hashes, if possible not one in `avoid`.
     ///
@@ -49,7 +49,7 @@ pub trait SyncNet: Clone + Send + 'static {
         &self,
         hashes: Arc<[block::Hash]>,
         avoid: Vec<Self::Sender>,
-    ) -> BoxFuture<'static, Result<Got<Arc<Block>, Self::Sender>, BoxError>>;
+    ) -> BoxFuture<'static, Result<Got<Self::Sender>, BoxError>>;
 
     /// Reports that `sender` sent a forged body.
     fn blame(&self, sender: Self::Sender);
@@ -131,7 +131,7 @@ where
         &self,
         locator: Vec<block::Hash>,
         stop: Option<block::Hash>,
-    ) -> BoxFuture<'static, Result<Got<Arc<block::Header>, Self::Sender>, BoxError>> {
+    ) -> BoxFuture<'static, Result<Vec<Arc<block::Header>>, BoxError>> {
         let call = self.call(
             zn::Request::FindHeaders {
                 known_blocks: locator,
@@ -142,11 +142,9 @@ where
 
         Box::pin(async move {
             match call.await? {
-                zn::Response::BlockHeaders(headers) => Ok(Got {
-                    items: headers.into_iter().map(|counted| counted.header).collect(),
-                    // The answer doesn't say which peer it is from.
-                    from: None,
-                }),
+                zn::Response::BlockHeaders(headers) => {
+                    Ok(headers.into_iter().map(|counted| counted.header).collect())
+                }
                 response => Err(format!("unexpected answer to FindHeaders: {response}").into()),
             }
         })
@@ -156,7 +154,7 @@ where
         &self,
         hashes: Arc<[block::Hash]>,
         _avoid: Vec<Self::Sender>,
-    ) -> BoxFuture<'static, Result<Got<Arc<Block>, Self::Sender>, BoxError>> {
+    ) -> BoxFuture<'static, Result<Got<Self::Sender>, BoxError>> {
         let request = match &hashes[..] {
             // Waits for a peer that might have the block. The other request only waits for a peer.
             [hash] => zn::Request::BlockDownload {

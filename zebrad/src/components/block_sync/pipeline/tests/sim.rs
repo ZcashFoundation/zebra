@@ -236,7 +236,7 @@ enum Pending {
     Answer {
         number: u64,
         height: u32,
-        answer: Ans,
+        answer: VerifierAnswer,
     },
     Checked {
         height: u32,
@@ -251,7 +251,7 @@ enum Pending {
 
 /// The verifier's answer, before it is given to the pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ans {
+enum VerifierAnswer {
     Committed,
     Duplicate,
     WrongAuthData,
@@ -606,7 +606,7 @@ impl Sim {
                             self.pending.push(Pending::Answer {
                                 number,
                                 height,
-                                answer: Ans::Duplicate,
+                                answer: VerifierAnswer::Duplicate,
                             });
                         }
                         self.commit_in_state(height);
@@ -808,12 +808,15 @@ impl Sim {
                 height,
                 answer,
             } => {
-                if answer == Ans::Committed {
+                if answer == VerifierAnswer::Committed {
                     self.told_committed(height..height + 1);
                 }
                 let known = &mut self.known[height as usize];
-                if answer != Ans::Committed && known.latest == Some(number) && !known.committed {
-                    if answer == Ans::Duplicate {
+                if answer != VerifierAnswer::Committed
+                    && known.latest == Some(number)
+                    && !known.committed
+                {
+                    if answer == VerifierAnswer::Duplicate {
                         known.latest_duplicate = true;
                     } else {
                         known.latest_failed = true;
@@ -822,7 +825,7 @@ impl Sim {
                             body.1 = false;
                         }
                     }
-                    if answer == Ans::WrongAuthData {
+                    if answer == VerifierAnswer::WrongAuthData {
                         if let Some((_, Some(body))) = self.attempts.get(&number).copied() {
                             self.lied(height, body.peer);
                         }
@@ -832,10 +835,10 @@ impl Sim {
                     "-> answer to attempt {number} at {height}: {answer:?}"
                 ));
                 let answer = match answer {
-                    Ans::Committed => Answer::Committed,
-                    Ans::Duplicate => Answer::Duplicate,
-                    Ans::WrongAuthData => Answer::WrongAuthData,
-                    Ans::Failed => Answer::Failed,
+                    VerifierAnswer::Committed => Answer::Committed,
+                    VerifierAnswer::Duplicate => Answer::Duplicate,
+                    VerifierAnswer::WrongAuthData => Answer::WrongAuthData,
+                    VerifierAnswer::Failed => Answer::Failed,
                 };
                 self.pipeline.answered(
                     Attempt {
@@ -918,18 +921,18 @@ impl Sim {
                 if let Some(copy) = self.other_copies.get_mut(&height) {
                     copy.1 = true;
                 }
-                Ans::Duplicate
+                VerifierAnswer::Duplicate
             } else if height <= self.tip {
-                Ans::Duplicate
+                VerifierAnswer::Duplicate
             } else if height == self.tip + 1 {
                 if tampered {
-                    Ans::WrongAuthData
+                    VerifierAnswer::WrongAuthData
                 } else {
                     self.commit_in_state(height);
-                    Ans::Committed
+                    VerifierAnswer::Committed
                 }
             } else {
-                Ans::Failed
+                VerifierAnswer::Failed
             };
             self.pending.push(Pending::Answer {
                 number,
@@ -944,7 +947,7 @@ impl Sim {
             self.pending.push(Pending::Answer {
                 number,
                 height,
-                answer: Ans::Duplicate,
+                answer: VerifierAnswer::Duplicate,
             });
             return;
         }
@@ -953,16 +956,16 @@ impl Sim {
             self.pending.push(Pending::Answer {
                 number,
                 height,
-                answer: Ans::Duplicate,
+                answer: VerifierAnswer::Duplicate,
             });
             return;
         }
         if let Some((older, _)) = self.verifier.queue.insert(height, (number, tampered)) {
             // A newer copy replaces the older one, and the older caller gets an error.
             let answer = if older % 2 == 0 {
-                Ans::Failed
+                VerifierAnswer::Failed
             } else {
-                Ans::Duplicate
+                VerifierAnswer::Duplicate
             };
             self.pending.push(Pending::Answer {
                 number: older,
@@ -994,14 +997,14 @@ impl Sim {
                     self.pending.push(Pending::Answer {
                         number,
                         height,
-                        answer: Ans::WrongAuthData,
+                        answer: VerifierAnswer::WrongAuthData,
                     });
                     for later in height + 1..=end {
                         if let Some((number, _)) = self.verifier.queue.remove(&later) {
                             self.pending.push(Pending::Answer {
                                 number,
                                 height: later,
-                                answer: Ans::Failed,
+                                answer: VerifierAnswer::Failed,
                             });
                         }
                     }
@@ -1014,7 +1017,7 @@ impl Sim {
                 self.pending.push(Pending::Answer {
                     number,
                     height,
-                    answer: Ans::Committed,
+                    answer: VerifierAnswer::Committed,
                 });
             }
             self.log(format!("   the verifier commits {first} to {end}"));

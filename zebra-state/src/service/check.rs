@@ -143,7 +143,7 @@ pub(crate) fn block_is_valid_for_recent_chain(
 ///
 /// This is the same rule [`block_is_valid_for_recent_chain`] applies to a
 /// block, for headers that arrive before their bodies.
-pub fn check_header_context(
+pub(crate) fn check_header_context(
     context: &[Arc<block::Header>],
     header: &block::Header,
     height: block::Height,
