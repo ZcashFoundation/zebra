@@ -89,7 +89,7 @@ impl SyncNet for TestNet {
         &self,
         locator: Vec<block::Hash>,
         stop: Option<block::Hash>,
-    ) -> BoxFuture<'static, Result<Got<Arc<block::Header>, usize>, BoxError>> {
+    ) -> BoxFuture<'static, Result<Vec<Arc<block::Header>>, BoxError>> {
         let known = locator
             .iter()
             .find_map(|hash| self.chain.iter().position(|block| block.hash() == *hash))
@@ -102,14 +102,14 @@ impl SyncNet for TestNet {
             }
         }
 
-        async move { Ok(Got { items, from: None }) }.boxed()
+        async move { Ok(items) }.boxed()
     }
 
     fn blocks(
         &self,
         hashes: Arc<[block::Hash]>,
         _avoid: Vec<usize>,
-    ) -> BoxFuture<'static, Result<Got<Arc<Block>, usize>, BoxError>> {
+    ) -> BoxFuture<'static, Result<Got<usize>, BoxError>> {
         let call = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The receiver is only dropped at the end of a test.
         let _ = self.calls.send(hashes.to_vec());

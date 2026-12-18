@@ -31,7 +31,7 @@ impl SyncNet for OneAnswer {
         &self,
         _locator: Vec<block::Hash>,
         _stop: Option<block::Hash>,
-    ) -> BoxFuture<'static, Result<Got<Arc<block::Header>, Self::Sender>, BoxError>> {
+    ) -> BoxFuture<'static, Result<Vec<Arc<block::Header>>, BoxError>> {
         unreachable!("the fetcher only asks for blocks")
     }
 
@@ -39,7 +39,7 @@ impl SyncNet for OneAnswer {
         &self,
         _hashes: Arc<[block::Hash]>,
         _avoid: Vec<Self::Sender>,
-    ) -> BoxFuture<'static, Result<Got<Arc<Block>, Self::Sender>, BoxError>> {
+    ) -> BoxFuture<'static, Result<Got<Self::Sender>, BoxError>> {
         let answer = self
             .0
             .clone()

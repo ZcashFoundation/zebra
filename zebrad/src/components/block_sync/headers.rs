@@ -862,10 +862,7 @@ async fn request_headers(
     // when this future is dropped.
     let mut call = JoinSet::new();
     let request = net.headers(known_blocks, stop);
-    call.spawn(async move {
-        let got = request.await.map_err(|error| eyre!(error))?;
-        Ok(got.items)
-    });
+    call.spawn(async move { request.await.map_err(|error| eyre!(error)) });
 
     match call.join_next().await {
         Some(Ok(answer)) => answer,
