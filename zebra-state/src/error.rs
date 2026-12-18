@@ -124,8 +124,8 @@ pub enum StateInitError {
     #[error(
         "cannot open read-only state: the database at {path:?} is missing the column families \
          {missing:?}. \
-         Hint: start a Zebra node that uses the same or a later state version on that database, \
-         and try again once it has opened it"
+         Hint: start a Zebra node on that database, with the same major state version and at least \
+         as new as this program, and try again once it has opened it"
     )]
     ReadOnlyMissingColumnFamilies {
         /// The path of the database.

@@ -1,4 +1,4 @@
 project: zebrad
-kind: Fixed
+kind: Changed
 body: "`zebrad tip-height` and `zebrad copy-state` now report an error, instead of panicking, when the state database is missing column families. Builds with the `indexer` feature also report an error when the database has no spending transaction index."
 time: 2026-12-18T19:00:00.000000000Z

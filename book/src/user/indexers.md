@@ -35,6 +35,9 @@ compile `zebrad` with the `indexer` Cargo feature:
 cargo install --features="default-release-binaries indexer" --locked --git https://github.com/ZcashFoundation/zebra zebrad
 ```
 
+Programs that read the database with `zebra-state`'s `indexer` feature get an
+error when they open a database without this index.
+
 Official Zebra release binaries and published Docker images do not enable the
 `indexer` feature. For custom Docker builds, pass
 `--build-arg FEATURES="default-release-binaries indexer"` as described in
