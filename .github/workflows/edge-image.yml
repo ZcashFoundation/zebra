@@ -1,0 +1,139 @@
+# Publish the tip of `main` as a release image in the GitHub Container Registry, so the team
+# can deploy or test it at any time. It never goes to Docker Hub.
+#
+# Every push to `main` publishes `zebra:sha-<short sha>`. `zebra:edge` follows the tip of
+# `main`: a run whose commit is no longer the tip, such as a re-run of an old one, leaves it
+# alone. See book/src/dev/continuous-delivery.md#edge-image.
+name: Edge image
+
+# No `paths` filter or concurrency group: every merge gets its own image.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/zcashfoundation/zebra
+
+jobs:
+  build:
+    name: Build image (${{ matrix.arch }})
+    # `github.sha` is the commit to build, so a manual run must start from `main`.
+    if: github.repository == 'ZcashFoundation/zebra' && github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: DOCKER_BUILD_RUNNER_AMD64
+            default_runner: ubuntu-26.04
+          - arch: arm64
+            runner: DOCKER_BUILD_RUNNER_ARM64
+            default_runner: ubuntu-24.04-arm
+    runs-on: ${{ vars[matrix.runner] || matrix.default_runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write # push the image
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set source metadata
+        run: |
+          echo "SHORT_SHA=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
+
+      # The `source` label links the package to this repository.
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf #v6.0.0
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 #v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd #v4.0.0
+
+      # Pushed by digest only. The `publish` job tags both platforms as one image.
+      - name: Build & push
+        id: build
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f #v7.1.0
+        with:
+          platforms: linux/${{ matrix.arch }}
+          target: runtime
+          context: .
+          file: docker/Dockerfile
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            SHORT_SHA=${{ env.SHORT_SHA }}
+            FEATURES=${{ vars.RUST_PROD_FEATURES }}
+            SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a #v7.0.1
+        with:
+          name: edge-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Tag multi-arch image
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write # push the tags
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c #v8.0.1
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: edge-digest-*
+          merge-multiple: true
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 #v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Tag image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAGS=(--tag "${IMAGE}:sha-${GITHUB_SHA:0:7}")
+
+          # Checked just before tagging, so a slower build or a re-run of an older commit
+          # can't move `edge` backwards.
+          TIP=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')
+          if [ "${TIP}" = "${GITHUB_SHA}" ]; then
+            TAGS+=(--tag "${IMAGE}:edge")
+          else
+            echo "::notice::main is now at ${TIP}, so this build doesn't move the edge tag"
+          fi
+
+          SOURCES=()
+          for DIGEST in "${RUNNER_TEMP}"/digests/*; do
+            SOURCES+=("${IMAGE}@sha256:${DIGEST##*/}")
+          done
+
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
