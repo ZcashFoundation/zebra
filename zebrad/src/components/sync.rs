@@ -976,20 +976,17 @@ where
         let mut response_candidates = Vec::with_capacity(FANOUT);
         let mut peer_hashes = VecDeque::new();
         while let Some(res) = requests.next().await {
-            match res
-                .unwrap_or_else(|e @ JoinError { .. }| {
-                    if e.is_panic() {
-                        panic!("panic in obtain tips task: {e:?}");
-                    } else {
-                        info!(
-                            "task error during obtain tips task: {e:?},\
+            match res.unwrap_or_else(|e @ JoinError { .. }| {
+                if e.is_panic() {
+                    panic!("panic in obtain tips task: {e:?}");
+                } else {
+                    info!(
+                        "task error during obtain tips task: {e:?},\
                      is Zebra shutting down?"
-                        );
-                        Err(e.into())
-                    }
-                })
-                .map_err::<Report, _>(|e| eyre!(e))
-            {
+                    );
+                    Err(e.into())
+                }
+            }) {
                 Ok(zn::Response::BlockHashes(hashes)) => {
                     trace!(?hashes);
 
@@ -1039,7 +1036,8 @@ where
                 }
                 Ok(_) => unreachable!("network returned wrong response"),
                 // We ignore this error because we made multiple fanout requests.
-                Err(e) => debug!(?e),
+                // Peers send nothing when they have no new hashes, so timeouts are expected at the tip.
+                Err(error) => debug!(%error, "tip request failed"),
             }
         }
 
@@ -1150,10 +1148,7 @@ where
                     )));
                 }
                 while let Some(res) = responses.next().await {
-                    match res
-                        .expect("panic in spawned extend tips request")
-                        .map_err::<Report, _>(|e| eyre!(e))
-                    {
+                    match res.expect("panic in spawned extend tips request") {
                         Ok(zn::Response::BlockHashes(hashes)) => {
                             debug!(first = ?hashes.first(), len = ?hashes.len());
                             trace!(?hashes);
@@ -1250,7 +1245,8 @@ where
                         }
                         Ok(_) => unreachable!("network returned wrong response"),
                         // We ignore this error because we made multiple fanout requests.
-                        Err(e) => debug!(?e),
+                        // Peers send nothing when they have no new hashes, so timeouts are expected at the tip.
+                        Err(error) => debug!(%error, "tip request failed"),
                     }
                 }
                 if answered {
