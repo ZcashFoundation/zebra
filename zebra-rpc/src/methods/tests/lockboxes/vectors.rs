@@ -173,7 +173,7 @@ async fn block_subsidy_reports_fdldf_at_the_handoff() {
                 (0, deferred + grants)
             }
             _ => {
-                assert!(json.get("lockboxstreams").is_none());
+                assert_eq!(json["lockboxstreams"], json!([]));
                 assert_eq!(json["fundingstreams"], json!([]));
 
                 (0, 0)
