@@ -35,4 +35,5 @@ where
     C: AsRef<Chain>,
 {
     best_chain_tx_ids(latest_chain, db, &keys, query_height_range, max_entries)
+        .map(|(tx_ids, _tip)| tx_ids)
 }
