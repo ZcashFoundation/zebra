@@ -183,6 +183,18 @@ impl CommitBlockError {
         }
     }
 
+    /// Returns `true` if this node can't accept the block, whoever sends it.
+    ///
+    /// See [`ValidateContextError::rejects_block()`].
+    pub fn rejects_block(&self) -> bool {
+        match self {
+            CommitBlockError::ValidateContextError(err) => err.rejects_block(),
+            CommitBlockError::Duplicate { .. }
+            | CommitBlockError::WriteTaskExited
+            | CommitBlockError::OrphanQueueFull => false,
+        }
+    }
+
     /// Returns a suggested misbehaviour score increment for a certain error.
     ///
     /// Consensus-invalid subsidies and authorizing-data commitments score 100.
@@ -684,6 +696,67 @@ impl ValidateContextError {
         )
     }
 
+    /// Returns `true` if this node can't accept the block, whoever sends it: the block breaks a
+    /// consensus rule, by itself or on its chain, or the operator invalidated it.
+    ///
+    /// This isn't the same as [`Self::misbehavior_score()`], which says whether to punish the peer
+    /// that sent the block. A peer can't always know that a block is invalid.
+    ///
+    /// Returns `false` if another copy of the block, or the same block later, can still be valid.
+    /// A new kind of error must be added here, so there is no wildcard.
+    pub fn rejects_block(&self) -> bool {
+        match self {
+            ValidateContextError::BlockPreviouslyInvalidated { .. }
+            // The block's height isn't the one after its parent's.
+            | ValidateContextError::NonSequentialBlock { .. }
+            | ValidateContextError::NonSequentialFinalizedChild { .. }
+            | ValidateContextError::TimeTooEarly { .. }
+            | ValidateContextError::TimeTooLate { .. }
+            | ValidateContextError::InvalidDifficultyThreshold { .. }
+            | ValidateContextError::DuplicateTransparentSpend { .. }
+            // The state has all of the block's ancestors when it looks for the output, so the
+            // output was spent before, or never existed.
+            | ValidateContextError::MissingTransparentOutput { .. }
+            | ValidateContextError::EarlyTransparentSpend { .. }
+            | ValidateContextError::TransparentSpendKindMismatch { .. }
+            | ValidateContextError::UnshieldedTransparentCoinbaseSpend { .. }
+            | ValidateContextError::ImmatureTransparentCoinbaseSpend { .. }
+            | ValidateContextError::DuplicateSproutNullifier { .. }
+            | ValidateContextError::DuplicateSaplingNullifier { .. }
+            | ValidateContextError::DuplicateOrchardNullifier { .. }
+            | ValidateContextError::DuplicateIronwoodNullifier { .. }
+            | ValidateContextError::NegativeRemainingTransactionValue { .. }
+            | ValidateContextError::CalculateRemainingTransactionValue { .. }
+            | ValidateContextError::CalculateTransactionValueBalances { .. }
+            | ValidateContextError::CalculateBlockChainValueChange { .. }
+            | ValidateContextError::AddValuePool { .. }
+            | ValidateContextError::InvalidSubsidy { .. }
+            | ValidateContextError::NoteCommitmentTreeError(_)
+            | ValidateContextError::UnknownSproutAnchor { .. }
+            | ValidateContextError::UnknownSaplingAnchor { .. }
+            | ValidateContextError::UnknownOrchardAnchor { .. }
+            | ValidateContextError::UnknownIronwoodAnchor { .. } => true,
+
+            ValidateContextError::InvalidBlockCommitment(err) => match err {
+                // The body was changed, so the header's real body can still be valid.
+                block::CommitmentError::InvalidChainHistoryBlockTxAuthCommitment { .. } => false,
+                block::CommitmentError::InvalidFinalSaplingRoot { .. }
+                | block::CommitmentError::InvalidChainHistoryActivationReserved { .. }
+                | block::CommitmentError::InvalidChainHistoryRoot { .. }
+                | block::CommitmentError::MissingBlockHeight { .. }
+                | block::CommitmentError::InvalidSapingRootBytes => true,
+            },
+
+            // The state doesn't have the parent, or it is too far below the finalized tip to fork.
+            ValidateContextError::NotReadyToBeCommitted
+            | ValidateContextError::OrphanedBlock { .. }
+            // An ancestor was rejected, not this block.
+            | ValidateContextError::AncestorRejected { .. }
+            // The state couldn't build its own tree.
+            | ValidateContextError::HistoryTreeError(_) => false,
+        }
+    }
+
     /// Wraps `self`, the error of a rejected ancestor block, into the error for one of
     /// its descendants, so the descendant carries neither the ancestor's misbehaviour
     /// score nor its classification.
@@ -800,6 +873,57 @@ mod tests {
             ),
         ));
         assert_eq!(auth_commitment_err.misbehavior_score(), 100);
+    }
+
+    /// A block can be unacceptable although its sender isn't punished, and the other way around.
+    #[test]
+    fn rejected_blocks_are_not_scored_by_the_same_rule() {
+        let context = |error| CommitBlockError::ValidateContextError(Box::new(error));
+        let invalidated = ValidateContextError::BlockPreviouslyInvalidated {
+            block_hash: block::Hash([1; 32]),
+        };
+        let wrong_auth_data = ValidateContextError::InvalidBlockCommitment(
+            block::CommitmentError::InvalidChainHistoryBlockTxAuthCommitment {
+                expected: [1; 32],
+                actual: [2; 32],
+            },
+        );
+
+        for (error, rejects_block, score) in [
+            (context(invalidated.clone()), true, 0),
+            (
+                context(ValidateContextError::DuplicateTransparentSpend {
+                    outpoint: transparent::OutPoint {
+                        hash: transaction::Hash([1; 32]),
+                        index: 0,
+                    },
+                    location: "the same block",
+                }),
+                true,
+                0,
+            ),
+            (context(wrong_auth_data), false, 100),
+            (
+                context(invalidated.for_descendant(block::Hash([1; 32]))),
+                false,
+                0,
+            ),
+            (
+                context(ValidateContextError::NotReadyToBeCommitted),
+                false,
+                0,
+            ),
+            (
+                CommitBlockError::new_duplicate(None, KnownBlock::BestChain),
+                false,
+                0,
+            ),
+            (CommitBlockError::OrphanQueueFull, false, 0),
+            (CommitBlockError::WriteTaskExited, false, 0),
+        ] {
+            assert_eq!(error.rejects_block(), rejects_block, "{error:?}");
+            assert_eq!(error.misbehavior_score(), score, "{error:?}");
+        }
     }
 
     /// The state rejects queued descendants along with a failed block, but the peers that

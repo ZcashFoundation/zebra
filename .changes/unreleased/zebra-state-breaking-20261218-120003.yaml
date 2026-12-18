@@ -1,0 +1,4 @@
+project: zebra-state
+kind: breaking
+body: 'Added the variants `CheckParentBlockCommitments` to `ReadRequest` and `ParentBlockCommitments` to `ReadResponse`. Exhaustive matches on these enums must handle the new variants.'
+time: 2026-12-18T12:00:03Z

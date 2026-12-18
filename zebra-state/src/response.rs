@@ -755,11 +755,34 @@ pub enum ReadResponse {
     /// Successful response to [`ReadRequest::CheckBestTipBlockCommitments`].
     ValidBestTipBlockCommitments,
 
+    /// Response to [`ReadRequest::CheckParentBlockCommitments`].
+    ParentBlockCommitments(BlockCommitments),
+
     /// Response to [`ReadRequest::NonFinalizedBlocksListener`]
     NonFinalizedBlocksListener(NonFinalizedBlocksListener),
 
     /// Response to [`ReadRequest::IsTransparentOutputSpent`]
     IsTransparentOutputSpent(bool),
+}
+
+/// Whether a header commits to its block and to the chain below it, as the answer to
+/// [`ReadRequest::CheckParentBlockCommitments`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BlockCommitments {
+    /// The header commits to the chain below it, and to the block's authorizing data.
+    Valid,
+
+    /// The header commits to something else. With the header of a valid block, this means that the
+    /// authorizing data isn't the block's.
+    Mismatch,
+
+    /// The state has no block at the height below with the hash of the header's parent.
+    ///
+    /// This also covers a parent below the finalized tip, because no block can be added there.
+    ParentUnknown,
+
+    /// The header is from before NU5, so it doesn't commit to authorizing data.
+    BeforeNu5,
 }
 
 /// A structure with the information needed from the state to build a `getblocktemplate` RPC response.
@@ -891,7 +914,8 @@ impl TryFrom<ReadResponse> for Response {
             ReadResponse::SolutionRate(_)
             | ReadResponse::TipBlockSize(_)
             | ReadResponse::ValidBestTipHeader
-            | ReadResponse::ValidBestTipBlockCommitments => {
+            | ReadResponse::ValidBestTipBlockCommitments
+            | ReadResponse::ParentBlockCommitments(_) => {
                 Err("there is no corresponding Response for this ReadResponse")
             }
         }

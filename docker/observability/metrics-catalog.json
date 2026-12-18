@@ -2406,6 +2406,32 @@
       }
     },
     {
+      "name": "sync.waiting_for_peers.seconds",
+      "kind": "gauge",
+      "unit": "seconds",
+      "description": "Time since the block sync engine's last commit, while it waits for a peer to send the next block.",
+      "labels": [],
+      "prometheus": {
+        "type": "gauge",
+        "series": [
+          "sync_waiting_for_peers_seconds"
+        ]
+      }
+    },
+    {
+      "name": "sync.waiting_for_verifier.seconds",
+      "kind": "gauge",
+      "unit": "seconds",
+      "description": "Time since the block sync engine's last commit, while it waits for the verifier or the state to commit the next block.",
+      "labels": [],
+      "prometheus": {
+        "type": "gauge",
+        "series": [
+          "sync_waiting_for_verifier_seconds"
+        ]
+      }
+    },
+    {
       "name": "zcash.chain.tip.block_delay_seconds",
       "kind": "histogram",
       "unit": "seconds",

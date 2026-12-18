@@ -5,7 +5,10 @@ use tower::ServiceExt;
 
 use zebra_chain::{
     block::{genesis::regtest_genesis_block, Block, Height},
-    parameters::{testnet::ConfiguredActivationHeights, Network},
+    parameters::{
+        testnet::{ConfiguredActivationHeights, ConfiguredCheckpoints, RegtestParameters},
+        Network,
+    },
     serialization::ZcashSerialize as _,
     transparent,
 };
@@ -230,7 +233,7 @@ async fn getblocktemplate_long_poll_returns_submit_old_false_on_new_tip() -> Res
 /// The longest that the block verifier can take to answer in the tests that call it directly.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Extra coinbase data the same-hash forging helper edits.
+/// Extra coinbase data for the blocks that the same-hash forging helper edits.
 const FORGED_BODY_EXTRA_COINBASE_DATA: &str = "zebra-chain-stall-poc";
 
 /// Returns a copy of `block` whose authorizing data differs, but whose header hash does not.
@@ -259,13 +262,9 @@ fn forge_authorizing_data(block: &Block) -> Block {
     else {
         panic!("the first coinbase transaction input must be a coinbase input");
     };
-    assert!(
-        data.ends_with(FORGED_BODY_EXTRA_COINBASE_DATA.as_bytes()),
-        "the coinbase transaction must contain the configured extra data"
-    );
     *data
         .last_mut()
-        .expect("configured extra coinbase data is non-empty") = b'a';
+        .expect("the miner puts extra data in the coinbase transaction") ^= 1;
     *coinbase = coinbase.clone().with_transparent_inputs(inputs);
 
     assert_eq!(
@@ -1754,4 +1753,153 @@ async fn precious_block_rpc_finds_known_blocks_and_rejects_unknown_blocks() -> R
     assert_eq!(response["error"]["message"], "Block not found");
 
     kill_and_assert_stopped(child)
+}
+
+/// The commitment read answers for the chain of the block's parent: the best chain's tip, a side
+/// chain, or the finalized tip. It says when the parent is unknown, when the block is from
+/// before NU5, and when the authorizing data is not the block's.
+#[tokio::test(flavor = "multi_thread")]
+async fn commitment_read_answers_for_the_parents_chain() -> Result<()> {
+    const NU5: u32 = 3;
+    const LAST_CHECKPOINT: u32 = 4;
+    const FORK: u32 = 5;
+
+    let _init_guard = zebra_test::init();
+
+    let activation_heights = ConfiguredActivationHeights {
+        canopy: Some(1),
+        nu5: Some(NU5),
+        ..Default::default()
+    };
+    let miner = Miner::start(&Network::new_regtest(activation_heights.into())).await?;
+    let old = miner.mine(FORK + 2).await?;
+    miner.rewind(FORK).await?;
+    let new = miner.mine(3).await?;
+    miner.stop()?;
+    assert_ne!(old[FORK as usize + 1].hash(), new[FORK as usize + 1].hash());
+
+    let network = Network::new_regtest(RegtestParameters {
+        activation_heights,
+        checkpoints: Some(ConfiguredCheckpoints::HeightsAndHashes(
+            [0, LAST_CHECKPOINT]
+                .map(|height| (Height(height), old[height as usize].hash()))
+                .to_vec(),
+        )),
+        ..Default::default()
+    });
+    let (state, read_state, _chain_tip, _chain_tip_change) =
+        zebra_state::init_test_services(&network).await;
+    let (verifier, _tx_verifier, _task_handles, _max_checkpoint_height) =
+        zebra_consensus::router::init_test(zebra_consensus::Config::default(), &network, state)
+            .await;
+
+    // The old branch up to 6 becomes a side chain; the new branch up to 7 is the best chain.
+    // The block at 7 on the old branch, and at 8 on the new one, are not committed.
+    let committed: Vec<_> = old[..=FORK as usize + 1]
+        .iter()
+        .chain(&new[FORK as usize + 1..=FORK as usize + 2])
+        .cloned()
+        .collect();
+    // The checkpoint verifier answers once a whole checkpoint range has arrived, so that range
+    // is sent at once. The blocks above it are sent in order, once it is on disk.
+    let commit = |block: Arc<Block>| {
+        let height = block.coinbase_height();
+        let commit = tokio::spawn(tokio::time::timeout(
+            COMMIT_TIMEOUT,
+            verifier
+                .clone()
+                .oneshot(zebra_consensus::Request::Commit(block)),
+        ));
+        async move {
+            commit
+                .await?
+                .map_err(|_| eyre!("the block at {height:?} must be answered"))?
+                .map_err(|error| eyre!("the block at {height:?} must commit: {error}"))
+        }
+    };
+    let (checkpointed, above) = committed.split_at(LAST_CHECKPOINT as usize + 1);
+    let range: Vec<_> = checkpointed.iter().cloned().map(commit).collect();
+    for block in range {
+        block.await?;
+    }
+    for block in above {
+        commit(block.clone()).await?;
+    }
+
+    let check = |block: &Arc<Block>, height: u32, auth_data_root| {
+        let read_state = read_state.clone();
+        let header = block.header.clone();
+        async move {
+            let request = zebra_state::ReadRequest::CheckParentBlockCommitments {
+                header,
+                height: Height(height),
+                auth_data_root,
+            };
+            match read_state
+                .oneshot(request)
+                .await
+                .map_err(|error| eyre!(error))?
+            {
+                zebra_state::ReadResponse::ParentBlockCommitments(answer) => Ok(answer),
+                other => Err(eyre!("unexpected response {other:?}")),
+            }
+        }
+    };
+    use zebra_state::BlockCommitments::*;
+
+    let tip_child = &new[FORK as usize + 3];
+    assert_eq!(
+        check(tip_child, FORK + 3, tip_child.auth_data_root()).await?,
+        Valid,
+        "parent is the best chain's tip"
+    );
+    let side_child = &old[FORK as usize + 2];
+    assert_eq!(
+        check(side_child, FORK + 2, side_child.auth_data_root()).await?,
+        Valid,
+        "parent is on a side chain"
+    );
+    let finalized_child = &old[LAST_CHECKPOINT as usize + 1];
+    assert_eq!(
+        check(
+            finalized_child,
+            LAST_CHECKPOINT + 1,
+            finalized_child.auth_data_root()
+        )
+        .await?,
+        Valid,
+        "parent is the finalized tip"
+    );
+
+    let mut orphan = (**tip_child).clone();
+    Arc::make_mut(&mut orphan.header).previous_block_hash = zebra_chain::block::Hash([0xaa; 32]);
+    let orphan = Arc::new(orphan);
+    assert_eq!(
+        check(&orphan, FORK + 3, orphan.auth_data_root()).await?,
+        ParentUnknown,
+        "parent is unknown"
+    );
+
+    let before_nu5 = &old[NU5 as usize - 1];
+    assert_eq!(
+        check(before_nu5, NU5 - 1, before_nu5.auth_data_root()).await?,
+        BeforeNu5,
+        "the block is from before NU5"
+    );
+
+    // Each child, checked with the other branch's authorizing data, or with changed data.
+    let changed = forge_authorizing_data(side_child);
+    assert_eq!(
+        check(side_child, FORK + 2, changed.auth_data_root()).await?,
+        Mismatch,
+        "the authorizing data is not the block's"
+    );
+    let changed = forge_authorizing_data(tip_child);
+    assert_eq!(
+        check(tip_child, FORK + 3, changed.auth_data_root()).await?,
+        Mismatch,
+        "the authorizing data is not the block's"
+    );
+
+    Ok(())
 }

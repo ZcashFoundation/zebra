@@ -605,6 +605,9 @@ pub struct ChainPeer {
     /// The chain that the peer serves.
     chain: watch::Sender<Arc<ServedChain>>,
 
+    /// The peer's faults.
+    faults: watch::Sender<Arc<Vec<PeerFault>>>,
+
     /// Keeps the peer's network tasks running until the peer is dropped.
     _network_handles: (
         zebra_network::NetworkService,
@@ -647,12 +650,13 @@ impl ChainPeer {
         chain: impl IntoIterator<Item = Arc<Block>>,
         faults: impl Into<Vec<PeerFault>>,
     ) -> Result<Self> {
-        let faults = faults.into();
+        let (faults, served_faults) = watch::channel(Arc::new(faults.into()));
         let (chain, served_chain) = watch::channel(Arc::new(served_chain(network, chain)?));
 
         let listen_ip = listen_ip(network);
         let inbound_service = service_fn(move |request: Request| {
             let chain = served_chain.borrow().clone();
+            let faults = served_faults.borrow().clone();
             let response = answer(&chain, &faults, request);
 
             async move { Ok::<_, BoxError>(response) }
@@ -693,6 +697,7 @@ impl ChainPeer {
         Ok(Self {
             listen_addr,
             chain,
+            faults,
             _network_handles: (peer_set, address_book, misbehavior_tx),
             _runtime: runtime,
         })
@@ -706,6 +711,20 @@ impl ChainPeer {
     ) -> Result<()> {
         self.chain
             .send_replace(Arc::new(served_chain(network, chain)?));
+
+        Ok(())
+    }
+
+    /// Makes the peer serve `chain` with `faults` from now on, without announcing it.
+    pub fn serve_with_faults(
+        &self,
+        network: &Network,
+        chain: impl IntoIterator<Item = Arc<Block>>,
+        faults: impl Into<Vec<PeerFault>>,
+    ) -> Result<()> {
+        let chain = served_chain(network, chain)?;
+        self.faults.send_replace(Arc::new(faults.into()));
+        self.chain.send_replace(Arc::new(chain));
 
         Ok(())
     }

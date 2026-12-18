@@ -2000,6 +2000,28 @@ pub enum ReadRequest {
     /// verdict. Success does not imply the block or its transactions are valid.
     CheckBestTipBlockCommitments(Arc<Block>),
 
+    /// Checks that a header commits to the chain below it, and to the authorizing data of its
+    /// block. The block's parent can be on any chain of the state.
+    ///
+    /// Callers must first check the block's proof of work, and that its transactions and height
+    /// match its header. Together with those checks, [`BlockCommitments::Valid`] means that the
+    /// header commits to the whole block. It doesn't mean that the block is valid.
+    ///
+    /// Returns [`ReadResponse::ParentBlockCommitments`] with a [`BlockCommitments`], without
+    /// caching it.
+    ///
+    /// [`BlockCommitments`]: crate::BlockCommitments
+    /// [`BlockCommitments::Valid`]: crate::BlockCommitments::Valid
+    CheckParentBlockCommitments {
+        /// The block's header.
+        header: Arc<block::Header>,
+        /// The block's height.
+        height: block::Height,
+        /// The root of the block's authorizing data, see
+        /// [`Block::auth_data_root`](zebra_chain::block::Block::auth_data_root).
+        auth_data_root: block::merkle::AuthDataRoot,
+    },
+
     /// Returns [`ReadResponse::NonFinalizedBlocksListener`] with a channel receiver
     /// allowing the caller to listen for new blocks in the non-finalized state.
     NonFinalizedBlocksListener {
@@ -2079,6 +2101,7 @@ impl ReadRequest {
             ReadRequest::TipBlockSize => "tip_block_size",
             ReadRequest::CheckBestTipHeader { .. } => "check_best_tip_header",
             ReadRequest::CheckBestTipBlockCommitments(_) => "check_best_tip_block_commitments",
+            ReadRequest::CheckParentBlockCommitments { .. } => "check_parent_block_commitments",
             ReadRequest::NonFinalizedBlocksListener { .. } => "non_finalized_blocks_listener",
             ReadRequest::IsTransparentOutputSpent(_) => "is_transparent_output_spent",
         }

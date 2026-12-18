@@ -182,6 +182,17 @@ impl RouterError {
         }
     }
 
+    /// Returns `true` if this node can't accept the block, whoever sends it.
+    ///
+    /// See [`VerifyBlockError::rejects_block()`].
+    pub fn rejects_block(&self) -> bool {
+        match self {
+            // The checkpoints pin the hashes of these blocks, so only a copy can be wrong.
+            RouterError::Checkpoint { .. } => false,
+            RouterError::Block { source, .. } => source.rejects_block(),
+        }
+    }
+
     /// Returns a suggested misbehaviour score increment for a certain error.
     pub fn misbehavior_score(&self) -> u32 {
         // TODO: Adjust these values based on zcashd (#9258).

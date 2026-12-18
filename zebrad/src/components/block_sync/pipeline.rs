@@ -797,6 +797,30 @@ impl<P: Clone + Eq> Pipeline<P> {
         }
     }
 
+    /// What the sync is waiting for, and since when no block was committed. `None` if the state has
+    /// every block on the line, so there is nothing to sync.
+    pub fn waiting(&self, now: Instant) -> Option<(WaitingFor, Duration)> {
+        self.is_behind().then(|| {
+            let waiting_for = match self.slots.front() {
+                Some(slot) if !slot.is_missing() => WaitingFor::Verifier,
+                _ => WaitingFor::Peers,
+            };
+            (waiting_for, now.saturating_duration_since(self.last_commit))
+        })
+    }
+
+    /// Whether the block with `hash` at `height` is the last one that was committed since the line
+    /// was read.
+    ///
+    /// The blocks leave the line in the order of the chain. So a best chain tip at this block is
+    /// the pipeline's own progress, and a tip at a block that left before it is not: the best
+    /// chain has moved back.
+    pub fn left_last(&self, height: Height, hash: block::Hash) -> bool {
+        self.left
+            .back()
+            .is_some_and(|(left_height, left_hash, _)| (*left_height, *left_hash) == (height, hash))
+    }
+
     /// How many blocks are on the line.
     pub fn line_len(&self) -> usize {
         self.slots.len()
@@ -957,12 +981,12 @@ impl<P: Clone + Eq> Pipeline<P> {
             self.steps.push(Step::RestartRound);
         }
 
-        if self.is_behind() && now >= self.last_told + NO_COMMIT {
+        if let Some((waiting_for, since)) = self
+            .waiting(now)
+            .filter(|_| now >= self.last_told + NO_COMMIT)
+        {
             self.last_told = now;
-            self.steps.push(Step::TellOperator {
-                waiting_for: self.waiting_for(),
-                since: now.saturating_duration_since(self.last_commit),
-            });
+            self.steps.push(Step::TellOperator { waiting_for, since });
         }
 
         // A commit that never answers.
@@ -1022,14 +1046,6 @@ impl<P: Clone + Eq> Pipeline<P> {
         }
 
         restarts
-    }
-
-    /// What the next block is waiting for.
-    fn waiting_for(&self) -> WaitingFor {
-        match self.slots.front() {
-            Some(slot) if !slot.is_missing() => WaitingFor::Verifier,
-            _ => WaitingFor::Peers,
-        }
     }
 
     // # Handing down

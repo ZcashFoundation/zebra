@@ -6,21 +6,26 @@
 //! This file is only for test library code.
 
 use std::{
+    collections::HashMap,
     iter,
-    sync::{Arc, OnceLock},
-    time::Duration,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
 use color_eyre::eyre::{eyre, Report, Result, WrapErr};
 use tempfile::TempDir;
 use tokio::{runtime::Runtime, sync::mpsc};
-use tower::{buffer::Buffer, service_fn, BoxError, ServiceExt};
+use tower::{buffer::Buffer, service_fn, util::BoxCloneService, BoxError, ServiceExt};
 
 use zebra_chain::{
     block::{self, genesis::regtest_genesis_block, Height},
     chain_sync_status::ChainSyncStatus,
     chain_tip::ChainTip,
     parameters::{Network, ShieldedPoolFreezes},
+    transparent,
 };
 use zebra_network::CacheDir;
 use zebra_state::{LatestChainTip, ReadStateService};
@@ -65,6 +70,10 @@ pub enum Action {
     AskHeaders,
     /// The syncer asked its peers for the blocks with these hashes.
     AskBlocks(Vec<block::Hash>),
+    /// The syncer asked the state to cut the header chain at the header with this hash.
+    RejectHeader(block::Hash),
+    /// The block verifier answered the block with this hash with an error that a test chose.
+    InjectedError(block::Hash),
     /// The syncer reported a peer for misbehavior.
     Misbehavior {
         /// The peer.
@@ -80,6 +89,52 @@ pub enum Action {
     Committed(block::Hash),
 }
 
+/// An answer of the block verifier that a test chooses for one block.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum VerifierFault {
+    /// The block spends a transparent output twice, every time it is verified.
+    DoubleSpend,
+    /// The block spends a transparent output twice, the first time it is verified. After that it
+    /// is verified as it is.
+    DoubleSpendOnce,
+    /// The state is unavailable the first time the block is verified, which says nothing about
+    /// the block. After that it is verified as it is.
+    StateErrorOnce,
+}
+
+impl VerifierFault {
+    /// Whether the verifier answers with an error, after `earlier` answers for the same block.
+    fn answers_with_error(self, earlier: u32) -> bool {
+        match self {
+            VerifierFault::DoubleSpend => true,
+            VerifierFault::DoubleSpendOnce | VerifierFault::StateErrorOnce => earlier == 0,
+        }
+    }
+
+    /// The error that the verifier answers for `block`.
+    fn error(self, block: &block::Block) -> BoxError {
+        let source = match self {
+            VerifierFault::DoubleSpend | VerifierFault::DoubleSpendOnce => {
+                let outpoint = transparent::OutPoint {
+                    hash: block.transactions[0].hash(),
+                    index: 0,
+                };
+                zebra_consensus::VerifyBlockError::Transaction(
+                    zebra_consensus::error::TransactionError::DuplicateTransparentSpend(outpoint),
+                )
+            }
+            VerifierFault::StateErrorOnce => zebra_consensus::VerifyBlockError::StateService {
+                source: "the state service is not available".into(),
+                hash: block.hash(),
+            },
+        };
+        zebra_consensus::RouterError::Block {
+            source: Box::new(source),
+        }
+        .into()
+    }
+}
+
 /// An [`Action`], and the node's status just before it.
 #[derive(Clone, Debug)]
 pub struct Step {
@@ -89,6 +144,8 @@ pub struct Step {
     pub tip: Option<Height>,
     /// Whether the syncer reported that the node is close to the tip of the network's chain.
     pub close_to_tip: bool,
+    /// When the node did it.
+    pub at: Instant,
 }
 
 /// Records the steps of a [`SyncNode`].
@@ -110,6 +167,7 @@ impl Recorder {
                 .sync_status
                 .get()
                 .is_some_and(|status| status.is_close_to_tip()),
+            at: Instant::now(),
         });
     }
 }
@@ -121,6 +179,10 @@ impl Recorder {
 /// in its state came through its syncer.
 pub struct SyncNode {
     steps: mpsc::UnboundedReceiver<Step>,
+    /// The node's block verifier, for blocks that come from elsewhere than the syncer.
+    verifier: BoxCloneService<zebra_consensus::Request, block::Hash, BoxError>,
+    /// The node's state service, for requests of its operator.
+    state: BoxCloneService<zebra_state::Request, zebra_state::Response, BoxError>,
     /// The steps that a test has already waited for.
     seen: Vec<Step>,
     chain_tip: LatestChainTip,
@@ -158,12 +220,26 @@ impl SyncNode {
         config.network.initial_testnet_peers =
             peers.iter().flat_map(|peer| peer.initial_peers()).collect();
         config.network.initial_mainnet_peers = config.network.initial_testnet_peers.clone();
+        // On Regtest every peer listens on 127.0.0.1, so the node connects to each of them there.
+        config.network.max_connections_per_ip = peers.len().max(1);
 
         Ok(config)
     }
 
     /// Starts a node with `config` that runs `syncer`.
     pub fn start(config: &ZebradConfig, syncer: Syncer) -> Result<Self> {
+        Self::start_with_verifier_faults(config, syncer, [])
+    }
+
+    /// Starts a node with `config` that runs `syncer`, whose block verifier answers the blocks
+    /// with the hashes in `verifier_faults` as each fault says. Only the headers-first syncer gets
+    /// that verifier.
+    pub fn start_with_verifier_faults(
+        config: &ZebradConfig,
+        syncer: Syncer,
+        verifier_faults: impl IntoIterator<Item = (block::Hash, VerifierFault)>,
+    ) -> Result<Self> {
+        let verifier_faults: Vec<_> = verifier_faults.into_iter().collect();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -172,7 +248,7 @@ impl SyncNode {
         let (steps_tx, steps) = mpsc::unbounded_channel();
         let network = &config.network.network;
 
-        let (chain_tip, read_state, sync_status) = runtime.block_on(async {
+        let (chain_tip, read_state, sync_status, verifier, state) = runtime.block_on(async {
             let (_, max_checkpoint_height) =
                 zebra_consensus::router::init_checkpoint_list(config.consensus.clone(), network);
             let (state, read_state, chain_tip, _chain_tip_change) = zebra_state::init(
@@ -231,6 +307,9 @@ impl SyncNode {
                             zebra_state::Request::CommitSemanticallyVerifiedBlock(block) => {
                                 commits.record(Action::Commit(block.height))
                             }
+                            zebra_state::Request::RejectHeader(hash) => {
+                                commits.record(Action::RejectHeader(*hash))
+                            }
                             _ => {}
                         }
                         request
@@ -242,6 +321,8 @@ impl SyncNode {
                         response
                     })
             };
+
+            let shared_state = BoxCloneService::new(recorded_state.clone());
 
             let (verifier, _tx_verifier, _task_handles, max_checkpoint_height) =
                 zebra_consensus::router::init_test(
@@ -293,6 +374,37 @@ impl SyncNode {
                     .expect("the Regtest genesis block is valid");
             }
 
+            let shared_verifier = BoxCloneService::new(verifier.clone());
+
+            // The engine's verifier answers the blocks that the test chose with an error.
+            let faulty_verifier = {
+                let inner = verifier.clone();
+                let recorder = recorder.clone();
+                let faults: Arc<HashMap<block::Hash, (VerifierFault, AtomicU32)>> = Arc::new(
+                    verifier_faults
+                        .into_iter()
+                        .map(|(hash, fault)| (hash, (fault, AtomicU32::new(0))))
+                        .collect(),
+                );
+                BoxCloneService::new(service_fn(move |request: zebra_consensus::Request| {
+                    let inner = inner.clone();
+                    let recorder = recorder.clone();
+                    let faults = faults.clone();
+                    async move {
+                        let block = request.block();
+                        let hash = block.hash();
+                        if let Some((fault, answered)) = faults.get(&hash) {
+                            let earlier = answered.fetch_add(1, Ordering::Relaxed);
+                            if fault.answers_with_error(earlier) {
+                                recorder.record(Action::InjectedError(hash));
+                                return Err(fault.error(&block));
+                            }
+                        }
+                        inner.oneshot(request).await
+                    }
+                }))
+            };
+
             let sync_status = match syncer {
                 Syncer::ChainSync => {
                     let (chain_sync, sync_status) = ChainSync::new(
@@ -322,8 +434,10 @@ impl SyncNode {
                         network,
                         max_checkpoint_height,
                         net,
-                        verifier,
-                        state,
+                        faulty_verifier,
+                        // Records the header chain cuts that the engine asks for.
+                        shared_state.clone(),
+                        read_state.clone(),
                         chain_tip.clone(),
                     );
                     // Nothing has set the status before this, because the syncer hasn't started.
@@ -335,11 +449,19 @@ impl SyncNode {
                 }
             };
 
-            (chain_tip, read_state, sync_status)
+            (
+                chain_tip,
+                read_state,
+                sync_status,
+                shared_verifier,
+                shared_state,
+            )
         });
 
         Ok(Self {
             steps,
+            verifier,
+            state,
             seen: Vec::new(),
             chain_tip,
             read_state,
@@ -422,6 +544,27 @@ impl SyncNode {
         Ok(())
     }
 
+    /// Invalidates the block with `hash`, as an operator does with `invalidateblock`.
+    pub fn invalidate(&mut self, hash: block::Hash) -> Result<()> {
+        let state = self.state.clone();
+        self.runtime
+            .block_on(state.oneshot(zebra_state::Request::InvalidateBlock(hash)))
+            .map_err(|error| eyre!(error))?;
+
+        Ok(())
+    }
+
+    /// Hands `block` to the node's block verifier, as a block that came from gossip, and doesn't
+    /// wait for the answer.
+    pub fn submit_as_gossip(&self, block: Arc<block::Block>) {
+        let verifier = self.verifier.clone();
+        self.runtime.spawn(async move {
+            let _ = verifier
+                .oneshot(zebra_consensus::Request::Commit(block))
+                .await;
+        });
+    }
+
     /// Returns how many of the steps so far are `action`.
     pub fn count(&mut self, action: &Action) -> usize {
         while let Ok(step) = self.steps.try_recv() {
@@ -431,6 +574,27 @@ impl SyncNode {
             .iter()
             .filter(|step| step.action == *action)
             .count()
+    }
+
+    /// Waits until `is_done` is true for the node's steps so far.
+    pub fn wait_until(&mut self, what: &str, is_done: impl Fn(&[Step]) -> bool) -> Result<()> {
+        let steps = &mut self.steps;
+        let seen = &mut self.seen;
+        self.runtime
+            .block_on(async {
+                tokio::time::timeout(SYNC_TIMEOUT, async {
+                    while !is_done(seen) {
+                        match steps.recv().await {
+                            Some(step) => seen.push(step),
+                            None => break,
+                        }
+                    }
+                })
+                .await
+            })
+            .wrap_err_with(|| format!("the node did not {what}"))?;
+
+        Ok(())
     }
 
     /// Waits until `count` of the node's steps are `action`, counting from its start.
@@ -458,6 +622,8 @@ impl SyncNode {
     pub fn stop(self) -> Vec<Step> {
         let Self {
             mut steps,
+            verifier,
+            state,
             seen,
             chain_tip,
             read_state,
@@ -465,7 +631,7 @@ impl SyncNode {
             runtime,
         } = self;
 
-        drop((chain_tip, read_state, sync_status));
+        drop((chain_tip, read_state, sync_status, verifier, state));
         // This waits for the node's threads. The last one to drop its state handle waits until the
         // database is closed, so another node can open it.
         drop(runtime);

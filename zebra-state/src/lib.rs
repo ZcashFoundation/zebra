@@ -61,8 +61,9 @@ pub use request::{
 pub use request::Spend;
 
 pub use response::{
-    AnyTx, GetBlockTemplateChainInfo, KnownBlock, MinedTx, MiningCandidateChanges,
-    MiningCandidateGuard, NonFinalizedBlocksListener, ReadResponse, Response,
+    AnyTx, BlockCommitments, GetBlockTemplateChainInfo, KnownBlock, MinedTx,
+    MiningCandidateChanges, MiningCandidateGuard, NonFinalizedBlocksListener, ReadResponse,
+    Response,
 };
 pub use service::header_write::{
     CommitHeadersError, HeaderRejected, HeadersCommitted, RejectHeaderError, MAX_COMMIT_HEADERS,
