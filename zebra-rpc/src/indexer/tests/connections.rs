@@ -46,6 +46,12 @@ const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// An empty HTTP/2 SETTINGS frame.
 const EMPTY_SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
 
+/// An HTTP/2 SETTINGS frame with one setting, which allows 100 concurrent streams.
+const ONE_SETTING: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100];
+
+/// An HTTP/2 WINDOW_UPDATE frame, which adds one byte to the connection's window.
+const WINDOW_UPDATE: [u8; 13] = [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
 /// The length, type and flags of an HTTP/2 PING frame that isn't an answer.
 const PING_HEADER: [u8; 5] = [0, 0, 8, 6, 0];
 
@@ -303,6 +309,54 @@ async fn a_socket_that_drips_the_preface_is_closed_after_10_seconds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_socket_that_stalls_before_its_settings_is_closed_after_10_seconds() {
+    for after_preface in [
+        [].as_slice(),
+        // Part of a frame header, part of the settings, and another frame.
+        &EMPTY_SETTINGS[..8],
+        &ONE_SETTING[..14],
+        &WINDOW_UPDATE,
+    ] {
+        let server = start(unread_state(), one_connection()).await;
+        let mut socket = TcpStream::connect(server.addr).await.expect("connects");
+        socket
+            .write_all(&[PREFACE.as_slice(), after_preface].concat())
+            .await
+            .expect("the socket is open");
+        let (_, elapsed) = read_until_closed(&mut socket).await;
+        assert_elapsed(elapsed, 10);
+        subscribe(server.addr).await.expect("its slot is free");
+    }
+}
+
+/// Uses real time, because the server can miss data that arrives in pieces on a paused clock.
+#[tokio::test]
+async fn a_handshake_that_arrives_in_pieces_is_accepted() {
+    let limits = ServerLimits {
+        handshake_timeout: Duration::from_secs(1),
+        ..one_connection()
+    };
+    for piece_len in [1, 7, 30] {
+        let server = start(unread_state(), limits).await;
+        let mut socket = TcpStream::connect(server.addr).await.expect("connects");
+        for piece in [PREFACE.as_slice(), &ONE_SETTING]
+            .concat()
+            .chunks(piece_len)
+        {
+            socket.write_all(piece).await.expect("the socket is open");
+            sleep(Duration::from_millis(5)).await;
+        }
+        let mut received = Vec::new();
+        timeout(
+            limits.handshake_timeout * 2,
+            socket.read_to_end(&mut received),
+        )
+        .await
+        .expect_err("the connection outlives the handshake timeout");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_quiet_subscriber_stays_connected() {
     let server = start_default().await;
     let (_client, mut stream) = subscribe(server.addr).await.expect("connects");
@@ -477,15 +531,12 @@ async fn a_request_whose_message_never_arrives_is_cancelled_after_30_seconds() {
 
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_ignores_pings_is_closed_after_90_seconds() {
-    for opening in [
-        // The preface is enough to pass the handshake timeout.
-        PREFACE.to_vec(),
-        [PREFACE.as_slice(), &EMPTY_SETTINGS].concat(),
-    ] {
+    // The preface and a SETTINGS frame are enough to pass the handshake timeout.
+    for settings in [EMPTY_SETTINGS.as_slice(), &ONE_SETTING] {
         let server = start(unread_state(), one_connection()).await;
         let mut socket = TcpStream::connect(server.addr).await.expect("connects");
         socket
-            .write_all(&opening)
+            .write_all(&[PREFACE.as_slice(), settings].concat())
             .await
             .expect("the socket is open");
         let (received, elapsed) = read_until_closed(&mut socket).await;

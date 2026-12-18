@@ -65,8 +65,9 @@ pub(super) const MAX_CONNECTIONS: usize = 32;
 /// How often the server logs that it is closing connections over the limit.
 const CONNECTION_LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long a new connection has to send the HTTP/2 connection preface. After that, keepalive only
-/// closes peers that stop answering pings, so an idle HTTP/2 client keeps its slot.
+/// How long a new connection has to send its side of the HTTP/2 handshake: the connection preface
+/// and a SETTINGS frame. After that, keepalive only closes peers that stop answering pings, so an
+/// idle HTTP/2 client keeps its slot.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the server waits for a request's body to arrive and its handler to start a response,
@@ -78,6 +79,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The length of the HTTP/2 client connection preface, `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`.
 const HTTP2_PREFACE_LEN: usize = 24;
+
+/// The length of the header of every HTTP/2 frame.
+const HTTP2_FRAME_HEADER_LEN: usize = 9;
+
+/// The type of an HTTP/2 SETTINGS frame.
+const HTTP2_SETTINGS_TYPE: u8 = 4;
+
+/// The flag of an HTTP/2 SETTINGS frame that only acknowledges the peer's settings.
+const HTTP2_SETTINGS_ACK: u8 = 1;
 
 /// Maximum active streaming subscriptions (`ChainTipChange`, `NonFinalizedStateChange`,
 /// and `MempoolChange`) on each indexer gRPC connection.
@@ -298,13 +308,58 @@ impl ConnectionLimits {
     }
 }
 
+/// Tracks whether a client has sent its side of the HTTP/2 handshake.
+///
+/// h2 doesn't wait for the client's SETTINGS frame, so without this a client that never sends it
+/// keeps its connection slot for as long as it answers pings.
+struct ClientHandshake {
+    /// Fires if the client takes too long.
+    deadline: Pin<Box<Sleep>>,
+    /// The connection preface and the header of the first frame, as far as they have arrived.
+    opening: Vec<u8>,
+    /// The number of bytes received.
+    received: usize,
+}
+
+impl ClientHandshake {
+    const OPENING_LEN: usize = HTTP2_PREFACE_LEN + HTTP2_FRAME_HEADER_LEN;
+
+    fn new(timeout: Duration) -> Self {
+        Self {
+            deadline: Box::pin(tokio::time::sleep(timeout)),
+            opening: Vec::with_capacity(Self::OPENING_LEN),
+            received: 0,
+        }
+    }
+
+    /// Records the next bytes from the client. Returns true once they include the preface and a
+    /// whole SETTINGS frame, which has to be the first frame (RFC 9113, section 3.4).
+    ///
+    /// h2 checks the contents of both. If another frame comes first, this never returns true.
+    fn advance(&mut self, bytes: &[u8]) -> bool {
+        let missing = Self::OPENING_LEN - self.opening.len();
+        self.opening
+            .extend_from_slice(&bytes[..missing.min(bytes.len())]);
+        self.received = self.received.saturating_add(bytes.len());
+
+        let Some(&[len_high, len_mid, len_low, kind, flags, ..]) =
+            self.opening.get(HTTP2_PREFACE_LEN..Self::OPENING_LEN)
+        else {
+            return false;
+        };
+        let payload_len =
+            usize::from(len_high) << 16 | usize::from(len_mid) << 8 | usize::from(len_low);
+        kind == HTTP2_SETTINGS_TYPE
+            && flags & HTTP2_SETTINGS_ACK == 0
+            && self.received >= Self::OPENING_LEN + payload_len
+    }
+}
+
 struct IndexerConnection {
     socket: TcpStream,
     limits: ConnectionLimits,
-    /// Fires if the client hasn't sent the HTTP/2 preface in time. `None` once it has.
-    handshake_deadline: Option<Pin<Box<Sleep>>>,
-    /// The number of bytes read before the handshake deadline was cleared.
-    handshake_bytes: usize,
+    /// `None` once the client has sent its side of the HTTP/2 handshake.
+    handshake: Option<ClientHandshake>,
     /// Fires if the socket doesn't accept any data in time. `None` unless a write is waiting.
     write_deadline: Option<Pin<Box<Sleep>>>,
     /// One of the server's connection slots, freed when the connection closes.
@@ -316,8 +371,7 @@ impl IndexerConnection {
         Self {
             socket,
             limits: ConnectionLimits::new(),
-            handshake_deadline: Some(Box::pin(tokio::time::sleep(handshake_timeout))),
-            handshake_bytes: 0,
+            handshake: Some(ClientHandshake::new(handshake_timeout)),
             write_deadline: None,
             _permit: permit,
         }
@@ -361,22 +415,21 @@ impl AsyncRead for IndexerConnection {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let Some(deadline) = this.handshake_deadline.as_mut() else {
+        let Some(handshake) = this.handshake.as_mut() else {
             return Pin::new(&mut this.socket).poll_read(cx, buf);
         };
-        if deadline.as_mut().poll(cx).is_ready() {
+        if handshake.deadline.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "the client didn't send the HTTP/2 preface in time",
+                "the client didn't complete the HTTP/2 handshake in time",
             )));
         }
 
         let filled = buf.filled().len();
         let result = Pin::new(&mut this.socket).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = result {
-            this.handshake_bytes += buf.filled().len() - filled;
-            if this.handshake_bytes >= HTTP2_PREFACE_LEN {
-                this.handshake_deadline = None;
+            if handshake.advance(&buf.filled()[filled..]) {
+                this.handshake = None;
             }
         }
         result

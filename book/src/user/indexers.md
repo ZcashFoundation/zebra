@@ -100,10 +100,10 @@ A transaction that entered and left during a gap may never appear.
 ### Indexer gRPC streams
 
 The indexer gRPC server accepts up to `32` connections at once, and closes
-further ones straight away. A new connection has 10 seconds to start HTTP/2.
-Once the server has received a request's headers, the request body has to arrive
-and the handler has to start a response within 30 seconds, or the call fails
-with `CANCELLED`. The time taken to send the headers doesn't count, and a
+further ones straight away. A new connection has 10 seconds to complete the HTTP/2
+handshake. Once the server has received a request's headers, the request body has
+to arrive and the handler has to start a response within 30 seconds, or the call
+fails with `CANCELLED`. The time taken to send the headers doesn't count, and a
 streaming response can run for longer once it has started. The server runs up to
 `64` block lookups at once across all connections, and further `GetBlock` and
 `GetBlockRange` calls wait for one to finish within the same 30 seconds. It
