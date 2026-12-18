@@ -1,0 +1,4 @@
+project: tower-batch-control
+kind: Fixed
+body: Fixed `Batch::poll_ready` panicking when it is polled again after its worker has completed.
+time: 2026-12-10T00:30:00Z
