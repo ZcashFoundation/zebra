@@ -132,13 +132,15 @@ Everything else is automatic. release-plz creates and updates a PR whose branch 
 
 Track each release in an issue created from the [release issue template](https://github.com/ZcashFoundation/zebra/issues/new?template=release.md), and follow its checklist. It covers the preparation steps and the review of the Release PR's version bumps and changelogs.
 
+For a `zebrad` release, the Release readiness summary shows the [operator notes](changelog-guidelines.md#part-4-github-release-format) from `.github/release-notes/zebrad.md`. Cargo Release publishes that file after merge. Correct any upgrade advice in the original fragments on the base branch so it survives a refresh. The workflow retains release candidate fragments in `.changes/rc/` until the matching stable release includes their upgrade steps.
+
 To check the bumps, read the "Public API diff since zebrad vX" comment on the Release PR. `PR Gate / release-api-diff` refreshes it on every Release PR update with each crate's public API and dependency changes since the last zebrad release, and names any crate whose own last release is older.
 
 ### What Release Readiness Reports
 
 Every new Release PR commit automatically runs `PR Gate / Release readiness`. The job confirms that the PR includes current `main`, then runs these checks independently, so the summary reports every outcome even when one fails:
 
-- **Changelogs:** each released package has a non-empty versioned changelog.
+- **Changelogs:** each released package has a non-empty versioned changelog. For `zebrad`, the generated operator notes must match the release version.
 - **Versions:** each package moves to the version its change fragments plan. A new prerelease of the planned version, such as `7.0.0-rc.0` for `7.0.0`, is also accepted, unless the planned version is compatible with the current one and another workspace package depends on it. Its dependents' requirements would reject the prerelease, and the plan doesn't release them. A package that is a prerelease and has no new fragments may keep its version, graduate to its release version, or move to another prerelease. The workflow always applies the release version. To release a prerelease, such as `zebrad` `7.0.0-rc.1`, save the plan with `.github/scripts/plan-release-versions.sh <base> > releases.tsv`, change that package's version in `releases.tsv`, then run `.github/scripts/apply-release-plan.sh <base> releases.tsv` on the Release PR branch and push the result. The next workflow update replaces it with the release version.
 - **Manifests:** a package whose `Cargo.toml` changes is released.
 - **Fragments:** a released package has no fragments left in `.changes/unreleased`, so the next plan doesn't count them again.

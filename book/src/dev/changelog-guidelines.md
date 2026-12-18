@@ -40,7 +40,7 @@ describes how they move between `main` and `next`.
 
 If operators need to meet a deadline or do anything beyond replacing the
 binary or image and restarting, add an [upgrade instruction](#upgrade-instructions) to that same
-`zebrad` fragment.
+`zebrad` fragment. The instruction becomes part of the GitHub release.
 
 The PR Gate dry-runs the release batching over every pending fragment on pull
 requests, in the merge queue and on `main`, and fails if changie cannot batch
@@ -64,10 +64,15 @@ typo in an already released entry means editing the version file and re-running
 
 ## Where the release notes come from
 
-Changie writes the fragment bodies to the versioned changelogs. Cargo Release
-publishes the new Zebra section on GitHub. The optional `custom` fields record
-[operator guidance](#part-4-github-release-format) in the source PR. Changie
-leaves these fields out of the generated changelogs.
+The Release workflow uses the same fragments for two outputs. Changie writes
+the versioned changelogs. Before Changie consumes the fragments, the workflow
+renders the [operator notes](#part-4-github-release-format) in
+`.github/release-notes/zebrad.md`. The [Release readiness summary](release-process.md#what-release-readiness-reports)
+shows that file. After merge, Cargo Release publishes everything below its
+version heading. Crate entries stay in their own changelogs.
+
+For a correction before release, fix the fragment on the base branch.
+The next automatic refresh replaces edits made on the Release PR branch.
 
 ## Part 1: Common Guidelines
 
@@ -292,8 +297,10 @@ Network upgrades and security fixes have their own groups.
 
 Use `network-upgrade` for the activation. Name the network, height, and
 relevant ZIPs in `body`. Put advice for everyone in `Notice` and version-specific
-guidance in `Upgrade`. Include an estimated date only if you can cite its source.
-Keep activation heights separate from the last supported Mainnet block.
+guidance in `Upgrade`. Without a `Notice`, the activation summary appears in
+the alert unless it already appears in a setup row. Include an estimated date
+only if you can cite its source.
+The workflow reads the support cutoff separately from the release checkout.
 
 ```yaml
 project: zebrad
@@ -506,23 +513,39 @@ If unsure, ask "Who needs to take action?":
 
 ## Part 4: GitHub Release Format
 
-Coding agents and the optional `/changelog` command draft operator guidance
-in the source PR. The PR gate checks that Changie can batch the fragments.
-It accepts arbitrary custom fields, so check the spelling, timing, and affected
-setups against the change.
+Preview pending operator changes with Python 3 and Changie from the repository
+root. Substitute the intended version for the example. This dry run leaves
+the fragments in place.
+
+```sh
+python3 .github/scripts/render-release-notes.py 8.1.0
+```
+
+The existing PR gate checks that Changie can batch the fragments. Changie
+accepts arbitrary custom fields, so check the spelling, timing, and affected
+setups in the preview. Coding agents and the optional `/changelog` command
+draft the copy in the source PR. Release generation runs without an AI service,
+a separate approval, or a release record to edit.
 
 The [8.0.0 activation](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0)
 and [8.0.1 patch](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1)
 illustrate how the sections adapt to a release.
 
-- Open with the change that matters most to operators. Link to the changelog
-  and comparison. Include the last supported Mainnet block and any shared
-  deadline in a notice. Explain the upgrade path from earlier versions.
+- The opening summarizes the change and links to the changelog, comparison,
+  and individual crate changelogs for up to two crate releases. A notice includes the last supported Mainnet block
+  from `EOS_HEIGHT`. Stable notes include activation warnings, shared notices,
+  and upgrade steps from matching release candidates. Name the starting version
+  in `Upgrade`. Use `CandidateNotice` for advice that applies only to that
+  candidate, such as when a temporary testing window closes.
 - **Impact by role** asks “Replace and restart?” for setups that need action.
   **What you need to do** groups their steps under **Change setup first** and
   **Update integrations**. Qualify steps that apply only to specific starting
   versions.
-- Omit the table and steps for a routine release. Only describe a drop-in
-  upgrade when the evidence covers every change and the starting version.
-- Put up to five benefits under **Notable changes**. Group the current
-  version’s entries by area in expandable sections under **Full changelog**.
+- A routine release omits the table and steps. A confirmed drop-in upgrade
+  requires explicit `Impact: none` on every change and a stable previous version.
+  Breaking changes, removals, security fixes, and network upgrades never get
+  this statement.
+- The first `Highlight` in Changie order opens the notes. Up to five others
+  appear under **Notable changes**. Without highlights, the renderer uses
+  the change descriptions. **Full changelog** groups the current version’s
+  entries by area in expandable sections.

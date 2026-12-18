@@ -283,9 +283,10 @@ custom:
 
 - Use `before` for a required setup or recovery step and `integration` when Zebra can restart but a client needs an update. Name the affected `Setup`. Write `Action` as a standalone instruction with the timing and any recovery link.
 - Use `Impact: none` only when you verified this change needs no setup, state, or client changes. Omit unknown fields. Routine fragments still work without `custom`. Omit operator fields on crate entries.
-- Use `Notice` for a shared deadline, `Upgrade` for version-specific instructions, and `Highlight` for a short operator benefit. Keep shared advice out of individual setup instructions.
+- Use `Notice` for a shared deadline, `Upgrade` for instructions that name the starting version, and `Highlight` for a short operator benefit. Leave out `Setup` and `Action` for shared advice.
+- Stable notes include each release candidate’s warnings and upgrade steps. Use `CandidateNotice` for advice that applies only to that candidate. The workflow adds each release’s Mainnet support cutoff from `EOS_HEIGHT` automatically.
 
-Preview the changelog with `changie batch major -j zebrad --dry-run`. Changie accepts arbitrary custom fields. Check their spelling and verify the restart answer and instructions against the change. See [Upgrade instructions](book/src/dev/changelog-guidelines.md#upgrade-instructions) for area names and examples.
+Preview with `python3 .github/scripts/render-release-notes.py 8.1.0` using the intended version. Changie checks that the fragments batch. Check the restart answer and instructions against the change. See [Upgrade instructions](book/src/dev/changelog-guidelines.md#upgrade-instructions) for area names and examples.
 
 ## Configuration
 

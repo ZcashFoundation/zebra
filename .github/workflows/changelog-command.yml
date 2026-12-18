@@ -132,7 +132,9 @@ jobs:
               configuration, state, and clients need no changes. The diff may be truncated.
               Never treat missing context as evidence. Omit unknown fields.
             - Write a concise Highlight for a notable benefit. Use Notice for a shared deadline
-              and Upgrade for version-specific instructions. Never infer dates or compatibility.
+              and Upgrade for instructions that name the starting version. Both carry over
+              to the stable release. Use CandidateNotice for advice specific to this candidate.
+              Never infer dates or compatibility.
               Choose Area from mining, rpc-grpc, network-mempool, observability, state,
               build-packaging, or node. Omit custom on crate fragments.
             - Add a fragment for each crate whose public API the PR changes, describing the API

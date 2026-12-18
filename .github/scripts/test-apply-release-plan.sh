@@ -20,7 +20,8 @@ done
 
 # The apply script calls its sibling scripts, so the fixture carries copies.
 mkdir -p "${fixture}/.github/scripts"
-cp "${scripts}/apply-release-plan.sh" "${scripts}/batch-release-changelogs.sh" \
+cp "${scripts}/render-release-notes.py" "${scripts}/release_changes.py" \
+  "${scripts}/apply-release-plan.sh" "${scripts}/batch-release-changelogs.sh" \
   "${scripts}/plan-release-versions.sh" "${scripts}/check-release-readiness.sh" \
   "${scripts}/validate-release-changelogs.sh" "${fixture}/.github/scripts/"
 
@@ -119,6 +120,7 @@ newlines:
     endOfVersion: 1
     beforeChangelogVersion: 1
 envPrefix: CHANGIE_'
+write_file zebrad/src/components/sync/end_of_support.rs 'pub const EOS_HEIGHT: Height = Height(3_777_123);'
 write_file .changes/header.tpl.md '# Changelog'
 write_file .changes/unreleased/.gitkeep ''
 write_file Cargo.toml '[workspace]

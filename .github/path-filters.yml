@@ -26,6 +26,11 @@ hadolint:
   - ".github/path-filters.yml"
 
 shellcheck:
+  - ".github/scripts/render-release-notes.py"
+  - ".github/scripts/release_changes.py"
+  - ".github/cargo-release.yml"
+  - ".changie.yaml"
+  - "zebrad/src/components/sync/end_of_support.rs"
   - "**/*.sh"
   - ".github/workflows/lint.yml"
   - ".github/path-filters.yml"
