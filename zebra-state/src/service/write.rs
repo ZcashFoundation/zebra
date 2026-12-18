@@ -103,6 +103,10 @@ pub(crate) enum NonFinalizedWriteOutcome {
 
     /// The block was committed, and the state published to readers contains it.
     Committed(block::Hash),
+
+    /// The block was invalidated and is back in a chain, at this height, so the state has it
+    /// again.
+    Reconsidered(block::Hash, block::Height),
 }
 
 /// Sends the hashes of blocks evicted from the non-finalized state on `non_finalized_rejected_sender`,
@@ -528,6 +532,17 @@ impl WriteBlockWorkerTask {
                 NonFinalizedWriteMessage::Reconsider { hash, rsp_tx } => {
                     tracing::info!(?hash, "reconsidering a block in the non-finalized state");
                     let result = non_finalized_state.reconsider_block(hash, &finalized_state.db);
+                    for &hash in result.iter().flatten() {
+                        // A copy of the block that arrived while it was invalidated was refused.
+                        // That no longer holds for the blocks above it.
+                        parent_error_map.shift_remove(&hash);
+
+                        if let Some(height) = non_finalized_state.any_height_by_hash(hash) {
+                            // If the receiver was dropped, the state service is shutting down.
+                            let _ = non_finalized_rejected_sender
+                                .send(NonFinalizedWriteOutcome::Reconsidered(hash, height));
+                        }
+                    }
                     forget_evicted_blocks(non_finalized_state, non_finalized_rejected_sender);
                     update_latest_chain_channels(
                         non_finalized_state,

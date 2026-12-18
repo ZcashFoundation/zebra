@@ -853,6 +853,8 @@ impl StateService {
     /// block keeps its hash recorded as "sent", so a subsequent honest re-delivery of a block at
     /// the same hash is not short-circuited as a false "duplicate". Committed blocks stay sent,
     /// but their UTXOs are forgotten, because readers then find them in the non-finalized state.
+    /// Invalidated blocks are removed like evicted ones, and are sent again once they are
+    /// reconsidered.
     ///
     /// # Correctness & Performance
     ///
@@ -870,6 +872,13 @@ impl StateService {
                 Ok(write::NonFinalizedWriteOutcome::Committed(hash)) => {
                     self.non_finalized_block_write_sent_hashes
                         .forget_utxos(&hash);
+                }
+                Ok(write::NonFinalizedWriteOutcome::Reconsidered(hash, height)) => {
+                    // The block was removed when it was invalidated, so remove it first.
+                    self.non_finalized_block_write_sent_hashes
+                        .remove_all(std::mem::take(&mut rejected_hashes));
+                    self.non_finalized_block_write_sent_hashes
+                        .add_reconsidered(hash, height);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {

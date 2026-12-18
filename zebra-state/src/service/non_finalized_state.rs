@@ -87,7 +87,7 @@ pub struct NonFinalizedState {
     /// The maximum [`Self::index_entry_count`] of all chains, if any.
     max_index_entries: Option<usize>,
 
-    /// Blocks that were only in evicted chains, and haven't been taken by
+    /// Blocks that were only in evicted chains, or were invalidated, and haven't been taken by
     /// [`Self::take_evicted_block_hashes`] yet.
     evicted_block_hashes: Vec<block::Hash>,
 
@@ -424,7 +424,8 @@ impl NonFinalizedState {
     }
 
     /// Returns the hashes of blocks that were dropped from the non-finalized state because every
-    /// chain containing them was evicted by the fork limits, and forgets them.
+    /// chain containing them was evicted by the fork limits, or because they were invalidated, and
+    /// forgets them.
     ///
     /// The network can still extend those blocks, so the state service must be able to download
     /// and commit them again (#11133).
@@ -651,6 +652,12 @@ impl NonFinalizedState {
 
             invalidated_blocks
         };
+
+        // The state service must stop treating these blocks as sent. Otherwise it answers that it
+        // has a copy of them for as long as they are above the finalized tip, and a block that
+        // arrives again is called a duplicate, not a block that was invalidated.
+        self.evicted_block_hashes
+            .extend(invalidated_blocks.iter().map(|block| block.hash));
 
         // TODO: Allow for invalidating multiple block hashes at a given height (#9552).
         self.invalidated_blocks.insert(
@@ -1237,7 +1244,6 @@ impl NonFinalizedState {
     }
 
     /// Returns the height of `hash` in any chain.
-    #[allow(dead_code)]
     pub fn any_height_by_hash(&self, hash: block::Hash) -> Option<block::Height> {
         for chain in self.chain_set.iter().rev() {
             if let Some(height) = chain.height_by_hash.get(&hash) {
