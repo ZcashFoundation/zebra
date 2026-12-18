@@ -59,6 +59,7 @@ graph TB
     IT[tests-e2e.yml]
     FindDisks[zfnd-find-cached-disks.yml]
     Deploy[zfnd-deploy-integration-tests-gcp.yml]
+    DeployLong[zfnd-deploy-long-test-gcp.yml]
     DeployNodes[zfnd-deploy-nodes-gcp.yml]
     DeployPrebuilt[zfnd-deploy-prebuilt-nodes-gcp.yml]
     Cleanup[zfnd-delete-gcp-resources.yml]
@@ -76,7 +77,7 @@ graph TB
   ReleaseBinaries --> BuildDocker & PrepareBinaries
   PrepareBinaries --> AttachBinaries
   BuildDocker --> IT
-  IT --> FindDisks --> Deploy
+  IT --> FindDisks --> Deploy & DeployLong
   DeployNodes --> BuildDocker
   DeployNodes --> DeployPrebuilt
 
@@ -87,7 +88,7 @@ graph TB
   class BuildDocker,PrepareBinaries,AttachBinaries primary
   class ReleaseWorkflow,ReleaseBinaries primary
   class Unit,Lint,Coverage,DockerCfg,CrateBuild,PRGate,Docs,Security,Live secondary
-  class IT,FindDisks,Deploy,DeployNodes,DeployPrebuilt,Cleanup secondary
+  class IT,FindDisks,Deploy,DeployLong,DeployNodes,DeployPrebuilt,Cleanup secondary
   class PR,Push,ReleaseEvent,Schedule,Manual trigger
 ```
 
@@ -146,14 +147,18 @@ Set the repository variable `CI_FAST_RUNNER` (in **Settings > Secrets and variab
 
 External pull requests from forks and unconfigured forks always use `ubuntu-26.04`. Release and publishing workflows stay on explicit GitHub-hosted runner labels and do not read `CI_FAST_RUNNER`.
 
-#### Self-hosted Runners (GKE)
+#### GCP Test Instances
 
-- All Integration Tests jobs (deployed to GCP)
-- Support for tests exceeding 6 hours
-- Extended logging capabilities
-- Full GitHub Actions console integration
+End-to-end tests run on GCE instances created by GitHub-hosted `ubuntu-26.04` runners using
+Workload Identity Federation and ephemeral per-job SSH keys (`block-project-ssh-keys=true`), so no
+self-hosted runners or static GCP SSH secrets are required.
 
-**Note**: Self-hosted Runners are just used to keep the logs running in the GitHub Actions UI for over 6 hours, the Integration Tests are not run in the Self-hosted Runner itself, but in the deployed VMs in GCP through GitHub Actions.
+- **Short tests** (`zfnd-deploy-integration-tests-gcp.yml`): stream container logs and wait in a
+  single job (`timeout-minutes: 180`).
+- **Long tests** (`zfnd-deploy-long-test-gcp.yml`): launch the container and poll it across up to
+  15 chained 5-hour wait slices (75 hours total) inside the same workflow run, skipping remaining
+  slices as soon as the container exits, then save the cached state image and delete the instance.
+  Full container logs stream to Cloud Logging (linked in the launch job summary).
 
 ### 5. Rust build caching
 
@@ -270,7 +275,8 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Prepare release binaries** (`zfnd-release-binaries.yml`): Builds, attests, checksums, signs, and uploads the immutable binary bundle
 - **Attach release binaries** (`zfnd-attach-release-binaries.yml`): Attaches the prepared binary bundle to an existing GitHub Release
 - **Find cached disks** (`zfnd-find-cached-disks.yml`): Discovers GCP disks for stateful tests
-- **Deploy integration tests** (`zfnd-deploy-integration-tests-gcp.yml`): Orchestrates GCP VMs and test runs
+- **Deploy integration tests** (`zfnd-deploy-integration-tests-gcp.yml`): Orchestrates GCP VMs for short end-to-end tests (<3h)
+- **Deploy long tests** (`zfnd-deploy-long-test-gcp.yml`): Orchestrates GCP VMs for multi-hour disk builders using chained 5-hour wait slices
 - **Deploy nodes** (`zfnd-deploy-nodes-gcp.yml`): Build the event-specific image and orchestrate long-lived node deployment
 - **Deploy prebuilt nodes** (`zfnd-deploy-prebuilt-nodes-gcp.yml`): Deploy an explicit immutable GAR image identity
 - **Delete GCP resources** (`zfnd-delete-gcp-resources.yml`): Cleanup utilities

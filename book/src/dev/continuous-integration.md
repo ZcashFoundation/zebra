@@ -347,7 +347,7 @@ To fix duplicate dependencies, follow these steps until the duplicate dependenci
 
 If the Docker cached state disks are full, increase the disk sizes in:
 
-- [zfnd-deploy-integration-tests-gcp.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/zfnd-deploy-integration-tests-gcp.yml)
+- [gcp-create-instance.sh](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/scripts/gcp-create-instance.sh) (used by `zfnd-deploy-integration-tests-gcp.yml` and `zfnd-deploy-long-test-gcp.yml`)
 - [zfnd-deploy-nodes-gcp.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/zfnd-deploy-nodes-gcp.yml)
 
 If the GitHub Actions disks are full, follow these steps until the errors are fixed:
