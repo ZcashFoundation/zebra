@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Added
+body: 'Added the `header` module, with `verify_headers` and `verify_headers_blocking`, which check a contiguous batch of block headers before their bodies: the links between the headers, the difficulty limit and filter, the Equihash solutions, the 2-hour future time limit, the commitment bytes and the checkpoint hashes. `HeaderError::is_misbehavior` says whether the peer that sent the batch misbehaved.'
+time: 2026-12-17T21:30:02Z

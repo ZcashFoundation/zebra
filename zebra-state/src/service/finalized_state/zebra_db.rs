@@ -40,6 +40,7 @@ use super::disk_format::upgrade::restorable_db_versions;
 
 pub mod block;
 pub mod chain;
+pub mod header_chain;
 pub mod metrics;
 pub mod shielded;
 pub mod transparent;

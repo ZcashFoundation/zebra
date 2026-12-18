@@ -51,6 +51,7 @@ use crate::{
         },
         zebra_db::{
             chain::{BLOCK_INFO, CHAIN_VALUE_POOLS},
+            header_chain::{HEADER_BY_HEIGHT, HEIGHT_BY_HEADER_HASH},
             transparent::BALANCE_BY_PQ_KEY,
         },
         FinalizedState, ZebraDb, STATE_COLUMN_FAMILIES_IN_CODE,
@@ -71,6 +72,8 @@ const EMPTY_AFTER_GENESIS_BLOCKS_CFS: &[&str] = &[
     "ironwood_note_commitment_subtree",
     "tx_loc_by_spent_out_loc",
     BALANCE_BY_PQ_KEY,
+    HEADER_BY_HEIGHT,
+    HEIGHT_BY_HEADER_HASH,
 ];
 
 /// Ironwood column families introduced in state format v28.
@@ -430,6 +433,7 @@ fn v27_cache_upgrades_through_v28_to_match_fresh_v30_state() {
 
         let v29_version = Version {
             major: 29,
+            minor: 0,
             ..v30_version.clone()
         };
 
@@ -774,6 +778,7 @@ fn state_column_families_are_unique_registered_and_exercised() {
     exercise_nullifier_columns(db);
     exercise_note_commitment_subtree_columns(db);
     exercise_pq_key_balance_column(db);
+    exercise_header_chain_columns(db, &network);
     #[cfg(feature = "indexer")]
     exercise_spent_output_column(db, &network, &block_0, &block_1);
     #[cfg(not(feature = "indexer"))]
@@ -1008,6 +1013,20 @@ fn exercise_note_commitment_subtree_columns(db: &ZebraDb) {
             .get(&ironwood_subtree.index),
         Some(&ironwood_subtree.into_data()),
         "reading back ironwood_note_commitment_subtree must match written subtree"
+    );
+}
+
+fn exercise_header_chain_columns(db: &ZebraDb, network: &Network) {
+    let header = load_block(network, 2).header.clone();
+
+    let mut batch = DiskWriteBatch::new();
+    batch.prepare_header_chain_append(db, Height(2), std::slice::from_ref(&header));
+    db.write_batch(batch)
+        .expect("writing header chain batch should succeed");
+    assert_eq!(
+        db.stored_header_tip(),
+        Some((Height(2), header.hash())),
+        "the stored header tip must return the written header"
     );
 }
 

@@ -1008,6 +1008,75 @@ pub enum Request {
     /// If the state is empty, the block locator is also empty.
     BlockLocator,
 
+    /// Stores a batch of contiguous block headers on the header chain, ahead of
+    /// their bodies.
+    ///
+    /// The headers must have passed the context-free checks in
+    /// `zebra_consensus::header`. The state checks that they connect to the
+    /// header chain, their checkpoints, and above the last checkpoint each
+    /// header's difficulty and time against the previous headers. Then it
+    /// appends them, or replaces the stored headers above a fork point if the
+    /// batch has more work.
+    ///
+    /// At or below the last checkpoint, only send headers whose chain ends on a
+    /// checkpoint: nothing else checks their difficulty and time.
+    ///
+    /// Wait for the result of a batch before sending the next one. If
+    /// [`MAX_QUEUED_HEADER_WRITES`](crate::MAX_QUEUED_HEADER_WRITES) batches
+    /// and rejections are already waiting, the request fails at once with
+    /// [`CommitHeadersError::QueueFull`](crate::CommitHeadersError::QueueFull).
+    /// The batch wasn't checked or stored, and can be sent again once an
+    /// earlier request has its result.
+    ///
+    /// Returns [`Response::HeadersCommitted`], or a
+    /// [`CommitHeadersError`](crate::CommitHeadersError).
+    CommitHeaders(Vec<Arc<block::Header>>),
+
+    /// Rejects the header with this hash, because its block is invalid: deletes
+    /// it and every stored header above it from the header chain, and refuses
+    /// later batches that contain it.
+    ///
+    /// Only send this when the block's contents were checked against every
+    /// commitment in its header. Otherwise a changed copy of a valid block
+    /// would cut the valid header.
+    ///
+    /// The state remembers the last
+    /// [`MAX_REJECTED_HEADERS`](crate::MAX_REJECTED_HEADERS) rejected hashes
+    /// until it is dropped, or until [`Request::ReconsiderBlock`] names one of
+    /// them, also if they aren't on the header chain. A batch
+    /// with one of them fails with
+    /// [`CommitHeadersError::Rejected`](crate::CommitHeadersError::Rejected),
+    /// which isn't misbehavior: the header passed every header check.
+    ///
+    /// If the header writer's queue is full, the request fails at once with
+    /// [`RejectHeaderError::QueueFull`](crate::RejectHeaderError::QueueFull).
+    /// The header wasn't rejected, so send the request again.
+    ///
+    /// Returns [`Response::HeaderRejected`], or a
+    /// [`RejectHeaderError`](crate::RejectHeaderError), for example if the
+    /// header is at or below the finalized tip or the last checkpoint.
+    RejectHeader(block::Hash),
+
+    /// Returns [`Response::HeaderTip`] with the tip of the header chain: the
+    /// highest stored header above the finalized tip, or the finalized tip.
+    HeaderTip,
+
+    /// Returns [`Response::HeaderLocator`] with a block locator over the header
+    /// chain, with the height of each hash, starting at the header tip.
+    HeaderLocator,
+
+    /// Finds the first hash in `known_blocks` that is on the header chain, and
+    /// returns [`Response::HeaderChainHashes`] with up to `limit` header chain
+    /// hashes above it, in height order, and the height of the first one.
+    ///
+    /// The response is `None` if no hash in `known_blocks` is on the header chain.
+    HeaderChainHashes {
+        /// Hashes of known blocks, ordered from highest height to lowest height.
+        known_blocks: Vec<block::Hash>,
+        /// The most hashes to return.
+        limit: u32,
+    },
+
     /// Looks up a transaction by hash in the current best chain.
     ///
     /// Returns
@@ -1264,6 +1333,11 @@ impl Request {
             Request::Depth(_) => "depth",
             Request::Tip => "tip",
             Request::BlockLocator => "block_locator",
+            Request::CommitHeaders(_) => "commit_headers",
+            Request::RejectHeader(_) => "reject_header",
+            Request::HeaderTip => "header_tip",
+            Request::HeaderLocator => "header_locator",
+            Request::HeaderChainHashes { .. } => "header_chain_hashes",
             Request::Transaction(_) => "transaction",
             Request::AnyChainTransaction(_) => "any_chain_transaction",
             Request::UnspentBestChainUtxo { .. } => "unspent_best_chain_utxo",
@@ -1526,6 +1600,29 @@ pub enum ReadRequest {
     ///
     /// If the state is empty, the block locator is also empty.
     BlockLocator,
+
+    /// Returns [`ReadResponse::HeaderTip`] with the tip of the header chain.
+    ///
+    /// See [`Request::HeaderTip`].
+    HeaderTip,
+
+    /// Returns [`ReadResponse::HeaderLocator`] with a block locator over the
+    /// header chain.
+    ///
+    /// See [`Request::HeaderLocator`].
+    HeaderLocator,
+
+    /// Returns [`ReadResponse::HeaderChainHashes`] with up to `limit` header
+    /// chain hashes above the first of `known_blocks` on the header chain, and
+    /// the height of the first one.
+    ///
+    /// See [`Request::HeaderChainHashes`].
+    HeaderChainHashes {
+        /// Hashes of known blocks, ordered from highest height to lowest height.
+        known_blocks: Vec<block::Hash>,
+        /// The most hashes to return.
+        limit: u32,
+    },
 
     /// Finds the first hash that's in the peer's `known_blocks` and the local best chain.
     /// Returns a list of hashes that follow that intersection, from the best chain.
@@ -1945,6 +2042,9 @@ impl ReadRequest {
             ReadRequest::UnspentBestChainUtxo { .. } => "unspent_best_chain_utxo",
             ReadRequest::AnyChainUtxo { .. } => "any_chain_utxo",
             ReadRequest::BlockLocator => "block_locator",
+            ReadRequest::HeaderTip => "header_tip",
+            ReadRequest::HeaderLocator => "header_locator",
+            ReadRequest::HeaderChainHashes { .. } => "header_chain_hashes",
             ReadRequest::FindBlockHashes { .. } => "find_block_hashes",
             ReadRequest::FindBlockHeaders { .. } => "find_block_headers",
             ReadRequest::FindForkPoint { .. } => "find_fork_point",
@@ -2021,6 +2121,15 @@ impl TryFrom<Request> for ReadRequest {
             }
 
             Request::BlockLocator => Ok(ReadRequest::BlockLocator),
+            Request::HeaderTip => Ok(ReadRequest::HeaderTip),
+            Request::HeaderLocator => Ok(ReadRequest::HeaderLocator),
+            Request::HeaderChainHashes {
+                known_blocks,
+                limit,
+            } => Ok(ReadRequest::HeaderChainHashes {
+                known_blocks,
+                limit,
+            }),
             Request::FindBlockHashes { known_blocks, stop } => {
                 Ok(ReadRequest::FindBlockHashes { known_blocks, stop })
             }
@@ -2039,6 +2148,10 @@ impl TryFrom<Request> for ReadRequest {
             | Request::PreciousBlock(_)
             | Request::ReconsiderBlock(_)
             | Request::MiningCandidate(_) => Err("ReadService does not write blocks"),
+
+            Request::CommitHeaders(_) | Request::RejectHeader(_) => {
+                Err("ReadService does not write headers")
+            }
 
             Request::AwaitUtxo(_) => Err("ReadService does not track pending UTXOs. \
                      Manually convert the request to ReadRequest::AnyChainUtxo, \
