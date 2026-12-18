@@ -11,6 +11,7 @@ use zebra_chain::{
     work::difficulty::{Work, U256},
 };
 
+mod rejects_block;
 pub mod setup;
 
 /// Helper trait for constructing "valid" looking chains of blocks

@@ -50,11 +50,12 @@ where
     let checkpoints = engine.network.checkpoint_list();
     let last = engine.max_checkpoint_height;
 
-    let line = move || {
+    // The rules above never reject a header.
+    let line = move |_rejected| {
         let (state, checkpoints) = (state.clone(), checkpoints.clone());
         read_until_ok(move || read_line(state.clone(), checkpoints.clone(), last))
     };
-    engine.run(rules, line, last).await
+    engine.run(rules, line, Some(last)).await
 }
 
 /// Reads the header chain above the state's tip, up to the `last` checkpoint.

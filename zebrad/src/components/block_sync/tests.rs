@@ -165,7 +165,7 @@ async fn sync(
     let last = *checkpoints.last().expect("there is a checkpoint");
     let tip = chain[last as usize].hash();
 
-    let (state, _read_state, mut chain_tip, _chain_tip_change) =
+    let (state, read_state, mut chain_tip, _chain_tip_change) =
         zs::init_test_services(&network).await;
     let (verifier, _transactions, _tasks, max_checkpoint_height) =
         zebra_consensus::router::init_test(
@@ -191,6 +191,7 @@ async fn sync(
         net,
         verifier,
         state,
+        read_state,
         chain_tip.clone(),
     );
     let task = tokio::spawn(block_sync.sync());

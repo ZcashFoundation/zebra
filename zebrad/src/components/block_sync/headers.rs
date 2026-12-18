@@ -140,9 +140,32 @@ pub struct Round {
     pub stored: usize,
     /// Whether a peer has headers that are too far above the block chain to be stored.
     pub at_limit: bool,
+    /// Whether at least one peer answered, and no answer had valid headers of a branch that the
+    /// header chain could follow. Headers that the node can't use are no news: those that don't
+    /// connect, that are too far above the block chain, or that the state refuses.
+    pub quiet: bool,
+}
+
+/// How far the header chain is.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderProgress {
+    /// The tip of the header chain. The hash is there because the tip can move to another branch at
+    /// the same height.
+    pub tip: Option<(Height, block::Hash)>,
+    /// Whether the latest round above the last checkpoint was [quiet](Round::quiet). Then the tip is
+    /// likely the tip of the network's chain.
+    pub quiet: bool,
 }
 
 impl Round {
+    /// A round in which a peer answered without anything new.
+    fn no_news() -> Self {
+        Self {
+            quiet: true,
+            ..Self::default()
+        }
+    }
+
     /// A round that stored this many new headers.
     fn stored(stored: usize) -> Self {
         Self {
@@ -181,9 +204,7 @@ pub struct HeaderSync<N, ZS> {
     net: N,
     state: ZS,
     concurrency: usize,
-    /// Publishes the header chain tip. The hash is there because the tip can
-    /// move to another branch at the same height.
-    tip_sender: watch::Sender<Option<(Height, block::Hash)>>,
+    progress: watch::Sender<HeaderProgress>,
 }
 
 impl<N, ZS> HeaderSync<N, ZS>
@@ -195,14 +216,14 @@ where
     /// Returns a header syncer for `network` that downloads up to `concurrency`
     /// checkpoint spans at a time from `net`, and stores them in `state`.
     ///
-    /// Publishes the header chain tip to `tip_sender` whenever the task reads
-    /// or moves it.
+    /// Publishes to `progress` whenever the task reads or moves the header chain
+    /// tip, and after each round.
     pub fn new(
         network: &Network,
         net: N,
         state: ZS,
         concurrency: usize,
-        tip_sender: watch::Sender<Option<(Height, block::Hash)>>,
+        progress: watch::Sender<HeaderProgress>,
     ) -> Self {
         Self {
             network: network.clone(),
@@ -210,16 +231,22 @@ where
             net,
             state,
             concurrency: concurrency.max(1),
-            tip_sender,
+            progress,
         }
     }
 
-    /// Records the header chain `tip` in the metrics and publishes it.
+    /// Records the header chain `tip` in the metrics and publishes it. A new tip
+    /// ends a quiet time.
     fn publish_tip(&self, tip: (Height, block::Hash)) {
         metrics::gauge!("sync.headers.tip.height").set(f64::from(tip.0 .0));
-        self.tip_sender.send_if_modified(|published| {
-            let changed = *published != Some(tip);
-            *published = Some(tip);
+        self.progress.send_if_modified(|progress| {
+            let changed = progress.tip != Some(tip);
+            if changed {
+                *progress = HeaderProgress {
+                    tip: Some(tip),
+                    quiet: false,
+                };
+            }
             changed
         });
     }
@@ -243,6 +270,10 @@ where
                 Ok(()) = restart.changed() => continue,
                 round = self.sync_once() => round,
             };
+            let quiet = round.as_ref().is_ok_and(|round| round.quiet);
+            self.progress.send_if_modified(|progress| {
+                std::mem::replace(&mut progress.quiet, quiet) != quiet
+            });
             let wait = match round {
                 Ok(Round { stored, .. }) if stored > 0 => continue,
                 // More headers fit when the block chain has moved up.
@@ -396,7 +427,12 @@ where
             match result {
                 Ok(answer) if answer.stored > 0 => return Ok(answer),
                 Ok(answer) => {
-                    round.get_or_insert(Round::default()).at_limit |= answer.at_limit;
+                    let round = round.get_or_insert(Round {
+                        quiet: true,
+                        ..Round::default()
+                    });
+                    round.at_limit |= answer.at_limit;
+                    round.quiet &= answer.quiet;
                 }
                 Err(error) => last_error = Some(error),
             }
@@ -432,18 +468,18 @@ where
         for _ in 0..MAX_KNOWN_RESPONSES {
             let Some(first) = headers.first() else {
                 debug!(tip = ?locator[0], "{HEADER_SYNC_CAUGHT_UP}");
-                return Ok(Round::default());
+                return Ok(Round::no_news());
             };
 
             // A continuation must start at the last shared header, so a peer
             // can't spend the responses resending headers from lower down.
             if shared.is_some_and(|shared| first.previous_block_hash != shared) {
                 debug!("dropping headers that don't continue the shared headers");
-                return Ok(Round::default());
+                return Ok(Round::no_news());
             }
             let Some(parent_height) = heights.get(&first.previous_block_hash) else {
                 debug!("dropping headers that don't connect to the header chain locator");
-                return Ok(Round::default());
+                return Ok(Round::no_news());
             };
             let parent_height = *parent_height;
 
@@ -463,7 +499,7 @@ where
             };
             if headers.len() < MAX_HEADERS_PER_RESPONSE {
                 debug!(tip = ?locator[0], "{HEADER_SYNC_CAUGHT_UP}");
-                return Ok(Round::default());
+                return Ok(Round::no_news());
             }
 
             // The peer shares all these headers, so a fork could start above them: continue from
@@ -477,7 +513,7 @@ where
         }
 
         debug!("a peer only sent headers the header chain already has");
-        Ok(Round::default())
+        Ok(Round::no_news())
     }
 
     /// How many of the first `headers` are on the header chain.
@@ -537,12 +573,13 @@ where
                     );
                     Ok(Round {
                         at_limit: true,
+                        quiet: true,
                         ..Round::default()
                     })
                 }
                 Some(commit_error) if !commit_error.is_misbehavior() => {
                     debug!(?commit_error, "headers are not on the best header chain");
-                    Ok(Round::default())
+                    Ok(Round::no_news())
                 }
                 _ => Err(error),
             },

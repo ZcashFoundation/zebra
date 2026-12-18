@@ -128,6 +128,16 @@ fn describe_sync() {
         Unit::Count,
         "Height of the tip of the header chain, as the block sync engine last saw it."
     );
+    describe_gauge!(
+        "sync.waiting_for_peers.seconds",
+        Unit::Seconds,
+        "Time since the block sync engine's last commit, while it waits for a peer to send the next block."
+    );
+    describe_gauge!(
+        "sync.waiting_for_verifier.seconds",
+        Unit::Seconds,
+        "Time since the block sync engine's last commit, while it waits for the verifier or the state to commit the next block."
+    );
     describe_counter!(
         "sync.headers.committed.count",
         Unit::Count,

@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Added
+body: 'Added `rejects_block` to `RouterError`, `VerifyBlockError`, `BlockError` and `TransactionError`, which says whether a node can never accept a block, whoever sends it. The misbehavior score only says whether to punish the sender.'
+time: 2026-12-18T12:00:02Z

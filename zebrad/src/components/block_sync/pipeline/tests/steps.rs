@@ -405,6 +405,36 @@ fn a_block_above_the_lowest_range_is_asked_for_again_within_the_limit() {
     assert_eq!(asked_for(&pipeline.steps(now)), [(3, 3)]);
 }
 
+/// Only the last block that left the line is the pipeline's own progress. A best chain tip at a
+/// block that left before it means that the best chain has moved back, so the engine reads the
+/// line again.
+#[test]
+fn only_the_last_committed_block_is_the_pipelines_own_progress() {
+    let _init_guard = zebra_test::init();
+
+    let now = Instant::now();
+    let blocks = blocks(3, 0);
+    let mut pipeline = pipeline(BULK, &blocks, 3, now);
+    let tip = |height: u32| (Height(height), blocks[height as usize - 1].hash());
+    assert!(!pipeline.left_last(tip(1).0, tip(1).1));
+
+    pipeline.steps(now);
+    deliver(&mut pipeline, &blocks, 1..=3, 100, now);
+    for attempt in handed_down(&pipeline.steps(now)) {
+        pipeline.answered(attempt, Answer::Committed, now);
+    }
+    pipeline.steps(now);
+
+    assert!(pipeline.left_last(tip(3).0, tip(3).1));
+    for height in 1..=2 {
+        assert!(
+            !pipeline.left_last(tip(height).0, tip(height).1),
+            "the best chain is back at block {height}"
+        );
+    }
+    assert_eq!(pipeline.line_up_to(tip(2).0, tip(2).1), []);
+}
+
 #[test]
 fn a_stalled_round_starts_again_and_the_operator_is_told() {
     let _init_guard = zebra_test::init();

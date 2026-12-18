@@ -5,7 +5,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use zebra_chain::{
-    block::{self, Hash, Height},
+    block::{self, merkle::AuthDataRoot, Hash, Height},
     history_tree::HistoryTree,
     parameters::{Network, NetworkUpgrade},
     primitives::zcash_history::BlockCommitmentTreeRoots,
@@ -21,7 +21,8 @@ use crate::{
             difficulty::{
                 pow_adjustment_block_span, BLOCK_MAX_TIME_SINCE_MEDIAN, POW_MEDIAN_BLOCK_SPAN,
             },
-            difficulty_threshold_and_time_are_valid, AdjustedDifficulty,
+            difficulty_threshold_and_time_are_valid, header_commitment_is_valid_for_chain_history,
+            AdjustedDifficulty,
         },
         finalized_state::ZebraDb,
         non_finalized_state::Chain,
@@ -32,7 +33,7 @@ use crate::{
         },
         NonFinalizedState,
     },
-    BoxError, GetBlockTemplateChainInfo,
+    BlockCommitments, BoxError, GetBlockTemplateChainInfo, ValidateContextError,
 };
 
 /// Computes the next block's standard difficulty threshold directly from an in-memory
@@ -376,6 +377,71 @@ pub fn check_best_tip_block_commitments(
     block_commitment_is_valid_for_chain_history(block, network, &history_tree)?;
 
     Ok(())
+}
+
+/// Checks that `header` at `height` commits to the chain history up to its parent, which can be on
+/// any chain of the state, and to `auth_data_root`.
+///
+/// This does not check the header's proof of work, difficulty or time.
+pub fn check_parent_block_commitments(
+    non_finalized_state: &NonFinalizedState,
+    db: &ZebraDb,
+    network: &Network,
+    header: &block::Header,
+    height: Height,
+    auth_data_root: AuthDataRoot,
+) -> Result<BlockCommitments, ValidateContextError> {
+    // Earlier headers do not commit to their transactions' authorizing data.
+    if NetworkUpgrade::current(network, height) < NetworkUpgrade::Nu5 {
+        return Ok(BlockCommitments::BeforeNu5);
+    }
+
+    let Some(history_tree) =
+        parent_history_tree(non_finalized_state, db, header.previous_block_hash, height)
+    else {
+        return Ok(BlockCommitments::ParentUnknown);
+    };
+
+    match header_commitment_is_valid_for_chain_history(
+        header,
+        height,
+        || auth_data_root,
+        network,
+        &history_tree,
+    ) {
+        Ok(()) => Ok(BlockCommitments::Valid),
+        Err(error) if error.is_auth_commitment_mismatch() => Ok(BlockCommitments::Mismatch),
+        Err(error) => Err(error),
+    }
+}
+
+/// Returns the history tree of the block with `parent_hash`, if a block can be added above it at
+/// `height`.
+///
+/// Finds the parent before it reads a tree, so this never returns the tree of another block.
+fn parent_history_tree(
+    non_finalized_state: &NonFinalizedState,
+    db: &ZebraDb,
+    parent_hash: block::Hash,
+    height: Height,
+) -> Option<Arc<HistoryTree>> {
+    let chain = non_finalized_state.find_chain(|chain| chain.contains_block_hash(parent_hash));
+    if let Some(chain) = chain {
+        let parent_height = chain.height_by_hash(parent_hash)?;
+        return (parent_height.next().ok() == Some(height))
+            .then(|| chain.history_tree(parent_hash.into()))
+            .flatten();
+    }
+
+    // The database only has the tree of its tip, and the tip can change during the read.
+    let is_parent_the_tip = || {
+        db.tip().is_some_and(|(tip_height, tip_hash)| {
+            tip_hash == parent_hash && tip_height.next().ok() == Some(height)
+        })
+    };
+    is_parent_the_tip()
+        .then(|| db.history_tree())
+        .filter(|_| is_parent_the_tip())
 }
 
 /// Returns the [`GetBlockTemplateChainInfo`] for mining on top of `block`, and the note commitment

@@ -2085,6 +2085,21 @@ impl Service<ReadRequest> for ReadStateService {
                 Ok(ReadResponse::ValidBestTipBlockCommitments)
             }
 
+            ReadRequest::CheckParentBlockCommitments {
+                header,
+                height,
+                auth_data_root,
+            } => Ok(ReadResponse::ParentBlockCommitments(
+                read::difficulty::check_parent_block_commitments(
+                    &state.latest_non_finalized_state(),
+                    &state.db,
+                    &state.network,
+                    &header,
+                    height,
+                    auth_data_root,
+                )?,
+            )),
+
             ReadRequest::UsageInfo => unreachable!("should return early"),
 
             // Used by `getblockchaininfo`, `getinfo`, and `getdifficulty` RPCs when the in-memory

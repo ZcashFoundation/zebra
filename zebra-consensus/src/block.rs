@@ -272,6 +272,31 @@ impl VerifyBlockError {
         }
     }
 
+    /// Returns `true` if this node can't accept the block, whoever sends it: the block breaks a
+    /// consensus rule, by itself or on its chain, has a transaction that a shielded pool freeze
+    /// forbids, or was invalidated by the operator.
+    ///
+    /// This isn't the same as [`Self::misbehavior_score()`], which says whether to punish the peer
+    /// that sent the block.
+    ///
+    /// Returns `false` if another copy of the block, or the same block later, can still be valid.
+    /// A new kind of error must be added here, so there is no wildcard.
+    pub fn rejects_block(&self) -> bool {
+        match self {
+            VerifyBlockError::Block { source } => source.rejects_block(),
+            VerifyBlockError::Equihash { .. } | VerifyBlockError::Subsidy(_) => true,
+            VerifyBlockError::Transaction(err) => err.rejects_block(),
+            VerifyBlockError::Commit(err) => err.rejects_block(),
+
+            // The time is too far in the future, so the block can be valid later.
+            VerifyBlockError::Time(_)
+            | VerifyBlockError::Depth { .. }
+            | VerifyBlockError::StateService { .. }
+            // Only for block proposals.
+            | VerifyBlockError::ValidateProposal(_) => false,
+        }
+    }
+
     /// Returns a suggested misbehaviour score increment for a certain error.
     pub fn misbehavior_score(&self) -> u32 {
         use VerifyBlockError::*;

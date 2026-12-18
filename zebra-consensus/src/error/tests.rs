@@ -145,3 +145,29 @@ fn spend_conflict_and_max_expiry_errors_have_high_misbehavior_score() {
         0,
     );
 }
+
+/// A block can be unacceptable although its sender isn't punished.
+#[test]
+fn rejected_transactions_are_not_scored_by_the_same_rule() {
+    let frozen = TransactionError::FrozenShieldedPool {
+        pool: zebra_chain::shielded_pool::ShieldedPool::Orchard,
+        freeze_height: zebra_chain::block::Height(1),
+    };
+
+    for (error, rejects_block, score) in [
+        (frozen, true, 0),
+        (TransactionError::WrongVersion, true, 100),
+        // The output can still arrive.
+        (TransactionError::TransparentInputNotFound, false, 0),
+        // The mempool's own limits don't apply to blocks.
+        (TransactionError::NonStandardInputs, false, 0),
+        (TransactionError::Other("unexpected".to_string()), false, 0),
+    ] {
+        assert_eq!(error.rejects_block(), rejects_block, "{error:?}");
+        assert_eq!(error.mempool_misbehavior_score(), score, "{error:?}");
+        assert_eq!(
+            BlockError::Transaction(error).rejects_block(),
+            rejects_block
+        );
+    }
+}
