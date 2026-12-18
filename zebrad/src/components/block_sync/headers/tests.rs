@@ -910,7 +910,7 @@ async fn a_round_uses_the_first_new_headers() {
 }
 
 /// A round is quiet when a peer answered, and no peer has a valid header that the header chain
-/// doesn't have.
+/// follows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_round_without_news_is_quiet() {
     let _init_guard = zebra_test::init();
@@ -952,8 +952,9 @@ async fn a_round_without_news_is_quiet() {
         (None, true),
         // Headers that don't connect to the node's chain.
         (Some(chain(5, 2)[3..].to_vec()), true),
-        // A branch with as much work isn't stored, but it is news.
-        (Some(fork), false),
+        // A branch without more work isn't stored. A peer that is on it can't keep the node from
+        // being close to the tip.
+        (Some(fork), true),
     ] {
         let mut sync = header_sync(&network, peers(1, other), state.clone(), 1);
         let round = sync.sync_once().await.expect("a peer answers");

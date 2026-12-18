@@ -140,9 +140,14 @@ pub struct Round {
     pub stored: usize,
     /// Whether a peer has headers that are too far above the block chain to be stored.
     pub at_limit: bool,
-    /// Whether at least one peer answered, and no answer had valid headers of a branch that the
-    /// header chain could follow. Headers that the node can't use are no news: those that don't
-    /// connect, that are too far above the block chain, or that the state refuses.
+    /// Whether at least one peer answered, and no answer had valid headers that the header chain
+    /// follows. Headers that the node can't use are no news: those that don't connect, that are
+    /// too far above the block chain, that the state refuses, or that are a branch without more
+    /// work than the header chain. So a peer on a branch that lost can't keep a round from being
+    /// quiet.
+    ///
+    /// One answer is enough, so a node with one peer can reach the tip. A peer that hides its
+    /// headers can make a round quiet. The next round asks again.
     pub quiet: bool,
 }
 
@@ -562,9 +567,12 @@ where
             Err(error) => match error.downcast_ref::<zs::CommitHeadersError>() {
                 Some(zs::CommitHeadersError::LessWork { fork_parent }) => {
                     let fork_parent = *fork_parent;
-                    self.extend_fork(fork_parent, first_height, headers)
-                        .await
-                        .map(Round::stored)
+                    let added = self.extend_fork(fork_parent, first_height, headers).await?;
+                    Ok(if added > 0 {
+                        Round::stored(added)
+                    } else {
+                        Round::no_news()
+                    })
                 }
                 Some(zs::CommitHeadersError::AboveLookahead { limit, .. }) => {
                     debug!(
