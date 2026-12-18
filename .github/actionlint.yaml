@@ -1,6 +1,10 @@
 self-hosted-runner:
   labels:
     - ubuntu-latest-xl
-    - zfnd-runners
     # GitHub-hosted, but actionlint 1.7.12 does not list it yet.
     - ubuntu-26.04
+paths:
+  .github/workflows/edge-image.yml:
+    ignore:
+      # A GitHub concurrency option that actionlint 1.7.12 does not know yet.
+      - 'unexpected key "queue" for "concurrency" section'

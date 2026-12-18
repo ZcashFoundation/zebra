@@ -26,6 +26,11 @@ hadolint:
   - ".github/path-filters.yml"
 
 shellcheck:
+  - ".github/scripts/render-release-notes.py"
+  - ".github/scripts/release_changes.py"
+  - ".github/cargo-release.yml"
+  - ".changie.yaml"
+  - "zebrad/src/components/sync/end_of_support.rs"
   - "**/*.sh"
   - ".github/workflows/lint.yml"
   - ".github/path-filters.yml"
@@ -61,44 +66,4 @@ test_crates:
   - ".github/workflows/test-crates.yml"
   - ".github/actions/setup-zebra-build/**"
   - ".github/scripts/apt-install.sh"
-  - ".github/path-filters.yml"
-
-test_docker:
-  - "**/*.rs"
-  - "**/Cargo.toml"
-  - "**/Cargo.lock"
-  - "docker/Dockerfile"
-  - "docker/entrypoint.sh"
-  - "docker/**/*.toml"
-  - "zebrad/tests/common/configs/**"
-  - ".github/workflows/test-docker.yml"
-  - ".github/path-filters.yml"
-
-book:
-  - "book/**"
-  - "katex-header.html"
-  - "**/*.rs"
-  - "**/Cargo.toml"
-  - "**/Cargo.lock"
-  - ".cargo/config.toml"
-  - "**/clippy.toml"
-  - ".github/workflows/book.yml"
-  - ".github/path-filters.yml"
-
-coverage:
-  - "**/*.rs"
-  - "**/Cargo.toml"
-  - "**/Cargo.lock"
-  - ".config/nextest.toml"
-  - "codecov.yml"
-  - ".github/workflows/coverage.yml"
-  - ".github/path-filters.yml"
-
-docs_check:
-  - "**/*.md"
-  - "book/**"
-  - ".lychee.toml"
-  - ".codespellrc"
-  - ".trunk/configs/.markdownlint.yaml"
-  - ".github/workflows/docs-check.yml"
   - ".github/path-filters.yml"

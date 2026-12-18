@@ -3,6 +3,8 @@
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
+mod funding_handoff;
+
 use std::time::Duration;
 
 use color_eyre::eyre::{eyre, Result};

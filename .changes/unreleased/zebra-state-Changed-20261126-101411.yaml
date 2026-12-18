@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Changed
+body: '`ReadRequest::UsageInfo` now returns a cached disk usage estimate. Primary databases refresh it about every 30 seconds, and read-only secondaries each time they catch up with the primary.'
+time: 2026-11-26T10:14:11.999475145Z

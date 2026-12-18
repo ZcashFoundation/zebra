@@ -109,13 +109,13 @@ groups:
 
       # RPC endpoint overloaded
       - alert: RPCOverloaded
-        expr: rpc_active_requests > 100
+        expr: rate(rpc_requests_rejected_total[1m]) > 0
         for: 2m
         labels:
           severity: warning
         annotations:
           summary: "RPC endpoint overloaded"
-          description: "More than 100 concurrent RPC requests for 2 minutes. Consider rate limiting."
+          description: "Zebra has been rejecting RPC requests with HTTP 429 for 2 minutes, because too many are running at once. Consider rate limiting."
 
   # Peer Health Alerts
   - name: zebra-peer-health

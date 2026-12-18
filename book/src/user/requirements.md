@@ -52,9 +52,16 @@ the node sits behind a firewall or NAT, open the P2P port and consider setting
 [`external_addr`](https://docs.rs/zebra-network/latest/zebra_network/config/struct.Config.html#structfield.external_addr)
 to your public IP so peers can discover it.
 
-Zebra makes outbound connections to peers on any port. But `zcashd` prefers
-peers on the default ports, so that it can't be used for DDoS attacks on other
-networks.
+When Zebra has more initial peers than connection slots, it selects peers from
+your custom entries in `network.initial_mainnet_peers` or
+`network.initial_testnet_peers` first. It fills the remaining slots from the
+built-in DNS seeders and the [peer cache](./run.md#reconnecting-to-peers-after-a-restart).
+
+Zebra selects public DNS results and recent responders before older cached
+addresses. Within each group, it prefers the network's default P2P port.
+All valid addresses stay in the address book. If no outbound connection
+succeeds, the crawler tries remaining custom entries, recent responders,
+and older addresses, in that order, before retrying failed seeds.
 
 ### Typical Mainnet Network Usage
 

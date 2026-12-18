@@ -943,6 +943,7 @@ fn coinbase_skips_receivers_in_frozen_pools() {
     let _init_guard = zebra_test::init();
     let net = Network::Mainnet;
     let nu6_3 = NetworkUpgrade::Nu6_3.activation_height(&net).unwrap();
+    let nu8 = NetworkUpgrade::Nu8.activation_height(&net).unwrap();
     let before = nu6_3.previous().unwrap();
     let unified = default_miner_address(net.kind(), &MinerAddressType::Unified);
 
@@ -1048,7 +1049,13 @@ fn coinbase_skips_receivers_in_frozen_pools() {
             vec![],
             Some((before, vec![Orchard], false)),
         ),
-        (SHIELDED, vec![Ironwood], vec![], None),
+        // Sapling remains payable until NU8 closes it to coinbase outputs.
+        (
+            SHIELDED,
+            vec![Ironwood],
+            vec![],
+            Some((nu8, vec![Ironwood], false)),
+        ),
         // Neither the freeze nor the rejection leaves the address without a receiver alone.
         (
             SHIELDED,
