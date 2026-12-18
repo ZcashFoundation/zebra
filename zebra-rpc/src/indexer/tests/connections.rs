@@ -38,7 +38,7 @@ use crate::indexer::{
     methods::MAX_CALL_READS,
     server::{ServerLimits, MAX_CONCURRENT_STREAMS, MAX_CONNECTIONS},
     tests::run_paused,
-    BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty,
+    BlockAndHeight, BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty,
 };
 
 /// The HTTP/2 client connection preface.
@@ -835,6 +835,145 @@ fn cancelling_calls_does_not_keep_a_stalled_connection_open() {
         .expect("the server closes the connection");
         assert_elapsed(start.elapsed(), 90);
         subscribe(server.addr).await.expect("its slot is free");
+    });
+}
+
+/// Calls a streaming `method` with a flow-control window of `window`, on a connection that answers
+/// pings in the background. Returns the body of the response, and the connection's task.
+async fn open_stream(
+    addr: SocketAddr,
+    window: usize,
+    method: &str,
+    message: impl Message,
+) -> (h2::RecvStream, JoinHandle<()>) {
+    let window = u32::try_from(window).expect("the window is small");
+    let socket = TcpStream::connect(addr).await.expect("connects");
+    let (mut requests, connection) = h2_handshake(socket, window).await;
+    let connection = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let (response, mut request) = requests
+        .send_request(grpc_request(addr, method), false)
+        .expect("the request is sent");
+    request
+        .send_data(grpc_frame(message), true)
+        .expect("the message is sent");
+    let response = response.await.expect("the server responds");
+    assert_eq!(response.status(), 200);
+    (response.into_body(), connection)
+}
+
+/// Receives exactly `len` bytes, without making room for more.
+async fn receive(body: &mut h2::RecvStream, len: usize) {
+    let mut received = 0;
+    while received < len {
+        let data = body.data().await.expect("the stream hasn't ended");
+        received += data.expect("the connection is open").len();
+    }
+    assert_eq!(received, len);
+}
+
+/// Asserts that the server closes the connection `expected` seconds from now.
+async fn assert_closes_after(connection: JoinHandle<()>, expected: u64) {
+    let start = Instant::now();
+    timeout(Duration::from_secs(600), connection)
+        .await
+        .expect("the server closes the connection")
+        .expect("the task doesn't panic");
+    assert_elapsed(start.elapsed(), expected);
+}
+
+/// A state with a long finalized chain, where a block range read returns one 8-byte block.
+fn small_blocks() -> impl ReadState {
+    tower::service_fn(|request: ReadRequest| async move {
+        Ok::<_, BoxError>(match request {
+            ReadRequest::FinalizedTip => {
+                ReadResponse::Tip(Some((block::Height(100), block::Hash([0; 32]))))
+            }
+            ReadRequest::RawBlocksByHeightRange { start, .. } => {
+                ReadResponse::RawBlocks(vec![(start, vec![0; 8].into())])
+            }
+            request => panic!("unexpected read: {request:?}"),
+        })
+    })
+}
+
+/// A block range of [`small_blocks`], and the length of each of its messages.
+fn small_block_range() -> (BlockRangeRequest, usize) {
+    let range = BlockRangeRequest {
+        start_height: 1,
+        end_height: 100,
+    };
+    let message = BlockAndHeight {
+        height: 1,
+        data: vec![0; 8],
+    };
+    (range, grpc_frame(message).len())
+}
+
+/// The server never polls a stream whose window starts at zero, so it can't rely on that to see
+/// whether the stream has messages.
+#[test]
+fn a_subscriber_with_a_zero_window_is_only_closed_once_it_has_messages() {
+    run_paused(async {
+        let server = start(unread_state(), one_connection()).await;
+        let (_body, connection) = open_stream(server.addr, 0, "ChainTipChange", Empty {}).await;
+        sleep(Duration::from_secs(600)).await;
+        assert!(!connection.is_finished(), "there is nothing to send");
+
+        server.tip.send_best_tip_height(block::Height(1));
+        assert_closes_after(connection, 90).await;
+        subscribe(server.addr).await.expect("its slot is free");
+    });
+}
+
+/// The first message uses up the window exactly, so the server has nothing left over from it.
+#[test]
+fn a_subscriber_with_a_used_up_window_is_only_closed_once_it_has_messages() {
+    run_paused(async {
+        let server = start(unread_state(), one_connection()).await;
+        let message = BlockHashAndHeight::new(block::Hash([1; 32]), block::Height(1));
+        let len = grpc_frame(message).len();
+        let (mut body, connection) =
+            open_stream(server.addr, len, "ChainTipChange", Empty {}).await;
+        server.tip.send_best_tip_height(block::Height(1));
+        receive(&mut body, len).await;
+        sleep(Duration::from_secs(600)).await;
+        assert!(!connection.is_finished(), "there is nothing to send");
+
+        server.tip.send_best_tip_height(block::Height(2));
+        assert_closes_after(connection, 90).await;
+        subscribe(server.addr).await.expect("its slot is free");
+    });
+}
+
+#[test]
+fn a_block_range_that_stalls_between_blocks_is_closed_after_90_seconds() {
+    run_paused(async {
+        let server = start(small_blocks(), one_connection()).await;
+        let (range, len) = small_block_range();
+        let (mut body, connection) = open_stream(server.addr, len, "GetBlockRange", range).await;
+        receive(&mut body, len).await;
+        assert_closes_after(connection, 90).await;
+        subscribe(server.addr).await.expect("its slot is free");
+    });
+}
+
+/// Takes one block every 30 seconds, with a window that each block uses up exactly.
+#[test]
+fn a_slow_reader_that_stalls_between_blocks_stays_connected() {
+    run_paused(async {
+        let server = start(small_blocks(), one_connection()).await;
+        let (range, len) = small_block_range();
+        let (mut body, connection) = open_stream(server.addr, len, "GetBlockRange", range).await;
+        for _ in 0..20 {
+            receive(&mut body, len).await;
+            sleep(Duration::from_secs(30)).await;
+            body.flow_control()
+                .release_capacity(len)
+                .expect("the data was received");
+        }
+        assert!(!connection.is_finished(), "the connection is still open");
     });
 }
 

@@ -322,7 +322,7 @@ fn track_unsent_responses(
             .unsent_responses
             .clone();
         let response = routes.clone().oneshot(request);
-        async move { Ok(response.await?.map(|body| TrackedBody::new(body, unsent))) }
+        async move { Ok(TrackedBody::wrap(response.await?, unsent)) }
     })
 }
 
@@ -331,7 +331,7 @@ fn track_unsent_responses(
 pub(super) struct ConnectionLimits {
     pub(super) subscriptions: Arc<Semaphore>,
     pub(super) block_ranges: Arc<Semaphore>,
-    unsent_responses: Arc<UnsentResponses>,
+    pub(super) unsent_responses: Arc<UnsentResponses>,
 }
 
 impl ConnectionLimits {

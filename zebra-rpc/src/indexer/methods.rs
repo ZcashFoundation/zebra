@@ -28,6 +28,7 @@ use zebra_state::{
 use super::{
     indexer_server::Indexer,
     server::{ConnectionLimits, IndexerRPC},
+    unsent::{TracksQueue, Unsent, UnsentResponses},
     BlockAndHash, BlockAndHeight, BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty,
     MempoolChangeMessage, NonFinalizedStateChangeRequest,
 };
@@ -43,20 +44,40 @@ const RESPONSE_BUFFER_SIZE: usize = 64;
 /// block the listener task indefinitely.
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn acquire_subscription_permit(
-    extensions: &tonic::Extensions,
-) -> Result<Arc<OwnedSemaphorePermit>, Status> {
-    let limit = extensions
+fn connection_limits(extensions: &tonic::Extensions) -> Result<&ConnectionLimits, Status> {
+    extensions
         .get::<ConnectionLimits>()
-        .ok_or_else(|| Status::internal("missing indexer connection subscription limit"))?;
-    limit
+        .ok_or_else(|| Status::internal("missing indexer connection limits"))
+}
+
+/// Creates the channel of a subscription, which holds one of its connection's subscription permits.
+fn subscription_channel<T>(
+    extensions: &tonic::Extensions,
+) -> Result<(StreamSender<T>, IndexerStream<T>), Status> {
+    let limits = connection_limits(extensions)?;
+    let permit = limits
         .subscriptions
         .clone()
         .try_acquire_owned()
-        .map(Arc::new)
         .map_err(|_| {
             Status::resource_exhausted("too many active indexer subscriptions on this connection")
-        })
+        })?;
+    Ok(indexer_stream_channel(
+        RESPONSE_BUFFER_SIZE,
+        Arc::new(permit),
+        limits.unsent_responses.clone(),
+    ))
+}
+
+/// Returns a response that streams `messages`, which track themselves while they are queued.
+fn stream_response<T: Send + 'static>(
+    messages: IndexerStream<T>,
+    method: &'static str,
+) -> Response<Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>> {
+    let mut response: Response<Pin<Box<dyn Stream<Item = _> + Send>>> =
+        Response::new(Box::pin(TrackedStream::new(messages, method)));
+    response.extensions_mut().insert(TracksQueue);
+    response
 }
 
 /// Server-streaming method names exposed by [`Indexer`].
@@ -195,10 +216,9 @@ where
         request: tonic::Request<Empty>,
     ) -> Result<Response<Self::ChainTipChangeStream>, Status> {
         record_method_duration("ChainTipChange", async move {
-            let subscription_permit = acquire_subscription_permit(request.extensions())?;
-            let span = Span::current();
             let (mut response_sender, response_stream) =
-                indexer_stream_channel(RESPONSE_BUFFER_SIZE, subscription_permit);
+                subscription_channel(request.extensions())?;
+            let span = Span::current();
             let mut chain_tip_change = self.chain_tip_change.clone();
 
             tokio::spawn(async move {
@@ -247,9 +267,7 @@ where
                     .finish_with_status(Status::unavailable("chain_tip_change channel has closed"));
             });
 
-            let stream: Self::ChainTipChangeStream =
-                Box::pin(TrackedStream::new(response_stream, "ChainTipChange"));
-            Ok(Response::new(stream))
+            Ok(stream_response(response_stream, "ChainTipChange"))
         })
         .await
     }
@@ -265,12 +283,10 @@ where
             // don't touch the gauge.
             let (_, extensions, body) = request.into_parts();
             let known_chain_tips = decode_known_chain_tips(body.chain_tip_hashes)?;
-            let subscription_permit = acquire_subscription_permit(&extensions)?;
+            let (mut response_sender, response_stream) = subscription_channel(&extensions)?;
 
             let span = Span::current();
             let read_state = self.read_state.clone();
-            let (mut response_sender, response_stream) =
-                indexer_stream_channel(RESPONSE_BUFFER_SIZE, subscription_permit);
 
             tokio::spawn(async move {
                 let subscribe_result = tokio::select! {
@@ -345,11 +361,7 @@ where
                 ));
             });
 
-            let stream: Self::NonFinalizedStateChangeStream = Box::pin(TrackedStream::new(
-                response_stream,
-                "NonFinalizedStateChange",
-            ));
-            Ok(Response::new(stream))
+            Ok(stream_response(response_stream, "NonFinalizedStateChange"))
         })
         .await
     }
@@ -359,10 +371,9 @@ where
         request: tonic::Request<Empty>,
     ) -> Result<Response<Self::MempoolChangeStream>, Status> {
         record_method_duration("MempoolChange", async move {
-            let subscription_permit = acquire_subscription_permit(request.extensions())?;
-            let span = Span::current();
             let (mut response_sender, response_stream) =
-                indexer_stream_channel(RESPONSE_BUFFER_SIZE, subscription_permit);
+                subscription_channel(request.extensions())?;
+            let span = Span::current();
             let mut mempool_change = self.mempool_change.subscribe();
 
             tokio::spawn(async move {
@@ -426,9 +437,7 @@ where
                 }
             });
 
-            let stream: Self::MempoolChangeStream =
-                Box::pin(TrackedStream::new(response_stream, "MempoolChange"));
-            Ok(Response::new(stream))
+            Ok(stream_response(response_stream, "MempoolChange"))
         })
         .await
     }
@@ -515,9 +524,7 @@ where
                 )));
             }
 
-            let connection_permit = extensions
-                .get::<ConnectionLimits>()
-                .ok_or_else(|| Status::internal("missing indexer connection limits"))?
+            let connection_permit = connection_limits(&extensions)?
                 .block_ranges
                 .clone()
                 .try_acquire_owned()
@@ -560,12 +567,11 @@ where
                 self.read_state.clone(),
                 connection_permit,
                 server_permit,
+                connection_limits(&extensions)?.unsent_responses.clone(),
                 start,
                 end,
             );
-            let stream: Self::GetBlockRangeStream =
-                Box::pin(TrackedStream::new(stream, "GetBlockRange"));
-            Ok(Response::new(stream))
+            Ok(stream_response(stream, "GetBlockRange"))
         })
         .await
     }
@@ -581,12 +587,16 @@ fn block_range_stream<ReadStateService: ReadState>(
     read_state: ReadStateService,
     connection_permit: OwnedSemaphorePermit,
     server_permit: OwnedSemaphorePermit,
+    unsent_responses: Arc<UnsentResponses>,
     start: block::Height,
     end: block::Height,
 ) -> IndexerStream<BlockAndHeight> {
     let span = Span::current();
-    let (mut response_sender, response_stream) =
-        indexer_stream_channel(BLOCK_RANGE_BUFFER_SIZE, Arc::new(connection_permit));
+    let (mut response_sender, response_stream) = indexer_stream_channel(
+        BLOCK_RANGE_BUFFER_SIZE,
+        Arc::new(connection_permit),
+        unsent_responses,
+    );
 
     tokio::spawn(async move {
         let result = serve_block_range(read_state, start, end, &mut response_sender, &span).await;
@@ -691,7 +701,8 @@ async fn serve_block_range<ReadStateService: ReadState>(
 /// Producer half of an indexer server stream, pairing a bounded item queue with a side channel
 /// for how the stream ends, so its status never blocks on or loses to a full item queue.
 struct StreamSender<T> {
-    items: mpsc::Sender<T>,
+    items: mpsc::Sender<(T, Unsent)>,
+    unsent_responses: Arc<UnsentResponses>,
     terminal_status: Option<oneshot::Sender<Result<(), Status>>>,
     _connection_permit: Arc<OwnedSemaphorePermit>,
 }
@@ -699,22 +710,25 @@ struct StreamSender<T> {
 /// Consumer half of an indexer server stream that drains buffered items before yielding any
 /// terminal error status.
 struct IndexerStream<T> {
-    items: mpsc::Receiver<T>,
+    items: mpsc::Receiver<(T, Unsent)>,
     terminal_status: Option<oneshot::Receiver<Result<(), Status>>>,
     _connection_permit: Arc<OwnedSemaphorePermit>,
 }
 
 /// Creates a paired [`StreamSender`] and [`IndexerStream`] with a queue of `buffer_size` items,
-/// retaining `connection_permit` until both halves release their resources.
+/// retaining `connection_permit` until both halves release their resources. The queued items are
+/// tracked in `unsent_responses`.
 fn indexer_stream_channel<T>(
     buffer_size: usize,
     connection_permit: Arc<OwnedSemaphorePermit>,
+    unsent_responses: Arc<UnsentResponses>,
 ) -> (StreamSender<T>, IndexerStream<T>) {
     let (items_tx, items_rx) = mpsc::channel(buffer_size);
     let (status_tx, status_rx) = oneshot::channel();
     (
         StreamSender {
             items: items_tx,
+            unsent_responses,
             terminal_status: Some(status_tx),
             _connection_permit: connection_permit.clone(),
         },
@@ -734,6 +748,7 @@ impl<T> StreamSender<T> {
     /// Sends a stream item to the client with [`SEND_TIMEOUT`] backpressure, returning `false` if
     /// the client disconnected or timed out.
     async fn send_item(&mut self, item: T, stream_name: &'static str, span: &Span) -> bool {
+        let item = (item, self.unsent_responses.track());
         match tokio::time::timeout(SEND_TIMEOUT, self.items.send(item)).await {
             Ok(Ok(())) => true,
             Ok(Err(_)) => {
@@ -781,7 +796,8 @@ impl<T> Stream for IndexerStream<T> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         match this.items.poll_recv(cx) {
-            Poll::Ready(Some(item)) => Poll::Ready(Some(Ok(item))),
+            // The response body tracks the item from here on.
+            Poll::Ready(Some((item, _unsent))) => Poll::Ready(Some(Ok(item))),
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
                 let Some(status_rx) = this.terminal_status.as_mut() else {
@@ -1478,6 +1494,7 @@ mod tests {
             let (mut sender, stream) = indexer_stream_channel::<u32>(
                 RESPONSE_BUFFER_SIZE,
                 test_subscription_permit().await,
+                UnsentResponses::new(),
             );
             let span = Span::none();
 
@@ -1497,6 +1514,7 @@ mod tests {
             let (mut sender, stream) = indexer_stream_channel::<u32>(
                 RESPONSE_BUFFER_SIZE,
                 test_subscription_permit().await,
+                UnsentResponses::new(),
             );
             let span = Span::none();
 
@@ -1691,6 +1709,7 @@ mod tests {
                 read_state.clone(),
                 connection_permit,
                 server_permit,
+                UnsentResponses::new(),
                 block::Height(0),
                 block::Height(end),
             )

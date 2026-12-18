@@ -5,6 +5,10 @@
 //! the socket has nothing to write, and only the response bodies and their data show that the
 //! connection is stalled.
 //!
+//! hyper doesn't poll a body at all while the window is full, so a body can't tell whether its stream
+//! has messages waiting. Streams therefore track their messages from when they are queued, see
+//! [`TracksQueue`].
+//!
 //! The data can also be dropped because its call was cancelled, so only the DATA frames written to
 //! the socket show that the client is taking its responses.
 
@@ -15,7 +19,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use hyper::body::{Body, Frame};
+use hyper::{
+    body::{Body, Frame},
+    http::Response,
+};
 use tokio::time::Instant;
 
 /// The unsent response data of one connection.
@@ -51,7 +58,8 @@ impl UnsentResponses {
         self.state().last_progress = Instant::now();
     }
 
-    fn track(self: &Arc<Self>) -> Unsent {
+    /// Tracks some response data until the returned guard is dropped.
+    pub(super) fn track(self: &Arc<Self>) -> Unsent {
         let mut state = self.state();
         if state.count == 0 {
             state.last_progress = Instant::now();
@@ -69,7 +77,7 @@ impl UnsentResponses {
 
 /// Some response data that hasn't been sent yet. It is dropped once the data is sent, or its call is
 /// cancelled, so dropping it isn't progress.
-struct Unsent(Arc<UnsentResponses>);
+pub(super) struct Unsent(Arc<UnsentResponses>);
 
 impl Drop for Unsent {
     fn drop(&mut self) {
@@ -89,22 +97,31 @@ impl AsRef<[u8]> for Chunk {
     }
 }
 
+/// A response extension for streams that track their own messages while they are queued.
+///
+/// Without it, a response counts as unsent until hyper first polls it, which is wrong for a stream
+/// that has no messages yet.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TracksQueue;
+
 /// A response body that tracks its data in [`UnsentResponses`] until it is sent.
 pub(super) struct TrackedBody<B> {
     body: B,
-    /// Set until this body is first polled. It might have data, because hyper doesn't poll it at all
-    /// while the client's window is full.
+    /// Set until this body is first polled, unless it is empty or [`TracksQueue`]. hyper doesn't poll
+    /// it at all while the client's window is full.
     unpolled: Option<Unsent>,
     responses: Arc<UnsentResponses>,
 }
 
 impl<B: Body> TrackedBody<B> {
-    pub(super) fn new(body: B, responses: Arc<UnsentResponses>) -> Self {
-        Self {
-            unpolled: (!body.is_end_stream()).then(|| responses.track()),
+    /// Wraps the body of `response`.
+    pub(super) fn wrap(response: Response<B>, responses: Arc<UnsentResponses>) -> Response<Self> {
+        let tracks_queue = response.extensions().get::<TracksQueue>().is_some();
+        response.map(|body| Self {
+            unpolled: (!tracks_queue && !body.is_end_stream()).then(|| responses.track()),
             body,
             responses,
-        }
+        })
     }
 }
 
@@ -117,7 +134,8 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TrackedBody<B> {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
         let this = self.get_mut();
-        // The client has room for data. If there is none, the server is the one waiting.
+        // The client has room for data. If there is none, the server is the one waiting. Messages that
+        // are queued after this have their own guards.
         this.unpolled = None;
         let frame = ready!(Pin::new(&mut this.body).poll_frame(cx));
         Poll::Ready(frame.map(|result| {
@@ -204,6 +222,10 @@ mod tests {
         }))
     }
 
+    fn track<B: Body>(body: B, responses: &Arc<UnsentResponses>) -> TrackedBody<B> {
+        TrackedBody::wrap(Response::new(body), responses.clone()).into_body()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn data_is_unsent_until_it_is_dropped() {
         let responses = UnsentResponses::new();
@@ -212,7 +234,7 @@ mod tests {
         advance(Duration::from_secs(1)).await;
         let created = Instant::now();
         let data = [Bytes::from_static(b"first"), Bytes::from_static(b"second")];
-        let mut tracked = TrackedBody::new(body(data.clone()), responses.clone());
+        let mut tracked = track(body(data.clone()), &responses);
         assert_eq!(responses.stalled_since(), Some(created), "not polled yet");
 
         let mut next = || {
@@ -243,15 +265,27 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_body_that_waits_for_data_has_nothing_unsent() {
         let responses = UnsentResponses::new();
-        let mut tracked = TrackedBody::new(body([]), responses.clone());
+        let mut tracked = track(body([]), &responses);
         assert!(tracked.frame().now_or_never().is_none());
         assert_eq!(responses.stalled_since(), None);
     }
 
     #[tokio::test]
+    async fn a_stream_that_tracks_its_queue_has_nothing_unsent_until_it_has_data() {
+        let responses = UnsentResponses::new();
+        let mut response = Response::new(body([Bytes::from_static(b"data")]));
+        response.extensions_mut().insert(TracksQueue);
+        let mut tracked = TrackedBody::wrap(response, responses.clone()).into_body();
+        assert_eq!(responses.stalled_since(), None, "not polled yet");
+
+        let _data = tracked.frame().now_or_never().expect("has data");
+        assert!(responses.stalled_since().is_some());
+    }
+
+    #[tokio::test]
     async fn a_response_without_a_body_has_nothing_unsent() {
         let responses = UnsentResponses::new();
-        let _tracked = TrackedBody::new(tonic::body::Body::empty(), responses.clone());
+        let _tracked = track(tonic::body::Body::empty(), &responses);
         assert_eq!(responses.stalled_since(), None);
     }
 
