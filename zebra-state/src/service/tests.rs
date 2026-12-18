@@ -1782,6 +1782,75 @@ async fn queued_identical_replacement_keeps_earliest_receipt_time() {
     }
 }
 
+/// Address RPCs combine transparent and post-quantum answers only when their tips match, so every
+/// address read has to report the tip of the state.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_address_read_reports_the_best_tip() {
+    use std::collections::HashSet;
+
+    use zebra_chain::parameters::NetworkKind;
+
+    use crate::{tests::setup::pq_lock, ReadResponse};
+
+    let _init_guard = zebra_test::init();
+
+    let blocks: Vec<Arc<Block>> = zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS
+        .range(0..=2)
+        .map(|(_, bytes)| bytes.zcash_deserialize_into().expect("valid block"))
+        .collect();
+    let expected = Some((Height(2), blocks[2].hash()));
+    let (_state, read_state, _, _) = populated_state(blocks, &Network::Mainnet).await;
+
+    let addresses = HashSet::from([transparent::Address::from_pub_key_hash(
+        NetworkKind::Mainnet,
+        [1; 20],
+    )]);
+    let keys = HashSet::from([pq_lock(1)]);
+    let height_range = Height(0)..=Height::MAX;
+
+    for request in [
+        ReadRequest::AddressBalance(addresses.clone()),
+        ReadRequest::TransactionIdsByAddresses {
+            addresses: addresses.clone(),
+            height_range: height_range.clone(),
+            max_entries: None,
+        },
+        ReadRequest::UtxosByAddresses {
+            addresses,
+            height_range: height_range.clone(),
+            max_entries: None,
+        },
+        ReadRequest::PqKeyBalance(keys.clone()),
+        ReadRequest::TransactionIdsByPqKeys {
+            keys: keys.clone(),
+            height_range: height_range.clone(),
+            max_entries: None,
+        },
+        ReadRequest::UtxosByPqKeys {
+            keys,
+            height_range,
+            max_entries: None,
+        },
+    ] {
+        let name = request.variant_name();
+        let response = read_state
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the read succeeds");
+        let tip = match response {
+            ReadResponse::AddressBalance { tip, .. }
+            | ReadResponse::AddressesTransactionIds { tip, .. }
+            | ReadResponse::PqKeyBalance { tip, .. }
+            | ReadResponse::PqKeysTransactionIds { tip, .. } => tip,
+            ReadResponse::AddressUtxos(utxos) => *utxos.last_height_and_hash(),
+            ReadResponse::PqKeyUtxos(utxos) => *utxos.last_height_and_hash(),
+            response => panic!("unexpected response to {name}: {response:?}"),
+        };
+        assert_eq!(tip, expected, "{name}");
+    }
+}
+
 /// `ReadRequest::AddressBalance` must re-sample the service's published best chain on each
 /// attempt, so a stale fork is replaced by the chain published during the retry.
 #[test]
