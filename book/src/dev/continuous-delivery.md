@@ -39,12 +39,15 @@ docker pull ghcr.io/zcashfoundation/zebra:edge
 
 While the package is private, first run `docker login ghcr.io` with your GitHub username and a personal access token (classic) that has the `read:packages` scope.
 
-| Tag           | Points to                                                             |
-| ------------- | --------------------------------------------------------------------- |
-| `edge`        | The tip of `main`, as soon as its build finishes                      |
-| `sha-<short>` | One commit on `main`, by its seven-character hash, like `sha-d066c91` |
+`edge` always points to the tip of `main`, as soon as its build finishes. To see which commit an image contains, read its version, or its `org.opencontainers.image.revision` label for the full hash:
 
-The image is for internal testing and is never published on Docker Hub. `edge` moves, so deploy from a `sha-` tag or a digest when every node must run the same commit.
+```bash
+docker run --rm ghcr.io/zcashfoundation/zebra:edge zebrad --version
+docker image inspect ghcr.io/zcashfoundation/zebra:edge \
+  --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
+
+The image is for internal testing and is never published on Docker Hub. `edge` moves, so deploy from its digest (`ghcr.io/zcashfoundation/zebra@sha256:...`) when every node must run the same commit.
 
 To rebuild it on request, run the [edge image workflow](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/edge-image.yml) from `main`:
 

@@ -1,12 +1,12 @@
 # Publish the tip of `main` as a release image in the GitHub Container Registry, so the team
 # can deploy or test it at any time. It never goes to Docker Hub.
 #
-# Every push to `main` publishes `zebra:sha-<short sha>`. `zebra:edge` follows the tip of
-# `main`: a run whose commit is no longer the tip, such as a re-run of an old one, leaves it
-# alone. See book/src/dev/continuous-delivery.md#edge-image.
+# `zebra:edge` follows the tip of `main`: a run whose commit is no longer the tip, such as a
+# re-run of an old one, leaves it alone. The image's `org.opencontainers.image.revision` label
+# and `zebrad --version` name its commit. See book/src/dev/continuous-delivery.md#edge-image.
 name: Edge image
 
-# No `paths` filter or concurrency group: every merge gets its own image.
+# No `paths` filter: `edge` names the tip of `main` even when a merge changes no code.
 on:
   push:
     branches: [main]
@@ -47,7 +47,7 @@ jobs:
           echo "SHORT_SHA=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
 
-      # The `source` label links the package to this repository.
+      # The `source` label links the package to this repository, and `revision` names the commit.
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf #v6.0.0
@@ -98,6 +98,10 @@ jobs:
     needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    # One run at a time, so a stalled run can't overwrite `edge` after a newer one moved it.
+    concurrency:
+      group: ${{ github.workflow }}-publish
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write # push the tags
@@ -120,15 +124,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAGS=(--tag "${IMAGE}:sha-${GITHUB_SHA:0:7}")
-
           # Checked just before tagging, so a slower build or a re-run of an older commit
           # can't move `edge` backwards.
           TIP=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')
-          if [ "${TIP}" = "${GITHUB_SHA}" ]; then
-            TAGS+=(--tag "${IMAGE}:edge")
-          else
+          if [ "${TIP}" != "${GITHUB_SHA}" ]; then
             echo "::notice::main is now at ${TIP}, so this build doesn't move the edge tag"
+            exit 0
           fi
 
           SOURCES=()
@@ -136,4 +137,10 @@ jobs:
             SOURCES+=("${IMAGE}@sha256:${DIGEST##*/}")
           done
 
-          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+          # A late re-run of one failed build can find the other platform's digest expired.
+          if [ "${#SOURCES[@]}" -ne 2 ]; then
+            echo "::error::expected amd64 and arm64 digests, found ${#SOURCES[@]}; re-run all jobs"
+            exit 1
+          fi
+
+          docker buildx imagetools create --tag "${IMAGE}:edge" "${SOURCES[@]}"
