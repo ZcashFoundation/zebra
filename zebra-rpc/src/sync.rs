@@ -244,6 +244,10 @@ impl TrustedChainSync {
     /// from the node's non-finalized best chain.
     ///
     /// Returns the [`LatestChainTip`], [`ChainTipChange`], and a [`JoinHandle`] for the sync task.
+    ///
+    /// The synced non-finalized state has no note creation closure: the node that it syncs from
+    /// has validated its blocks. A read state service that reads it doesn't apply the rule on
+    /// Orchard anchors of a closure.
     pub async fn spawn(
         indexer_rpc_address: SocketAddr,
         db: ZebraDb,

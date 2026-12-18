@@ -155,6 +155,10 @@ impl Clone for NonFinalizedState {
 
 impl NonFinalizedState {
     /// Returns a new non-finalized state for `network`.
+    ///
+    /// The state has no note creation closure, so it doesn't apply the rule on Orchard anchors of
+    /// a closure to the blocks that it validates. The state service sets the closure of its
+    /// shielded pool freezes on its own state.
     pub fn new(network: &Network) -> NonFinalizedState {
         NonFinalizedState {
             chain_set: Default::default(),

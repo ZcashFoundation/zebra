@@ -2478,6 +2478,11 @@ pub async fn init(
 /// Each `network` has its own separate on-disk database.
 ///
 /// To share access to the state, clone the returned [`ReadStateService`].
+///
+/// The returned service has no note creation closure. Its answers to
+/// [`ReadRequest::CheckBestChainTipNullifiersAndAnchors`] and
+/// [`ReadRequest::CheckBlockProposalValidity`] don't apply the rule on Orchard anchors of a
+/// closure, so they aren't a validity check on a network with a closure height.
 pub fn init_read_only(
     config: Config,
     network: &Network,
