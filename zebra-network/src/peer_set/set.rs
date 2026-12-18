@@ -269,10 +269,11 @@ type InvOutcomeEvent = (
 /// Empty replies are valid when the locator reaches the remote tip. Neither a local wall-clock
 /// estimate nor an untrusted, frozen handshake height proves otherwise. Fair discovery routing
 /// prevents fast empty replies from monopolizing requests.
-fn classify_find_response<E>(result: &Result<Response, E>) -> Option<StallOutcome> {
+fn classify_find_response(result: &Result<Response, SharedPeerError>) -> Option<StallOutcome> {
     match result {
         Ok(Response::BlockHashes(_) | Response::BlockHeaders(_)) => Some(StallOutcome::Clear),
         Ok(_) => None,
+        Err(error) if error.is_block_discovery_unsupported() => None,
         Err(_) => Some(StallOutcome::Stall),
     }
 }

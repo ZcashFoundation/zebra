@@ -114,6 +114,14 @@ impl fmt::Display for Handler {
 }
 
 impl Handler {
+    fn is_discovery_refusal(&self, message: &Message) -> bool {
+        match self {
+            Self::FindBlocks => message.rejects("getblocks"),
+            Self::FindHeaders => message.rejects("getheaders"),
+            _ => false,
+        }
+    }
+
     /// Returns the Zebra internal handler type as a string.
     pub fn command(&self) -> Cow<'static, str> {
         match self {
@@ -1031,6 +1039,18 @@ where
                             // factor the state required for inbound and
                             // outbound requests.
                             let request_msg = match self.state {
+                                State::AwaitingResponse { ref handler, .. }
+                                    if handler.is_discovery_refusal(&peer_msg)
+                                        && self.connection_info.remote.services.is_empty() =>
+                                {
+                                    // An explicit refusal must let sync retry without treating the peer as stalled.
+                                    if let State::AwaitingResponse { tx, .. } =
+                                        std::mem::replace(&mut self.state, State::AwaitingRequest)
+                                    {
+                                        let _ = tx.send(Err(SharedPeerError::BLOCK_DISCOVERY_UNSUPPORTED));
+                                    }
+                                    None
+                                }
                                 State::AwaitingResponse {
                                     ref mut handler, ..
                                 } => span.in_scope(|| handler.process_message(peer_msg, &mut self.cached_addrs, self.connection_info.connected_addr.get_transient_addr())),
@@ -1704,7 +1724,22 @@ where
         // Inbound service request timeouts are handled by the timeout layer in `start::start()`.
         let rsp = match self.svc.call(req.clone()).await {
             Err(e) => {
-                if e.is::<tower::load_shed::error::Overloaded>() {
+                if e.downcast_ref::<SharedPeerError>()
+                    .is_some_and(SharedPeerError::is_block_discovery_unsupported)
+                {
+                    let command = match req {
+                        Request::FindBlocks { .. } => "getblocks",
+                        Request::FindHeaders { .. } => "getheaders",
+                        _ => return,
+                    };
+                    if let Err(error) = self
+                        .peer_tx
+                        .send(Message::reject_block_discovery(command))
+                        .await
+                    {
+                        self.fail_with(error).await;
+                    }
+                } else if e.is::<tower::load_shed::error::Overloaded>() {
                     // # Security
                     //
                     // The peer request queue must have a limited length.

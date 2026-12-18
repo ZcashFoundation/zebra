@@ -53,8 +53,8 @@ use crate::{
     },
     protocol::external::{canonical_peer_addr, canonical_socket_addr},
     types::PeerServices,
-    AddressBook, BanList, BoxError, Config, MisbehaviorReport, NetworkService, PeerSocketAddr,
-    Request, Response,
+    AddressBook, BanList, BoxError, Config, InventoryResponse, MisbehaviorReport, NetworkService,
+    PeerSocketAddr, Request, Response, SharedPeerError, MAX_TX_INV_IN_SENT_MESSAGE,
 };
 
 #[cfg(test)]
@@ -177,10 +177,14 @@ where
     .await
 }
 
-/// Discover peers without advertising any services or answering inbound data requests.
+/// Discover peers without advertising services or sharing local data.
 ///
 /// The crawler uses the same peer selection and protocol version checks as [`init`].
 /// It ignores [`Config::compact_block_relay`] and omits its listener from address gossip.
+/// It returns empty address and mempool lists and reports requested inventory as
+/// missing. It declines `getblocks` and `getheaders` with `reject`. Peers that
+/// ignore this message can still time out waiting for block hashes or headers.
+///
 /// Keep the returned guard alive while using the address book. Dropping the guard
 /// stops the crawler and releases its connections.
 ///
@@ -206,7 +210,29 @@ where
     C: ChainTip + Clone + Send + Sync + 'static,
 {
     config.compact_block_relay = false;
-    let inbound = tower::service_fn(|_| async { Ok(Response::Nil) });
+    let inbound = tower::service_fn(|request| async move {
+        Ok(match request {
+            Request::Peers => Response::Peers(Vec::new()),
+            Request::MempoolTransactionIds => Response::TransactionIds(Vec::new()),
+            Request::BlocksByHash(hashes) => {
+                Response::Blocks(hashes.into_iter().map(InventoryResponse::Missing).collect())
+            }
+            Request::TransactionsById(ids) => Response::Transactions(
+                ids.into_iter()
+                    .take(
+                        usize::try_from(MAX_TX_INV_IN_SENT_MESSAGE)
+                            .expect("constant fits in usize"),
+                    )
+                    .map(InventoryResponse::Missing)
+                    .collect(),
+            ),
+            // An empty inventory answers `mempool`. Some peers count empty headers as stalls.
+            Request::FindBlocks { .. } | Request::FindHeaders { .. } => {
+                return Err(SharedPeerError::BLOCK_DISCOVERY_UNSUPPORTED.into())
+            }
+            _ => Response::Nil,
+        })
+    });
     let (network, address_book, misbehavior, _) = init_peer_set(
         config,
         inbound,
