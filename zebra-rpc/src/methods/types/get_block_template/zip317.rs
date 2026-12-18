@@ -75,15 +75,18 @@ pub fn select_mempool_transactions(
         cache.select(height, parent_nsm_value_balance);
     }
 
-    // The mempool drops the transactions in a frozen pool before the freeze height, but a template
-    // is built from a mempool snapshot that can be older than the tip. Dropping a transaction
-    // also leaves out the transactions that depend on it.
+    // The mempool drops the transactions in a frozen pool before the freeze height, and the
+    // transactions that create a note in a pool before its note creation closure height, but a
+    // template is built from a mempool snapshot that can be older than the tip. Dropping a
+    // transaction also leaves out the transactions that depend on it.
     let freezes = &miner_params.shielded_pool_freezes;
     let mut mempool_txs = mempool_txs;
     mempool_txs.retain(|tx| {
-        freezes
-            .frozen_pool_used_by(&tx.transaction.transaction, height)
-            .is_none()
+        let tx = &tx.transaction.transaction;
+        freezes.frozen_pool_used_by(tx, height).is_none()
+            && freezes
+                .note_creation_closure_broken_by(tx, height)
+                .is_none()
     });
 
     // Use a fake coinbase transaction to break the dependency between transaction

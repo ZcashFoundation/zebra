@@ -48,6 +48,7 @@ use crate::{
 
 mod coinbase_attacks;
 mod coinbase_chain;
+mod note_creation_closure;
 mod value_pools;
 
 /// The last height before NU8, where NU7 is active.

@@ -1252,6 +1252,68 @@ fn config_consensus_shielded_pool_freeze_heights() {
     load().expect_err("an invalid height is a config error");
 }
 
+/// `consensus.note_creation_closure_heights` sets the note creation closure height of each of
+/// the Sapling and Orchard pools, in TOML or in environment variables, next to the freeze
+/// heights. It has no key for the Ironwood pool.
+#[test]
+fn config_consensus_note_creation_closure_heights() {
+    use zebra_chain::{block::Height, parameters::NoteCreationClosureHeights};
+
+    let env = EnvGuard::new();
+    let mut file = Builder::new()
+        .suffix(".toml")
+        .tempfile()
+        .expect("create temp file");
+    file.write_all(
+        b"[consensus.note_creation_closure_heights]\nsapling = 4000000\n\n\
+          [consensus.shielded_pool_freeze_heights]\nsapling = 4200000\n",
+    )
+    .expect("write");
+    let load =
+        || ZebradConfig::load(Some(file.path().to_path_buf())).map(|config| config.consensus);
+    let consensus = load().expect("valid");
+    assert_eq!(
+        consensus.note_creation_closure_heights,
+        NoteCreationClosureHeights {
+            sapling: Some(Height(4_000_000)),
+            orchard: None,
+        }
+    );
+    assert_eq!(
+        consensus.shielded_pool_freeze_heights.sapling,
+        Some(Height(4_200_000))
+    );
+
+    // No environment variable is set yet, so only the Ironwood key can make this load fail.
+    let mut ironwood_file = Builder::new()
+        .suffix(".toml")
+        .tempfile()
+        .expect("create temp file");
+    ironwood_file
+        .write_all(b"[consensus.note_creation_closure_heights]\nironwood = 4000000\n")
+        .expect("write");
+    let error = ZebradConfig::load(Some(ironwood_file.path().to_path_buf()))
+        .expect_err("the Ironwood pool has no note creation closure height");
+    assert!(error.to_string().contains("ironwood"), "{error}");
+
+    env.set_var(
+        "ZEBRA_CONSENSUS__NOTE_CREATION_CLOSURE_HEIGHTS__ORCHARD",
+        "4100000",
+    );
+    assert_eq!(
+        load().expect("valid").note_creation_closure_heights,
+        NoteCreationClosureHeights {
+            sapling: Some(Height(4_000_000)),
+            orchard: Some(Height(4_100_000)),
+        }
+    );
+
+    assert!(ZebradConfig::default()
+        .consensus
+        .note_creation_closure_heights
+        .is_empty());
+}
+
 // --- Sensitive env deny-list behaviour ---
 
 #[test]

@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: breaking
+body: Added the `note_creation_closure_heights` field to `Config` and the `NoteCreationClosed` variant to `error::TransactionError`. Neither type is `#[non_exhaustive]`, so struct literals of `Config` need the field or `..Default::default()`, and exhaustive matches on `TransactionError` need an arm for the variant.
+time: 2026-12-15T23:00:00.000000000Z

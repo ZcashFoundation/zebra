@@ -407,79 +407,106 @@ fn reserves_space_for_the_fees_of_a_v7_coinbase() {
     }
 }
 
-/// Transaction selection leaves out the transactions in a frozen pool, and the transactions that
-/// depend on them.
+/// Transaction selection leaves out the transactions in a frozen pool, the transactions that
+/// create a note in a pool that is closed to note creation, and the transactions that depend on
+/// them.
 #[test]
 fn excludes_txs_in_frozen_pools() {
-    use zebra_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool::Sapling};
+    use zebra_chain::{
+        parameters::ShieldedPoolFreezes,
+        shielded_pool::ShieldedPool::{self, Orchard, Sapling},
+    };
 
     let _init_guard = zebra_test::init();
     let network = Network::Mainnet;
     let height = Height(1_000_000);
     let unmined_txs: Vec<_> = network.unmined_transactions_in_blocks(..).collect();
-    let uses_sapling = |tx: &&_| {
-        let tx: &zebra_chain::transaction::VerifiedUnminedTx = tx;
-        tx.transaction.transaction.uses_shielded_pool(Sapling)
+    // A Sapling output puts a transaction in the Sapling pool, and creates a note in it. So do
+    // Orchard actions with outputs enabled in the Orchard pool.
+    let creates_note_in = |pool: ShieldedPool, tx: &zebra_chain::transaction::VerifiedUnminedTx| {
+        let tx = &tx.transaction.transaction;
+        let creates_note = match pool {
+            Sapling => tx.sapling_outputs().next().is_some(),
+            Orchard => tx
+                .orchard_flags()
+                .is_some_and(|flags| flags.outputs_enabled()),
+            pool => unreachable!("the test doesn't cover the {pool} pool"),
+        };
+        tx.uses_shielded_pool(pool) && creates_note
     };
-    let sapling_tx = unmined_txs
-        .iter()
-        .find(uses_sapling)
-        .expect("the test blocks have a Sapling transaction")
-        .clone();
-    let mut other_txs = unmined_txs.iter().filter(|tx| !uses_sapling(tx));
-    let independent_tx = other_txs
-        .next()
-        .expect("the test blocks have transactions")
-        .clone();
-    let dependent_tx = other_txs
-        .next()
-        .expect("the test blocks have transactions")
-        .clone();
 
-    let mut mempool_tx_deps = TransactionDependencies::default();
-    mempool_tx_deps.add(
-        dependent_tx.transaction.id.mined_id(),
-        vec![OutPoint::from_usize(
-            sapling_tx.transaction.id.mined_id(),
-            0,
-        )],
-    );
-
-    let select = |freeze_height| {
-        let mut miner_params =
-            MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
-        miner_params.shielded_pool_freezes =
-            ShieldedPoolFreezes::default().with_configured_height(Sapling, freeze_height);
-        let selected = select_mempool_transactions(
-            &network,
-            height,
-            &miner_params,
-            vec![
-                sapling_tx.clone(),
-                independent_tx.clone(),
-                dependent_tx.clone(),
-            ],
-            mempool_tx_deps.clone(),
-            None,
-            None,
-        )
-        .expect("the transparent coinbase is valid");
-        let mut ids: Vec<_> = selected
+    for pool in [Sapling, Orchard] {
+        let pool_tx = unmined_txs
             .iter()
-            .map(|(_, tx)| tx.transaction.id.mined_id())
-            .collect();
-        ids.sort();
-        ids
-    };
-    let ids = |txs: &[&zebra_chain::transaction::VerifiedUnminedTx]| {
-        let mut ids: Vec<_> = txs.iter().map(|tx| tx.transaction.id.mined_id()).collect();
-        ids.sort();
-        ids
-    };
+            .find(|tx| creates_note_in(pool, tx))
+            .expect("the test blocks have a transaction that creates a note in the pool")
+            .clone();
+        let mut other_txs = unmined_txs
+            .iter()
+            .filter(|tx| !tx.transaction.transaction.uses_shielded_pool(pool));
+        let independent_tx = other_txs
+            .next()
+            .expect("the test blocks have transactions")
+            .clone();
+        let dependent_tx = other_txs
+            .next()
+            .expect("the test blocks have transactions")
+            .clone();
 
-    assert_eq!(select(height), ids(&[&independent_tx]));
-    assert_eq!(
-        select(Height(height.0 + 1)),
-        ids(&[&sapling_tx, &independent_tx, &dependent_tx])
-    );
+        let mut mempool_tx_deps = TransactionDependencies::default();
+        mempool_tx_deps.add(
+            dependent_tx.transaction.id.mined_id(),
+            vec![OutPoint::from_usize(pool_tx.transaction.id.mined_id(), 0)],
+        );
+
+        let select = |freezes| {
+            let mut miner_params =
+                MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
+            miner_params.shielded_pool_freezes = freezes;
+            let selected = select_mempool_transactions(
+                &network,
+                height,
+                &miner_params,
+                vec![
+                    pool_tx.clone(),
+                    independent_tx.clone(),
+                    dependent_tx.clone(),
+                ],
+                mempool_tx_deps.clone(),
+                None,
+                None,
+            )
+            .expect("the transparent coinbase is valid");
+            let mut ids: Vec<_> = selected
+                .iter()
+                .map(|(_, tx)| tx.transaction.id.mined_id())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let ids = |txs: &[&zebra_chain::transaction::VerifiedUnminedTx]| {
+            let mut ids: Vec<_> = txs.iter().map(|tx| tx.transaction.id.mined_id()).collect();
+            ids.sort();
+            ids
+        };
+
+        let frozen_from =
+            |height| ShieldedPoolFreezes::default().with_configured_height(pool, height);
+        let closed_from = |height| {
+            ShieldedPoolFreezes::default().with_unchecked_note_creation_closure_height(pool, height)
+        };
+        let rules: [&dyn Fn(Height) -> ShieldedPoolFreezes; 2] = [&frozen_from, &closed_from];
+        for rules_from in rules {
+            assert_eq!(
+                select(rules_from(height)),
+                ids(&[&independent_tx]),
+                "{pool}"
+            );
+            assert_eq!(
+                select(rules_from(Height(height.0 + 1))),
+                ids(&[&pool_tx, &independent_tx, &dependent_tx]),
+                "{pool}"
+            );
+        }
+    }
 }

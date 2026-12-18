@@ -626,6 +626,21 @@ pub enum ValidateContextError {
     },
 
     #[error(
+        "Orchard anchor {anchor:?} is not the final treestate of a block below height {}, from \
+         which the Orchard pool is closed to note creation,\n\
+         {height:?}, index in block: {tx_index_in_block:?}, {transaction_hash:?}",
+        closure_height.0
+    )]
+    #[non_exhaustive]
+    OrchardAnchorAfterNoteCreationClosure {
+        anchor: orchard::tree::Root,
+        closure_height: block::Height,
+        height: Option<block::Height>,
+        tx_index_in_block: Option<usize>,
+        transaction_hash: transaction::Hash,
+    },
+
+    #[error(
         "unknown Ironwood anchor: {anchor:?},\n\
          {height:?}, index in block: {tx_index_in_block:?}, {transaction_hash:?}"
     )]

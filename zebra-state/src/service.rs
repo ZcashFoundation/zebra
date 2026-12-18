@@ -2332,7 +2332,14 @@ impl Service<ReadRequest> for ReadStateService {
             .map(ReadResponse::PqKeyUtxos),
 
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(unmined_tx) => {
-                let latest_non_finalized_best_chain = state.latest_best_chain();
+                let (latest_non_finalized_best_chain, orchard_anchor_closure) = state
+                    .non_finalized_state_receiver
+                    .borrow_mapped(|non_finalized_state| {
+                        (
+                            non_finalized_state.best_chain().cloned(),
+                            non_finalized_state.orchard_anchor_closure.clone(),
+                        )
+                    });
 
                 check::nullifier::tx_no_duplicates_in_chain(
                     &state.db,
@@ -2344,6 +2351,7 @@ impl Service<ReadRequest> for ReadStateService {
                     &state.db,
                     latest_non_finalized_best_chain.as_ref(),
                     &unmined_tx,
+                    orchard_anchor_closure.as_ref(),
                 )?;
 
                 Ok(ReadResponse::ValidBestChainTipNullifiersAndAnchors)
@@ -2528,7 +2536,9 @@ impl Service<ReadRequest> for ReadStateService {
 /// to work out when it is near the final checkpoint.
 ///
 /// The returned [`ChainTipChange`] resets at the `shielded_pool_freezes` heights, which must be
-/// the ones that the verifiers apply.
+/// the ones that the verifiers apply. From the note creation closure height of the Orchard pool
+/// in them, the state rejects an Orchard anchor that isn't the final treestate of a block below
+/// that height.
 ///
 /// To share access to the state, wrap the returned service in a `Buffer`,
 /// or clone the returned [`ReadStateService`].
@@ -2573,6 +2583,11 @@ pub async fn init(
 /// Each `network` has its own separate on-disk database.
 ///
 /// To share access to the state, clone the returned [`ReadStateService`].
+///
+/// The returned service has no note creation closure. Its answers to
+/// [`ReadRequest::CheckBestChainTipNullifiersAndAnchors`] and
+/// [`ReadRequest::CheckBlockProposalValidity`] don't apply the rule on Orchard anchors of a
+/// closure, so they aren't a validity check on a network with a closure height.
 pub fn init_read_only(
     config: Config,
     network: &Network,

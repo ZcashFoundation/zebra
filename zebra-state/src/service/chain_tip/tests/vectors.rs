@@ -82,8 +82,9 @@ fn chain_tip_change_is_initially_not_ready() {
     assert_eq!(chain_tip_change.last_tip_change(), None);
 }
 
-/// The tip change resets when the next block is at a shielded pool freeze height, so that the
-/// mempool drops the transactions that the freeze makes invalid. Without a freeze, it grows there.
+/// The tip change resets when the next block is at a shielded pool freeze height, or at the note
+/// creation closure height of a pool, so that the mempool drops the transactions that the freeze
+/// or the closure makes invalid. Without either, it grows there.
 #[test]
 fn chain_tip_change_resets_before_a_freeze_height() {
     use std::sync::Arc;
@@ -110,6 +111,9 @@ fn chain_tip_change_resets_before_a_freeze_height() {
     let block_2 = block(&zebra_test::vectors::BLOCK_MAINNET_2_BYTES);
     let frozen =
         ShieldedPoolFreezes::default().with_configured_height(ShieldedPool::Sapling, Height(3));
+    let closed = |pool| {
+        ShieldedPoolFreezes::default().with_unchecked_note_creation_closure_height(pool, Height(3))
+    };
 
     for (freezes, expected) in [
         (
@@ -117,6 +121,14 @@ fn chain_tip_change_resets_before_a_freeze_height() {
             TipAction::grow_with(block_2.clone()),
         ),
         (frozen, TipAction::reset_with(block_2.clone())),
+        (
+            closed(ShieldedPool::Sapling),
+            TipAction::reset_with(block_2.clone()),
+        ),
+        (
+            closed(ShieldedPool::Orchard),
+            TipAction::reset_with(block_2.clone()),
+        ),
     ] {
         let (mut chain_tip_sender, _latest_chain_tip, chain_tip_change) =
             ChainTipSender::new(None, &Mainnet);
