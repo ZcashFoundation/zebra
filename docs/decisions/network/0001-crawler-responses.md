@@ -13,7 +13,9 @@ An empty `inv` can answer a mempool request. Treating it as a block response cou
 
 ## Decision Outcome
 
-The crawler returns empty address and mempool lists. It reports missing inventory with `notfound`. For `getblocks` and `getheaders`, it sends a `reject` naming the requested command, with code `Other` (`0x50`) and no object hash.
+The crawler asks peers to skip transaction announcements and returns empty address and mempool lists. For each nonempty `getdata` request, it sends the entire inventory back in one `notfound` message. Both messages use the same inventory encoding, so the request size also bounds the reply. Full nodes keep their existing limits on block and transaction processing.
+
+For `getblocks` and `getheaders`, the crawler sends a `reject` naming the requested command, with code `Other` (`0x50`) and no object hash.
 
 Zebra recognizes this refusal only when the command matches an outstanding request to a peer that advertised no services. The reason text is for humans. The request returns an error so the syncer can retry. The refusal neither increments nor clears the peer's stall count.
 

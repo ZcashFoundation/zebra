@@ -3168,8 +3168,8 @@ async fn add_initial_peers_deadlock() {
 }
 
 #[tokio::test]
-async fn crawler_does_not_advertise_block_services() {
-    async fn handshake_services(network: &Network, addr: SocketAddr) -> PeerServices {
+async fn crawler_does_not_advertise_block_services_or_request_transactions() {
+    async fn handshake(network: &Network, addr: SocketAddr) -> (PeerServices, bool) {
         let client = tokio::time::timeout(
             LISTENER_TEST_TIMEOUT,
             crate::connect_isolated_tcp_direct(network, addr, String::new()),
@@ -3179,7 +3179,7 @@ async fn crawler_does_not_advertise_block_services() {
         .unwrap();
         let version = &client.connection_info.remote;
         assert_eq!(version.address_from.untrusted_services(), version.services);
-        version.services
+        (version.services, version.relay)
     }
 
     let _init_guard = zebra_test::init();
@@ -3203,15 +3203,18 @@ async fn crawler_does_not_advertise_block_services() {
         .await;
         let node_addr = node_book.lock().unwrap().local_listener_socket_addr();
         assert_eq!(
-            handshake_services(&network, node_addr).await,
-            PeerServices::NODE_NETWORK | PeerServices::NODE_COMPACT_BLOCKS
+            handshake(&network, node_addr).await,
+            (
+                PeerServices::NODE_NETWORK | PeerServices::NODE_COMPACT_BLOCKS,
+                true
+            )
         );
 
         let (book, crawler) = crate::init_crawler(config, NoChainTip, "/crawler/".to_owned()).await;
         let addr = book.lock().unwrap().local_listener_socket_addr();
         assert_eq!(
-            handshake_services(&network, addr).await,
-            PeerServices::empty()
+            handshake(&network, addr).await,
+            (PeerServices::empty(), false)
         );
         {
             let book = book.lock().unwrap();
@@ -3234,6 +3237,67 @@ async fn crawler_does_not_advertise_block_services() {
         .await
         .expect("dropping the guard closes the listener even while the address book is held");
     }
+}
+
+#[tokio::test]
+async fn crawler_reports_every_getdata_item_missing_on_the_wire() {
+    use crate::protocol::external::{Codec, InventoryHash, Message};
+    use futures::SinkExt;
+    use tokio_util::codec::Framed;
+    use zebra_chain::{block, transaction};
+
+    let _init_guard = zebra_test::init();
+    tokio::time::timeout(LISTENER_TEST_TIMEOUT, async {
+        let config = Config {
+            network: Network::Mainnet,
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            initial_mainnet_peers: IndexSet::new(),
+            cache_dir: CacheDir::disabled(),
+            ..Config::default()
+        };
+        let codec = Codec::builder().for_network(&config.network).finish();
+        let (book, _guard) = crate::init_crawler(config, NoChainTip, "/crawler/".to_owned()).await;
+        let addr = book.lock().unwrap().local_listener_socket_addr();
+        let mut peer = Framed::new(TcpStream::connect(addr).await.unwrap(), codec);
+        let Some(Ok(Message::Version(mut version))) = peer.next().await else {
+            panic!("expected the crawler's version");
+        };
+        version.nonce.0 ^= 1;
+        version.services = PeerServices::NODE_NETWORK;
+        peer.send(Message::Version(version)).await.unwrap();
+        peer.send(Message::Verack).await.unwrap();
+        assert_eq!(peer.next().await.unwrap().unwrap(), Message::Verack);
+        peer.codec_mut().reconfigure_full_body_len();
+
+        let blocks = (0..=constants::GETDATA_MAX_BLOCK_COUNT)
+            .map(|i| InventoryHash::Block(block::Hash([u8::try_from(i).unwrap(); 32])))
+            .collect();
+        let mixed = vec![
+            InventoryHash::Tx(transaction::Hash([1; 32])),
+            InventoryHash::Block(block::Hash([2; 32])),
+            InventoryHash::Wtx(transaction::WtxId {
+                id: transaction::Hash([3; 32]),
+                auth_digest: transaction::AuthDigest([4; 32]),
+            }),
+        ];
+        let transactions = (0u32..50_000)
+            .map(|i| {
+                let mut hash = [0; 32];
+                hash[..4].copy_from_slice(&i.to_le_bytes());
+                InventoryHash::Tx(transaction::Hash(hash))
+            })
+            .collect();
+        for items in [blocks, mixed, transactions] {
+            peer.send(Message::GetData(items.clone())).await.unwrap();
+            let Some(Ok(Message::NotFound(missing))) = peer.next().await else {
+                panic!("expected notfound for {} items", items.len());
+            };
+            assert_eq!(missing.len(), items.len());
+            assert!(missing == items);
+        }
+    })
+    .await
+    .expect("the crawler answers each request on the same connection");
 }
 
 #[tokio::test]

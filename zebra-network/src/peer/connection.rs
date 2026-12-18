@@ -608,6 +608,9 @@ where
     /// The `inbound` service, used to answer requests from this connection's peer.
     pub(super) svc: S,
 
+    /// Crawlers can decline an entire inventory request before full-node dispatch.
+    pub(super) is_crawler: bool,
+
     /// A channel for requests that Zebra's internal services want to send to remote peers.
     ///
     /// This channel accepts [`Request`]s, and produces [`InProgressClientRequest`]s.
@@ -716,6 +719,7 @@ where
             request_timer: None,
             cached_addrs: initial_cached_addrs,
             svc: inbound_service,
+            is_crawler: false,
             client_rx: client_rx.into(),
             block_advert_rx,
             compact_recovery: None,
@@ -1614,6 +1618,14 @@ where
                     Unused
                 }
             },
+            Message::GetData(items) if self.is_crawler && !items.is_empty() => {
+                // Both messages encode the same bounded inventory. Reuse it before dispatch
+                // limits block counts or drops transactions from mixed requests.
+                if let Err(error) = self.peer_tx.send(Message::NotFound(items)).await {
+                    self.fail_with(error).await;
+                }
+                return None;
+            }
             Message::GetData(ref items) => match &items[..] {
                 // Some peers advertise invs with mixed item types.
                 // So we suspect they might do the same with getdata.

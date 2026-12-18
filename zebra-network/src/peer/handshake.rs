@@ -1235,6 +1235,8 @@ where
                 connection_info.clone(),
                 alternate_addrs.collect(),
             );
+            // Isolated connections also omit service flags but keep their own inbound service.
+            server.is_crawler = our_services.is_empty() && !matches!(connected_addr, Isolated);
             server.compact_recovery = compact_recovery;
             server.compact_inventory = compact_inventory;
 
