@@ -583,6 +583,9 @@ impl<P: Clone + Eq> Pipeline<P> {
                 *check = Check::Due(now + RETRY);
                 self.read_line = true;
             }
+            // A header whose own commitment is wrong gives the same answer for every body. That
+            // can't be told from a changed body, and a cut for a changed body would leave a valid
+            // chain. So the block is asked for again, until another branch has more work.
             Checked::Mismatch => self.blame_for_auth_data(height, now),
         }
     }

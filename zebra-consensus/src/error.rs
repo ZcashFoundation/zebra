@@ -550,7 +550,10 @@ impl TransactionError {
 
             // The body isn't the one that the header commits to.
             CoinbaseExpiryBlockHeight { .. }
-            // The lookup gives up after some time, and the output can still arrive.
+            // The lookup gives up after some time, and the output can still arrive. A block that
+            // spends an output that never existed gets the same error, and the two can't be
+            // told apart here. A wrong "yes" would make a syncer leave a valid chain, so such a
+            // block is only left when another branch has more work.
             | TransparentInputNotFound
             // Nothing is known about the transaction.
             | InternalDowncastError(_)
