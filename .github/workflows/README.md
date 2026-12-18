@@ -156,7 +156,7 @@ self-hosted runners or static GCP SSH secrets are required.
 - **Short tests** (`zfnd-deploy-integration-tests-gcp.yml`): stream container logs and wait in a
   single job (`timeout-minutes: 180`).
 - **Long tests** (`zfnd-deploy-long-test-gcp.yml`): launch the container and poll it across up to
-  12 chained 5-hour wait slices (60 hours total) inside the same workflow run, skipping remaining
+  15 chained 5-hour wait slices (75 hours total) inside the same workflow run, skipping remaining
   slices as soon as the container exits, then save the cached state image and delete the instance.
   Full container logs stream to Cloud Logging (linked in the launch job summary).
 

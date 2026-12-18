@@ -322,7 +322,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-long-test-gcp.yml
-    if: ${{ !cancelled() && !failure() && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)) || needs.mainnet-tip-builder.result == 'success') && (github.event_name == 'schedule' || (needs.get-available-disks.result == 'success' && !fromJSON(needs.get-available-disks.outputs.lwd_tip_disk)) || inputs.run-lwd-sync) }}
+    if: ${{ !cancelled() && !failure() && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)) || needs.mainnet-tip-builder.outputs.disk_created == 'true') && (github.event_name == 'schedule' || (needs.get-available-disks.result == 'success' && !fromJSON(needs.get-available-disks.outputs.lwd_tip_disk)) || inputs.run-lwd-sync) }}
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && format('manual-{0}-lwd-sync-full', github.run_id) || 'lwd-sync-full' }}
       cancel-in-progress: false
@@ -351,7 +351,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.checkpoint != '[]' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_checkpoint_disk)) || needs.checkpoint-builder.result == 'success') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.checkpoint != '[]' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_checkpoint_disk)) || needs.checkpoint-builder.outputs.disk_created == 'true') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
     strategy:
       fail-fast: false
       matrix:
@@ -373,7 +373,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.mainnet-tip != '[]' && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)) || needs.mainnet-tip-builder.result == 'success') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.mainnet-tip != '[]' && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)) || needs.mainnet-tip-builder.outputs.disk_created == 'true') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
     strategy:
       fail-fast: false
       matrix:
@@ -398,7 +398,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.mainnet-tip-lwd != '[]' && github.event_name != 'push' && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.lwd_tip_disk)) || needs.mainnet-lwd-cache-builder.result == 'success') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.mainnet-tip-lwd != '[]' && github.event_name != 'push' && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.lwd_tip_disk)) || needs.mainnet-lwd-cache-builder.outputs.disk_created == 'true') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
     strategy:
       fail-fast: false
       matrix:
@@ -423,7 +423,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.testnet-tip != '[]' && ((needs.get-available-disks-testnet.result == 'success' && fromJSON(needs.get-available-disks-testnet.outputs.zebra_tip_disk)) || needs.testnet-tip-builder.result == 'success') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.testnet-tip != '[]' && ((needs.get-available-disks-testnet.result == 'success' && fromJSON(needs.get-available-disks-testnet.outputs.zebra_tip_disk)) || needs.testnet-tip-builder.outputs.disk_created == 'true') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
     strategy:
       fail-fast: false
       matrix:

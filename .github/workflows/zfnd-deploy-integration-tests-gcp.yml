@@ -488,6 +488,6 @@ jobs:
         with:
           jobs: ${{ toJSON(needs) }}
           allowed-skips: >-
-            ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state || inputs.saves_to_disk || inputs.force_save_to_disk) && '' || 'get-disk-name' }},
-            ${{ (inputs.saves_to_disk || inputs.force_save_to_disk) && !inputs.allow_failure && '' || 'create-state-image' }},
-            ${{ startsWith(inputs.test_id, 'generate-checkpoints-') && !inputs.allow_failure && '' || 'upload-checkpoint-artifact' }}
+            ${{ !(inputs.needs_zebra_state || inputs.needs_lwd_state || inputs.saves_to_disk || inputs.force_save_to_disk) && 'get-disk-name' || '' }},
+            ${{ (!(inputs.saves_to_disk || inputs.force_save_to_disk) || inputs.allow_failure) && 'create-state-image' || '' }},
+            ${{ (!startsWith(inputs.test_id, 'generate-checkpoints-') || inputs.allow_failure) && 'upload-checkpoint-artifact' || '' }}

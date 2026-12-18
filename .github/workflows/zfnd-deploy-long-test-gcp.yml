@@ -2,10 +2,10 @@
 # runners, WIF, and ephemeral per-job SSH keys.
 #
 # GitHub-hosted runners cap individual jobs at 6 hours, while a workflow run can last up
-# to 35 days. This workflow launches the GCE container and polls it across up to 12
-# chained 5-hour wait slices (60 hours total), skipping remaining slices as soon as the
-# container exits, then checks the final exit status, saves the cached state image, and
-# deletes the instance within the same workflow run.
+# to 35 days. This workflow launches the GCE container and polls it across up to 15
+# chained 5-hour wait slices (75 hours total, exceeding FINISH_FULL_SYNC_TIMEOUT = 72h),
+# skipping remaining slices as soon as the container exits, then checks the final exit
+# status, saves the cached state image, and deletes the instance within the same run.
 name: Deploy Long Tests to GCP
 
 on:
@@ -84,6 +84,10 @@ on:
         type: boolean
         default: false
         description: If true, test failures won't fail the workflow (shows check mark instead of X)
+    outputs:
+      disk_created:
+        description: "'true' when the test passed and its cached state image step completed"
+        value: ${{ jobs.create-state-image.outputs.image_saved }}
 
 env:
   RUST_LOG: ${{ vars.RUST_LOG }}
@@ -92,7 +96,8 @@ env:
   COLORBT_SHOW_HIDDEN: ${{ vars.COLORBT_SHOW_HIDDEN }}
   CARGO_INCREMENTAL: ${{ vars.CARGO_INCREMENTAL }}
   # Each wait slice polls for 5h inside a 5.5h job timeout (safely under GitHub's 6h limit).
-  # 12 slices = 60h total wait budget, bounded by `--max-run-duration=3d` (72h) on the VM.
+  # 15 slices = 75h wait budget (> 72h FINISH_FULL_SYNC_TIMEOUT in zebrad/tests/common/sync.rs),
+  # bounded by `--max-run-duration=4d` (96h) on the VM for startup/finalization headroom.
   WAIT_SLICE_SECONDS: "18000"
 
 permissions:
@@ -212,9 +217,9 @@ jobs:
           APP_NAME: ${{ inputs.app_name }}
           TEST_ID: ${{ inputs.test_id }}
           IS_LONG_TEST: "true"
-          # Exceeds the 60h wait budget (12 x 5h) so test-result can still inspect and
-          # collect diagnostics on a timeout, while capping orphaned VM cost.
-          MAX_RUN_DURATION: "3d"
+          # Exceeds the 75h wait budget (15 x 5h) with headroom for startup, diagnostics,
+          # and image creation, while capping orphaned VM cost below the 6-day reaper limit.
+          MAX_RUN_DURATION: "4d"
           ZEBRA_STATE_DIR: ${{ inputs.zebra_state_dir }}
           LWD_STATE_DIR: ${{ inputs.lwd_state_dir }}
           NEEDS_LWD_STATE: ${{ inputs.needs_lwd_state || false }}
@@ -272,7 +277,7 @@ jobs:
         run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-1:
-    name: Wait for ${{ inputs.test_id }} (1/12)
+    name: Wait for ${{ inputs.test_id }} (1/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -301,9 +306,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-2:
-    name: Wait for ${{ inputs.test_id }} (2/12)
+    name: Wait for ${{ inputs.test_id }} (2/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-1]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -332,9 +346,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-3:
-    name: Wait for ${{ inputs.test_id }} (3/12)
+    name: Wait for ${{ inputs.test_id }} (3/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-2]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -363,9 +386,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-4:
-    name: Wait for ${{ inputs.test_id }} (4/12)
+    name: Wait for ${{ inputs.test_id }} (4/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-3]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -394,9 +426,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-5:
-    name: Wait for ${{ inputs.test_id }} (5/12)
+    name: Wait for ${{ inputs.test_id }} (5/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-4]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -425,9 +466,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-6:
-    name: Wait for ${{ inputs.test_id }} (6/12)
+    name: Wait for ${{ inputs.test_id }} (6/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-5]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -456,9 +506,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-7:
-    name: Wait for ${{ inputs.test_id }} (7/12)
+    name: Wait for ${{ inputs.test_id }} (7/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-6]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -487,9 +546,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-8:
-    name: Wait for ${{ inputs.test_id }} (8/12)
+    name: Wait for ${{ inputs.test_id }} (8/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-7]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -518,9 +586,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-9:
-    name: Wait for ${{ inputs.test_id }} (9/12)
+    name: Wait for ${{ inputs.test_id }} (9/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-8]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -549,9 +626,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-10:
-    name: Wait for ${{ inputs.test_id }} (10/12)
+    name: Wait for ${{ inputs.test_id }} (10/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-9]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -580,9 +666,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-11:
-    name: Wait for ${{ inputs.test_id }} (11/12)
+    name: Wait for ${{ inputs.test_id }} (11/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-10]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -611,9 +706,18 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   wait-12:
-    name: Wait for ${{ inputs.test_id }} (12/12)
+    name: Wait for ${{ inputs.test_id }} (12/15)
     runs-on: ubuntu-26.04
     needs: [determine-environment, launch, wait-11]
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -642,6 +746,135 @@ jobs:
           TEST_ID: ${{ inputs.test_id }}
           SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
         run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
+
+  wait-13:
+    name: Wait for ${{ inputs.test_id }} (13/15)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-12]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-12.result == 'success' && needs.wait-12.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
+
+  wait-14:
+    name: Wait for ${{ inputs.test_id }} (14/15)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-13]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-13.result == 'success' && needs.wait-13.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
+
+  wait-15:
+    name: Wait for ${{ inputs.test_id }} (15/15)
+    runs-on: ubuntu-26.04
+    needs: [determine-environment, launch, wait-14]
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.wait-14.result == 'success' && needs.wait-14.outputs.done == 'false' }}
+    continue-on-error: ${{ inputs.allow_failure }}
+    timeout-minutes: 330
+    outputs:
+      done: ${{ steps.wait.outputs.done }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gcp-setup-ssh-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF }}
+          service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
+      - name: Poll container status
+        id: wait
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+          TEST_ID: ${{ inputs.test_id }}
+          SLICE_SECONDS: ${{ env.WAIT_SLICE_SECONDS }}
+        run: ./.github/workflows/scripts/gcp-wait-container.sh
+      - name: Show debug logs if wait slice failed or was cancelled
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
+          ZONE: ${{ needs.launch.outputs.instance_zone }}
+          DISK_DEVICE: /dev/disk/by-id/google-${{ needs.determine-environment.outputs.disk_name }}
+          CONTAINER_ID: ${{ needs.launch.outputs.container_id }}
+        run: ./.github/workflows/scripts/gcp-collect-diagnostics.sh
 
   # Check the final container exit code once waiting stops, and collect diagnostics on failure.
   test-result:
@@ -662,6 +895,9 @@ jobs:
       - wait-10
       - wait-11
       - wait-12
+      - wait-13
+      - wait-14
+      - wait-15
     environment: ${{ needs.determine-environment.outputs.environment }}
     if: ${{ !cancelled() && !failure() && needs.launch.result == 'success' && needs.launch.outputs.launched == 'true' && needs.wait-1.result == 'success' }}
     continue-on-error: ${{ inputs.allow_failure }}
@@ -727,6 +963,8 @@ jobs:
     environment: ${{ needs.determine-environment.outputs.environment }}
     if: ${{ !cancelled() && !failure() && (inputs.saves_to_disk || inputs.force_save_to_disk) && needs.test-result.result == 'success' && needs.test-result.outputs.passed == 'true' }}
     timeout-minutes: 60
+    outputs:
+      image_saved: ${{ steps.create-image.outcome == 'success' }}
     permissions:
       contents: read
       id-token: write
@@ -749,6 +987,7 @@ jobs:
           service_account: ${{ vars.GCP_DEPLOYMENTS_SA }}
 
       - name: Create image from state disk
+        id: create-image
         env:
           INSTANCE_NAME: ${{ needs.determine-environment.outputs.instance_name }}
           ZONE: ${{ needs.launch.outputs.instance_zone }}
@@ -789,6 +1028,9 @@ jobs:
       - wait-10
       - wait-11
       - wait-12
+      - wait-13
+      - wait-14
+      - wait-15
       - test-result
       - create-state-image
     environment: ${{ needs.determine-environment.outputs.environment }}
@@ -857,6 +1099,9 @@ jobs:
       - wait-10
       - wait-11
       - wait-12
+      - wait-13
+      - wait-14
+      - wait-15
       - test-result
       - create-state-image
       - delete-instance
@@ -867,7 +1112,7 @@ jobs:
         with:
           jobs: ${{ toJSON(needs) }}
           allowed-skips: >-
-            ${{ (inputs.needs_zebra_state || inputs.needs_lwd_state || inputs.saves_to_disk || inputs.force_save_to_disk) && '' || 'get-disk-name' }},
+            ${{ !(inputs.needs_zebra_state || inputs.needs_lwd_state || inputs.saves_to_disk || inputs.force_save_to_disk) && 'get-disk-name' || '' }},
             ${{ inputs.allow_failure && 'wait-1, test-result, create-state-image' || '' }},
-            ${{ (inputs.saves_to_disk || inputs.force_save_to_disk) && '' || 'create-state-image' }},
-            wait-2, wait-3, wait-4, wait-5, wait-6, wait-7, wait-8, wait-9, wait-10, wait-11, wait-12
+            ${{ !(inputs.saves_to_disk || inputs.force_save_to_disk) && 'create-state-image' || '' }},
+            wait-2, wait-3, wait-4, wait-5, wait-6, wait-7, wait-8, wait-9, wait-10, wait-11, wait-12, wait-13, wait-14, wait-15

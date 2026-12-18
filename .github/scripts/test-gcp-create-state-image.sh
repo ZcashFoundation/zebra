@@ -253,13 +253,13 @@ if PATH="${t7}/bin:${PATH}" \
   GCP_SUBNETWORK="projects/net/regions/us-east1/subnetworks/dev" \
   GCP_DEPLOYMENTS_SA="ci@proj.iam.gserviceaccount.com" \
   IS_LONG_TEST="true" \
-  MAX_RUN_DURATION="3d" \
+  MAX_RUN_DURATION="4d" \
   STARTUP_SCRIPT="${repository_root}/.github/workflows/scripts/gcp-vm-startup-script.sh" \
   GITHUB_OUTPUT="${out}" \
   "${instance_script}" >/dev/null 2>&1; then
   if [[ "$(cat "${out}")" == "instance_zone=us-east1-c" ]] \
     && grep -q 'block-project-ssh-keys=true' "${t7}/gcloud_calls" \
-    && grep -q -- '--max-run-duration=3d --instance-termination-action=STOP' "${t7}/gcloud_calls" \
+    && grep -q -- '--max-run-duration=4d --instance-termination-action=STOP' "${t7}/gcloud_calls" \
     && grep -q 'instances delete sync-full-mainnet-205255683-1234567 --zone=us-east1-b' "${t7}/gcloud_calls"; then
     pass "create-instance fails over on stockout with ephemeral SSH metadata and max-run-duration"
   else

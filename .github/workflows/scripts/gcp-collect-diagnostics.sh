@@ -20,15 +20,18 @@ if [[ -n "${CONTAINER_ID}" && ! "${CONTAINER_ID}" =~ ^[0-9a-f]{64}$ ]]; then
 fi
 
 SSH_KEY_EXPIRE_AFTER="${SSH_KEY_EXPIRE_AFTER:-1h}"
+SSH_COMMAND_TIMEOUT_SECONDS="${SSH_COMMAND_TIMEOUT_SECONDS:-120}"
 
-gcloud compute ssh "${INSTANCE_NAME}" \
-  --zone "${ZONE}" \
-  --quiet \
-  --ssh-key-expire-after="${SSH_KEY_EXPIRE_AFTER}" \
-  --ssh-flag="-o ServerAliveInterval=5" \
-  --ssh-flag="-o ConnectionAttempts=20" \
-  --ssh-flag="-o ConnectTimeout=5" \
-  --command="
+timeout --kill-after=10s "${SSH_COMMAND_TIMEOUT_SECONDS}" \
+  gcloud compute ssh "${INSTANCE_NAME}" \
+    --zone "${ZONE}" \
+    --quiet \
+    --ssh-key-expire-after="${SSH_KEY_EXPIRE_AFTER}" \
+    --ssh-flag="-o ServerAliveInterval=5" \
+    --ssh-flag="-o ServerAliveCountMax=3" \
+    --ssh-flag="-o ConnectionAttempts=20" \
+    --ssh-flag="-o ConnectTimeout=5" \
+    --command="
 echo '::group::Kernel OOM kills';
 sudo dmesg -T | grep -iE 'out of memory|oom-kill|killed process' || echo 'no OOM kills in the kernel log';
 echo '::endgroup::';
@@ -41,7 +44,7 @@ echo '::endgroup::';
 echo '::group::Container state';
 sudo docker ps -a;
 if [ -n '${CONTAINER_ID}' ]; then
-  sudo docker inspect --format 'OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}} Error={{.State.Error}}' '${CONTAINER_ID}' || true;
+  sudo docker inspect --format 'Status={{.State.Status}} OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}} Error={{.State.Error}}' '${CONTAINER_ID}' || true;
 fi;
 echo '::endgroup::';
 
