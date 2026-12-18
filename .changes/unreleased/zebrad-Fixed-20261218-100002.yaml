@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: 'Fixed a delay in committing the first blocks above the last checkpoint during a sync.'
+time: 2026-12-18T10:00:02Z

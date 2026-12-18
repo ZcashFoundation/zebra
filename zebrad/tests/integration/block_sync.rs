@@ -47,8 +47,8 @@ mod chain_sync {
         super::syncs_across_the_last_checkpoint(SYNCER)
     }
 
+    /// This test is slow.
     #[test]
-    #[ignore = "passes with the fix in the next change"]
     fn syncs_a_few_blocks_past_the_last_checkpoint() -> Result<()> {
         super::syncs_a_few_blocks_past_the_last_checkpoint(SYNCER)
     }
