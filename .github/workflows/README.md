@@ -31,6 +31,7 @@ graph TB
   %% Reusable build
   subgraph Build
     BuildDocker[zfnd-build-docker-image.yml]
+    EdgeImage[edge-image.yml]
     PrepareBinaries[zfnd-release-binaries.yml]
     AttachBinaries[zfnd-attach-release-binaries.yml]
   end
@@ -67,11 +68,11 @@ graph TB
 
   %% Trigger wiring
   PR --> Unit & Lint & DockerCfg & CrateBuild & PRGate & IT & Security & Live
-  Push --> Unit & Lint & Coverage & PRGate & Docs & Security & ReleaseWorkflow
+  Push --> Unit & Lint & Coverage & PRGate & Docs & Security & ReleaseWorkflow & EdgeImage
   ReleaseWorkflow --> ReleaseEvent
   ReleaseEvent --> ReleaseBinaries & DeployNodes
   Schedule --> IT & Live
-  Manual --> IT & Live & DeployNodes & Cleanup
+  Manual --> IT & Live & DeployNodes & Cleanup & EdgeImage
 
   %% Build dependency
   ReleaseBinaries --> BuildDocker & PrepareBinaries
@@ -85,7 +86,7 @@ graph TB
   classDef primary fill:#2374ab,stroke:#2374ab,color:white
   classDef secondary fill:#48a9a6,stroke:#48a9a6,color:white
   classDef trigger fill:#95a5a6,stroke:#95a5a6,color:white
-  class BuildDocker,PrepareBinaries,AttachBinaries primary
+  class BuildDocker,EdgeImage,PrepareBinaries,AttachBinaries primary
   class ReleaseWorkflow,ReleaseBinaries primary
   class Unit,Lint,Coverage,DockerCfg,CrateBuild,PRGate,Docs,Security,Live secondary
   class IT,FindDisks,Deploy,DeployLong,DeployNodes,DeployPrebuilt,Cleanup secondary
@@ -127,6 +128,7 @@ _The diagram above illustrates the parallel execution patterns in our CI/CD syst
 #### Container Registries
 
 - Google Cloud Registry: Internal CI artifacts
+- GitHub Container Registry: Internal [edge image](../../book/src/dev/continuous-delivery.md#edge-image) from the tip of `main`
 - [Docker Hub](https://hub.docker.com/): Public release artifacts
 - Ensures proper artifact distribution
 
@@ -265,6 +267,7 @@ priority rules, CI batching and bisection, and Mergify's queue dashboard and sta
 - **Security Analysis** (`zizmor.yml`): GitHub Actions security lint (SARIF)
 - **Release** (`release.yml`): Creates or updates Release PRs with release-plz, then uses `ZcashFoundation/cargo-release` and native Cargo to reconcile crates, tags, and one `zebrad` GitHub Release. See the [release process](../../book/src/dev/release-process.md#release-candidate--release-process) for operational instructions.
 - **Release Binaries** (`release-binaries.yml`): Orchestrates release images, prepares and attaches downloadable binaries, and supports manual preparation validation without release attachment
+- **Edge image** (`edge-image.yml`): Publishes the tip of `main` as a release image in the GitHub Container Registry, after each merge and on request. See [Edge image](../../book/src/dev/continuous-delivery.md#edge-image).
 - **End-to-End Tests** (`tests-e2e.yml`): the `e2e` tier, with one job for each test that builds or reads a chain disk. The `E2E_BACKEND` variable chooses where the jobs run.
 - **Sync main to next** (`sync-next.yml`): Keeps the `sync/main-to-next` branch at `main` and opens its pull request into the [`next` branch](../../book/src/dev/next-branch.md)
 

@@ -306,8 +306,6 @@ jobs:
             # Pre-release versions (e.g., 1.2.3-alpha.0) only get their exact version tag, never `latest`.
             #
             type=semver,pattern={{version}},enable=${{ github.repository == 'ZcashFoundation/zebra' }}
-            # - `edge`: Points to the most recent pre-release from `next`, which is any pre-release except a release candidate (release candidates are cut from `main`).
-            type=raw,value=edge,enable=${{ github.repository == 'ZcashFoundation/zebra' && contains(github.event.release.tag_name, '-') && !contains(github.event.release.tag_name, '-rc') }}
             # CI-only tags (not published to DockerHub, only in Google Artifact Registry):
             # - `pr-xxx`: Tags images with the pull request number for CI tracking during PR workflows.
             # - `branch-name`: Tags images with the branch name (e.g., `main`, `dev`) for CI builds on branch pushes.

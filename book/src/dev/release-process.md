@@ -60,11 +60,12 @@ Any other pre-release identifier also marks a release from `next`. Every pre-rel
 
 Zebra's tagging relates directly to versions published on Docker. We will reference these [Docker Hub distribution tags](https://hub.docker.com/r/zfnd/zebra/tags) throughout:
 
-| Tag         | Description                                                               |
-| :---------- | :------------------------------------------------------------------------ |
-| latest      | The most recent stable version.                                           |
-| edge        | The most recent pre-release from the `next` branch. May not always exist. |
-| `<version>` | One exact release or pre-release, such as `X.Y.Z` or `X.Y.Z-rc.N`.        |
+| Tag         | Description                                                        |
+| :---------- | :----------------------------------------------------------------- |
+| latest      | The most recent stable version.                                    |
+| `<version>` | One exact release or pre-release, such as `X.Y.Z` or `X.Y.Z-rc.N`. |
+
+The tip of `main` is not published on Docker Hub. The team tests it with the internal [edge image](continuous-delivery.md#edge-image).
 
 ### Feature Flags
 
