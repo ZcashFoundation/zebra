@@ -1403,6 +1403,32 @@ impl ReadStateService {
             .borrow_mapped(|non_finalized_state| non_finalized_state.best_chain().cloned())
     }
 
+    /// Answers a [`ReadRequest::AddressBalance`] for `addresses`, re-sampling the best chain on
+    /// each retry.
+    fn address_balance(
+        &self,
+        addresses: std::collections::HashSet<zebra_chain::transparent::Address>,
+    ) -> Result<ReadResponse, BoxError> {
+        self.address_balance_with(addresses, Self::latest_best_chain)
+    }
+
+    /// Answers a [`ReadRequest::AddressBalance`] for `addresses`, sampling the best chain with
+    /// `sample_chain` on each attempt, so tests can publish a chain between attempts.
+    fn address_balance_with(
+        &self,
+        addresses: std::collections::HashSet<zebra_chain::transparent::Address>,
+        mut sample_chain: impl FnMut(&Self) -> Option<Arc<Chain>>,
+    ) -> Result<ReadResponse, BoxError> {
+        let ((balance, received), tip) =
+            read::transparent_balance(|| sample_chain(self), &self.db, addresses)?;
+
+        Ok(ReadResponse::AddressBalance {
+            balance,
+            received,
+            tip,
+        })
+    }
+
     /// Serves non-blocking read requests inline without spawning a blocking task.
     ///
     /// Returns `None` if the request must be served by a blocking task.
@@ -2220,11 +2246,7 @@ impl Service<ReadRequest> for ReadStateService {
             }
 
             // For the get_address_balance RPC.
-            ReadRequest::AddressBalance(addresses) => {
-                let (balance, received) =
-                    read::transparent_balance(|| state.latest_best_chain(), &state.db, addresses)?;
-                Ok(ReadResponse::AddressBalance { balance, received })
-            }
+            ReadRequest::AddressBalance(addresses) => state.address_balance(addresses),
 
             // For the get_address_tx_ids RPC.
             ReadRequest::TransactionIdsByAddresses {

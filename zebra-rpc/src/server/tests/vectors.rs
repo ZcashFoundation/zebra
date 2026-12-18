@@ -618,3 +618,71 @@ async fn rpc_server_getaddresstxids_chain_info_end_to_end() {
     read_state.expect_no_requests().await;
     rpc.abort();
 }
+
+/// Test that `getaddressbalance` routes `chainInfo` through the real JSON-RPC server, and keeps
+/// the legacy response shape without it.
+#[tokio::test]
+async fn rpc_server_getaddressbalance_chain_info_end_to_end() {
+    use zebra_chain::{amount::Amount, block};
+    use zebra_state::{ReadRequest, ReadResponse};
+
+    let _init_guard = zebra_test::init();
+
+    let tip_height = block::Height(100);
+    let tip_hash = block::Hash([7; 32]);
+    let read_response = || ReadResponse::AddressBalance {
+        balance: Amount::try_from(1_500).expect("valid amount"),
+        received: 2_500,
+        tip: Some((tip_height, tip_hash)),
+    };
+    let is_balance_request =
+        |request: &ReadRequest| matches!(request, ReadRequest::AddressBalance(_));
+
+    let (listen_addr, mut read_state, rpc) = start_address_rpc_server(tip_height).await;
+
+    let with_chain_info = post_address_rpc(
+        listen_addr,
+        &mut read_state,
+        "getaddressbalance",
+        serde_json::json!([{
+            "addresses": [ADDRESS_TEST_ADDR],
+            "chainInfo": true,
+        }]),
+        is_balance_request,
+        read_response(),
+    )
+    .await;
+    assert_eq!(
+        with_chain_info,
+        serde_json::json!({
+            "balance": 1_500,
+            "received": 2_500,
+            "hash": tip_hash.to_string(),
+            "height": 100,
+        })
+    );
+
+    for legacy_params in [
+        serde_json::json!([{ "addresses": [ADDRESS_TEST_ADDR] }]),
+        serde_json::json!([{ "addresses": [ADDRESS_TEST_ADDR], "chainInfo": false }]),
+        serde_json::json!([ADDRESS_TEST_ADDR]),
+    ] {
+        let legacy = post_address_rpc(
+            listen_addr,
+            &mut read_state,
+            "getaddressbalance",
+            legacy_params.clone(),
+            is_balance_request,
+            read_response(),
+        )
+        .await;
+        assert_eq!(
+            legacy,
+            serde_json::json!({ "balance": 1_500, "received": 2_500 }),
+            "legacy request {legacy_params}"
+        );
+    }
+
+    read_state.expect_no_requests().await;
+    rpc.abort();
+}
