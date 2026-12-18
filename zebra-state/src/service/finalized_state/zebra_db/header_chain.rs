@@ -157,17 +157,12 @@ impl DiskWriteBatch {
         first_height: Height,
         headers: &[Arc<block::Header>],
     ) {
-        let mut height = first_height;
-
-        for header in headers {
+        for (header, height) in headers.iter().zip(first_height.0..) {
+            let height = Height(height);
             let hash = header.hash();
 
             let _ = self.header_rows(db).zs_insert(&height, header);
             let _ = self.reverse_header_rows(db).zs_insert(&hash, &height);
-
-            height = height
-                .next()
-                .expect("header heights are checked against the maximum before commit");
         }
     }
 
