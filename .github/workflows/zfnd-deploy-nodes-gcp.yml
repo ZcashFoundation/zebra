@@ -133,7 +133,7 @@ jobs:
     name: Resolve event deployment inputs
     if: >-
       ${{
-        github.repository_owner == 'ZcashFoundation' &&
+        github.repository == 'ZcashFoundation/zebra' &&
         !(github.event_name == 'release' &&
           contains(github.event.release.tag_name, '-') && !contains(github.event.release.tag_name, '-rc'))
       }}
@@ -243,7 +243,7 @@ jobs:
           !github.event.pull_request.draft) ||
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'push' ||
-        (github.event_name == 'release' && github.repository_owner == 'ZcashFoundation' &&
+        (github.event_name == 'release' && github.repository == 'ZcashFoundation/zebra' &&
           startsWith(github.event.release.tag_name, 'v'))
       }}
     with:
@@ -267,7 +267,7 @@ jobs:
     # releases to v-prefixed tags, and this job only runs when `build` succeeded.
     if: >-
       ${{
-        github.repository_owner == 'ZcashFoundation' &&
+        github.repository == 'ZcashFoundation/zebra' &&
         (github.event_name == 'push' || github.event_name == 'release' ||
           github.event_name == 'workflow_dispatch')
       }}

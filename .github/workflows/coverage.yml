@@ -19,7 +19,7 @@ jobs:
     # `contents: read` is intentionally omitted: this job uploads source to a
     # public Codecov project, so missing checkout permission keeps it inert
     # on private forks as a fail-closed safeguard.
-    if: github.repository_owner == 'ZcashFoundation'
+    if: github.repository == 'ZcashFoundation/zebra'
     permissions:
       id-token: write
       statuses: write

@@ -41,7 +41,7 @@ jobs:
   release-pr:
     name: Create or update Release PR
     if: >-
-      github.repository_owner == 'ZcashFoundation' &&
+      github.repository == 'ZcashFoundation/zebra' &&
       github.event_name == 'push' &&
       !startsWith(github.event.head_commit.message, 'chore: release')
     runs-on: ubuntu-26.04
