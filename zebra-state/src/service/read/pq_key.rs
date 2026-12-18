@@ -18,7 +18,7 @@ use zebra_chain::{
 
 use crate::{
     service::{finalized_state::ZebraDb, non_finalized_state::Chain},
-    OutputLocation, TransactionLocation,
+    BoxError, OutputLocation, TransactionLocation,
 };
 
 use super::address::IndexKeys;
@@ -76,8 +76,8 @@ impl IndexKeys for HashSet<transparent::PqLock> {
         db: &ZebraDb,
         query_height_range: RangeInclusive<Height>,
         limit: Option<usize>,
-    ) -> BTreeMap<TransactionLocation, transaction::Hash> {
-        db.partial_finalized_pq_tx_ids(self, query_height_range, limit)
+    ) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, BoxError> {
+        db.try_partial_finalized_pq_tx_ids(self, query_height_range, limit)
     }
 
     fn chain_tx_ids(

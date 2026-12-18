@@ -94,7 +94,13 @@ where
         let chain = latest_chain();
 
         let (finalized_tx_ids, finalized_tip_range, finalized_tip) =
-            finalized_transparent_tx_ids(db, keys, query_height_range.clone(), max_entries);
+            match finalized_transparent_tx_ids(db, keys, query_height_range.clone(), max_entries) {
+                Ok(finalized) => finalized,
+                Err(error) => {
+                    tx_id_error = Some(Err(error));
+                    continue;
+                }
+            };
 
         let chain = match chain_extending_finalized_tip(chain, finalized_tip) {
             Ok(chain) => chain,
@@ -135,16 +141,20 @@ where
 /// If the keys do not exist in the finalized `db`, returns an empty list.
 //
 // TODO: turn the return type into a struct?
+#[allow(clippy::type_complexity)]
 fn finalized_transparent_tx_ids<K: IndexKeys>(
     db: &ZebraDb,
     keys: &K,
     query_height_range: RangeInclusive<Height>,
     limit: Option<usize>,
-) -> (
-    BTreeMap<TransactionLocation, transaction::Hash>,
-    Option<RangeInclusive<Height>>,
-    Option<(Height, block::Hash)>,
-) {
+) -> Result<
+    (
+        BTreeMap<TransactionLocation, transaction::Hash>,
+        Option<RangeInclusive<Height>>,
+        Option<(Height, block::Hash)>,
+    ),
+    BoxError,
+> {
     // # Correctness
     //
     // The StateService can commit additional blocks while we are querying transaction IDs.
@@ -152,20 +162,29 @@ fn finalized_transparent_tx_ids<K: IndexKeys>(
     // Check if the finalized state changed while we were querying it
     let start_finalized_tip = db.finalized_tip_height();
 
-    let finalized_tx_ids = keys.finalized_tx_ids(db, query_height_range, limit);
+    let finalized_tx_ids = keys.finalized_tx_ids(db, query_height_range, limit)?;
 
     let end_finalized_tip = db.tip();
 
-    let finalized_tip_range = if let (Some(start_finalized_tip), Some((end_finalized_tip, _))) =
-        (start_finalized_tip, end_finalized_tip)
-    {
-        Some(start_finalized_tip..=end_finalized_tip)
-    } else {
-        // State is empty
-        None
+    let finalized_tip_range = match (start_finalized_tip, end_finalized_tip) {
+        (Some(start_finalized_tip), Some((end_finalized_tip, _)))
+            if start_finalized_tip <= end_finalized_tip =>
+        {
+            Some(start_finalized_tip..=end_finalized_tip)
+        }
+        (None, None) if finalized_tx_ids.is_empty() => {
+            // State is empty
+            None
+        }
+        _ => {
+            return Err(
+                "unable to get tx IDs: state was committing a block to an empty finalized state"
+                    .into(),
+            );
+        }
     };
 
-    (finalized_tx_ids, finalized_tip_range, end_finalized_tip)
+    Ok((finalized_tx_ids, finalized_tip_range, end_finalized_tip))
 }
 
 /// Returns the extra transaction IDs for `keys` in the non-finalized chain `query_height_range`,

@@ -69,16 +69,19 @@ use zebra_chain::{
     transparent,
 };
 
-use crate::service::finalized_state::{
-    disk_db::{DiskDb, DiskWriteBatch, ReadDisk, WriteDisk},
-    disk_format::{
-        transparent::{
-            AddressBalanceLocation, AddressLocation, AddressTransaction, AddressUnspentOutput,
-            OutputLocation, PqKeyBalanceLocationUpdates,
+use crate::{
+    service::finalized_state::{
+        disk_db::{DiskDb, DiskWriteBatch, ReadDisk, WriteDisk},
+        disk_format::{
+            transparent::{
+                AddressBalanceLocation, AddressLocation, AddressTransaction, AddressUnspentOutput,
+                OutputLocation, PqKeyBalanceLocationUpdates,
+            },
+            TransactionLocation,
         },
-        TransactionLocation,
+        zebra_db::ZebraDb,
     },
-    zebra_db::ZebraDb,
+    BoxError,
 };
 
 use super::{truncate_to_limit, try_sum_balances};
@@ -277,6 +280,19 @@ impl ZebraDb {
         query_height_range: RangeInclusive<Height>,
         limit: Option<usize>,
     ) -> BTreeMap<TransactionLocation, transaction::Hash> {
+        self.try_partial_finalized_pq_tx_ids(keys, query_height_range, limit)
+            .expect("transactions whose locations are stored must exist")
+    }
+
+    /// Returns the IDs of the transactions that send to or spend from `keys` in the finalized
+    /// chain `query_height_range`, at most `limit` of them in total, the first in chain order, or
+    /// an error if a read-only secondary database has not yet replayed `hash_by_tx_loc`.
+    pub(crate) fn try_partial_finalized_pq_tx_ids(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+        query_height_range: RangeInclusive<Height>,
+        limit: Option<usize>,
+    ) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, BoxError> {
         // Truncate the locations before looking up hashes, so the lookups are bounded by
         // `limit` across all keys.
         let mut transaction_locations = BTreeSet::new();
@@ -289,7 +305,7 @@ impl ZebraDb {
             truncate_to_limit(&mut transaction_locations, limit);
         }
 
-        self.tx_ids_by_locations(transaction_locations)
+        self.try_tx_ids_by_locations(transaction_locations)
     }
 
     /// Returns the finalized balances of the keys of the PQ coins in `new_outputs` and

@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Fixed
+body: 'Fixed panics in read-only secondary databases (`init_read_only`) when UTXO or transaction ID queries observe address or post-quantum key index entries before `hash_by_tx_loc` during WAL catch-up, and retried UTXO and transaction ID reads when an initially empty finalized database commits blocks mid-query.'
+time: 2026-12-11T01:49:00.000000000Z

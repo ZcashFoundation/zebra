@@ -1218,3 +1218,212 @@ fn pq_key_index_survives_connect_fork_finalize_and_reopen() {
         "after spending Z's coin",
     );
 }
+
+/// Opens a primary database on disk with [`test_chain`] committed and flushed, plus a read-only
+/// secondary instance following the same directory.
+fn primary_and_secondary_with_test_chain() -> (tempfile::TempDir, FinalizedState, ZebraDb, TestChain)
+{
+    let chain = test_chain();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        cache_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    let mut primary = FinalizedState::new_with_debug(&config, &Network::Mainnet, true, false)
+        .expect("the primary test state opens");
+    for block in &chain.blocks {
+        commit(&mut primary, block);
+    }
+    primary.db.flush().expect("primary database flushes");
+
+    let (_read_service, secondary, _sender) =
+        crate::init_read_only(config, &Network::Mainnet).expect("the secondary database opens");
+    assert!(secondary.is_read_only());
+
+    (dir, primary, secondary, chain)
+}
+
+/// Secondary WAL catch-up is not atomic across column families, so UTXO index columns can expose
+/// outputs before `hash_by_tx_loc` has their transaction hashes. Secondary UTXO reads must return
+/// a retryable error instead of panicking, while primary reads keep their consistency assertion.
+#[test]
+fn secondary_utxo_reads_fail_cleanly_when_tx_hashes_lag() {
+    use crate::service::finalized_state::disk_db::{DiskWriteBatch, WriteDisk};
+
+    let _init_guard = zebra_test::init();
+    let (_dir, primary, secondary, chain) = primary_and_secondary_with_test_chain();
+    let addresses = HashSet::from([address()]);
+    let keys = HashSet::from([chain.a, chain.b, chain.c]);
+
+    // When all columns are caught up, secondary UTXO reads succeed for both addresses and PQ keys.
+    assert_eq!(
+        read::address_utxos(
+            &Network::Mainnet,
+            || None::<Arc<Chain>>,
+            &secondary,
+            addresses.clone(),
+            ADDRESS_HEIGHTS_FULL_RANGE,
+            None,
+        )
+        .expect("caught-up secondary address UTXO read succeeds")
+        .utxos()
+        .count(),
+        4,
+    );
+    assert_eq!(
+        read::pq_key_utxos(
+            || None::<Arc<Chain>>,
+            &secondary,
+            keys.clone(),
+            ADDRESS_HEIGHTS_FULL_RANGE,
+            None,
+        )
+        .expect("caught-up secondary PQ UTXO read succeeds")
+        .utxos()
+        .count(),
+        2,
+    );
+
+    // Expose height 3's UTXOs (`spend_a` pays both `address()` and `chain.b`) without its entry in
+    // `hash_by_tx_loc`, matching non-atomic secondary WAL catch-up.
+    let lagging_loc = tx_location(3, 1);
+    let hashes_cf = primary.db.cf_handle("hash_by_tx_loc").unwrap();
+    let mut delete_hash = DiskWriteBatch::new();
+    delete_hash.zs_delete(&hashes_cf, lagging_loc);
+    primary.db.write_batch(delete_hash).unwrap();
+    primary.db.flush().unwrap();
+    secondary.try_catch_up_with_primary().unwrap();
+
+    // Secondary UTXO reads return an error instead of panicking.
+    read::address_utxos(
+        &Network::Mainnet,
+        || None::<Arc<Chain>>,
+        &secondary,
+        addresses.clone(),
+        ADDRESS_HEIGHTS_FULL_RANGE,
+        None,
+    )
+    .expect_err("lagging hash_by_tx_loc on secondary returns an error for address UTXOs");
+
+    read::pq_key_utxos(
+        || None::<Arc<Chain>>,
+        &secondary,
+        keys.clone(),
+        ADDRESS_HEIGHTS_FULL_RANGE,
+        None,
+    )
+    .expect_err("lagging hash_by_tx_loc on secondary returns an error for PQ key UTXOs");
+
+    // Primary write batches are atomic, so a missing hash on the primary database still panics.
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = read::address_utxos(
+            &Network::Mainnet,
+            || None::<Arc<Chain>>,
+            &primary.db,
+            addresses.clone(),
+            ADDRESS_HEIGHTS_FULL_RANGE,
+            None,
+        );
+    }))
+    .is_err());
+
+    // If the secondary catches up during a retry attempt, the UTXO read recovers cleanly.
+    let attempts = Cell::new(0);
+    let utxos = read::pq_key_utxos(
+        || {
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            if attempt == 1 {
+                let mut restore_hash = DiskWriteBatch::new();
+                restore_hash.zs_insert(&hashes_cf, lagging_loc, chain.spend_a.hash());
+                primary.db.write_batch(restore_hash).unwrap();
+                primary.db.flush().unwrap();
+                secondary.try_catch_up_with_primary().unwrap();
+            }
+            None::<Arc<Chain>>
+        },
+        &secondary,
+        keys,
+        ADDRESS_HEIGHTS_FULL_RANGE,
+        None,
+    )
+    .expect("secondary PQ UTXO read recovers once WAL catch-up completes");
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(utxos.utxos().count(), 2);
+}
+
+/// Secondary transaction ID reads must return a retryable error instead of panicking when
+/// `tx_loc_by_transparent_addr_loc` exposes locations ahead of `hash_by_tx_loc` during WAL
+/// catch-up, while primary reads keep their consistency assertion.
+#[test]
+fn secondary_tx_id_reads_fail_cleanly_when_tx_hashes_lag() {
+    use crate::service::finalized_state::disk_db::{DiskWriteBatch, WriteDisk};
+
+    let _init_guard = zebra_test::init();
+    let (_dir, primary, secondary, chain) = primary_and_secondary_with_test_chain();
+    let addresses = HashSet::from([address()]);
+    let keys = HashSet::from([chain.a, chain.b, chain.c]);
+
+    let lagging_loc = tx_location(3, 1);
+    let hashes_cf = primary.db.cf_handle("hash_by_tx_loc").unwrap();
+    let mut delete_hash = DiskWriteBatch::new();
+    delete_hash.zs_delete(&hashes_cf, lagging_loc);
+    primary.db.write_batch(delete_hash).unwrap();
+    primary.db.flush().unwrap();
+    secondary.try_catch_up_with_primary().unwrap();
+
+    // Secondary transaction ID reads return an error instead of panicking.
+    read::transparent_tx_ids(
+        || None::<Arc<Chain>>,
+        &secondary,
+        addresses.clone(),
+        ADDRESS_HEIGHTS_FULL_RANGE,
+        None,
+    )
+    .expect_err("lagging hash_by_tx_loc on secondary returns an error for address tx IDs");
+
+    read::pq_key_tx_ids(
+        || None::<Arc<Chain>>,
+        &secondary,
+        keys.clone(),
+        ADDRESS_HEIGHTS_FULL_RANGE,
+        None,
+    )
+    .expect_err("lagging hash_by_tx_loc on secondary returns an error for PQ key tx IDs");
+
+    // Primary write batches are atomic, so a missing hash on the primary database still panics.
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = read::transparent_tx_ids(
+            || None::<Arc<Chain>>,
+            &primary.db,
+            addresses.clone(),
+            ADDRESS_HEIGHTS_FULL_RANGE,
+            None,
+        );
+    }))
+    .is_err());
+
+    // If the secondary catches up during a retry attempt, the tx ID read recovers cleanly.
+    let attempts = Cell::new(0);
+    let tx_ids = read::pq_key_tx_ids(
+        || {
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            if attempt == 1 {
+                let mut restore_hash = DiskWriteBatch::new();
+                restore_hash.zs_insert(&hashes_cf, lagging_loc, chain.spend_a.hash());
+                primary.db.write_batch(restore_hash).unwrap();
+                primary.db.flush().unwrap();
+                secondary.try_catch_up_with_primary().unwrap();
+            }
+            None::<Arc<Chain>>
+        },
+        &secondary,
+        keys,
+        ADDRESS_HEIGHTS_FULL_RANGE,
+        None,
+    )
+    .expect("secondary PQ tx ID read recovers once WAL catch-up completes");
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(tx_ids.len(), 4);
+}
