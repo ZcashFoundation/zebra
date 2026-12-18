@@ -29,7 +29,7 @@ Later pushes to `main` are merged into the branch, never force-pushed over your 
 
 ## Publish a Pre-Release
 
-A pre-release from `next`, such as an [alpha or a beta](release-process.md#previews), publishes what `next` runs as a GitHub pre-release with signed binaries and a Docker Hub image tagged with its version and `edge`, without publishing crates. Release candidates are cut from `main` instead.
+A pre-release from `next`, such as an [alpha or a beta](release-process.md#previews), publishes what `next` runs as a GitHub pre-release with signed binaries and a Docker Hub image tagged with its version, without publishing crates. Release candidates are cut from `main` instead.
 
 Before you start, merge any open sync pull request that changes `.github/`. A release runs the workflows of the tagged commit, so `next` needs `main`'s current release workflows.
 
