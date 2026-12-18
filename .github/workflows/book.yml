@@ -25,6 +25,7 @@ permissions:
 jobs:
   build:
     name: Build Docs
+    if: github.repository == 'ZcashFoundation/zebra'
     permissions:
       actions: read
       contents: read
