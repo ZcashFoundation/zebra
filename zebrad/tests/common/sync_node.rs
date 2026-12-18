@@ -17,7 +17,7 @@ use tokio::{runtime::Runtime, sync::mpsc};
 use tower::{buffer::Buffer, service_fn, BoxError, ServiceExt};
 
 use zebra_chain::{
-    block::{self, Height},
+    block::{self, genesis::regtest_genesis_block, Height},
     chain_sync_status::ChainSyncStatus,
     chain_tip::ChainTip,
     parameters::{Network, ShieldedPoolFreezes},
@@ -26,6 +26,7 @@ use zebra_network::CacheDir;
 use zebra_state::{LatestChainTip, ReadStateService};
 use zebrad::{
     components::{
+        block_sync::{net::PeerSetNet, BlockSync},
         sync::{SyncStatus, VERIFICATION_PIPELINE_SCALING_MULTIPLIER},
         ChainSync,
     },
@@ -39,6 +40,9 @@ use super::{config::persistent_test_config, sync::ChainPeer};
 /// This covers a few of the syncer's restart delays, which take 67 seconds each outside Regtest.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// The number of misbehavior reports that can wait to be recorded.
+const MISBEHAVIOR_BUFFER: usize = 1_000;
+
 /// The number of requests that can wait for the state service of a [`SyncNode`].
 const STATE_BUFFER_BOUND: usize = 100;
 
@@ -47,13 +51,27 @@ const STATE_BUFFER_BOUND: usize = 100;
 pub enum Syncer {
     /// [`ChainSync`], which follows the block hashes that peers send.
     ChainSync,
+    /// [`BlockSync`], which verifies the block headers first, and downloads the blocks of verified
+    /// headers.
+    HeadersFirst,
 }
 
 /// Something that a [`SyncNode`] did.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
-    /// The syncer sent a request to its peers.
+    /// The syncer sent a request to its peers that is not for headers or blocks.
     AskPeers,
+    /// The syncer asked its peers for headers.
+    AskHeaders,
+    /// The syncer asked its peers for the blocks with these hashes.
+    AskBlocks(Vec<block::Hash>),
+    /// The syncer reported a peer for misbehavior.
+    Misbehavior {
+        /// The peer.
+        addr: zebra_network::PeerSocketAddr,
+        /// The score added for it.
+        score: u32,
+    },
     /// The syncer handed the block at this height to the block verifier.
     Verify(Height),
     /// The block verifier handed the verified block at this height to the state.
@@ -63,7 +81,7 @@ pub enum Action {
 }
 
 /// An [`Action`], and the node's status just before it.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Step {
     /// What the node did.
     pub action: Action,
@@ -103,6 +121,8 @@ impl Recorder {
 /// in its state came through its syncer.
 pub struct SyncNode {
     steps: mpsc::UnboundedReceiver<Step>,
+    /// The steps that a test has already waited for.
+    seen: Vec<Step>,
     chain_tip: LatestChainTip,
     read_state: ReadStateService,
     sync_status: SyncStatus,
@@ -117,6 +137,16 @@ impl SyncNode {
     /// Returns a config for a node on `network` that keeps its state in `dir`, and that only
     /// knows `peer`.
     pub fn config(network: &Network, dir: &TempDir, peer: &ChainPeer) -> Result<ZebradConfig> {
+        Self::config_with_peers(network, dir, &[peer])
+    }
+
+    /// Returns a config for a node on `network` that keeps its state in `dir`, and that only
+    /// knows `peers`.
+    pub fn config_with_peers(
+        network: &Network,
+        dir: &TempDir,
+        peers: &[&ChainPeer],
+    ) -> Result<ZebradConfig> {
         let mut config = persistent_test_config(network)?;
 
         config.state.cache_dir = dir.path().to_path_buf();
@@ -125,7 +155,9 @@ impl SyncNode {
         config.state.debug_skip_non_finalized_state_backup_task = true;
 
         config.network.cache_dir = CacheDir::disabled();
-        config.network.initial_testnet_peers = peer.initial_peers();
+        config.network.initial_testnet_peers =
+            peers.iter().flat_map(|peer| peer.initial_peers()).collect();
+        config.network.initial_mainnet_peers = config.network.initial_testnet_peers.clone();
 
         Ok(config)
     }
@@ -171,8 +203,17 @@ impl SyncNode {
             .await;
             let peer_set = {
                 let recorder = recorder.clone();
-                peer_set.map_request(move |request| {
-                    recorder.record(Action::AskPeers);
+                peer_set.map_request(move |request: zebra_network::Request| {
+                    recorder.record(match &request {
+                        zebra_network::Request::FindHeaders { .. } => Action::AskHeaders,
+                        zebra_network::Request::BlocksByHash(hashes) => {
+                            Action::AskBlocks(hashes.iter().copied().collect())
+                        }
+                        zebra_network::Request::BlockDownload { hash, .. } => {
+                            Action::AskBlocks(vec![*hash])
+                        }
+                        _ => Action::AskPeers,
+                    });
                     request
                 })
             };
@@ -220,6 +261,38 @@ impl SyncNode {
                 })
             };
 
+            // Record the syncer's misbehavior reports on their way to the network.
+            let misbehavior_tx = {
+                let (recorded_tx, mut recorded_rx) =
+                    mpsc::channel::<zebra_network::MisbehaviorReport>(MISBEHAVIOR_BUFFER);
+                let recorder = recorder.clone();
+                tokio::spawn(async move {
+                    while let Some(report) = recorded_rx.recv().await {
+                        recorder.record(Action::Misbehavior {
+                            addr: report.addr,
+                            score: report.score,
+                        });
+                        if misbehavior_tx.send(report).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                recorded_tx
+            };
+
+            // Like `zebrad start`, commit the Regtest genesis block before the engine starts.
+            // `ChainSync` downloads it, as the tests have always let it do.
+            if syncer == Syncer::HeadersFirst
+                && network.is_regtest()
+                && chain_tip.best_tip_height().is_none()
+            {
+                verifier
+                    .clone()
+                    .oneshot(zebra_consensus::Request::Commit(regtest_genesis_block()))
+                    .await
+                    .expect("the Regtest genesis block is valid");
+            }
+
             let sync_status = match syncer {
                 Syncer::ChainSync => {
                     let (chain_sync, sync_status) = ChainSync::new(
@@ -239,6 +312,27 @@ impl SyncNode {
 
                     sync_status
                 }
+                Syncer::HeadersFirst => {
+                    let net = PeerSetNet::new(
+                        peer_set,
+                        misbehavior_tx,
+                        config.sync.download_concurrency_limit,
+                    );
+                    let (block_sync, sync_status) = BlockSync::new(
+                        network,
+                        max_checkpoint_height,
+                        net,
+                        verifier,
+                        state,
+                        chain_tip.clone(),
+                    );
+                    // Nothing has set the status before this, because the syncer hasn't started.
+                    let _ = recorder.sync_status.set(sync_status.clone());
+
+                    tokio::spawn(block_sync.sync());
+
+                    sync_status
+                }
             };
 
             (chain_tip, read_state, sync_status)
@@ -246,6 +340,7 @@ impl SyncNode {
 
         Ok(Self {
             steps,
+            seen: Vec::new(),
             chain_tip,
             read_state,
             sync_status,
@@ -327,10 +422,43 @@ impl SyncNode {
         Ok(())
     }
 
+    /// Returns how many of the steps so far are `action`.
+    pub fn count(&mut self, action: &Action) -> usize {
+        while let Ok(step) = self.steps.try_recv() {
+            self.seen.push(step);
+        }
+        self.seen
+            .iter()
+            .filter(|step| step.action == *action)
+            .count()
+    }
+
+    /// Waits until `count` of the node's steps are `action`, counting from its start.
+    pub fn wait_for_steps(&mut self, action: &Action, count: usize) -> Result<()> {
+        let steps = &mut self.steps;
+        let seen = &mut self.seen;
+        self.runtime
+            .block_on(async {
+                tokio::time::timeout(SYNC_TIMEOUT, async {
+                    while seen.iter().filter(|step| step.action == *action).count() < count {
+                        match steps.recv().await {
+                            Some(step) => seen.push(step),
+                            None => break,
+                        }
+                    }
+                })
+                .await
+            })
+            .wrap_err_with(|| format!("the node did not take {count} steps {action:?}"))?;
+
+        Ok(())
+    }
+
     /// Stops the node, closes its database, and returns the steps that it took.
     pub fn stop(self) -> Vec<Step> {
         let Self {
             mut steps,
+            seen,
             chain_tip,
             read_state,
             sync_status,
@@ -342,6 +470,8 @@ impl SyncNode {
         // database is closed, so another node can open it.
         drop(runtime);
 
-        iter::from_fn(|| steps.try_recv().ok()).collect()
+        seen.into_iter()
+            .chain(iter::from_fn(|| steps.try_recv().ok()))
+            .collect()
     }
 }

@@ -284,10 +284,41 @@ const SYNC_RESTART_DELAY: Duration = Duration::from_secs(67);
 /// network requests. If there are a lot of them, it could overwhelm the network.
 const GENESIS_TIMEOUT_RETRY: Duration = Duration::from_secs(10);
 
+/// Which syncer downloads the blocks that the node doesn't have.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncEngine {
+    /// [`ChainSync`], which follows the block hashes that peers send.
+    #[default]
+    ChainSync,
+    /// [`BlockSync`](crate::components::block_sync::BlockSync), which verifies the block headers
+    /// first, and downloads the blocks of verified headers.
+    HeadersFirst,
+}
+
+impl SyncEngine {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Sync configuration section.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    /// The syncer that downloads the blocks that the node doesn't have, when it is behind.
+    ///
+    /// - `chain_sync`: follows the lists of block hashes that peers send. This is the default.
+    /// - `headers_first`: verifies the block headers first, then downloads the blocks of verified
+    ///   headers. This is incomplete: it doesn't sync past the last checkpoint yet.
+    ///
+    /// Zebra reads this when it starts. Both syncers use the same state, so it can be changed
+    /// between two runs.
+    ///
+    /// `zebrad generate` leaves out the default, because the other engine is only for testing.
+    #[serde(skip_serializing_if = "SyncEngine::is_default")]
+    pub engine: SyncEngine,
+
     /// The number of parallel block download requests.
     ///
     /// This is set to a low value by default, to avoid task and
@@ -315,6 +346,8 @@ pub struct Config {
     ///
     /// This is set to a high value by default, to avoid verification pipeline stalls.
     /// Decreasing this value reduces RAM usage.
+    ///
+    /// The `headers_first` engine has a fixed limit instead.
     #[serde(alias = "lookahead_limit")]
     pub checkpoint_verify_concurrency_limit: usize,
 
@@ -335,6 +368,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            engine: SyncEngine::default(),
+
             // 2/3 of the default outbound peer limit.
             download_concurrency_limit: 50,
 

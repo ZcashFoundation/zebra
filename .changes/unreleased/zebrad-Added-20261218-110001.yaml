@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: 'Added the `sync.engine` setting, which chooses the block syncer when Zebra starts. The default, `chain_sync`, is the syncer of earlier versions. The new `headers_first` syncer verifies the block headers first, and downloads only the blocks of verified headers. It is incomplete: it does not sync past the last checkpoint yet, so only use it for testing.'
+time: 2026-12-18T11:00:01Z

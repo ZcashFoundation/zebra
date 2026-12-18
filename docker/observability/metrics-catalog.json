@@ -2169,6 +2169,58 @@
       }
     },
     {
+      "name": "sync.headers.committed.count",
+      "kind": "counter",
+      "unit": "count",
+      "description": "Headers that the block sync engine stored ahead of their blocks.",
+      "labels": [],
+      "prometheus": {
+        "type": "counter",
+        "series": [
+          "sync_headers_committed_count"
+        ]
+      }
+    },
+    {
+      "name": "sync.headers.invalid.count",
+      "kind": "counter",
+      "unit": "count",
+      "description": "Header answers from peers that failed a check.",
+      "labels": [],
+      "prometheus": {
+        "type": "counter",
+        "series": [
+          "sync_headers_invalid_count"
+        ]
+      }
+    },
+    {
+      "name": "sync.headers.reorg.count",
+      "kind": "counter",
+      "unit": "count",
+      "description": "Times that a fork with more work replaced stored headers.",
+      "labels": [],
+      "prometheus": {
+        "type": "counter",
+        "series": [
+          "sync_headers_reorg_count"
+        ]
+      }
+    },
+    {
+      "name": "sync.headers.tip.height",
+      "kind": "gauge",
+      "unit": "count",
+      "description": "Height of the tip of the header chain, as the block sync engine last saw it.",
+      "labels": [],
+      "prometheus": {
+        "type": "gauge",
+        "series": [
+          "sync_headers_tip_height"
+        ]
+      }
+    },
+    {
       "name": "sync.max.height.limit.paused.count",
       "kind": "counter",
       "unit": "count",

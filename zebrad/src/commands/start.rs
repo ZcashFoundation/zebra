@@ -84,7 +84,7 @@ use std::{
 
 use abscissa_core::{config, Command, FrameworkError};
 use color_eyre::eyre::{eyre, Report};
-use futures::FutureExt;
+use futures::{future::BoxFuture, FutureExt};
 use tokio::{
     pin, select,
     sync::{oneshot, watch},
@@ -105,13 +105,14 @@ use zebra_rpc::{
 use crate::{
     application::{build_version, user_agent, LAST_WARN_ERROR_LOG_SENDER},
     components::{
+        block_sync::{self, net::PeerSetNet, BlockSync},
         health,
         inbound::{self, InboundSetupData, MAX_INBOUND_RESPONSE_TIME},
         mempool::{self, config::ShieldedPool, Mempool},
         metrics::node_context,
         notify::{self, BlockNotifyError},
         sync::{
-            self, record_tip_block_delay, show_block_chain_progress,
+            self, record_tip_block_delay, show_block_chain_progress, SyncEngine, SyncStatus,
             VERIFICATION_PIPELINE_SCALING_MULTIPLIER,
         },
         tokio::{RuntimeRun, TokioComponent},
@@ -577,17 +578,40 @@ impl StartCmd {
             )
             .await;
 
-        info!("initializing syncer");
-        let (mut syncer, sync_status) = ChainSync::new(
-            &config,
-            max_checkpoint_height,
-            peer_set.clone(),
-            block_verifier_router.clone(),
-            state.clone(),
-            read_only_state_service.clone(),
-            latest_chain_tip.clone(),
-            misbehavior_sender.clone(),
-        );
+        info!(engine = ?config.sync.engine, "initializing syncer");
+        // The syncer starts when its future is spawned.
+        let (syncer, sync_status): (BoxFuture<'static, Result<(), Report>>, SyncStatus) =
+            match config.sync.engine {
+                SyncEngine::ChainSync => {
+                    let (syncer, sync_status) = ChainSync::new(
+                        &config,
+                        max_checkpoint_height,
+                        peer_set.clone(),
+                        block_verifier_router.clone(),
+                        state.clone(),
+                        read_only_state_service.clone(),
+                        latest_chain_tip.clone(),
+                        misbehavior_sender.clone(),
+                    );
+                    (syncer.sync().boxed(), sync_status)
+                }
+                SyncEngine::HeadersFirst => {
+                    let net = PeerSetNet::new(
+                        peer_set.clone(),
+                        misbehavior_sender.clone(),
+                        config.sync.download_concurrency_limit,
+                    );
+                    let (syncer, sync_status) = BlockSync::new(
+                        &config.network.network,
+                        max_checkpoint_height,
+                        net,
+                        block_verifier_router.clone(),
+                        state.clone(),
+                        latest_chain_tip.clone(),
+                    );
+                    (syncer.sync().boxed(), sync_status)
+                }
+            };
 
         info!("initializing mempool");
         let (mempool, mempool_transaction_subscriber, mempool_transaction_verified) = Mempool::new(
@@ -876,9 +900,9 @@ impl StartCmd {
         // order (e.g. only the latest tip hash was gossiped) will be recovered by the
         // syncer using block locators within Regtest's sync restart delay (2 seconds).
         if is_regtest
-            && !syncer
-                .state_contains(config.network.network.genesis_hash())
-                .await?
+            && !block_sync::is_held(state.clone(), config.network.network.genesis_hash())
+                .await
+                .map_err(|error| eyre!(error))?
         {
             let genesis_hash = block_verifier_router
                 .clone()
@@ -892,7 +916,7 @@ impl StartCmd {
                 "validated block hash should match network genesis hash"
             )
         }
-        let syncer_task_handle = tokio::spawn(syncer.sync().in_current_span());
+        let syncer_task_handle = tokio::spawn(syncer.in_current_span());
 
         // And finally, spawn the internal Zcash miner, if it is enabled.
         //

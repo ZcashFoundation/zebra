@@ -3,13 +3,16 @@
 //! Each scenario takes the [`Syncer`] as a parameter, so every syncer runs the same ones. The
 //! blocks are mined on a private network without proof of work, then served by a local peer.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use color_eyre::eyre::{eyre, Result};
 use tokio::runtime::Runtime;
 
 use zebra_chain::{
-    block::{Block, Height},
+    block::{self, Block, Height},
     parameters::{
         testnet::{self, ConfiguredActivationHeights, ConfiguredCheckpoints},
         Magic, Network,
@@ -78,6 +81,58 @@ mod chain_sync {
     #[test]
     fn syncs_on_after_a_restart_with_a_newer_last_checkpoint() -> Result<()> {
         super::syncs_on_after_a_restart_with_a_newer_last_checkpoint(SYNCER)
+    }
+
+    #[test]
+    fn reports_a_peer_that_changes_bodies() -> Result<()> {
+        super::reports_a_peer_that_changes_bodies(SYNCER)
+    }
+}
+
+/// The engine syncs to the last checkpoint so far, so it runs the scenarios that end there.
+mod headers_first {
+    use super::*;
+
+    const SYNCER: Syncer = Syncer::HeadersFirst;
+
+    #[test]
+    fn syncs_the_chain_of_one_peer_to_the_last_checkpoint() -> Result<()> {
+        super::syncs_the_chain_of_one_peer_to_the_last_checkpoint(SYNCER)
+    }
+
+    #[test]
+    fn restarts_without_committing_a_block_again_below_the_last_checkpoint() -> Result<()> {
+        super::restarts_without_committing_a_block_again_below_the_last_checkpoint(SYNCER)
+    }
+
+    #[test]
+    fn verifies_no_block_in_full_on_the_way_to_the_last_checkpoint() -> Result<()> {
+        super::verifies_no_block_in_full_on_the_way_to_the_last_checkpoint(SYNCER)
+    }
+
+    #[test]
+    fn commits_the_genesis_block_before_asking_for_headers() -> Result<()> {
+        super::commits_the_genesis_block_before_asking_for_headers(SYNCER)
+    }
+
+    #[test]
+    fn finishes_with_a_peer_that_answers_short() -> Result<()> {
+        super::finishes_with_a_peer_that_answers_short(SYNCER)
+    }
+
+    #[test]
+    fn reports_a_peer_that_changes_bodies() -> Result<()> {
+        super::reports_a_peer_that_changes_bodies(SYNCER)
+    }
+
+    #[test]
+    fn asks_for_no_body_above_a_header_that_does_not_connect() -> Result<()> {
+        super::asks_for_no_body_above_a_header_that_does_not_connect(SYNCER)
+    }
+
+    #[test]
+    fn finishes_with_three_peers_that_never_answer_bodies() -> Result<()> {
+        super::finishes_with_three_peers_that_never_answer_bodies(SYNCER)
     }
 }
 
@@ -358,4 +413,324 @@ fn mine(network: &Network, num_blocks: u32) -> Result<Vec<Arc<Block>>> {
 
         Ok(chain)
     })
+}
+
+/// Mines `len` blocks on a private Testnet, and returns the chain with a network whose
+/// checkpoints are the blocks at `checkpoint_heights`.
+fn checkpointed_chain(len: u32, checkpoint_heights: &[u32]) -> Result<(Network, Vec<Arc<Block>>)> {
+    let chain = mine(&private_testnet(false)?, len)?;
+    let network = private_testnet(checkpoints(&chain, checkpoint_heights))?;
+    Ok((network, chain))
+}
+
+/// The heights of the blocks of `chain`, by hash.
+fn heights_by_hash(chain: &[Arc<Block>]) -> HashMap<block::Hash, u32> {
+    chain
+        .iter()
+        .enumerate()
+        .map(|(height, block)| (block.hash(), height as u32))
+        .collect()
+}
+
+/// On an empty state, the syncer commits the genesis block by its hash before it asks any peer
+/// for headers.
+fn commits_the_genesis_block_before_asking_for_headers(syncer: Syncer) -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let (network, chain) = checkpointed_chain(20, &[0, 20])?;
+    let peer = ChainPeer::spawn(&network, chain.clone())?;
+    let dir = testdir()?;
+
+    let mut node = SyncNode::start(&SyncNode::config(&network, &dir, &peer)?, syncer)?;
+    node.wait_for_chain(&chain)?;
+    let steps = node.stop();
+
+    let genesis = Action::Committed(chain[0].hash());
+    let committed = steps
+        .iter()
+        .position(|step| step.action == genesis)
+        .ok_or_else(|| eyre!("the genesis block must be committed"))?;
+    let asked = steps
+        .iter()
+        .position(|step| step.action == Action::AskHeaders)
+        .ok_or_else(|| eyre!("the syncer must ask for headers"))?;
+    assert!(
+        committed < asked,
+        "the genesis block must be committed before any header is asked for"
+    );
+
+    Ok(())
+}
+
+/// The only peer answers a request for blocks with fewer blocks than asked: the sync finishes.
+/// Once a request for more blocks than it sends has been made, the blocks of that request are
+/// asked for one at a time, or in the same request again.
+fn finishes_with_a_peer_that_answers_short(syncer: Syncer) -> Result<()> {
+    const SHORT: usize = 2;
+
+    let _init_guard = zebra_test::init();
+
+    // Calls grow once some blocks are bound, so the later checkpoint ranges are asked for in
+    // calls of more than a few blocks.
+    let (network, chain) = checkpointed_chain(80, &[0, 20, 40, 60, 80])?;
+    // With honest peers beside it, the peer set may send it no request for more blocks.
+    let short =
+        ChainPeer::spawn_with_faults(&network, chain.clone(), [PeerFault::AnswersShort(SHORT)])?;
+    let dir = testdir()?;
+
+    let mut node = SyncNode::start(&SyncNode::config(&network, &dir, &short)?, syncer)?;
+    node.wait_for_chain(&chain)?;
+    let steps = node.stop();
+
+    let heights = heights_by_hash(&chain);
+    // The blocks of each request that was longer than the peer's answers.
+    let mut long_requests: Vec<HashSet<u32>> = Vec::new();
+    for step in &steps {
+        let Action::AskBlocks(hashes) = &step.action else {
+            continue;
+        };
+        let asked: HashSet<u32> = hashes
+            .iter()
+            .filter_map(|hash| heights.get(hash))
+            .copied()
+            .collect();
+        for earlier in &long_requests {
+            // The same request again is the same call sent to another peer.
+            if asked.len() > 1 && !asked.is_disjoint(earlier) && asked != *earlier {
+                panic!(
+                    "after a request for {earlier:?} was longer than the peer's answers, its \
+                     blocks must be asked for one at a time, not as {asked:?}"
+                );
+            }
+        }
+        if asked.len() > SHORT {
+            long_requests.push(asked);
+        }
+    }
+    assert!(
+        !long_requests.is_empty(),
+        "the syncer must have asked for more blocks at once than the peer sends"
+    );
+
+    Ok(())
+}
+
+/// The score that a peer gets for a block whose transactions don't match its header.
+const CHANGED_BODY_SCORE: u32 = 100;
+
+/// One peer in four serves bodies with a changed transaction. The syncer reports it, with the
+/// score that `ChainSync` gives, reports no other peer, and the sync finishes.
+fn reports_a_peer_that_changes_bodies(syncer: Syncer) -> Result<()> {
+    const LEN: u32 = 60;
+
+    let _init_guard = zebra_test::init();
+
+    let (network, chain) = checkpointed_chain(LEN, &[0, 30, LEN])?;
+    let changes = ChainPeer::spawn_with_faults(
+        &network,
+        chain.clone(),
+        (1..=LEN)
+            .map(|height| PeerFault::ChangesTransaction(Height(height)))
+            .collect::<Vec<_>>(),
+    )?;
+    let honest = [
+        ChainPeer::spawn(&network, chain.clone())?,
+        ChainPeer::spawn(&network, chain.clone())?,
+        ChainPeer::spawn(&network, chain.clone())?,
+    ];
+    let dir = testdir()?;
+
+    let peers = [&changes, &honest[0], &honest[1], &honest[2]];
+    let mut node = SyncNode::start(
+        &SyncNode::config_with_peers(&network, &dir, &peers)?,
+        syncer,
+    )?;
+    node.wait_for_chain(&chain)?;
+    let steps = node.stop();
+
+    let reports: Vec<_> = steps
+        .iter()
+        .filter_map(|step| match step.action {
+            Action::Misbehavior { addr, score } => Some((addr.ip(), score)),
+            _ => None,
+        })
+        .collect();
+    let changed_ip = changes.listen_addr().ip();
+    assert!(
+        reports.iter().all(|(ip, _)| *ip == changed_ip),
+        "only the peer that changes bodies must be reported: {reports:?}"
+    );
+    assert!(
+        !reports.is_empty(),
+        "the peer that changes bodies must be reported"
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|(_, score)| *score == CHANGED_BODY_SCORE),
+        "the peer must get the score that ChainSync gives: {reports:?}"
+    );
+
+    Ok(())
+}
+
+/// A peer serves headers that stop connecting at one height. No body above the last header that
+/// connects is asked for.
+fn asks_for_no_body_above_a_header_that_does_not_connect(syncer: Syncer) -> Result<()> {
+    const GOOD_CHECKPOINT: u32 = 20;
+    const BAD: u32 = 30;
+
+    let _init_guard = zebra_test::init();
+
+    let (network, chain) = checkpointed_chain(40, &[0, GOOD_CHECKPOINT, 40])?;
+    let peer = ChainPeer::spawn_with_faults(
+        &network,
+        chain.clone(),
+        [PeerFault::HeadersDoNotConnect(Height(BAD))],
+    )?;
+    let dir = testdir()?;
+
+    let mut node = SyncNode::start(&SyncNode::config(&network, &dir, &peer)?, syncer)?;
+    // Headers are stored up to a checkpoint, so the node can't sync past the one below them.
+    node.wait_for_chain(&chain[..=GOOD_CHECKPOINT as usize])?;
+    // Give the syncer a few more rounds of headers to ask for bodies it shouldn't.
+    let asked = node.count(&Action::AskHeaders);
+    node.wait_for_steps(&Action::AskHeaders, asked + 3)?;
+    let steps = node.stop();
+
+    let heights = heights_by_hash(&chain);
+    for step in &steps {
+        if let Action::AskBlocks(hashes) = &step.action {
+            for hash in hashes {
+                let height = heights.get(hash);
+                assert!(
+                    height.is_some_and(|height| *height < BAD),
+                    "only the bodies below the header that doesn't connect may be asked for, \
+                     not {hash:?} at {height:?}"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// One honest peer and three that never answer a request for blocks: the sync finishes.
+fn finishes_with_three_peers_that_never_answer_bodies(syncer: Syncer) -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let (network, chain) = checkpointed_chain(100, &[0, 50, 100])?;
+    let honest = ChainPeer::spawn(&network, chain.clone())?;
+    let silent = [
+        ChainPeer::spawn_with_faults(&network, chain.clone(), [PeerFault::NeverAnswersBodies])?,
+        ChainPeer::spawn_with_faults(&network, chain.clone(), [PeerFault::NeverAnswersBodies])?,
+        ChainPeer::spawn_with_faults(&network, chain.clone(), [PeerFault::NeverAnswersBodies])?,
+    ];
+    let dir = testdir()?;
+
+    let peers = [&honest, &silent[0], &silent[1], &silent[2]];
+    SyncNode::start(
+        &SyncNode::config_with_peers(&network, &dir, &peers)?,
+        syncer,
+    )?
+    .wait_for_chain(&chain)
+}
+
+/// The last checkpoint of the scenarios that end there.
+const TIP_CHECKPOINT: u32 = 200;
+
+/// A node with an empty state syncs every block of its only peer, up to the last checkpoint,
+/// which is the peer's tip.
+fn syncs_the_chain_of_one_peer_to_the_last_checkpoint(syncer: Syncer) -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let (network, chain) = checkpointed_chain(TIP_CHECKPOINT, &[0, 100, TIP_CHECKPOINT])?;
+    let peer = ChainPeer::spawn(&network, chain.clone())?;
+    let dir = testdir()?;
+
+    SyncNode::start(&SyncNode::config(&network, &dir, &peer)?, syncer)?.wait_for_chain(&chain)
+}
+
+/// A node that stops at a checkpoint in the middle of a sync to the last checkpoint finishes it
+/// when it starts again, and sends no block to the state that the state already has.
+fn restarts_without_committing_a_block_again_below_the_last_checkpoint(
+    syncer: Syncer,
+) -> Result<()> {
+    const STOP_HEIGHT: u32 = 100;
+
+    let _init_guard = zebra_test::init();
+
+    let (network, chain) =
+        checkpointed_chain(TIP_CHECKPOINT, &[0, 50, STOP_HEIGHT, 150, TIP_CHECKPOINT])?;
+    let dir = testdir()?;
+
+    // Without block 101, the node can't commit the checkpoint range above 100.
+    let peer = ChainPeer::spawn_with_faults(
+        &network,
+        chain.clone(),
+        [PeerFault::WithholdsBlock(Height(STOP_HEIGHT + 1))],
+    )?;
+    let mut node = SyncNode::start(&SyncNode::config(&network, &dir, &peer)?, syncer)?;
+    node.wait_for_chain(&chain[..=STOP_HEIGHT as usize])?;
+    node.stop();
+
+    let peer = ChainPeer::spawn(&network, chain.clone())?;
+    let mut node = SyncNode::start(&SyncNode::config(&network, &dir, &peer)?, syncer)?;
+    node.wait_for_chain(&chain)?;
+
+    let mut committed: Vec<_> = node
+        .stop()
+        .into_iter()
+        .filter_map(|step| match step.action {
+            Action::Commit(height) => Some(height),
+            _ => None,
+        })
+        .collect();
+    committed.sort();
+    assert_eq!(
+        committed,
+        (STOP_HEIGHT + 1..=TIP_CHECKPOINT)
+            .map(Height)
+            .collect::<Vec<_>>(),
+        "a restarted node must commit each block that it doesn't have once, and no other block",
+    );
+
+    Ok(())
+}
+
+/// A node syncs to the last checkpoint of a chain that goes on above it, and hands no block above
+/// the last checkpoint to the verifier while the last checkpoint is still to commit.
+fn verifies_no_block_in_full_on_the_way_to_the_last_checkpoint(syncer: Syncer) -> Result<()> {
+    const LAST_CHECKPOINT: u32 = 120;
+
+    let _init_guard = zebra_test::init();
+
+    let (network, chain) = checkpointed_chain(200, &[0, 60, LAST_CHECKPOINT])?;
+    let peer = ChainPeer::spawn(&network, chain.clone())?;
+    let dir = testdir()?;
+
+    let mut node = SyncNode::start(&SyncNode::config(&network, &dir, &peer)?, syncer)?;
+    node.wait_for_chain(&chain[..=LAST_CHECKPOINT as usize])?;
+
+    let last_checkpoint = Height(LAST_CHECKPOINT);
+    let last_checkpoint_hash = chain[LAST_CHECKPOINT as usize].hash();
+    let mut is_committed = false;
+    let mut too_early = Vec::new();
+    for step in node.stop() {
+        is_committed |= step.tip >= Some(last_checkpoint)
+            || step.action == Action::Committed(last_checkpoint_hash);
+
+        if let Action::Verify(height) = step.action {
+            if height > last_checkpoint && !is_committed {
+                too_early.push((height, step.tip));
+            }
+        }
+    }
+    assert!(
+        too_early.is_empty(),
+        "these blocks were verified in full before the last checkpoint was committed, \
+         with these state tips: {too_early:?}",
+    );
+
+    Ok(())
 }
