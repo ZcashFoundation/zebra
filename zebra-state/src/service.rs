@@ -1461,6 +1461,17 @@ impl Service<Request> for StateService {
         // Check for panics in the block write task
         let poll = self.read_service.poll_ready(cx);
 
+        // The blocks queued above the last checkpoint verified block can commit once it is on disk.
+        // Look for that on every request, so they don't have to wait for another block.
+        if self.block_write_sender.finalized.is_some()
+            && self
+                .non_finalized_state_queued_blocks
+                .has_queued_children(self.finalized_block_write_last_sent_hash)
+            && self.checkpoint_handoff_is_ready()
+        {
+            self.finish_checkpoint_commits();
+        }
+
         // Prune outdated UTXO requests
         let now = Instant::now();
 

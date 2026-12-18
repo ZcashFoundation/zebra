@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Fixed
+body: 'Fixed when the state switches from checkpoint verification to full validation: once the last checkpoint is on disk, it now does so on the next request of any kind, not only when another block is queued.'
+time: 2026-12-18T10:00:01Z
