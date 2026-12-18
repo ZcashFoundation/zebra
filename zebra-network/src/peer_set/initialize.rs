@@ -52,8 +52,9 @@ use crate::{
         PeerSet,
     },
     protocol::external::{canonical_peer_addr, canonical_socket_addr},
+    types::PeerServices,
     AddressBook, BanList, BoxError, Config, MisbehaviorReport, NetworkService, PeerSocketAddr,
-    Request, Response,
+    Request, Response, SharedPeerError,
 };
 
 #[cfg(test)]
@@ -96,6 +97,7 @@ type DiscoveredPeer = (PeerSocketAddr, peer::Client);
 /// rather than retain an owning network handle.
 ///
 /// Use [`NoChainTip`][1] to explicitly provide no chain tip receiver.
+/// For peer discovery without serving blocks, use [`init_crawler`].
 ///
 /// In addition to returning a service for outbound requests, this method
 /// returns a shared [`AddressBook`] updated with last-seen timestamps for
@@ -164,6 +166,93 @@ where
     S::Future: Send + 'static,
     C: ChainTip + Clone + Send + Sync + 'static,
 {
+    init_peer_set(
+        config,
+        inbound_service,
+        latest_chain_tip,
+        user_agent,
+        block_gossip_peer_ips,
+        PeerServices::NODE_NETWORK,
+    )
+    .await
+}
+
+/// Discover peers without advertising services or sharing local data.
+///
+/// The crawler uses the same peer selection and protocol version checks as [`init`].
+/// It asks peers to skip transaction announcements.
+/// It ignores [`Config::compact_block_relay`] and omits its listener from address gossip.
+/// It returns empty address and mempool lists and reports requested inventory as
+/// missing. It declines `getblocks` and `getheaders` with `reject`. Peers that
+/// ignore this message can still time out waiting for block hashes or headers.
+///
+/// Keep the returned guard alive while using the address book. Dropping the guard
+/// stops the crawler and releases its connections.
+///
+/// ```no_run
+/// # async fn crawl(config: zebra_network::Config) {
+/// use zebra_chain::chain_tip::NoChainTip;
+///
+/// let (address_book, _guard) =
+///     zebra_network::init_crawler(config, NoChainTip, "/crawler:1.0/".to_owned()).await;
+/// # }
+/// ```
+///
+/// # Panics
+///
+/// Panics under the same conditions as [`init`].
+#[must_use = "keep the returned guard alive while discovering peers"]
+pub async fn init_crawler<C>(
+    mut config: Config,
+    latest_chain_tip: C,
+    user_agent: String,
+) -> (Arc<std::sync::Mutex<AddressBook>>, impl Send + 'static)
+where
+    C: ChainTip + Clone + Send + Sync + 'static,
+{
+    config.compact_block_relay = false;
+    let inbound = tower::service_fn(|request| async move {
+        Ok(match request {
+            Request::Peers => Response::Peers(Vec::new()),
+            Request::MempoolTransactionIds => Response::TransactionIds(Vec::new()),
+            // An empty inventory answers `mempool`. Some peers count empty headers as stalls.
+            Request::FindBlocks { .. } | Request::FindHeaders { .. } => {
+                return Err(SharedPeerError::BLOCK_DISCOVERY_UNSUPPORTED.into())
+            }
+            _ => Response::Nil,
+        })
+    });
+    let (network, address_book, misbehavior, _) = init_peer_set(
+        config,
+        inbound,
+        latest_chain_tip,
+        user_agent,
+        Vec::new(),
+        PeerServices::empty(),
+    )
+    .await;
+
+    (address_book, (network, misbehavior))
+}
+
+async fn init_peer_set<S, C>(
+    config: Config,
+    inbound_service: S,
+    latest_chain_tip: C,
+    user_agent: String,
+    block_gossip_peer_ips: Vec<IpAddr>,
+    advertised_services: PeerServices,
+) -> (
+    NetworkService,
+    Arc<std::sync::Mutex<AddressBook>>,
+    mpsc::Sender<MisbehaviorReport>,
+    super::BlockAdvertiser<C>,
+)
+where
+    S: Service<Request, Response = Response, Error = BoxError> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+    C: ChainTip + Clone + Send + Sync + 'static,
+{
     let (tcp_listener, listen_addr) = open_listener(&config.clone()).await;
 
     let (
@@ -173,7 +262,7 @@ where
         address_book_service,
         address_metrics,
         address_book_updater_guard,
-    ) = AddressBookUpdater::spawn(&config, listen_addr);
+    ) = AddressBookUpdater::spawn_with_services(&config, listen_addr, advertised_services);
 
     let (misbehavior_tx, misbehavior_rx) = mpsc::channel::<MisbehaviorReport>(
         // Leave enough room for a misbehaviour update on every peer connection
@@ -208,17 +297,16 @@ where
     let (listen_handshaker, outbound_connector) = {
         use tower::timeout::TimeoutLayer;
         let hs_timeout = TimeoutLayer::new(constants::HANDSHAKE_TIMEOUT);
-        use crate::protocol::external::types::PeerServices;
         let hs = peer::Handshake::builder()
             .with_config(config.clone())
             .with_inbound_service(inbound_service)
             .with_inventory_collector(inv_sender)
             .with_address_book_updater(address_book_updater.clone())
             .with_bans(bans_receiver.clone())
-            .with_advertised_services(PeerServices::NODE_NETWORK)
+            .with_advertised_services(advertised_services)
             .with_user_agent(user_agent)
             .with_latest_chain_tip(latest_chain_tip.clone())
-            .want_transactions(true)
+            .want_transactions(advertised_services.contains(PeerServices::NODE_NETWORK))
             .finish()
             .expect("configured all required parameters");
         (

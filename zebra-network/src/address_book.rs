@@ -21,7 +21,7 @@ use crate::{
     constants::{self, ADDR_RESPONSE_LIMIT_DENOMINATOR, MAX_ADDRS_IN_MESSAGE},
     meta_addr::MetaAddrChange,
     protocol::external::{canonical_peer_addr, canonical_socket_addr, connection_limit_key},
-    types::MetaAddr,
+    types::{MetaAddr, PeerServices},
     AddressBookPeers, BanList, PeerAddrState, PeerSocketAddr,
 };
 
@@ -92,6 +92,9 @@ pub struct AddressBook {
 
     /// The local listener address.
     local_listener: SocketAddr,
+
+    /// Services the local listener offers to other peers.
+    local_services: PeerServices,
 
     /// The configured Zcash network.
     network: Network,
@@ -167,6 +170,7 @@ impl AddressBook {
             by_addr: IndexMap::new(),
             self_addrs: IndexMap::new(),
             local_listener: canonical_socket_addr(local_listener),
+            local_services: PeerServices::NODE_NETWORK,
             network: network.clone(),
             addr_limit: constants::MAX_ADDRS_IN_ADDRESS_BOOK,
             span,
@@ -268,6 +272,11 @@ impl AddressBook {
         self.address_metrics_tx.subscribe()
     }
 
+    pub(crate) fn with_local_services(mut self, services: PeerServices) -> Self {
+        self.local_services = services;
+        self
+    }
+
     /// Set the local listener address. Only for use in tests.
     #[cfg(any(test, feature = "proptest-impl"))]
     pub fn set_local_listener(&mut self, addr: SocketAddr) {
@@ -280,8 +289,10 @@ impl AddressBook {
     pub fn local_listener_meta_addr(&self, now: chrono::DateTime<Utc>) -> MetaAddr {
         let now: DateTime32 = now.try_into().expect("will succeed until 2038");
 
-        MetaAddr::new_local_listener_change(self.local_listener)
-            .local_listener_into_new_meta_addr(now)
+        let mut listener = MetaAddr::new_local_listener_change(self.local_listener)
+            .local_listener_into_new_meta_addr(now);
+        listener.services = Some(self.local_services);
+        listener
     }
 
     /// Get the local listener [`SocketAddr`].
@@ -290,7 +301,7 @@ impl AddressBook {
     }
 
     /// Get the active addresses in `self` in random order with sanitized timestamps,
-    /// including our local listener address.
+    /// including our local listener address if it serves blocks.
     ///
     /// Limited to the number of peer addresses Zebra should give out per `GetAddr` request.
     pub fn fresh_get_addr_response(&self) -> Vec<MetaAddr> {
@@ -303,7 +314,7 @@ impl AddressBook {
     }
 
     /// Get the active addresses in `self` in random order with sanitized timestamps,
-    /// including our local listener address.
+    /// including our local listener address if it serves blocks.
     pub(crate) fn sanitized(&self, now: chrono::DateTime<Utc>) -> Vec<MetaAddr> {
         use rand::seq::SliceRandom;
         let _guard = self.span.enter();
@@ -1043,6 +1054,7 @@ impl Clone for AddressBook {
             by_addr: self.by_addr.clone(),
             self_addrs: self.self_addrs.clone(),
             local_listener: self.local_listener,
+            local_services: self.local_services,
             network: self.network.clone(),
             addr_limit: self.addr_limit,
             span: self.span.clone(),

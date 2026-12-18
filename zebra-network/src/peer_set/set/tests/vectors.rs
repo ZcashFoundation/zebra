@@ -1845,6 +1845,47 @@ fn find_failures_disconnect_despite_low_or_frozen_handshake_height() {
     }
 }
 
+/// A crawler's refusal lets sync retry and neither increments nor clears the stall count.
+#[tokio::test(start_paused = true)]
+async fn discovery_refusals_leave_the_peer_available_without_masking_stalls() {
+    let _init_guard = zebra_test::init();
+    let (mut peers, _guard, _addrs, mut handles, _tip) =
+        peer_set_with_services(&[PeerServices::empty()]);
+    let request = Request::FindBlocks {
+        known_blocks: vec![],
+        stop: None,
+    };
+
+    for failure in 1..=FIND_RESPONSE_STALL_THRESHOLD {
+        for _ in 0..=FIND_RESPONSE_STALL_THRESHOLD {
+            let error = respond_to_request(
+                &mut peers,
+                &mut handles[0],
+                request.clone(),
+                Err(SharedPeerError::BLOCK_DISCOVERY_UNSUPPORTED),
+            )
+            .await
+            .unwrap_err();
+            assert!(error
+                .downcast_ref::<SharedPeerError>()
+                .is_some_and(SharedPeerError::is_block_discovery_unsupported));
+        }
+        respond_to_request(
+            &mut peers,
+            &mut handles[0],
+            request.clone(),
+            Err(PeerError::ConnectionReceiveTimeout.into()),
+        )
+        .await
+        .unwrap_err();
+        let _ = peers.ready().now_or_never();
+        assert_eq!(
+            handles[0].wants_connection_heartbeats(),
+            failure < FIND_RESPONSE_STALL_THRESHOLD
+        );
+    }
+}
+
 /// A caught-up peer can legitimately stay silent until the syncer cancels its request.
 #[test]
 fn cancelled_find_requests_retain_silent_connections() {

@@ -114,6 +114,14 @@ impl fmt::Display for Handler {
 }
 
 impl Handler {
+    fn is_discovery_refusal(&self, message: &Message) -> bool {
+        match self {
+            Self::FindBlocks => message.rejects("getblocks"),
+            Self::FindHeaders => message.rejects("getheaders"),
+            _ => false,
+        }
+    }
+
     /// Returns the Zebra internal handler type as a string.
     pub fn command(&self) -> Cow<'static, str> {
         match self {
@@ -600,6 +608,9 @@ where
     /// The `inbound` service, used to answer requests from this connection's peer.
     pub(super) svc: S,
 
+    /// Crawlers can decline an entire inventory request before full-node dispatch.
+    pub(super) is_crawler: bool,
+
     /// A channel for requests that Zebra's internal services want to send to remote peers.
     ///
     /// This channel accepts [`Request`]s, and produces [`InProgressClientRequest`]s.
@@ -708,6 +719,7 @@ where
             request_timer: None,
             cached_addrs: initial_cached_addrs,
             svc: inbound_service,
+            is_crawler: false,
             client_rx: client_rx.into(),
             block_advert_rx,
             compact_recovery: None,
@@ -1031,6 +1043,18 @@ where
                             // factor the state required for inbound and
                             // outbound requests.
                             let request_msg = match self.state {
+                                State::AwaitingResponse { ref handler, .. }
+                                    if handler.is_discovery_refusal(&peer_msg)
+                                        && self.connection_info.remote.services.is_empty() =>
+                                {
+                                    // An explicit refusal must let sync retry without treating the peer as stalled.
+                                    if let State::AwaitingResponse { tx, .. } =
+                                        std::mem::replace(&mut self.state, State::AwaitingRequest)
+                                    {
+                                        let _ = tx.send(Err(SharedPeerError::BLOCK_DISCOVERY_UNSUPPORTED));
+                                    }
+                                    None
+                                }
                                 State::AwaitingResponse {
                                     ref mut handler, ..
                                 } => span.in_scope(|| handler.process_message(peer_msg, &mut self.cached_addrs, self.connection_info.connected_addr.get_transient_addr())),
@@ -1594,6 +1618,14 @@ where
                     Unused
                 }
             },
+            Message::GetData(items) if self.is_crawler && !items.is_empty() => {
+                // Both messages encode the same bounded inventory. Reuse it before dispatch
+                // limits block counts or drops transactions from mixed requests.
+                if let Err(error) = self.peer_tx.send(Message::NotFound(items)).await {
+                    self.fail_with(error).await;
+                }
+                return None;
+            }
             Message::GetData(ref items) => match &items[..] {
                 // Some peers advertise invs with mixed item types.
                 // So we suspect they might do the same with getdata.
@@ -1704,7 +1736,22 @@ where
         // Inbound service request timeouts are handled by the timeout layer in `start::start()`.
         let rsp = match self.svc.call(req.clone()).await {
             Err(e) => {
-                if e.is::<tower::load_shed::error::Overloaded>() {
+                if e.downcast_ref::<SharedPeerError>()
+                    .is_some_and(SharedPeerError::is_block_discovery_unsupported)
+                {
+                    let command = match req {
+                        Request::FindBlocks { .. } => "getblocks",
+                        Request::FindHeaders { .. } => "getheaders",
+                        _ => return,
+                    };
+                    if let Err(error) = self
+                        .peer_tx
+                        .send(Message::reject_block_discovery(command))
+                        .await
+                    {
+                        self.fail_with(error).await;
+                    }
+                } else if e.is::<tower::load_shed::error::Overloaded>() {
                     // # Security
                     //
                     // The peer request queue must have a limited length.

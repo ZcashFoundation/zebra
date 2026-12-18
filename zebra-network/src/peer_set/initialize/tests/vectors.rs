@@ -3167,6 +3167,218 @@ async fn add_initial_peers_deadlock() {
         .expect("should not timeout");
 }
 
+#[tokio::test]
+async fn crawler_does_not_advertise_block_services_or_request_transactions() {
+    async fn handshake(network: &Network, addr: SocketAddr) -> (PeerServices, bool) {
+        let client = tokio::time::timeout(
+            LISTENER_TEST_TIMEOUT,
+            crate::connect_isolated_tcp_direct(network, addr, String::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let version = &client.connection_info.remote;
+        assert_eq!(version.address_from.untrusted_services(), version.services);
+        (version.services, version.relay)
+    }
+
+    let _init_guard = zebra_test::init();
+
+    for network in test_networks::public() {
+        let config = Config {
+            network: network.clone(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            initial_mainnet_peers: IndexSet::new(),
+            initial_testnet_peers: IndexSet::new(),
+            cache_dir: CacheDir::disabled(),
+            compact_block_relay: true,
+            ..Config::default()
+        };
+        let (_node, node_book, _sender, _) = init(
+            config.clone(),
+            service_fn(|_| async { Ok(Response::Nil) }),
+            NoChainTip,
+            "/node/".to_owned(),
+        )
+        .await;
+        let node_addr = node_book.lock().unwrap().local_listener_socket_addr();
+        assert_eq!(
+            handshake(&network, node_addr).await,
+            (
+                PeerServices::NODE_NETWORK | PeerServices::NODE_COMPACT_BLOCKS,
+                true
+            )
+        );
+
+        let (book, crawler) = crate::init_crawler(config, NoChainTip, "/crawler/".to_owned()).await;
+        let addr = book.lock().unwrap().local_listener_socket_addr();
+        assert_eq!(
+            handshake(&network, addr).await,
+            (PeerServices::empty(), false)
+        );
+        {
+            let book = book.lock().unwrap();
+            assert_eq!(
+                book.local_listener_meta_addr(Utc::now()).services(),
+                Some(PeerServices::empty())
+            );
+            assert!(book
+                .fresh_get_addr_response()
+                .iter()
+                .all(|peer| peer.addr() != addr.into()));
+        }
+
+        drop(crawler);
+        tokio::time::timeout(LISTENER_TEST_TIMEOUT, async {
+            while tokio::net::TcpStream::connect(addr).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping the guard closes the listener even while the address book is held");
+    }
+}
+
+#[tokio::test]
+async fn crawler_reports_every_getdata_item_missing_on_the_wire() {
+    use crate::protocol::external::{Codec, InventoryHash, Message};
+    use futures::SinkExt;
+    use tokio_util::codec::Framed;
+    use zebra_chain::{block, transaction};
+
+    let _init_guard = zebra_test::init();
+    tokio::time::timeout(LISTENER_TEST_TIMEOUT, async {
+        let config = Config {
+            network: Network::Mainnet,
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            initial_mainnet_peers: IndexSet::new(),
+            cache_dir: CacheDir::disabled(),
+            ..Config::default()
+        };
+        let codec = Codec::builder().for_network(&config.network).finish();
+        let (book, _guard) = crate::init_crawler(config, NoChainTip, "/crawler/".to_owned()).await;
+        let addr = book.lock().unwrap().local_listener_socket_addr();
+        let mut peer = Framed::new(TcpStream::connect(addr).await.unwrap(), codec);
+        let Some(Ok(Message::Version(mut version))) = peer.next().await else {
+            panic!("expected the crawler's version");
+        };
+        version.nonce.0 ^= 1;
+        version.services = PeerServices::NODE_NETWORK;
+        peer.send(Message::Version(version)).await.unwrap();
+        peer.send(Message::Verack).await.unwrap();
+        assert_eq!(peer.next().await.unwrap().unwrap(), Message::Verack);
+        peer.codec_mut().reconfigure_full_body_len();
+
+        let blocks = (0..=constants::GETDATA_MAX_BLOCK_COUNT)
+            .map(|i| InventoryHash::Block(block::Hash([u8::try_from(i).unwrap(); 32])))
+            .collect();
+        let mixed = vec![
+            InventoryHash::Tx(transaction::Hash([1; 32])),
+            InventoryHash::Block(block::Hash([2; 32])),
+            InventoryHash::Wtx(transaction::WtxId {
+                id: transaction::Hash([3; 32]),
+                auth_digest: transaction::AuthDigest([4; 32]),
+            }),
+        ];
+        let transactions = (0u32..50_000)
+            .map(|i| {
+                let mut hash = [0; 32];
+                hash[..4].copy_from_slice(&i.to_le_bytes());
+                InventoryHash::Tx(transaction::Hash(hash))
+            })
+            .collect();
+        for items in [blocks, mixed, transactions] {
+            peer.send(Message::GetData(items.clone())).await.unwrap();
+            let Some(Ok(Message::NotFound(missing))) = peer.next().await else {
+                panic!("expected notfound for {} items", items.len());
+            };
+            assert_eq!(missing.len(), items.len());
+            assert!(missing == items);
+        }
+    })
+    .await
+    .expect("the crawler answers each request on the same connection");
+}
+
+#[tokio::test]
+async fn crawler_answers_requests_and_keeps_the_connection_open() {
+    use zebra_chain::{
+        block,
+        parameters::{testnet, Magic},
+        transaction::{self, UnminedTxId},
+    };
+
+    let _init_guard = zebra_test::init();
+    let custom = testnet::Parameters::build()
+        .with_network_magic(Magic([0, 1, 0, 7]))
+        .unwrap()
+        .to_network()
+        .unwrap();
+
+    for network in test_networks::public().into_iter().chain([custom]) {
+        let config = Config {
+            network: network.clone(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            initial_mainnet_peers: IndexSet::new(),
+            initial_testnet_peers: IndexSet::new(),
+            cache_dir: CacheDir::disabled(),
+            ..Config::default()
+        };
+        let (book, _guard) = crate::init_crawler(config, NoChainTip, "/crawler/".to_owned()).await;
+        let addr = book.lock().unwrap().local_listener_socket_addr();
+        let mut client = tokio::time::timeout(
+            LISTENER_TEST_TIMEOUT,
+            crate::connect_isolated_tcp_direct(&network, addr, String::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let hash = block::Hash([1; 32]);
+        let tx = UnminedTxId::Legacy(transaction::Hash([2; 32]));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (request, response) in [
+                (Request::Peers, Response::Peers(vec![])),
+                (
+                    Request::MempoolTransactionIds,
+                    Response::TransactionIds(vec![]),
+                ),
+            ] {
+                assert_eq!((&mut client).oneshot(request).await.unwrap(), response);
+            }
+
+            for request in [
+                Request::BlocksByHash([hash].into()),
+                Request::TransactionsById([tx].into()),
+            ] {
+                let error = (&mut client).oneshot(request).await.unwrap_err();
+                assert!(error.inner_debug().contains("NotFoundResponse"), "{error}");
+            }
+
+            for request in [
+                Request::FindBlocks {
+                    known_blocks: vec![hash],
+                    stop: None,
+                },
+                Request::FindHeaders {
+                    known_blocks: vec![hash],
+                    stop: None,
+                },
+            ] {
+                let error = (&mut client).oneshot(request).await.unwrap_err();
+                assert!(error.is_block_discovery_unsupported(), "{error}");
+            }
+            let pong = (&mut client)
+                .oneshot(Request::Ping(crate::types::Nonce(42)))
+                .await
+                .unwrap();
+            assert!(matches!(pong, Response::Pong(_)));
+        })
+        .await
+        .expect("crawler replies must release the connection before the request timeout");
+    }
+}
+
 /// Open a local listener on `listen_addr` for `network`.
 /// Asserts that the local listener address works as expected.
 async fn local_listener_port_with(listen_addr: SocketAddr, network: Network) {

@@ -16,6 +16,39 @@ use crate::{
 
 use super::super::*;
 
+#[tokio::test(start_paused = true)]
+async fn isolated_getdata_reaches_the_configured_inbound_service() {
+    use tower::ServiceExt;
+    use zebra_test::mock_service::MockService;
+
+    let _init_guard = zebra_test::init();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let network = Network::Mainnet;
+        let (a, b) = tokio::io::duplex(1024);
+        let mut inbound = MockService::build().for_unit_tests();
+        let (mut client, _server) = tokio::try_join!(
+            connect_isolated(&network, a, String::new()),
+            connect_isolated_with_inbound(&network, b, String::new(), inbound.clone()),
+        )
+        .unwrap();
+        let hash = zebra_chain::block::Hash([1; 32]);
+        let request = Request::BlocksByHash([hash].into());
+        let missing = crate::InventoryResponse::Missing(hash);
+        let (reply, ()) = tokio::join!((&mut client).oneshot(request.clone()), async {
+            inbound
+                .expect_request(request)
+                .await
+                .respond(Response::Blocks(vec![missing]));
+        });
+        assert!(reply
+            .unwrap_err()
+            .inner_debug()
+            .contains("NotFoundResponse"));
+    })
+    .await
+    .expect("the isolated peer handles the inventory request");
+}
+
 /// Test that `connect_isolated` sends a version message with minimal distinguishing features,
 /// when sent over TCP.
 #[tokio::test]
