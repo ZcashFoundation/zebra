@@ -36,7 +36,7 @@ use crate::indexer::{
     self,
     indexer_client::IndexerClient,
     methods::MAX_CALL_READS,
-    server::{ServerLimits, MAX_CONNECTIONS},
+    server::{ServerLimits, MAX_CONCURRENT_STREAMS, MAX_CONNECTIONS},
     BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty,
 };
 
@@ -204,6 +204,65 @@ async fn the_33rd_connection_is_closed_until_a_slot_is_free() {
     })
     .await
     .expect("the freed slot is accepted again");
+}
+
+/// The calls that fill the connection never send their messages, so they don't reach a handler or
+/// use one of the server's [`MAX_CALL_READS`] slots. Only the HTTP/2 stream limit holds up the last
+/// call.
+#[tokio::test]
+async fn one_connection_serves_exactly_64_streams_at_once() {
+    assert_eq!(MAX_CONCURRENT_STREAMS, 64);
+    let server = start_default().await;
+    let (mut requests, connection) = open_h2(server.addr).await;
+    tokio::spawn(connection);
+
+    // The range is invalid, so the server answers the call without reading the state.
+    let complete_call = |requests: &mut SendRequest<Bytes>| {
+        let (response, mut body) = requests
+            .send_request(grpc_request(server.addr, "GetBlockRange"), false)
+            .expect("the request is sent or queued");
+        let range = BlockRangeRequest {
+            start_height: 1,
+            end_height: 0,
+        };
+        body.send_data(grpc_frame(range), true)
+            .expect("the message is sent or queued");
+        response
+    };
+    let incomplete_call = |requests: &mut SendRequest<Bytes>| {
+        requests
+            .send_request(grpc_request(server.addr, "GetBlockRange"), false)
+            .expect("the request is sent")
+    };
+
+    // The first call also makes sure that the client has the server's HTTP/2 settings.
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        timeout(Duration::from_secs(5), complete_call(&mut requests))
+            .await
+            .expect("there is a free stream")
+            .expect("the server responds");
+        held.push(incomplete_call(&mut requests));
+        // The client is ready for another call once this one has its stream.
+        let open = std::future::poll_fn(|cx| requests.poll_ready(cx));
+        timeout(Duration::from_secs(5), open)
+            .await
+            .expect("there is a free stream")
+            .expect("the connection is open");
+    }
+
+    // h2 clients queue streams beyond the server's limit until one closes.
+    let mut extra = complete_call(&mut requests);
+    timeout(Duration::from_millis(500), &mut extra)
+        .await
+        .expect_err("the 65th stream has to wait");
+
+    // Dropping a call cancels it.
+    drop(held.pop());
+    timeout(Duration::from_secs(5), extra)
+        .await
+        .expect("the stream of the cancelled call is free")
+        .expect("the server responds");
 }
 
 #[tokio::test(start_paused = true)]
