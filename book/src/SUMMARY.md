@@ -16,6 +16,7 @@
   - [zcashd API Migration Guide](user/zcashd-api-migration-guide.md)
   - [Running Zallet with Zebra](user/zallet.md)
   - [Running Zebra for Indexers](user/indexers.md)
+    - [Writing an Indexer gRPC Client](user/indexer-grpc-clients.md)
   - [zcashd-compat Mode](user/zcashd-compat.md)
     - [Migrating an Existing zcashd Node](user/zcashd-compat-migration.md)
   - [Lightwalletd](user/lightwalletd.md)

@@ -10,6 +10,9 @@ If you are deploying Zallet specifically, also see
 [Running Zallet with Zebra](./zallet.md) for Zallet's database-format matching
 and three-connection requirements.
 
+If you are writing a client, see
+[Writing an Indexer gRPC Client](./indexer-grpc-clients.md).
+
 ## Configure RPC endpoints
 
 Both RPC servers are disabled by default. Enable the endpoints your indexer
