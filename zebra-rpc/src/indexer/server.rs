@@ -38,7 +38,7 @@ use crate::{
         methods::{
             MAX_BLOCK_RANGE_STREAMS, MAX_BLOCK_RANGE_STREAMS_PER_CONNECTION, MAX_CALL_READS,
         },
-        unsent::{TrackedBody, UnsentResponses},
+        unsent::{TrackedBody, UnsentResponses, WrittenFrames},
     },
     server::OPENED_RPC_ENDPOINT_MSG,
 };
@@ -141,8 +141,8 @@ const WRITE_STALL_TIMEOUT: Duration =
 ///
 /// [`WRITE_STALL_TIMEOUT`] doesn't cover a client that leaves its HTTP/2 flow-control window full:
 /// the server isn't allowed to write any response data, and the pings it does write are answered.
-/// Progress on any response restarts the wait, and it only runs while there is data to send, so it
-/// doesn't close slow readers or quiet subscribers.
+/// Writing any response data to the socket restarts the wait, but cancelling a call doesn't. The wait
+/// only runs while there is data to send, so it doesn't close slow readers or quiet subscribers.
 const RESPONSE_STALL_TIMEOUT: Duration = WRITE_STALL_TIMEOUT;
 
 type ServerTask = JoinHandle<Result<(), BoxError>>;
@@ -398,6 +398,8 @@ struct IndexerConnection<S = TcpStream> {
     handshake: Option<ClientHandshake>,
     /// Fires if the socket doesn't accept any data in time. `None` unless a write is waiting.
     write_deadline: Option<Pin<Box<Sleep>>>,
+    /// The HTTP/2 frames written to the socket.
+    written_frames: WrittenFrames,
     /// When to next check whether the client has stopped taking its responses.
     response_check: Pin<Box<Sleep>>,
     /// One of the server's connection slots, freed when the connection closes.
@@ -411,6 +413,7 @@ impl<S> IndexerConnection<S> {
             limits: ConnectionLimits::new(),
             handshake: Some(ClientHandshake::new(handshake_timeout)),
             write_deadline: None,
+            written_frames: WrittenFrames::default(),
             response_check: Box::pin(tokio::time::sleep(RESPONSE_STALL_TIMEOUT)),
             _permit: permit,
         }
@@ -431,6 +434,13 @@ impl<S> IndexerConnection<S> {
             self.response_check.as_mut().reset(deadline);
         }
         Poll::Pending
+    }
+
+    /// Records progress if the `written` bytes contain response data.
+    fn record_written(&mut self, written: &[u8]) {
+        if self.written_frames.advance(written) {
+            self.limits.unsent_responses.record_progress();
+        }
     }
 
     /// Returns the `result` of a write, or an error if writes have made no progress for
@@ -508,6 +518,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IndexerConnection<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.socket).poll_write(cx, buf);
+        if let Poll::Ready(Ok(len)) = result {
+            this.record_written(&buf[..len]);
+        }
         this.check_write_progress(cx, result)
     }
 
@@ -518,6 +531,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IndexerConnection<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.socket).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(mut left)) = result {
+            for buf in bufs {
+                let len = left.min(buf.len());
+                this.record_written(&buf[..len]);
+                left -= len;
+            }
+        }
         this.check_write_progress(cx, result)
     }
 

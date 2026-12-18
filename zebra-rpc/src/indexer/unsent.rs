@@ -4,6 +4,9 @@
 //! for some, and h2 keeps that data until it is written to the socket. So while a window is full,
 //! the socket has nothing to write, and only the response bodies and their data show that the
 //! connection is stalled.
+//!
+//! The data can also be dropped because its call was cancelled, so only the DATA frames written to
+//! the socket show that the client is taking its responses.
 
 use std::{
     pin::Pin,
@@ -15,12 +18,6 @@ use bytes::Bytes;
 use hyper::body::{Body, Frame};
 use tokio::time::Instant;
 
-/// The most response data tracked as one piece: HTTP/2's default maximum frame size.
-///
-/// Sending a whole piece counts as progress, so smaller pieces let slower clients keep their
-/// connections.
-const CHUNK_SIZE: usize = 16 * 1024;
-
 /// The unsent response data of one connection.
 #[derive(Debug)]
 pub(super) struct UnsentResponses(Mutex<State>);
@@ -29,7 +26,8 @@ pub(super) struct UnsentResponses(Mutex<State>);
 struct State {
     /// The number of [`Unsent`] guards.
     count: usize,
-    /// When a guard was last dropped, or when the first one was created if that is later.
+    /// When response data was last written to the socket, or when the first guard was created if that
+    /// is later.
     last_progress: Instant,
 }
 
@@ -48,6 +46,11 @@ impl UnsentResponses {
         (state.count > 0).then_some(state.last_progress)
     }
 
+    /// Records that some response data was written to the socket.
+    pub(super) fn record_progress(&self) {
+        self.state().last_progress = Instant::now();
+    }
+
     fn track(self: &Arc<Self>) -> Unsent {
         let mut state = self.state();
         if state.count == 0 {
@@ -64,18 +67,17 @@ impl UnsentResponses {
     }
 }
 
-/// Some response data that hasn't been sent yet. Dropping it records progress.
+/// Some response data that hasn't been sent yet. It is dropped once the data is sent, or its call is
+/// cancelled, so dropping it isn't progress.
 struct Unsent(Arc<UnsentResponses>);
 
 impl Drop for Unsent {
     fn drop(&mut self) {
-        let mut state = self.0.state();
-        state.count -= 1;
-        state.last_progress = Instant::now();
+        self.0.state().count -= 1;
     }
 }
 
-/// A piece of response data, which h2 drops once it has written all of it to the socket.
+/// Response data, which h2 drops once it has written all of it to the socket.
 struct Chunk {
     data: Bytes,
     _unsent: Unsent,
@@ -90,20 +92,17 @@ impl AsRef<[u8]> for Chunk {
 /// A response body that tracks its data in [`UnsentResponses`] until it is sent.
 pub(super) struct TrackedBody<B> {
     body: B,
-    /// Data from `body` that hyper hasn't asked for yet.
-    rest: Bytes,
-    /// Set while this body has data that hyper hasn't asked for. A new body might have some,
-    /// because hyper doesn't poll it at all while the client's window is full.
-    unsent: Option<Unsent>,
+    /// Set until this body is first polled. It might have data, because hyper doesn't poll it at all
+    /// while the client's window is full.
+    unpolled: Option<Unsent>,
     responses: Arc<UnsentResponses>,
 }
 
-impl<B> TrackedBody<B> {
+impl<B: Body> TrackedBody<B> {
     pub(super) fn new(body: B, responses: Arc<UnsentResponses>) -> Self {
         Self {
+            unpolled: (!body.is_end_stream()).then(|| responses.track()),
             body,
-            rest: Bytes::new(),
-            unsent: Some(responses.track()),
             responses,
         }
     }
@@ -118,32 +117,67 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TrackedBody<B> {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
         let this = self.get_mut();
-        if this.rest.is_empty() {
-            // The client has room for more data. If there is none, the server is the one waiting.
-            this.unsent = None;
-            match ready!(Pin::new(&mut this.body).poll_frame(cx)) {
-                Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => this.rest = data,
-                    Err(frame) => return Poll::Ready(Some(Ok(frame))),
-                },
-                end => return Poll::Ready(end),
-            }
-        }
-
-        let chunk = Chunk {
-            data: this.rest.split_to(CHUNK_SIZE.min(this.rest.len())),
-            _unsent: this.responses.track(),
-        };
-        if this.rest.is_empty() {
-            this.unsent = None;
-        } else if this.unsent.is_none() {
-            this.unsent = Some(this.responses.track());
-        }
-        Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(chunk)))))
+        // The client has room for data. If there is none, the server is the one waiting.
+        this.unpolled = None;
+        let frame = ready!(Pin::new(&mut this.body).poll_frame(cx));
+        Poll::Ready(frame.map(|result| {
+            result.map(|frame| {
+                frame.map_data(|data| {
+                    Bytes::from_owner(Chunk {
+                        data,
+                        _unsent: this.responses.track(),
+                    })
+                })
+            })
+        }))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.rest.is_empty() && self.body.is_end_stream()
+        self.body.is_end_stream()
+    }
+}
+
+/// The length of an HTTP/2 frame header.
+const FRAME_HEADER_LEN: usize = 9;
+
+/// The type of an HTTP/2 DATA frame.
+const DATA_FRAME: u8 = 0;
+
+/// Follows the HTTP/2 frames that the server writes to a connection, to find the response data.
+#[derive(Debug, Default)]
+pub(super) struct WrittenFrames {
+    /// The header of the current frame, of which `header_len` bytes have been written.
+    header: [u8; FRAME_HEADER_LEN],
+    header_len: usize,
+    /// The number of bytes of the current frame's payload that haven't been written.
+    payload_left: usize,
+}
+
+impl WrittenFrames {
+    /// Follows the next `written` bytes. Returns whether they contain any response data, which
+    /// excludes empty DATA frames.
+    pub(super) fn advance(&mut self, mut written: &[u8]) -> bool {
+        let mut has_data = false;
+        while !written.is_empty() {
+            if self.payload_left > 0 {
+                let len = self.payload_left.min(written.len());
+                has_data |= self.header[3] == DATA_FRAME;
+                self.payload_left -= len;
+                written = &written[len..];
+                continue;
+            }
+
+            let len = (FRAME_HEADER_LEN - self.header_len).min(written.len());
+            self.header[self.header_len..][..len].copy_from_slice(&written[..len]);
+            self.header_len += len;
+            written = &written[len..];
+            if self.header_len == FRAME_HEADER_LEN {
+                let [high, middle, low, ..] = self.header.map(usize::from);
+                self.payload_left = (high << 16) | (middle << 8) | low;
+                self.header_len = 0;
+            }
+        }
+        has_data
     }
 }
 
@@ -177,11 +211,10 @@ mod tests {
 
         advance(Duration::from_secs(1)).await;
         let created = Instant::now();
-        let data: Bytes = (0..=CHUNK_SIZE).map(|i| i.to_le_bytes()[0]).collect();
-        let mut tracked = TrackedBody::new(body([data.clone()]), responses.clone());
+        let data = [Bytes::from_static(b"first"), Bytes::from_static(b"second")];
+        let mut tracked = TrackedBody::new(body(data.clone()), responses.clone());
         assert_eq!(responses.stalled_since(), Some(created), "not polled yet");
 
-        advance(Duration::from_secs(1)).await;
         let mut next = || {
             tracked.frame().now_or_never().map(|frame| {
                 let frame = frame.expect("not ended").expect("infallible");
@@ -190,18 +223,19 @@ mod tests {
         };
         let first = next().expect("has data");
         let second = next().expect("has more data");
-        assert_eq!([&first[..], &second[..]].concat(), data);
-        assert_eq!(first.len(), CHUNK_SIZE);
+        assert_eq!([&first, &second], [&data[0], &data[1]]);
         assert!(next().is_none(), "waits for more data");
 
         // h2 can still hold data after hyper has finished with its body.
         drop(tracked);
         advance(Duration::from_secs(1)).await;
-        let stalled_since = responses.stalled_since().expect("has two chunks");
-        assert!(stalled_since < Instant::now());
+        responses.record_progress();
+        let progress = Instant::now();
+        advance(Duration::from_secs(1)).await;
 
+        // Cancelled calls drop their data too.
         drop(first);
-        assert_eq!(responses.stalled_since(), Some(Instant::now()), "progress");
+        assert_eq!(responses.stalled_since(), Some(progress), "not progress");
         drop(second);
         assert_eq!(responses.stalled_since(), None);
     }
@@ -212,5 +246,48 @@ mod tests {
         let mut tracked = TrackedBody::new(body([]), responses.clone());
         assert!(tracked.frame().now_or_never().is_none());
         assert_eq!(responses.stalled_since(), None);
+    }
+
+    #[tokio::test]
+    async fn a_response_without_a_body_has_nothing_unsent() {
+        let responses = UnsentResponses::new();
+        let _tracked = TrackedBody::new(tonic::body::Body::empty(), responses.clone());
+        assert_eq!(responses.stalled_since(), None);
+    }
+
+    #[test]
+    fn only_the_payload_of_data_frames_is_response_data() {
+        fn frame(kind: u8, len: u16) -> Vec<u8> {
+            let [high, low] = len.to_be_bytes();
+            let mut frame = vec![0, high, low, kind, 0, 0, 0, 0, 1];
+            // Zeros would look like more DATA frame headers if a payload was misread.
+            frame.resize(FRAME_HEADER_LEN + usize::from(len), 0);
+            frame
+        }
+        const HEADERS: u8 = 1;
+        const PING: u8 = 6;
+
+        let frames = [
+            (frame(HEADERS, 300), false),
+            (frame(DATA_FRAME, 0), false),
+            (frame(PING, 8), false),
+            (frame(DATA_FRAME, 700), true),
+            (frame(PING, 8), false),
+        ];
+        // Writes can end anywhere in a frame.
+        for write_len in [1, 2, 9, 10, 100, 1000] {
+            let mut written = WrittenFrames::default();
+            for (frame, is_data) in &frames {
+                let (header, payload) = frame.split_at(FRAME_HEADER_LEN);
+                for bytes in header.chunks(write_len) {
+                    assert!(!written.advance(bytes), "a header isn't data");
+                }
+                for bytes in payload.chunks(write_len) {
+                    assert_eq!(written.advance(bytes), *is_data);
+                }
+            }
+            // Writes can also contain several frames.
+            assert!(written.advance(&frames.clone().map(|(frame, _)| frame).concat()));
+        }
     }
 }

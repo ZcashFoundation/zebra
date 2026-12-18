@@ -804,6 +804,70 @@ async fn a_client_that_answers_pings_with_a_full_window_is_closed_in_real_time()
     assert_elapsed(time_until_a_full_window_is_closed(0).await, 90);
 }
 
+/// A client with a full window can't keep its unread responses by making and cancelling more calls.
+#[test]
+fn cancelling_calls_does_not_keep_a_stalled_connection_open() {
+    run_paused(async {
+        let server = start(large_blocks(), one_connection()).await;
+        let socket = TcpStream::connect(server.addr).await.expect("connects");
+        let (mut requests, connection) = h2_handshake(socket, 0).await;
+        let start = Instant::now();
+        let _stalled = request_blocks(server.addr, &mut requests, 32);
+        let addr = server.addr;
+        let cancel = async move {
+            loop {
+                sleep(Duration::from_secs(10)).await;
+                let call = request_blocks(addr, &mut requests, 1).remove(0);
+                // The response has started, so dropping it cancels a call with unsent data.
+                match call.await {
+                    Ok(response) => assert_eq!(response.status(), 200),
+                    Err(_) => std::future::pending().await,
+                }
+            }
+        };
+        timeout(Duration::from_secs(600), async {
+            tokio::select! {
+                _ = connection => {}
+                () = cancel => unreachable!("the client never stops cancelling calls"),
+            }
+        })
+        .await
+        .expect("the server closes the connection");
+        assert_elapsed(start.elapsed(), 90);
+        subscribe(server.addr).await.expect("its slot is free");
+    });
+}
+
+/// Takes 500 bytes of a block every 20 seconds, so a 16 KiB HTTP/2 frame would take 11 minutes.
+#[test]
+fn a_client_that_takes_a_few_bytes_at_a_time_stays_connected() {
+    run_paused(async {
+        const WINDOW: u32 = 500;
+        const READS: usize = 30;
+
+        let server = start(large_blocks(), one_connection()).await;
+        let socket = TcpStream::connect(server.addr).await.expect("connects");
+        let (mut requests, connection) = h2_handshake(socket, WINDOW).await;
+        let connection = tokio::spawn(connection);
+        let response = request_blocks(server.addr, &mut requests, 1).remove(0);
+        let mut body = response.await.expect("the server responds").into_body();
+
+        for _ in 0..READS {
+            let mut received = 0;
+            // Use up the whole window.
+            while received < 500 {
+                let data = body.data().await.expect("the block isn't complete");
+                received += data.expect("the server keeps the connection open").len();
+            }
+            sleep(Duration::from_secs(20)).await;
+            body.flow_control()
+                .release_capacity(received)
+                .expect("the data was received");
+        }
+        assert!(!connection.is_finished(), "the connection is still open");
+    });
+}
+
 /// Downloads 64 blocks of 2 MB at 100 KB/s at the same time, so no block finishes for minutes.
 async fn slow_blocks_stay_connected(window: u32, duration: Duration) {
     let server = start(large_blocks(), ServerLimits::default()).await;
