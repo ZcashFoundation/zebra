@@ -105,8 +105,8 @@ _The diagram above illustrates the parallel execution patterns in our CI/CD syst
 
 ### 2. Infrastructure as Code
 
-- Uses [Cloud Foundation Fabric](https://github.com/ZcashFoundation/cloud-foundation-fabric) for GCP infrastructure
-- Terraform-based architecture, networking, and permissions
+- Uses `ZcashFoundation/zfnd-gcp-foundation` (Terraform, FAST v61) for GCP organization setup, networking, security, and project containers
+- Uses `ZcashFoundation/zf-platform` (OpenTofu) for in-project Zebra resources (`tofu/zebra/`) and Cloudflare DNS
 - Resources (VMs, Disks, Images, etc.) deployed via GitHub Actions pipelines
 
 ### 3. Build and Registry Services
