@@ -135,6 +135,10 @@ pub enum Request {
         /// The candidate transactions received from the peer.
         candidates: Vec<Gossip>,
         /// The address of the peer that sent them.
+        ///
+        /// This is the peer's real IP address: wrap it in
+        /// `zebra_network::PeerSocketAddr` before logging it, or putting it
+        /// in a tracing span.
         source: SocketAddr,
     },
 

@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: 'Logs now show each peer address as tags from a keyed hash, instead of hiding it entirely: the same address gets the same tag throughout a run, and IPv6 addresses in the same /64 share a prefix tag, so operators can follow a peer or subnet across log lines without the logs revealing the IP. The key is random and changes on every restart.'
+time: 2026-12-15T23:52:53.266241032Z

@@ -59,7 +59,7 @@ async fn per_peer_cap_applies_to_pushed_transactions() {
     let _init_guard = zebra_test::init();
 
     let network = Network::Mainnet;
-    let source: SocketAddr = "192.168.0.1:8233".parse().expect("valid socket address");
+    let source: PeerSocketAddr = "192.168.0.1:8233".parse().expect("valid socket address");
 
     // Distinct full transactions, as if pushed directly by a single peer.
     let pushed: Vec<Gossip> = network
@@ -117,7 +117,7 @@ async fn pushed_transaction_attributes_invalid_error_to_peer() {
     let _init_guard = zebra_test::init();
 
     let network = Network::Mainnet;
-    let peer_addr: SocketAddr = "203.0.113.7:8233".parse().unwrap();
+    let peer_addr: PeerSocketAddr = "203.0.113.7:8233".parse().unwrap();
     let transaction = network
         .unmined_transactions_in_blocks(1..=1)
         .next()
@@ -165,7 +165,7 @@ async fn pushed_transaction_attributes_invalid_error_to_peer() {
                 transaction_upgrade: actual_upgrade,
                 verification_height: Height(0),
                 ..
-            } if addr == PeerSocketAddr::from(peer_addr)
+            } if addr == peer_addr
                 && actual_upgrade == transaction_upgrade
         ),
         "expected the pushed transaction failure to carry its peer, branch, and height, got {error:?}"
