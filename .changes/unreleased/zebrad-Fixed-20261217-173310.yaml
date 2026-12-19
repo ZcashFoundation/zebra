@@ -1,4 +1,0 @@
-project: zebrad
-kind: Fixed
-body: Stopped printing a full backtrace for each timed-out tip request in debug logs when library backtraces are enabled, which made up most of the log at the chain tip
-time: 2026-12-17T17:33:10.343470056Z

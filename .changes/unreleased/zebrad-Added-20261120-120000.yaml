@@ -1,4 +1,0 @@
-project: zebrad
-kind: Added
-body: 'Added the `GetBlockRange` method to the indexer gRPC service. It streams the finalized blocks in an inclusive height range, in the same encoding as `GetBlock`, read from the stored block bytes. The server serves at most 8 streams at once on each connection, and 16 across all connections. The method is unstable, and can change in the next release.'
-time: 2026-11-20T12:00:00.000000Z

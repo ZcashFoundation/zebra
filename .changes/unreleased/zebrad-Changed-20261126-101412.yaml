@@ -1,4 +1,0 @@
-project: zebrad
-kind: Changed
-body: '`getblockchaininfo`, `getinfo` and `getdifficulty` are faster. `size_on_disk` is now a cached estimate, refreshed about every 30 seconds. On Testnet, `difficulty` no longer applies the wall-clock minimum-difficulty rule, which matches `zcashd` in `getblockchaininfo` and `getdifficulty`. On an empty state, `getblockchaininfo` and `getinfo` report a `difficulty` of `1.0`.'
-time: 2026-11-26T10:14:12.00376473Z
