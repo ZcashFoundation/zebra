@@ -44,6 +44,7 @@ use zebra_chain::transaction::{
 };
 use zebra_chain::transparent::{self, PqOutput};
 use zebra_fuzz_targets::v7_transaction::{check_v7_transaction, Outcome};
+use zebra_fuzz_targets::{nu8_pq_address, nu8_pq_spend};
 
 type ShieldedV7Bundle = Bundle<Authorized, ZatBalance>;
 type SaplingV7Bundle = sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>;
@@ -161,6 +162,18 @@ fn append_balancing_delta(entries: &mut Vec<(BundleId, ZatBalance)>, sum: i64) -
         ZatBalance::from_i64(-sum).ok()?,
     ));
     Some(())
+}
+
+/// Writes `seeds` to `<root>/<target>/`.
+fn write_seeds(root: &str, target: &str, seeds: impl IntoIterator<Item = Vec<u8>>) {
+    let dir = format!("{root}/{target}");
+    fs::create_dir_all(&dir).expect("create output dir");
+    let mut written = 0;
+    for (index, seed) in seeds.into_iter().enumerate() {
+        fs::write(format!("{dir}/seed_{index:05}.bin"), seed).expect("write seed");
+        written += 1;
+    }
+    println!("wrote {written} seeds to {dir}");
 }
 
 fn build_shielded_v7_tx(bundles: ShieldedBundles, expiry_height: u32) -> Option<Transaction> {
@@ -519,6 +532,10 @@ fn main() -> ExitCode {
         "wrote {} seeds to {} ({} skipped)",
         writer.written, writer.out_dir, writer.skipped
     );
+
+    write_seeds(&root, "nu8_pq_address_fuzz", nu8_pq_address::seed_inputs());
+    write_seeds(&root, "nu8_pq_spend_fuzz", nu8_pq_spend::seed_inputs());
+
     if writer.skipped != 0 {
         eprintln!("seed generation incomplete: fix skipped candidates before using corpus");
         ExitCode::FAILURE

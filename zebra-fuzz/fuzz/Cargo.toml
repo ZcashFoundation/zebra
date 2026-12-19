@@ -83,6 +83,18 @@ test = false
 doc = false
 
 [[bin]]
+name = "nu8_pq_address_fuzz"
+path = "fuzz_targets/nu8_pq_address_fuzz.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "nu8_pq_spend_fuzz"
+path = "fuzz_targets/nu8_pq_spend_fuzz.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "note_commitment_tree_fuzz"
 path = "fuzz_targets/note_commitment_tree_fuzz.rs"
 test = false
