@@ -1,4 +1,0 @@
-project: zebra-rpc
-kind: Added
-body: Added `rpc.requests.rejected.total`, which counts JSON-RPC HTTP requests rejected with HTTP 429, the `rpc.request.size_bytes`, `rpc.response.size_bytes`, and `rpc.batch.size` histograms, and the indexer gRPC metrics `indexer.grpc.request.duration_seconds` and `indexer.grpc.streams.active`, by `method`.
-time: 2026-11-26T10:03:28.520352408Z

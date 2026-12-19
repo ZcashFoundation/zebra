@@ -1,4 +1,0 @@
-project: zebra-network
-kind: Added
-body: Added `init_crawler` for peer discovery without advertising block services.
-time: 2026-12-18T14:11:29.065763194Z

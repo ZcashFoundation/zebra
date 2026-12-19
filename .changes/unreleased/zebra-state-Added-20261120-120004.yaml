@@ -1,4 +1,0 @@
-project: zebra-state
-kind: Added
-body: 'Added `ReadRequest::RawBlocksByHeightRange { start, count }`, which returns finalized blocks as their raw consensus serializations in `ReadResponse::RawBlocks`, at most `MAX_RAW_BLOCKS_RESULTS` blocks and `MAX_RAW_BLOCKS_BYTES` at a time, and `ReadRequest::FinalizedTip`, which returns the finalized tip in `ReadResponse::Tip`.'
-time: 2026-11-20T12:00:04.000000Z

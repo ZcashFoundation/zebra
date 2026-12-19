@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [21.1.0] - 2026-12-19
+
+### Added
+
+- Added `init_crawler` for peer discovery without advertising block services.
+
+### Changed
+
+- Replaced the `dnsseed.z.cash` and `dnsseed.testnet.z.cash` default DNS seeders with `mainnet.zodl.com` and `dnsseed.testnet.zodl.com`. Test networks isolated from public Testnet also cannot use the z.cash seeders, which now resolve to the Zodl seeders.
+
 ## [21.0.1] - 2026-12-16
 
 ### Fixed
