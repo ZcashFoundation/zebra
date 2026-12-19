@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Changed
+body: Opening a read-only state now returns an error, instead of panicking, when the database is missing column families. With the `indexer` feature, it also returns an error when the database has no spending transaction index, instead of reporting every spend as unspent. The version file of a database that was empty when it was opened now records whether its blocks are indexed.
+time: 2026-12-18T19:00:00.000000000Z

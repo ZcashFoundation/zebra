@@ -7635,7 +7635,7 @@ async fn rpc_getblockchaininfo_on_read_only_secondary() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while zebra_state::state_database_format_version_on_disk(&config, &Mainnet)
             .expect("reading version file succeeds")
-            .is_none()
+            != Some(zebra_state::state_database_format_version_in_code())
         {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

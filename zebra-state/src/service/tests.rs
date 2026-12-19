@@ -32,12 +32,15 @@ use zebra_test::{prelude::*, transcript::Transcript};
 
 use crate::{
     arbitrary::Prepare,
+    constants::STATE_DATABASE_KIND,
     init_test,
     service::{
         arbitrary::{populated_state, populated_state_with_debug, PreparedChain},
         chain_tip::TipAction,
+        finalized_state::FinalizedState,
         StateService,
     },
+    state_database_format_version_in_code,
     tests::setup::{partial_nu5_chain_strategy, transaction_v4_from_coinbase},
     BoxError, CheckpointVerifiedBlock, CommitBlockError, Config, PreciousError, ReadRequest,
     Request, Response, SemanticallyVerifiedBlock, ValidateContextError,
@@ -1008,6 +1011,61 @@ fn read_only_open_with_ephemeral_config_returns_error() {
             panic!("expected an error when opening a read-only state with an ephemeral config")
         }
     }
+}
+
+/// Opening a read-only state on a database without one of the column families this version reads
+/// must fail with [`StateInitError::ReadOnlyMissingColumnFamilies`] rather than panicking.
+#[test]
+fn read_only_open_with_missing_column_family_returns_error() {
+    const NEW_COLUMN_FAMILY: &str = "balance_by_pq_key";
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let cache_dir = tempfile::tempdir().expect("creating a temporary directory should succeed");
+    let config = Config {
+        cache_dir: cache_dir.path().to_path_buf(),
+        ephemeral: false,
+        ..Config::default()
+    };
+    write_empty_state(&config, &network);
+
+    super::init_read_only(config.clone(), &network)
+        .expect("a database with every column family opens");
+
+    // An older Zebra version's database doesn't have the column families added since.
+    let path = config.db_path(
+        STATE_DATABASE_KIND,
+        state_database_format_version_in_code().major,
+        &network,
+    );
+    let options = rocksdb::Options::default();
+    let column_families = rocksdb::DB::list_cf(&options, &path).expect("the database exists");
+    let mut db = rocksdb::DB::open_cf(&options, &path, column_families).expect("nothing locks it");
+    db.drop_cf(NEW_COLUMN_FAMILY)
+        .expect("the column family exists");
+    drop(db);
+
+    match super::init_read_only(config, &network) {
+        Err(crate::StateInitError::ReadOnlyMissingColumnFamilies { missing, .. }) => {
+            assert_eq!(missing, [NEW_COLUMN_FAMILY]);
+        }
+        Err(other) => panic!("expected ReadOnlyMissingColumnFamilies, got: {other:?}"),
+        Ok(_) => panic!("expected an error when a column family is missing"),
+    }
+}
+
+/// Writes an empty state database in the current format to the cache directory in `config`.
+pub(crate) fn write_empty_state(config: &Config, network: &Network) {
+    let mut state =
+        FinalizedState::new(config, network).expect("opening a new state should succeed");
+    // The startup format task writes the version file.
+    assert!(
+        state
+            .db
+            .wait_for_format_change_exit(Duration::from_secs(30)),
+        "the format task exits"
+    );
 }
 
 /// Returns a copy of `block` with one byte of its coinbase miner data flipped.
@@ -2075,9 +2133,8 @@ async fn read_state_usage_info_and_next_difficulty_on_primary_and_secondary() {
         );
 
         // Wait until the startup format task writes the version file before opening a secondary.
-        while crate::state_database_format_version_on_disk(&config, &network)
-            .unwrap()
-            .is_none()
+        while crate::state_database_format_version_on_disk(&config, &network).unwrap()
+            != Some(state_database_format_version_in_code())
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

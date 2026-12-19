@@ -1069,7 +1069,8 @@ impl DiskDb {
     ///
     /// # Errors
     ///
-    /// - In read-only mode, if the cache directory is missing or unreadable.
+    /// - In read-only mode, if the cache directory is missing or unreadable, or the database
+    ///   doesn't have all of `column_families_in_code`.
     ///
     /// # Panics
     ///
@@ -1112,6 +1113,11 @@ impl DiskDb {
         let path = config.db_path(db_kind, format_version_in_code.major, network);
 
         let db_options = DiskDb::options();
+
+        let column_families_in_code: Vec<String> = column_families_in_code.into_iter().collect();
+        if read_only {
+            DiskDb::check_column_families_exist(&db_options, &path, &column_families_in_code)?;
+        }
 
         let column_families: Vec<ColumnFamilyDescriptor> =
             DiskDb::construct_column_families(db_options.clone(), &path, column_families_in_code)
@@ -1859,6 +1865,32 @@ impl DiskDb {
                 source,
             }),
         }
+    }
+
+    /// Checks that the database at `path` has all of `column_families_in_code`, because a
+    /// read-only secondary instance can't create them.
+    fn check_column_families_exist(
+        db_options: &Options,
+        path: &Path,
+        column_families_in_code: &[String],
+    ) -> Result<(), StateInitError> {
+        // If the list can't be read, opening the database reports why.
+        let Ok(on_disk) = DB::list_cf(db_options, path) else {
+            return Ok(());
+        };
+        let missing: Vec<String> = column_families_in_code
+            .iter()
+            .filter(|name| !on_disk.contains(name))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        Err(StateInitError::ReadOnlyMissingColumnFamilies {
+            path: path.to_path_buf(),
+            missing,
+        })
     }
 
     /// Returns who holds the database lock, if the RocksDB open error `message` means

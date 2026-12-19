@@ -472,15 +472,12 @@ impl DbFormatChange {
         }
 
         #[cfg(feature = "indexer")]
-        if let (
-            Upgrade { .. } | CheckOpenCurrent { .. } | Downgrade { .. },
-            Some(initial_tip_height),
-        ) = (self, initial_tip_height)
-        {
-            // Indexing transaction locations by their spent outpoints and revealed nullifiers.
-            let timer = CodeTimer::start();
-
-            // Add build metadata to on-disk version file just before starting to add indexes
+        if matches!(
+            self,
+            Upgrade { .. } | CheckOpenCurrent { .. } | Downgrade { .. }
+        ) {
+            // Add build metadata to on-disk version file just before starting to add indexes.
+            // An empty database needs it too, because new blocks are indexed as they are added.
             let mut version = db
                 .format_version_on_disk()
                 .expect("unable to read database format version file")
@@ -490,38 +487,46 @@ impl DbFormatChange {
             db.update_format_version_on_disk(&version)
                 .expect("unable to write database format version file to disk");
 
-            info!("started checking/adding indexes for spending tx ids");
-            track_tx_locs_by_spends::run(initial_tip_height, db, cancel_receiver)?;
-            info!("finished checking/adding indexes for spending tx ids");
+            if let Some(initial_tip_height) = initial_tip_height {
+                // Indexing transaction locations by their spent outpoints and revealed nullifiers.
+                let timer = CodeTimer::start();
 
-            timer.finish_desc("indexing spending transaction ids");
+                info!("started checking/adding indexes for spending tx ids");
+                track_tx_locs_by_spends::run(initial_tip_height, db, cancel_receiver)?;
+                info!("finished checking/adding indexes for spending tx ids");
+
+                timer.finish_desc("indexing spending transaction ids");
+            }
         };
 
         #[cfg(not(feature = "indexer"))]
-        if let (
-            Upgrade { .. } | CheckOpenCurrent { .. } | Downgrade { .. },
-            Some(initial_tip_height),
-        ) = (self, initial_tip_height)
-        {
+        if matches!(
+            self,
+            Upgrade { .. } | CheckOpenCurrent { .. } | Downgrade { .. }
+        ) {
             let mut version = db
                 .format_version_on_disk()
                 .expect("unable to read database format version file")
                 .expect("should write database format version file above");
 
             if version.build.contains("indexer") {
-                // Indexing transaction locations by their spent outpoints and revealed nullifiers.
-                let timer = CodeTimer::start();
+                if let Some(initial_tip_height) = initial_tip_height {
+                    // Removing the indexes of transaction locations by their spent outpoints and
+                    // revealed nullifiers.
+                    let timer = CodeTimer::start();
 
-                info!("started removing indexes for spending tx ids");
-                drop_tx_locs_by_spends::run(initial_tip_height, db, cancel_receiver)?;
-                info!("finished removing indexes for spending tx ids");
+                    info!("started removing indexes for spending tx ids");
+                    drop_tx_locs_by_spends::run(initial_tip_height, db, cancel_receiver)?;
+                    info!("finished removing indexes for spending tx ids");
+
+                    timer.finish_desc("removing spending transaction ids");
+                }
 
                 // Remove build metadata to on-disk version file after indexes have been dropped.
+                // An empty database needs this too, because new blocks aren't indexed.
                 version.build = db.format_version_in_code().build;
                 db.update_format_version_on_disk(&version)
                     .expect("unable to write database format version file to disk");
-
-                timer.finish_desc("removing spending transaction ids");
             }
         };
 

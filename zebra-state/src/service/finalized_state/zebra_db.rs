@@ -148,6 +148,12 @@ impl ZebraDb {
             })
         };
 
+        // The version comparison below ignores build metadata, so check it here.
+        let is_spend_index_missing = format_version_in_code.build.contains("indexer")
+            && disk_version
+                .as_ref()
+                .is_some_and(|version| !version.build.contains("indexer"));
+
         // Log any format changes before opening the database, in case opening fails.
         let format_change = DbFormatChange::open_database(format_version_in_code, disk_version);
 
@@ -158,6 +164,13 @@ impl ZebraDb {
         if read_only && format_change.is_newly_created() {
             let db_path = config.db_path(&db_kind, format_version_in_code.major, network);
             return Err(StateInitError::ReadOnlyDatabaseNotFound { path: db_path });
+        }
+
+        // Only the primary can build the index. Reading an empty one would make every spend look
+        // unspent.
+        if read_only && is_spend_index_missing {
+            let path = config.db_path(&db_kind, format_version_in_code.major, network);
+            return Err(StateInitError::ReadOnlySpendIndexNotFound { path });
         }
 
         // Format upgrades try to write to the database, so we always skip them

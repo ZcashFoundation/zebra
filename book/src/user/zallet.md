@@ -71,8 +71,8 @@ If the formats do not match, Zallet fails at startup with a
 ## Known issues
 
 - A `zebrad` built without the `indexer` feature still serves the indexer gRPC
-  service, and Zallet still starts against it. Zallet then reads an empty
-  spending-transaction index instead of failing
+  service, and some Zallet versions still start against it. They then read an
+  empty spending-transaction index instead of failing
   ([#11155](https://github.com/ZcashFoundation/zebra/issues/11155)). A `zebrad`
   built without `indexer` also deletes an existing index when it starts. If
   that happens, restart `zebrad` with an `indexer` build, which rebuilds the

@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: Added `StateInitError::ReadOnlyMissingColumnFamilies` and `StateInitError::ReadOnlySpendIndexNotFound`.
+time: 2026-12-18T19:00:00.000000000Z
