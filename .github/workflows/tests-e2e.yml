@@ -183,6 +183,46 @@ jobs:
       mainnet-tip: ${{ steps.list.outputs.mainnet-tip }}
       mainnet-tip-lwd: ${{ steps.list.outputs.mainnet-tip-lwd }}
       testnet-tip: ${{ steps.list.outputs.testnet-tip }}
+      # Whether each reader job has tests to run in this run. Readers skip in runs that only
+      # build disks: `regenerate-disks`, `run-full-sync`, and `run-lwd-sync`. Each reader
+      # still checks its own job results and disk availability.
+      run-checkpoint-readers: >-
+        ${{
+          (
+            (inputs.network || vars.ZCASH_NETWORK) == 'Testnet' &&
+            steps.list.outputs.testnet-checkpoint ||
+            steps.list.outputs.mainnet-checkpoint
+          ) != '[]' &&
+          !inputs.regenerate-disks &&
+          !inputs.run-full-sync &&
+          !inputs.run-lwd-sync
+        }}
+      run-mainnet-tip-readers: >-
+        ${{
+          steps.list.outputs.mainnet-tip != '[]' &&
+          (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' &&
+          !inputs.regenerate-disks &&
+          !inputs.run-full-sync &&
+          !inputs.run-lwd-sync
+        }}
+      # Go lightwalletd readers run weekly, in manual runs, and on labeled PRs, but not on
+      # `main` pushes (#9941).
+      run-mainnet-tip-lwd-readers: >-
+        ${{
+          steps.list.outputs.mainnet-tip-lwd != '[]' &&
+          github.event_name != 'push' &&
+          (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' &&
+          !inputs.regenerate-disks &&
+          !inputs.run-full-sync &&
+          !inputs.run-lwd-sync
+        }}
+      run-testnet-tip-readers: >-
+        ${{
+          steps.list.outputs.testnet-tip != '[]' &&
+          !inputs.regenerate-disks &&
+          !inputs.run-full-sync &&
+          !inputs.run-lwd-sync
+        }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
@@ -341,8 +381,8 @@ jobs:
 
   # Readers
   #
-  # Each reader job runs one test per matrix entry, on its own copy of the disk. Readers
-  # skip in runs that only build disks: `regenerate-disks`, `run-full-sync`, and `run-lwd-sync`.
+  # Each reader job runs one test per matrix entry, on its own copy of the disk. `list-tests`
+  # decides whether each reader has tests to run in this run.
 
   checkpoint-readers:
     name: ${{ matrix.test }}
@@ -351,7 +391,20 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.checkpoint != '[]' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_checkpoint_disk)) || needs.checkpoint-builder.outputs.disk_created == 'true') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    if: >-
+      ${{
+        !cancelled() &&
+        !failure() &&
+        needs.list-tests.result == 'success' &&
+        needs.list-tests.outputs.run-checkpoint-readers == 'true' &&
+        (
+          (
+            needs.get-available-disks.result == 'success' &&
+            fromJSON(needs.get-available-disks.outputs.zebra_checkpoint_disk)
+          ) ||
+          needs.checkpoint-builder.outputs.disk_created == 'true'
+        )
+      }}
     strategy:
       fail-fast: false
       matrix:
@@ -373,7 +426,20 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.mainnet-tip != '[]' && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)) || needs.mainnet-tip-builder.outputs.disk_created == 'true') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    if: >-
+      ${{
+        !cancelled() &&
+        !failure() &&
+        needs.list-tests.result == 'success' &&
+        needs.list-tests.outputs.run-mainnet-tip-readers == 'true' &&
+        (
+          (
+            needs.get-available-disks.result == 'success' &&
+            fromJSON(needs.get-available-disks.outputs.zebra_tip_disk)
+          ) ||
+          needs.mainnet-tip-builder.outputs.disk_created == 'true'
+        )
+      }}
     strategy:
       fail-fast: false
       matrix:
@@ -389,8 +455,6 @@ jobs:
       force_save_to_disk: ${{ matrix.saves && inputs.force_save_to_disk || false }}
       height_grep_text: current_height.*=.*Height.*\(
 
-  # Go lightwalletd readers run weekly, in manual runs, and on labeled PRs, but not on
-  # `main` pushes (#9941).
   mainnet-tip-lwd-readers:
     name: ${{ matrix.test }}
     needs: [list-tests, mainnet-lwd-cache-builder, get-available-disks]
@@ -398,7 +462,20 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.mainnet-tip-lwd != '[]' && github.event_name != 'push' && (inputs.network || vars.ZCASH_NETWORK) == 'Mainnet' && ((needs.get-available-disks.result == 'success' && fromJSON(needs.get-available-disks.outputs.lwd_tip_disk)) || needs.mainnet-lwd-cache-builder.outputs.disk_created == 'true') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    if: >-
+      ${{
+        !cancelled() &&
+        !failure() &&
+        needs.list-tests.result == 'success' &&
+        needs.list-tests.outputs.run-mainnet-tip-lwd-readers == 'true' &&
+        (
+          (
+            needs.get-available-disks.result == 'success' &&
+            fromJSON(needs.get-available-disks.outputs.lwd_tip_disk)
+          ) ||
+          needs.mainnet-lwd-cache-builder.outputs.disk_created == 'true'
+        )
+      }}
     strategy:
       fail-fast: false
       matrix:
@@ -423,7 +500,20 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/zfnd-deploy-integration-tests-gcp.yml
-    if: ${{ !cancelled() && !failure() && needs.list-tests.result == 'success' && needs.list-tests.outputs.testnet-tip != '[]' && ((needs.get-available-disks-testnet.result == 'success' && fromJSON(needs.get-available-disks-testnet.outputs.zebra_tip_disk)) || needs.testnet-tip-builder.outputs.disk_created == 'true') && !inputs.regenerate-disks && !inputs.run-full-sync && !inputs.run-lwd-sync }}
+    if: >-
+      ${{
+        !cancelled() &&
+        !failure() &&
+        needs.list-tests.result == 'success' &&
+        needs.list-tests.outputs.run-testnet-tip-readers == 'true' &&
+        (
+          (
+            needs.get-available-disks-testnet.result == 'success' &&
+            fromJSON(needs.get-available-disks-testnet.outputs.zebra_tip_disk)
+          ) ||
+          needs.testnet-tip-builder.outputs.disk_created == 'true'
+        )
+      }}
     strategy:
       fail-fast: false
       matrix:
