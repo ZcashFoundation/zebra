@@ -204,9 +204,13 @@ jobs:
     # `next` share the `next-` prefix the same way.
     concurrency:
       group: >-
-        zebra-gcp-${{ inputs.environment == 'prod' && 'prod'
-          || (inputs.environment == 'stage' && 'main'
-          || (inputs.environment == 'next' && 'next' || github.ref_name)) }}-${{ matrix.network }}-${{ matrix.zone }}
+        zebra-gcp-${{
+          inputs.environment == 'prod' && 'prod' ||
+          (
+            inputs.environment == 'stage' && 'main' ||
+            (inputs.environment == 'next' && 'next' || github.ref_name)
+          )
+        }}-${{ matrix.network }}-${{ matrix.zone }}
       cancel-in-progress: false
     needs: [validate, get-disk-name-mainnet, get-disk-name-testnet, ensure-health-checks]
     runs-on: ubuntu-26.04
@@ -518,7 +522,9 @@ jobs:
       # waits: a rollout that never reaches the requested template is as much in need
       # of diagnostics as a node that never becomes healthy.
       - name: Diagnose rollout or verify failure
-        if: ${{ failure() && (steps.rollout.outcome == 'failure' || steps.verify.outcome == 'failure') }}
+        if: >-
+          failure() &&
+          (steps.rollout.outcome == 'failure' || steps.verify.outcome == 'failure')
         env:
           GCP_PROJECT: ${{ vars.GCP_PROJECT }}
         run: |

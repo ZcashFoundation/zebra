@@ -24,7 +24,9 @@ jobs:
   # The image will be named `zebra:<semver>`
   build:
     name: Build Release Docker
-    if: github.repository == 'ZcashFoundation/zebra' && startsWith(github.event.release.tag_name, 'v')
+    if: >-
+      github.repository == 'ZcashFoundation/zebra' &&
+      startsWith(github.event.release.tag_name, 'v')
     permissions:
       contents: read
       id-token: write
@@ -56,7 +58,9 @@ jobs:
 
   prepare-binaries:
     name: Prepare release binaries
-    if: github.repository == 'ZcashFoundation/zebra' && startsWith(github.event.release.tag_name, 'v')
+    if: >-
+      github.repository == 'ZcashFoundation/zebra' &&
+      startsWith(github.event.release.tag_name, 'v')
     permissions:
       contents: read
       id-token: write # authenticate binary provenance and signatures
@@ -90,7 +94,10 @@ jobs:
 
   # Only full releases update the Docker Hub description, because it is pushed from the release commit's README.
   dockerhub-description:
-    if: github.repository == 'ZcashFoundation/zebra' && startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease
+    if: >-
+      github.repository == 'ZcashFoundation/zebra' &&
+      startsWith(github.event.release.tag_name, 'v') &&
+      !github.event.release.prerelease
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2

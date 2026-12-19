@@ -22,12 +22,12 @@ concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}-${{
       (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
-      github.event.label.name != 'release' &&
-      format('ignored-label-{0}', github.run_id) ||
+        github.event.label.name != 'release' &&
+        format('ignored-label-{0}', github.run_id) ||
       github.event.action == 'edited' &&
-      github.event.changes.title == null &&
-      github.event.changes.base == null &&
-      format('ignored-edit-{0}', github.run_id) ||
+        github.event.changes.title == null &&
+        github.event.changes.base == null &&
+        format('ignored-edit-{0}', github.run_id) ||
       'required'
     }}
   cancel-in-progress: true
@@ -57,10 +57,15 @@ jobs:
       diff_event: >-
         ${{
           github.event_name == 'pull_request' &&
-          ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-          github.event.label.name == 'release') &&
-          (github.event.action != 'edited' ||
-          github.event.changes.title != null || github.event.changes.base != null)
+          (
+            (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+            github.event.label.name == 'release'
+          ) &&
+          (
+            github.event.action != 'edited' ||
+            github.event.changes.title != null ||
+            github.event.changes.base != null
+          )
         }}
       breaking: ${{ steps.title.outputs.breaking }}
       type: ${{ steps.title.outputs.type }}
