@@ -492,9 +492,7 @@ where
                 }
                 Ok(ReadResponse::RawBlock(None)) => Err(Status::not_found("block not found")),
                 Ok(_) => unreachable!("unexpected response type from ReadStateService"),
-                Err(error) => Err(Status::unavailable(format!(
-                    "failed to read block: {error}"
-                ))),
+                Err(error) => Err(block_read_status(&error)),
             }
         })
         .await
@@ -611,6 +609,21 @@ fn block_range_stream<ReadStateService: ReadState>(
     response_stream
 }
 
+/// Returns the status for a failed block read, so `GetBlock` and `GetBlockRange` report it the same
+/// way. Only `UNAVAILABLE` is worth retrying.
+fn block_read_status(error: &BoxError) -> Status {
+    match error.downcast_ref::<BlockReadError>() {
+        Some(BlockReadError::BlockBodyUnavailable { height }) => {
+            Status::failed_precondition(format!("block body at height {} is not stored", height.0))
+        }
+        Some(BlockReadError::CorruptBlock { height }) => Status::data_loss(format!(
+            "block at height {} is missing or corrupt",
+            height.0
+        )),
+        None => Status::unavailable(format!("failed to read blocks: {error}")),
+    }
+}
+
 /// Sends the finalized blocks from `start` to `end` inclusive to `response_sender`.
 ///
 /// Returns how the stream should end, or `None` if the client has stalled or disconnected:
@@ -650,19 +663,7 @@ async fn serve_block_range<ReadStateService: ReadState>(
             Ok(ReadResponse::RawBlocks(blocks)) => blocks,
             Ok(_) => unreachable!("unexpected response type from ReadStateService"),
             Err(error) => {
-                let status = match error.downcast_ref::<BlockReadError>() {
-                    Some(BlockReadError::BlockBodyUnavailable { height }) => {
-                        Status::failed_precondition(format!(
-                            "block body at height {} is not stored",
-                            height.0
-                        ))
-                    }
-                    Some(BlockReadError::CorruptBlock { height }) => Status::data_loss(format!(
-                        "block at height {} is missing or corrupt",
-                        height.0
-                    )),
-                    None => Status::unavailable(format!("failed to read blocks: {error}")),
-                };
+                let status = block_read_status(&error);
                 span.in_scope(|| {
                     tracing::warn!(?error, "failed to read blocks for get_block_range");
                 });

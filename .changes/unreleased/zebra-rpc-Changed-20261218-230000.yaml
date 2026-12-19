@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: The indexer gRPC method `GetBlock` now fails with `FAILED_PRECONDITION` for a block whose body isn't stored, and with `DATA_LOSS` for a corrupt block, like `GetBlockRange`. Before, it returned `UNAVAILABLE` in both cases, like for a temporary failure, so clients that match on `UNAVAILABLE` or on the old message need to handle the new statuses.
+time: 2026-12-18T23:00:00.000000000Z
