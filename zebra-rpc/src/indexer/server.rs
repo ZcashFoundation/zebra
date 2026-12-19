@@ -121,9 +121,9 @@ const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Timeout for HTTP/2 keepalive pings before the connection is closed.
 ///
-/// A ping waits behind the response data already in the socket buffers, about 4 MB for a slow
-/// client with large HTTP/2 windows, such as tonic's defaults. This leaves a client that reads
-/// 75 KB/s or more enough time to reach the ping and answer it.
+/// A ping waits behind the response data already sent, about 5 MB for a slow client with large
+/// HTTP/2 windows, such as tonic's defaults. This leaves a client that reads 100 KB/s or more
+/// enough time to reach the ping and answer it.
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long the server waits for the client's socket to accept more data before it closes the

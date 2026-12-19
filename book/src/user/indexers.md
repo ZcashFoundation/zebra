@@ -134,8 +134,8 @@ The server also sends an HTTP/2 keepalive ping after 30 seconds without a
 request, and closes the connection if the client doesn't answer within 60
 seconds. It closes a connection that accepts no data for 90 seconds while the
 server has some to write. A ping waits behind the data already sent, so a client
-with large HTTP/2 windows needs to read at least about 75 KB/s to answer in time;
-on a slower link, use windows of 1 MiB or less.
+with large HTTP/2 windows, such as tonic's defaults, needs to read at least about
+100 KB/s to answer in time; on a slower link, use windows of 1 MiB or less.
 
 A client that answers pings also has to keep taking its responses. If the server
 has response data to send but the client's HTTP/2 flow-control window stays full,
@@ -147,9 +147,14 @@ response is sent and the rest is blocked by a full window, the same 90-second
 limit applies. Slow readers are not affected if they make room in the window at
 least every 90 seconds. Some clients only do that after reading half of it, which
 takes about 6 KB/s with a 1 MiB window. If your indexer can pause for that long,
-be ready to reconnect. Until it is closed, a
-connection can hold about 128 MB of unread `GetBlock` responses in memory, or
-about 4 GB for all `32`. Read or cancel every call.
+be ready to reconnect.
+
+Read or cancel every call. The server keeps unread responses in memory: up to
+about 128 MB of `GetBlock` responses for each connection, or about 4 GB for all
+`32`. Each unread `NonFinalizedStateChange` subscription can hold another 64
+blocks. The 90-second limit only closes a connection that takes no response data
+at all, so a client that keeps reading one stream can hold its other unread
+responses for longer.
 
 A subscription's slot is released when the client cancels it, reads
 it to the end, or the connection closes. The server has no authentication, so a
