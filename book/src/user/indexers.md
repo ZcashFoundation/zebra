@@ -36,7 +36,9 @@ cargo install --features="default-release-binaries indexer" --locked --git https
 ```
 
 Programs that read the database with `zebra-state`'s `indexer` feature get an
-error when they open a database without this index.
+error when they open a database without this index. A successful open does not
+mean the index is complete: while Zebra is building or removing it, a spent
+output can look unspent.
 
 Official Zebra release binaries and published Docker images do not enable the
 `indexer` feature. For custom Docker builds, pass
