@@ -29,6 +29,8 @@ Every Zebra version released by the Zcash Foundation is supported up to a specif
 
 When the Zcash chain reaches this end of support height, `zebrad` will shut down and the binary will refuse to start.
 
+Only stable releases (`X.Y.Z`) participate in Mainnet end-of-support continuity. Operators never need to upgrade to an alpha, beta, or release candidate to avoid an end-of-support halt, and a newer stable release does not set `EOS_HEIGHT` earlier than the previous stable release unless an emergency requires it.
+
 Our process is similar to `zcashd`: <https://zcash.github.io/zcash/user/release-support.html>
 
 Older Zebra versions that only support previous network upgrades will never be supported, because they are operating on an unsupported Zcash chain fork.
@@ -55,6 +57,8 @@ We let you preview what's coming with pre-releases:
 | Release candidate | A release for final testing of new features, cut from `main` and tagged `X.Y.Z-rc.N`.                          |
 
 Any other pre-release identifier also marks a release from `next`. Every pre-release has signed Linux binaries attached to its GitHub Release, and a Docker Hub image tagged with its exact version.
+
+All pre-releases, including release candidates (`X.Y.Z-rc.N`), remain marked as pre-releases on GitHub, never move GitHub's `Latest` release or Docker Hub's `latest` tag, and never deploy automatically to production nodes. Publish a stable release instead when a version is intended for production deployments, `/releases/latest`, or Testnet network upgrade activation.
 
 ### Distribution tags
 

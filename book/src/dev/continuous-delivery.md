@@ -1,6 +1,6 @@
 # Zebra Continuous Delivery
 
-The continuous-delivery pipeline deploys every commit merged to `main` to the `stage` environment, every commit merged to [`next`](next-branch.md) to the `next` environment, and every published release to `prod`, except pre-releases from `next`, on Google Cloud Platform. PR-triggered work uses the `dev` environment.
+The continuous-delivery pipeline deploys every commit merged to `main` to the `stage` environment, every commit merged to [`next`](next-branch.md) to the `next` environment, and every published stable release to `prod` on Google Cloud Platform. Pre-releases (alpha, beta, and release candidates) do not auto-deploy to `prod`. PR-triggered work uses the `dev` environment.
 
 ## Topology: one zonal MIG per (environment, branch, network, zone)
 
@@ -62,7 +62,7 @@ It is not the image that the stage nodes run, which is in Google Artifact Regist
 The workflow runs on:
 
 - a `push` to `main` or `next` that touches Rust code, dependencies, Docker files, or the workflow itself
-- a published `release`, unless it is a pre-release from `next`: any pre-release version other than a release candidate
+- a published stable `release` (pre-releases, including release candidates, are skipped)
 - a `workflow_dispatch` from any branch (dispatcher picks `network`, `zone`, and `environment`)
 
 Pull requests run only the Docker-configuration tests; they do not deploy.
