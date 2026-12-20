@@ -14,11 +14,13 @@ use zebra_chain::{
 };
 
 use crate::{
+    address_book_updater::{AddressBookUpdater, MIN_CHANNEL_SIZE},
     constants::{
         BAN_DURATION, DEFAULT_MAX_CONNS_PER_IP, MAX_ADDRS_IN_ADDRESS_BOOK,
-        MAX_PEER_MISBEHAVIOR_SCORE,
+        MAX_PEER_ACTIVE_FOR_GOSSIP, MAX_PEER_DISK_CACHE_SIZE, MAX_PEER_MISBEHAVIOR_SCORE,
     },
     meta_addr::{MetaAddr, MetaAddrChange},
+    peer_cache_updater::update_peer_cache_once,
     protocol::external::types::PeerServices,
     AddressBook,
 };
@@ -890,6 +892,211 @@ fn connected_test_addr(addr: &str, is_inbound: bool) -> MetaAddr {
         crate::constants::CURRENT_NETWORK_PROTOCOL_VERSION,
     )
     .into_new_meta_addr(Instant::now(), DateTime32::now())
+}
+
+fn cache_test_book(peers: impl IntoIterator<Item = MetaAddr>) -> AddressBook {
+    AddressBook::new_with_addrs(
+        "0.0.0.0:0".parse().unwrap(),
+        &Mainnet,
+        DEFAULT_MAX_CONNS_PER_IP,
+        MAX_ADDRS_IN_ADDRESS_BOOK,
+        Span::none(),
+        peers,
+    )
+}
+
+#[test]
+fn readded_peers_try_untried_addresses_before_eligible_retries() {
+    let mut book = cache_test_book([]);
+    let failed = "127.0.0.1:8233".parse().unwrap();
+    let fresh = "127.0.0.2:8233".parse().unwrap();
+    let recently_seen = "127.0.0.3:8233".parse().unwrap();
+    book.update(MetaAddr::new_initial_peer(failed)).unwrap();
+    book.update(MetaAddr::new_reconnect(failed)).unwrap();
+    book.update(MetaAddr::new_errored(failed, None)).unwrap();
+    book.update(MetaAddr::new_initial_peer(failed)).unwrap();
+    book.update(MetaAddr::new_initial_peer(fresh)).unwrap();
+    book.update(gossiped_change(
+        recently_seen,
+        PeerServices::NODE_NETWORK,
+        DateTime32::now(),
+    ))
+    .unwrap();
+    book.update(MetaAddr::new_initial_peer(recently_seen))
+        .unwrap();
+
+    let later = Instant::now() + crate::constants::MIN_PEER_RECONNECTION_DELAY;
+    let now = Utc::now();
+    assert_eq!(book.reconnection_peers(later, now).count(), 3);
+    let priority = [
+        (failed, 0, false),
+        (fresh, 1, false),
+        (recently_seen, 1, false),
+    ];
+    assert_eq!(
+        book.next_reconnection_peer(&priority, later, now),
+        Some(recently_seen)
+    );
+
+    // Unselected DNS results are left out of the priority list, so they wait for its retries.
+    assert_eq!(
+        book.next_reconnection_peer(&[(failed, 0, false)], later, now),
+        Some(failed)
+    );
+
+    // Startup dials have no attempt times, so the crawler marks them as retries.
+    let priority = [
+        (failed, 1, false),
+        (fresh, 1, false),
+        (recently_seen, 0, true),
+    ];
+    assert_eq!(
+        book.next_reconnection_peer(&priority, later, now),
+        Some(fresh)
+    );
+    assert_eq!(
+        book.next_reconnection_peer(&[(failed, 1, false), (recently_seen, 0, true)], later, now),
+        Some(recently_seen)
+    );
+}
+
+#[test]
+fn cacheable_requires_a_recent_direct_response_without_changing_gossip() {
+    let now = Utc::now();
+    let stamp = DateTime32::try_from(now).unwrap();
+    let gossiped = MetaAddr::new_gossiped_meta_addr(
+        "127.0.0.2:8233".parse().unwrap(),
+        PeerServices::NODE_NETWORK,
+        stamp,
+    );
+    let mut recent = connected_test_addr("127.0.0.3:8233", false);
+    let cutoff = stamp.saturating_sub(MAX_PEER_ACTIVE_FOR_GOSSIP);
+    recent.set_last_response(cutoff);
+    let mut expired = connected_test_addr("127.0.0.4:8233", false);
+    expired.set_last_response(cutoff.saturating_sub(Duration32::from_seconds(1)));
+    let without_node_service = MetaAddr::new_connected(
+        "127.0.0.5:8233".parse().unwrap(),
+        &PeerServices::empty(),
+        false,
+        String::new(),
+        crate::constants::CURRENT_NETWORK_PROTOCOL_VERSION,
+    )
+    .into_new_meta_addr(Instant::now(), stamp);
+    let book = cache_test_book([
+        gossiped.clone(),
+        recent.clone(),
+        expired,
+        without_node_service,
+    ]);
+
+    assert!(book
+        .sanitized(now)
+        .iter()
+        .any(|peer| peer.addr() == gossiped.addr()));
+    assert_eq!(book.cacheable(now), vec![recent]);
+}
+
+#[test]
+fn cacheable_prefers_live_peers_then_recent_responses() {
+    let now = Utc::now();
+    let stamp = DateTime32::try_from(now).unwrap();
+    let mut live = connected_test_addr("127.0.0.1:8233", false);
+    live.set_last_response(stamp.saturating_sub(Duration32::from_minutes(1)));
+    let mut quiet = connected_test_addr("127.0.0.2:8233", false);
+    quiet.set_last_response(stamp.saturating_sub(Duration32::from_hours(2)));
+    let disconnected = connected_test_addr("127.0.0.3:8233", false);
+    let disconnected = MetaAddr::new_errored(disconnected.addr(), None)
+        .apply_to_meta_addr(disconnected, Instant::now(), now)
+        .unwrap();
+    let book = cache_test_book([quiet.clone(), disconnected.clone(), live.clone()]);
+    assert_eq!(book.cacheable(now), vec![live, disconnected, quiet]);
+}
+
+#[test]
+fn cacheable_prefers_distinct_groups_but_fills_spare_slots_with_alternatives() {
+    let now = Utc::now();
+    let stamp = DateTime32::try_from(now).unwrap();
+    let alternatives = (1..=MAX_PEER_DISK_CACHE_SIZE).flat_map(|i| {
+        [
+            connected_test_addr(&format!("127.0.0.1:{}", 9000 + i), false),
+            connected_test_addr(&format!("[2001:db8::{i:x}]:8233"), false),
+        ]
+    });
+    let mut distinct = connected_test_addr("[2001:db8:0:1::1]:8233", false);
+    distinct.set_last_response(stamp.saturating_sub(Duration32::from_minutes(10)));
+    let book = cache_test_book(alternatives.chain([distinct.clone()]));
+    let peers = book.cacheable(now);
+    assert_eq!(peers.len(), 2 * MAX_PEER_DISK_CACHE_SIZE + 1);
+    assert_ne!(
+        peers[0].addr().ip().is_ipv4(),
+        peers[1].addr().ip().is_ipv4()
+    );
+    assert_eq!(peers[2], distinct);
+}
+
+#[tokio::test]
+async fn peer_cache_keeps_live_peers_when_the_cache_overflows() {
+    let cache = tempfile::tempdir().unwrap();
+    let config = crate::Config {
+        cache_dir: crate::config::CacheDir::custom_path(cache.path()),
+        ..crate::Config::default()
+    };
+    let live: Vec<_> = (1..=MAX_PEER_DISK_CACHE_SIZE)
+        .map(|i| connected_test_addr(&format!("127.0.1.{i}:8233"), false))
+        .collect();
+    let quiet = (1..=30).map(|i| {
+        let mut peer = connected_test_addr(&format!("127.0.2.{i}:8233"), false);
+        peer.set_last_response(DateTime32::now().saturating_sub(Duration32::from_hours(2)));
+        peer
+    });
+    let book = cache_test_book(live.iter().cloned().chain(quiet));
+    let (_, _, _, mut service, _, _task) =
+        AddressBookUpdater::spawn_with_address_book(book, MIN_CHANNEL_SIZE);
+    assert!(update_peer_cache_once(&config, &mut service).await.unwrap());
+    let cached = config.load_peer_cache().await.unwrap();
+    assert_eq!(cached.len(), MAX_PEER_DISK_CACHE_SIZE);
+    assert_eq!(cached, live.into_iter().map(|peer| peer.addr()).collect());
+}
+
+#[tokio::test]
+async fn peer_cache_keeps_new_and_previous_candidates_for_a_sparse_restart() {
+    let cache = tempfile::tempdir().unwrap();
+    let config = crate::Config {
+        cache_dir: crate::config::CacheDir::custom_path(cache.path()),
+        initial_mainnet_peers: Default::default(),
+        ..crate::Config::default()
+    };
+    let previous = (1..=24)
+        .map(|i| crate::PeerSocketAddr::from(([127, 0, 1, i], 8233)))
+        .collect::<std::collections::HashSet<_>>();
+    config.update_peer_cache(previous.clone()).await.unwrap();
+
+    let new = connected_test_addr("127.0.2.1:8233", false);
+    let gossiped = previous.iter().map(|addr| {
+        MetaAddr::new_gossiped_meta_addr(*addr, PeerServices::NODE_NETWORK, DateTime32::now())
+    });
+    let mut book = cache_test_book(gossiped.chain([new.clone()]));
+    for _ in 0..2 {
+        let (_, _, _, mut service, _, _task) =
+            AddressBookUpdater::spawn_with_address_book(book.clone(), MIN_CHANNEL_SIZE);
+        assert!(update_peer_cache_once(&config, &mut service).await.unwrap());
+        let candidates = config.initial_peers().await;
+        assert!(candidates.contains(&new.addr()));
+        assert!(previous.is_subset(&candidates));
+    }
+
+    let banned = crate::PeerSocketAddr::from(([127, 0, 1, 1], 8233));
+    book.update(MetaAddrChange::UpdateMisbehavior {
+        addr: banned,
+        score_increment: MAX_PEER_MISBEHAVIOR_SCORE,
+        reason: "test misbehavior".into(),
+    });
+    let (_, _, _, mut service, _, _task) =
+        AddressBookUpdater::spawn_with_address_book(book, MIN_CHANNEL_SIZE);
+    assert!(update_peer_cache_once(&config, &mut service).await.unwrap());
+    let candidates = config.initial_peers().await;
+    assert!(!candidates.contains(&banned));
+    assert_eq!(candidates.len(), previous.len());
 }
 
 /// Suppression survives queued updates, re-gossip, cloning, and batch application.

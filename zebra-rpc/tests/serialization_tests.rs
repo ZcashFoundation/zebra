@@ -25,12 +25,13 @@ use zebra_rpc::client::zebra_chain::{
 use zebra_rpc::client::{
     BlockHeaderObject, BlockObject, BlockTemplateResponse, Commitments, DefaultRoots, EndOfService,
     FundingStream, GetAddressBalanceRequest, GetAddressBalanceResponse, GetAddressTxIdsRequest,
-    GetAddressUtxosResponse, GetAddressUtxosResponseObject, GetBlockHashResponse,
-    GetBlockHeaderResponse, GetBlockHeightAndHashResponse, GetBlockResponse,
-    GetBlockSubsidyResponse, GetBlockTemplateParameters, GetBlockTemplateRequestMode,
-    GetBlockTemplateResponse, GetBlockTransaction, GetBlockTrees, GetBlockchainInfoBalance,
-    GetBlockchainInfoResponse, GetDeprecationInfoResponse, GetInfoResponse, GetMiningInfoResponse,
-    GetNetworkInfoResponse, GetPeerInfoResponse, GetRawMempoolResponse, GetRawTransactionResponse,
+    GetAddressTxIdsResponse, GetAddressTxIdsResponseObject, GetAddressUtxosResponse,
+    GetAddressUtxosResponseObject, GetBlockHashResponse, GetBlockHeaderResponse,
+    GetBlockHeightAndHashResponse, GetBlockResponse, GetBlockSubsidyResponse,
+    GetBlockTemplateParameters, GetBlockTemplateRequestMode, GetBlockTemplateResponse,
+    GetBlockTransaction, GetBlockTrees, GetBlockchainInfoBalance, GetBlockchainInfoResponse,
+    GetDeprecationInfoResponse, GetInfoResponse, GetMiningInfoResponse, GetNetworkInfoResponse,
+    GetPeerInfoResponse, GetRawMempoolResponse, GetRawTransactionResponse,
     GetSubtreesByIndexResponse, GetTreestateResponse, Hash, Input, JoinSplit, MempoolObject,
     Orchard, OrchardAction, OrchardFlags, Output, ScriptPubKey, ScriptSig,
     SendRawTransactionResponse, ShieldedOutput, ShieldedSpend, SubmitBlockErrorResponse,
@@ -136,6 +137,8 @@ fn test_get_blockchain_info() -> Result<(), Box<dyn std::error::Error>> {
 
     let chain = obj.chain();
     let blocks = obj.blocks();
+    let initial_block_download_complete = obj.initial_block_download_complete();
+    assert!(initial_block_download_complete);
     let headers = obj.headers();
     let difficulty = obj.difficulty();
     let verification_progress = obj.verification_progress();
@@ -145,6 +148,8 @@ fn test_get_blockchain_info() -> Result<(), Box<dyn std::error::Error>> {
     let commitments = obj.commitments();
     let best_block_hash = obj.best_block_hash();
     let estimated_height = obj.estimated_height();
+    // Zebra reports the tip height as `estimatedheight` once initial block download completes.
+    assert_eq!(estimated_height, blocks);
     let chain_supply = obj.chain_supply();
     let value_pools = obj.value_pools();
     let nsm_value_balance = obj.nsm_value_balance();
@@ -161,6 +166,7 @@ fn test_get_blockchain_info() -> Result<(), Box<dyn std::error::Error>> {
     let new_obj = GetBlockchainInfoResponse::new(
         chain.clone(),
         blocks,
+        initial_block_download_complete,
         best_block_hash,
         estimated_height,
         chain_supply.clone(),
@@ -202,6 +208,54 @@ fn test_get_address_balance() -> Result<(), Box<dyn std::error::Error>> {
     let new_obj = GetAddressBalanceResponse::new(obj.balance(), obj.received());
 
     assert_eq!(obj, new_obj);
+    assert_eq!(
+        serde_json::to_string(&new_obj)?,
+        r#"{"balance":11290259389,"received":11290259390}"#
+    );
+
+    // Test request and response with `chainInfo: true`
+    let req_with_ci_json =
+        r#"{"addresses":["t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak"],"chainInfo":true}"#;
+    let req_with_ci: GetAddressBalanceRequest = serde_json::from_str(req_with_ci_json)?;
+    assert_eq!(
+        req_with_ci,
+        GetAddressBalanceRequest::new_with_chain_info(
+            vec![String::from("t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak")],
+            true,
+        )
+    );
+    assert_eq!(serde_json::to_string(&req_with_ci)?, req_with_ci_json);
+
+    // The internal bytes are 0x00..=0x1f, so the RPC-order hex on the wire is their reverse.
+    let tip_hash = zebra_chain::block::Hash(std::array::from_fn(|index| index as u8));
+    let wire_hash = "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100";
+    let resp_with_ci_json = format!(
+        r#"{{"balance":11290259389,"received":11290259390,"hash":"{wire_hash}","height":123}}"#
+    );
+    let resp_with_ci: GetAddressBalanceResponse = serde_json::from_str(&resp_with_ci_json)?;
+    assert_eq!(
+        resp_with_ci,
+        GetAddressBalanceResponse::new(11290259389, 11290259390)
+            .with_chain_info(tip_hash, zebra_chain::block::Height(123))
+    );
+    assert_eq!(serde_json::to_string(&resp_with_ci)?, resp_with_ci_json);
+    assert_eq!(resp_with_ci.tip_hash(), Some(tip_hash));
+    assert_eq!(
+        resp_with_ci.tip_height(),
+        Some(zebra_chain::block::Height(123))
+    );
+
+    // Chain info is all or nothing: a response with only one of `hash` and `height` is invalid.
+    let hash_only = format!(r#"{{"balance":1,"received":2,"hash":"{wire_hash}"}}"#);
+    assert!(serde_json::from_str::<GetAddressBalanceResponse>(&hash_only).is_err());
+    let height_only = r#"{"balance":1,"received":2,"height":123}"#;
+    assert!(serde_json::from_str::<GetAddressBalanceResponse>(height_only).is_err());
+
+    // The tip getters must not shadow `std::hash::Hash::hash` in method-call syntax.
+    {
+        use std::hash::Hash;
+        resp_with_ci.hash(&mut std::collections::hash_map::DefaultHasher::new());
+    }
 
     Ok(())
 }
@@ -444,6 +498,23 @@ fn test_responses_without_nsm_value_balance() -> Result<(), Box<dyn std::error::
         panic!("a verbose getblock response is an object");
     };
     assert_eq!(*block.nsm_value_balance(), None);
+
+    Ok(())
+}
+
+/// Responses from older nodes that omit `initial_block_download_complete` deserialize as `false`.
+#[test]
+fn test_get_blockchain_info_without_initial_block_download_complete(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut value: serde_json::Value = serde_json::from_str(GET_BLOCKCHAIN_INFO_RESPONSE)?;
+    value
+        .as_object_mut()
+        .expect("the response is a JSON object")
+        .remove("initial_block_download_complete")
+        .expect("the test vector has `initial_block_download_complete`");
+
+    let info: GetBlockchainInfoResponse = serde_json::from_value(value)?;
+    assert!(!info.initial_block_download_complete());
 
     Ok(())
 }
@@ -978,7 +1049,7 @@ fn test_get_raw_transaction_true() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn test_get_address_tx_ids() -> Result<(), Box<dyn std::error::Error>> {
-    // Test request only (response is trivial)
+    // Default (`chain_info: false`) omits `"chainInfo"` from the serialized JSON.
     let json =
         r#"{"addresses":["t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak"],"start":2931856,"end":2932856}"#;
     let obj = GetAddressTxIdsRequest::new(
@@ -986,8 +1057,76 @@ fn test_get_address_tx_ids() -> Result<(), Box<dyn std::error::Error>> {
         Some(2931856),
         Some(2932856),
     );
+    assert!(!obj.chain_info());
     let new_json = serde_json::to_string(&obj)?;
     assert_eq!(json, new_json);
+
+    let parsed: GetAddressTxIdsRequest = serde_json::from_str(json)?;
+    assert_eq!(parsed, obj);
+
+    let single_json = r#""t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak""#;
+    let single: GetAddressTxIdsRequest = serde_json::from_str(single_json)?;
+    assert!(!single.chain_info());
+    assert_eq!(
+        single,
+        GetAddressTxIdsRequest::new(
+            vec!["t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak".to_string()],
+            None,
+            None,
+        )
+    );
+
+    let false_json = r#"{"addresses":["t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak"],"start":2931856,"end":2932856,"chainInfo":false}"#;
+    let parsed_false: GetAddressTxIdsRequest = serde_json::from_str(false_json)?;
+    assert_eq!(parsed_false, obj);
+
+    let true_json = r#"{"addresses":["t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak"],"start":2931856,"end":2932856,"chainInfo":true}"#;
+    let obj_true = obj.with_chain_info(true);
+    assert!(obj_true.chain_info());
+    assert_eq!(serde_json::to_string(&obj_true)?, true_json);
+    let parsed_true: GetAddressTxIdsRequest = serde_json::from_str(true_json)?;
+    assert_eq!(parsed_true, obj_true);
+
+    Ok(())
+}
+
+#[test]
+fn test_get_address_tx_ids_chain_info_false() -> Result<(), Box<dyn std::error::Error>> {
+    let json = r#"["6ee3e8a86dfeca629aeaf794aacb714db1cf1868bc9fe487de443e6197d8764a"]"#;
+    let obj: GetAddressTxIdsResponse = serde_json::from_str(json)?;
+
+    let GetAddressTxIdsResponse::TxIds(txids) = &obj else {
+        panic!("Expected TxIds variant");
+    };
+
+    assert_eq!(
+        txids,
+        &vec!["6ee3e8a86dfeca629aeaf794aacb714db1cf1868bc9fe487de443e6197d8764a".to_string()]
+    );
+    assert_eq!(serde_json::to_string(&obj)?, json);
+
+    Ok(())
+}
+
+#[test]
+fn test_get_address_tx_ids_chain_info_true() -> Result<(), Box<dyn std::error::Error>> {
+    let json = r#"{"txids":["6ee3e8a86dfeca629aeaf794aacb714db1cf1868bc9fe487de443e6197d8764a"],"hash":"000000000079a1a696c9d2073ec4cd8729d2a59bbb26999263cbaab992e09280","height":3053274}"#;
+    let obj: GetAddressTxIdsResponse = serde_json::from_str(json)?;
+
+    let GetAddressTxIdsResponse::TxIdsAndChainInfo(obj) = &obj else {
+        panic!("Expected TxIdsAndChainInfo variant");
+    };
+
+    let txids = obj.txids().clone();
+    let hash = obj.hash();
+    let height = obj.height();
+
+    let new_obj = GetAddressTxIdsResponseObject::new(txids, hash, height);
+    assert_eq!(obj.clone(), new_obj);
+
+    let serialized = serde_json::to_string(&GetAddressTxIdsResponse::TxIdsAndChainInfo(new_obj))?;
+    assert_eq!(serialized, json);
+
     Ok(())
 }
 

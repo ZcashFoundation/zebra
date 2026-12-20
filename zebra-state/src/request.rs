@@ -1195,6 +1195,21 @@ pub enum Request {
     /// [0]: (crate::error::ReconsiderError)
     ReconsiderBlock(block::Hash),
 
+    // Portions copyright (c) 2026 Zakura Contributors, licensed under the MIT license or the
+    // Apache License, Version 2.0, at your option.
+    // Adapted from zakura-core/zakura#1117 (https://github.com/zakura-core/zakura/pull/1117).
+    /// Prefers the given block over equal-work chain tips in the non-finalized state.
+    ///
+    /// Finalized blocks, known non-tip blocks, invalidated blocks, and lower-work tips succeed
+    /// without changing state. A call on the best tip keeps it ahead of equal-work tips that are
+    /// committed later. The latest call wins; the preference lasts until the preferred tip is
+    /// extended or invalidated, another call replaces it, or the node restarts.
+    ///
+    /// Returns [`Response::Precious`] with the requested hash, or a
+    /// [`PreciousError`](crate::error::PreciousError) if the block was not found or the request
+    /// could not be processed.
+    PreciousBlock(block::Hash),
+
     /// Performs contextual validation of the given block, but does not commit it to the state.
     ///
     /// Returns [`Response::ValidBlockProposal`] when successful.
@@ -1266,6 +1281,7 @@ impl Request {
             Request::KnownBlock(_) => "known_block",
             Request::InvalidateBlock(_) => "invalidate_block",
             Request::ReconsiderBlock(_) => "reconsider_block",
+            Request::PreciousBlock(_) => "precious_block",
             Request::CheckBlockProposalValidity(_) => "check_block_proposal_validity",
             Request::MiningCandidate(_) => "mining_candidate",
         }
@@ -1287,12 +1303,16 @@ impl Request {
 /// [`ReadStateService`](crate::service::ReadStateService).
 pub enum ReadRequest {
     /// Returns [`ReadResponse::UsageInfo(num_bytes: u64)`](ReadResponse::UsageInfo)
-    /// with the current disk space usage in bytes.
+    /// with a cached estimate of the disk space usage in bytes.
     UsageInfo,
 
     /// Returns [`ReadResponse::Tip(Option<(Height, block::Hash)>)`](ReadResponse::Tip)
     /// with the current best chain tip.
     Tip,
+
+    /// Returns [`ReadResponse::Tip(Option<(Height, block::Hash)>)`](ReadResponse::Tip)
+    /// with the finalized tip, ignoring the non-finalized best chain.
+    FinalizedTip,
 
     /// Returns [`ReadResponse::TipPoolValues(Option<(Height, block::Hash, ValueBalance)>)`](ReadResponse::TipPoolValues)
     /// with the pool values of the current best chain tip.
@@ -1365,6 +1385,33 @@ pub enum ReadRequest {
     /// Returns [`crate::BlockReadError`] for incomplete primary data.
     /// Returns `None` for incomplete secondary views.
     RawBlock(HashOrHeight),
+
+    /// Looks up contiguous blocks by height in the finalized state, in ascending order, as their
+    /// raw Zcash consensus serializations, read from the stored header and transaction bytes.
+    ///
+    /// Non-finalized blocks are never returned. The response stops early at the finalized tip.
+    /// If a block body at or below the finalized tip is not stored, the response stops before it,
+    /// or, if it is the block at `start`, the request fails with
+    /// [`BlockReadError::BlockBodyUnavailable`](crate::BlockReadError::BlockBodyUnavailable).
+    /// So a caller that gets fewer than `count` blocks can request the next height to tell the
+    /// finalized tip, an empty response, from a missing body, an error.
+    ///
+    /// Any other block missing at or below the tip is handled the same way, with
+    /// [`BlockReadError::CorruptBlock`](crate::BlockReadError::CorruptBlock). An incomplete
+    /// secondary view instead stops the response before the first block it can't read yet.
+    ///
+    /// The response has at most [`MAX_RAW_BLOCKS_RESULTS`](crate::MAX_RAW_BLOCKS_RESULTS) blocks
+    /// and [`MAX_RAW_BLOCKS_BYTES`](crate::MAX_RAW_BLOCKS_BYTES), whatever `count` is.
+    ///
+    /// Returns
+    ///
+    /// [`ReadResponse::RawBlocks(Vec<(block::Height, SerializedBlock)>)`](ReadResponse::RawBlocks).
+    RawBlocksByHeightRange {
+        /// The height of the first block to read.
+        start: block::Height,
+        /// The maximum number of blocks to return.
+        count: u32,
+    },
 
     /// Looks up a block header by hash or height in the current best chain.
     ///
@@ -1726,13 +1773,15 @@ pub enum ReadRequest {
     /// Looks up the total balance of the post-quantum (PQ) coins locked to the provided PQ
     /// keys, in the best chain.
     ///
-    /// Returns [`ReadResponse::PqKeyBalance`] with the balance and the total received funds.
+    /// Returns [`ReadResponse::PqKeyBalance`] with the balance, the total received funds, and
+    /// the tip of the chain snapshot that was queried.
     PqKeyBalance(HashSet<transparent::PqLock>),
 
     /// Looks up the IDs of the best chain transactions that send to or spend from the
     /// provided PQ keys, in an inclusive height range, returning at most `max_entries` of them.
     ///
-    /// Returns [`ReadResponse::PqKeysTransactionIds`] with the transaction IDs in chain order.
+    /// Returns [`ReadResponse::PqKeysTransactionIds`] with the transaction IDs in chain order,
+    /// and the tip of the chain snapshot that was queried.
     TransactionIdsByPqKeys {
         /// The requested PQ keys.
         keys: HashSet<transparent::PqLock>,
@@ -1748,8 +1797,8 @@ pub enum ReadRequest {
     /// Looks up the unspent PQ coins locked to the provided PQ keys, in the provided height
     /// range, returning at most `max_entries` of them.
     ///
-    /// Returns [`ReadResponse::PqKeyUtxos`] with the coins in chain order, and the IDs of the
-    /// transactions that create them.
+    /// Returns [`ReadResponse::PqKeyUtxos`] with the coins in chain order, the IDs of the
+    /// transactions that create them, and the tip of the chain snapshot that was queried.
     UtxosByPqKeys {
         /// The PQ keys to look up coins for.
         keys: HashSet<transparent::PqLock>,
@@ -1772,6 +1821,16 @@ pub enum ReadRequest {
     ///
     /// Returns [`ReadResponse::BestChainNextMedianTimePast`] when successful.
     BestChainNextMedianTimePast,
+
+    /// Calculates the standard proof-of-work difficulty threshold for the *next* block on the
+    /// best chain, without the wall-clock Testnet minimum-difficulty override.
+    ///
+    /// Returns [`ReadResponse::BestChainNextDifficulty`] with `Some(CompactDifficulty)`, or
+    /// `None` if the state is empty or the tip is at [`block::Height::MAX`].
+    ///
+    /// Returns an error if the headers in the difficulty adjustment window are still incomplete
+    /// after retrying, for example while a secondary database is catching up.
+    BestChainNextDifficulty,
 
     /// Looks up a block hash by height in the current best chain.
     ///
@@ -1869,6 +1928,7 @@ impl ReadRequest {
         match self {
             ReadRequest::UsageInfo => "usage_info",
             ReadRequest::Tip => "tip",
+            ReadRequest::FinalizedTip => "finalized_tip",
             ReadRequest::TipPoolValues => "tip_pool_values",
             ReadRequest::BlockInfo(_) => "block_info",
             ReadRequest::Depth(_) => "depth",
@@ -1876,6 +1936,7 @@ impl ReadRequest {
             ReadRequest::AnyChainBlock(_) => "any_chain_block",
             ReadRequest::BlockAndSize(_) => "block_and_size",
             ReadRequest::RawBlock(_) => "raw_block",
+            ReadRequest::RawBlocksByHeightRange { .. } => "raw_blocks_by_height_range",
             ReadRequest::SpentOutputs(_) => "spent_outputs",
             ReadRequest::BlockHeader(_) => "block_header",
             ReadRequest::Transaction(_) => "transaction",
@@ -1908,6 +1969,7 @@ impl ReadRequest {
                 "best_chain_tip_nullifiers_anchors"
             }
             ReadRequest::BestChainNextMedianTimePast => "best_chain_next_median_time_past",
+            ReadRequest::BestChainNextDifficulty => "best_chain_next_difficulty",
             ReadRequest::BestChainBlockHash(_) => "best_chain_block_hash",
             #[cfg(feature = "indexer")]
             ReadRequest::SpendingTransactionId(_) => "spending_transaction_id",
@@ -1976,6 +2038,7 @@ impl TryFrom<Request> for ReadRequest {
             | Request::CommitContextuallyVerifiedBlock(_)
             | Request::CommitCheckpointVerifiedBlock(_)
             | Request::InvalidateBlock(_)
+            | Request::PreciousBlock(_)
             | Request::ReconsiderBlock(_)
             | Request::MiningCandidate(_) => Err("ReadService does not write blocks"),
 

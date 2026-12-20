@@ -1,6 +1,6 @@
 //! Peer-related errors.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use thiserror::Error;
 
@@ -9,26 +9,51 @@ use zebra_chain::serialization::SerializationError;
 
 use crate::protocol::external::InventoryHash;
 
-/// A wrapper around `Arc<PeerError>` that implements `Error`.
+/// A shared peer connection or request error.
 #[derive(Error, Debug, Clone)]
 #[error(transparent)]
-pub struct SharedPeerError(Arc<TracedError<PeerError>>);
+pub struct SharedPeerError(SharedError);
+
+#[derive(Error, Clone)]
+enum SharedError {
+    #[error(transparent)]
+    Peer(Arc<TracedError<PeerError>>),
+    #[error("peer does not support block discovery")]
+    BlockDiscoveryUnsupported,
+}
+
+impl fmt::Debug for SharedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Peer(error) => fmt::Debug::fmt(error, f),
+            Self::BlockDiscoveryUnsupported => f.write_str("BlockDiscoveryUnsupported"),
+        }
+    }
+}
 
 impl<E> From<E> for SharedPeerError
 where
     PeerError: From<E>,
 {
     fn from(source: E) -> Self {
-        Self(Arc::new(TracedError::from(PeerError::from(source))))
+        let error = TracedError::from(PeerError::from(source));
+        Self(SharedError::Peer(Arc::new(error)))
     }
 }
 
 impl SharedPeerError {
-    /// Returns a debug-formatted string describing the inner [`PeerError`].
+    pub(crate) const BLOCK_DISCOVERY_UNSUPPORTED: Self =
+        Self(SharedError::BlockDiscoveryUnsupported);
+
+    pub(crate) fn is_block_discovery_unsupported(&self) -> bool {
+        matches!(self.0, SharedError::BlockDiscoveryUnsupported)
+    }
+
+    /// Returns a debug-formatted string describing the underlying error.
     ///
     /// Unfortunately, [`TracedError`] makes it impossible to get a reference to the original error.
     pub fn inner_debug(&self) -> String {
-        format!("{:?}", self.0.as_ref())
+        format!("{:?}", self.0)
     }
 }
 

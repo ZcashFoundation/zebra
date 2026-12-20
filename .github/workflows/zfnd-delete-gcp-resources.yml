@@ -19,13 +19,10 @@ env:
   # Delete all resources created before $DELETE_INSTANCE_DAYS days ago.
   # We keep this short to reduce CPU, RAM, and storage costs.
   DELETE_INSTANCE_DAYS: 3
-  # Instances labelled `long-test=true` get a longer retention instead: their jobs
-  # are allowed to run for up to 5 days (`is_long_test` grants a 7200-minute timeout
-  # in zfnd-deploy-integration-tests-gcp.yml), so the default threshold would delete
-  # a VM and its state disk mid-test, days into a sync. One day past the timeout - and
-  # because the cutoff is truncated to a date and the cron runs at 0700 UTC, the actual
-  # deletion lands 6 to 7 days after creation. So an instance the workflow failed to
-  # tear down survives three days longer than it would under the default tier.
+  # Instances labelled `long-test=true` get a longer retention instead: they run in
+  # zfnd-deploy-long-test-gcp.yml across chained wait slices (up to 75h, with
+  # `--max-run-duration=4d`), so the default threshold would delete a VM and its state
+  # disk mid-test. This acts as a safety-net fallback if `delete-instance` fails.
   DELETE_LONG_TEST_INSTANCE_DAYS: 6
   # Delete all other resources created before $DELETE_AGE_DAYS days ago.
   # We keep this short to reduce storage costs.
@@ -38,9 +35,34 @@ permissions:
   contents: read
 
 jobs:
+  # Environment-scoped variables are only visible after the environment is
+  # applied, so the GCP check has to run in a step rather than a job-level `if`.
+  check-gcp:
+    name: Check GCP configuration
+    if: github.repository_owner == 'ZcashFoundation'
+    runs-on: ubuntu-26.04
+    environment: dev
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - name: Check for GCP credentials
+        id: check
+        env:
+          GCP_WIF: ${{ vars.GCP_WIF }}
+        run: |
+          if [[ -z "${GCP_WIF}" ]]; then
+            echo "::notice::GCP_WIF is not configured; skipping resource cleanup."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
   delete-resources:
     name: Delete old GCP resources
-    if: github.repository == 'ZcashFoundation/zebra'
+    # Runs for any ZcashFoundation repository with GCP configured, so private
+    # repositories that run stateful tests can clean up their own resources.
+    needs: check-gcp
+    if: needs.check-gcp.outputs.configured == 'true'
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -95,21 +117,3 @@ jobs:
       - name: Delete old cache images
         run: |
           ./.github/workflows/scripts/gcp-delete-old-cache-images.sh
-
-  delete-resources-success:
-    name: Delete GCP resources success
-    runs-on: ubuntu-26.04
-    # Only run when the repository-scoped cleanup jobs were eligible to execute
-    if: >-
-      ${{
-        always() &&
-        github.repository == 'ZcashFoundation/zebra'
-      }}
-    needs:
-      - delete-resources
-    timeout-minutes: 1
-    steps:
-      - name: Decide whether the needed jobs succeeded or failed
-        uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
-        with:
-          jobs: ${{ toJSON(needs) }}

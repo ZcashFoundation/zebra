@@ -18,9 +18,8 @@ use crate::{
     peer::{self, ClientTestHarness, LoadTrackedClient, MinimumPeerVersion},
     peer_set::{
         crawler_services,
-        initialize::crawl_and_dial,
+        initialize::{crawl_and_dial, InitialConnections},
         set::{tests::PeerSetBuilder, MorePeers},
-        ActiveConnectionCounter,
     },
     BoxError, Config, NetworkService, PeerSocketAddr, Request, Response,
 };
@@ -197,7 +196,7 @@ async fn check_background_owner(crawler_only: bool) {
             address_service,
             peer::Connector::new(handshake),
             peerset_tx,
-            ActiveConnectionCounter::new_counter(),
+            InitialConnections::empty(),
             address_updater,
         ));
         let crawler_observer = crawler.abort_handle();

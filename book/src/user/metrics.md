@@ -106,6 +106,10 @@ histograms are exported as Prometheus histograms, with `_bucket` series that can
 aggregated across nodes:
 
 - `rpc.request.duration_seconds`
+- `rpc.request.size_bytes`
+- `rpc.response.size_bytes`
+- `rpc.batch.size`
+- `indexer.grpc.request.duration_seconds`
 - `zcash.net.peer.handshake.duration_seconds`
 - every histogram in [Performance timing](#performance-timing)
 
@@ -258,6 +262,26 @@ one total per minute, and each gauge's latest value once a minute.
 | `state.memory.backup.restored.block.count` | gauge | Blocks restored from the non-finalized backup at startup |
 | `state.memory.backup.restore.duration_seconds` | gauge | How long restoring the non-finalized backup took at startup |
 
+## RPC and indexer metrics
+
+In addition to `rpc.requests.total`, `rpc.request.duration_seconds`, `rpc.active_requests`,
+`rpc.errors.total`, and the mining metrics in [Performance timing](#performance-timing),
+Zebra exports JSON-RPC HTTP rejection, payload, and batch metrics and indexer gRPC metrics
+when the corresponding server is enabled:
+
+| Metric | Type | Unit | Labels | Description |
+|---|---|---|---|---|
+| `rpc.requests.rejected.total` | counter | count | | JSON-RPC HTTP requests rejected with HTTP 429 because the concurrent request limit was reached. |
+| `rpc.request.size_bytes` | histogram | bytes | | Body size of each JSON-RPC HTTP request answered with HTTP 200, in bytes. A batch is one request. |
+| `rpc.response.size_bytes` | histogram | bytes | | Body size of each JSON-RPC HTTP 200 response, in bytes. A batch gets one response. |
+| `rpc.batch.size` | histogram | count | | JSON-RPC calls (including notifications) in each non-empty batch request answered with HTTP 200. |
+| `indexer.grpc.request.duration_seconds` | histogram | seconds | `method` | Time taken to handle an indexer gRPC unary call (`GetBlock`) or open a server stream (`ChainTipChange`, `NonFinalizedStateChange`, `MempoolChange`, `GetBlockRange`), including calls that are cancelled or time out after their request has arrived. |
+| `indexer.grpc.streams.active` | gauge | count | `method` | Open indexer gRPC server streams, by `method`. |
+
+For server-streaming indexer methods (`ChainTipChange`, `NonFinalizedStateChange`,
+`MempoolChange`, and `GetBlockRange`), `indexer.grpc.request.duration_seconds` measures how long
+opening the stream took, not the lifetime of the stream.
+
 ## Network metric aggregation
 
 Connection state, request, response, message, and byte metrics are aggregated across
@@ -298,6 +322,6 @@ a `seed` label counts the addresses from the peer cache.
 The `seed` label of `zcash.net.peers.initial` names an entry from
 `network.initial_mainnet_peers` or `network.initial_testnet_peers` only when it
 is one of the default DNS seeders that Zebra ships, such as
-`dnsseed.z.cash:8233`. Every other entry, including a custom host name or an IP
+`mainnet.zodl.com:8233`. Every other entry, including a custom host name or an IP
 address and port, has the value `custom`, so private peer addresses don't reach
 metrics in Prometheus or [Sentry](tracing.md#sentry-production-monitoring).

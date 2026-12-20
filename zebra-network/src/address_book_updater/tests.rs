@@ -15,7 +15,7 @@ use crate::{
     constants::{DEFAULT_MAX_CONNS_PER_IP, MAX_PEER_MISBEHAVIOR_SCORE},
     protocol::types::PeerServices,
     types::MetaAddr,
-    AddressBook,
+    AddressBook, AddressBookPeers,
 };
 
 /// The number of candidate peers used in the concurrency test.
@@ -35,7 +35,7 @@ async fn address_book_service_serves_all_request_variants() {
     );
 
     let (
-        _address_book,
+        address_book,
         _bans_receiver,
         _change_sender,
         address_book_service,
@@ -94,32 +94,27 @@ async fn address_book_service_serves_all_request_variants() {
         "all gossiped peers should be ready for a connection attempt: {response:?}",
     );
 
-    // Recently gossiped peers are cacheable.
+    // Gossip makes a peer a candidate, but only a direct response makes it cacheable.
     let response = address_book_service
         .clone()
         .oneshot(AddressBookRequest::CacheablePeers)
         .await
         .expect("service should be running");
     match response {
-        AddressBookResponse::Peers(peers) => assert_eq!(peers.len(), 3),
+        AddressBookResponse::CacheablePeers { peers, .. } => assert!(peers.is_empty()),
         other => panic!("unexpected response variant: {other:?}"),
     }
 
-    // Gossiped peers have never responded, so they are not recently live.
-    let response = address_book_service
-        .clone()
-        .oneshot(AddressBookRequest::RecentlyLivePeers)
-        .await
-        .expect("service should be running");
-    match response {
-        AddressBookResponse::Peers(peers) => assert_eq!(peers, vec![]),
-        other => panic!("unexpected response variant: {other:?}"),
-    }
+    assert!(address_book
+        .lock()
+        .unwrap()
+        .recently_live_peers(chrono::Utc::now())
+        .is_empty());
 
     // A `NextReconnectPeer` request returns one of the gossiped peers.
     let response = address_book_service
         .clone()
-        .oneshot(AddressBookRequest::NextReconnectPeer)
+        .oneshot(AddressBookRequest::NextReconnectPeer(Default::default()))
         .await
         .expect("service should be running");
     match response {
@@ -178,7 +173,7 @@ async fn concurrent_next_reconnect_peer_requests_return_distinct_peers() {
     let requests = (0..TEST_PEER_COUNT).map(|_| {
         address_book_service
             .clone()
-            .oneshot(AddressBookRequest::NextReconnectPeer)
+            .oneshot(AddressBookRequest::NextReconnectPeer(Default::default()))
     });
 
     let responses = future::join_all(requests).await;

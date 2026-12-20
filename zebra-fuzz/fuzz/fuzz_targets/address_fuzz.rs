@@ -10,14 +10,20 @@
 //!     `z_validate_address`, `z_listunifiedreceivers`) actually uses. Note
 //!     that `primitives::Address` does **not** implement `FromStr` directly
 //!     — parse goes through `zcash_address::ZcashAddress` → `convert::<_>`.
-//!   * `zcash_address::ZcashAddress::try_from_encoded(s)` — the upstream
-//!     library, used here as the "ground truth" parser.
+//!   * `zebra_rpc::methods::parse_zcash_address(s)` — the parser the RPC
+//!     layer calls for untrusted strings. It is `zcash_address`'s parser,
+//!     except that it never Base58-decodes a long string.
+//!
+//! The target does not call `ZcashAddress::from_str` or `try_from_encoded` on
+//! the fuzz input: they Base58-decode strings of any length, which takes
+//! quadratic time, so a long input is a timeout that no RPC can reach
+//! (GHSA-7vxv-9632-vrcj). A slow input found here is a finding in the bounded
+//! parser.
 //!
 //! Oracle 1: any panic from any of the three calls is a finding.
-//! Oracle 2 (divergence): if `zcash_address::ZcashAddress::try_from_encoded`
-//! returns `Ok(_)` (upstream accepted the encoding) but
-//! `primitives::Address::convert` panics, that's a clear divergence — the
-//! production caller then trusts the upstream parse and proceeds.
+//! Oracle 2 (divergence): if `parse_zcash_address` returns `Ok(_)` (the
+//! encoding was accepted) but `primitives::Address::convert` panics, that's a
+//! clear divergence — the production caller then trusts the parse and proceeds.
 //!
 //! No `assert_eq!` on parse outcomes: the three parsers have different
 //! return shapes (one is a FromStr Result with SerializationError, one is
@@ -29,15 +35,18 @@ use std::panic;
 use std::str::FromStr;
 
 use zcash_address::ZcashAddress;
+use zebra_chain::parameters::Network;
 use zebra_chain::primitives::Address as ZebraAddress;
 use zebra_chain::serialization::{ZcashDeserialize, ZcashSerialize};
 use zebra_chain::transparent::Address as TransparentAddress;
+use zebra_rpc::methods::{parse_zcash_address, validate_address, z_validate_address};
 
 fuzz_target!(|data: &[u8]| {
     // Address strings are textual; non-UTF-8 byte streams are rejected by
     // every parser at the encoding boundary, so we early-return rather than
     // burn cycles re-discovering that. We do NOT cap the length here — the
-    // parsers must not panic on a 1 MiB string either.
+    // parsers must not panic on a 1 MiB string either, and they must reject
+    // it without Base58-decoding it.
     let Ok(s) = std::str::from_utf8(data) else {
         return;
     };
@@ -62,19 +71,17 @@ fuzz_target!(|data: &[u8]| {
 
     // ─────────────────────────────────────────────────────────────────
     // Parser 3 (run before parser 2 so we can use its result for the
-    // divergence oracle): zcash_address::ZcashAddress::try_from_encoded.
+    // divergence oracle): zebra_rpc::methods::parse_zcash_address.
     //
-    // This is the upstream library's parse entrypoint and the exact
-    // function that `validate_address.rs:48` and `z_validate_address.rs:85`
-    // call (via `raw_address.parse::<ZcashAddress>()`, which delegates to
-    // `try_from_encoded` under the hood). Any panic here is an upstream
-    // bug, but we still want the fuzzer to surface it because Zebra would
-    // be the affected node.
+    // This is the exact function that `validate_address`,
+    // `z_validate_address`, `z_converttex` and `generatetoaddress` call. It
+    // delegates to the upstream `ZcashAddress` parser for short strings, and
+    // to the upstream Unified Address decoder for long ones. A panic in
+    // either is an upstream bug, but we still want the fuzzer to surface it
+    // because Zebra would be the affected node.
     // ─────────────────────────────────────────────────────────────────
     let zcash_addr_outcome: Result<Result<ZcashAddress, _>, _> =
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            ZcashAddress::try_from_encoded(s)
-        }));
+        panic::catch_unwind(panic::AssertUnwindSafe(|| parse_zcash_address(s)));
 
     // Surface a panic in upstream parse explicitly. We don't `panic!` here
     // because libfuzzer already records the inner unwind via the
@@ -86,7 +93,7 @@ fuzz_target!(|data: &[u8]| {
     //
     // Production path lives in `zebra-rpc/src/methods/types/{validate_address,
     // z_validate_address}.rs`. The pattern is:
-    //   raw_address.parse::<ZcashAddress>()?.convert::<primitives::Address>()
+    //   parse_zcash_address(&raw_address)?.convert::<primitives::Address>()
     //
     // The `convert` path can land in `try_from_unified` → iterate receivers
     // → `try_from_sapling(...)` and a downstream `.expect(...)` if the
@@ -98,12 +105,17 @@ fuzz_target!(|data: &[u8]| {
     // above) so the panic-catching boundary is clean.
     // ─────────────────────────────────────────────────────────────────
     let convert_outcome =
-        panic::catch_unwind(panic::AssertUnwindSafe(
-            || match ZcashAddress::try_from_encoded(s) {
-                Ok(addr) => Some(addr.convert::<ZebraAddress>().is_ok()),
-                Err(_) => None,
-            },
-        ));
+        panic::catch_unwind(panic::AssertUnwindSafe(|| match parse_zcash_address(s) {
+            Ok(addr) => Some(addr.convert::<ZebraAddress>().is_ok()),
+            Err(_) => None,
+        }));
+
+    // The RPC entry points themselves: the same parse and convert, then the
+    // network checks and the response. Neither returns an error.
+    let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        let _ = validate_address(Network::Mainnet, s.to_string());
+        let _ = z_validate_address(Network::Mainnet, s.to_string());
+    }));
 
     // ─────────────────────────────────────────────────────────────────
     // Divergence oracle: upstream said "valid encoding" but our convert
@@ -179,16 +191,16 @@ fuzz_target!(|data: &[u8]| {
     // Parser 5: ZcashAddress encode round-trip.
     //
     // `ZcashAddress::encode()` is the production "canonicalize" path
-    // used by RPC responses. Round-trip via try_from_encoded must yield
+    // used by RPC responses. Round-trip via parse_zcash_address must yield
     // an equal ZcashAddress (the type implements Eq + PartialEq).
     // ─────────────────────────────────────────────────────────────────
     let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        if let Ok(za) = ZcashAddress::try_from_encoded(s) {
+        if let Ok(za) = parse_zcash_address(s) {
             let canon = za.encode();
-            if let Ok(za2) = ZcashAddress::try_from_encoded(&canon) {
+            if let Ok(za2) = parse_zcash_address(&canon) {
                 assert_eq!(
                     za, za2,
-                    "Parser-5 round-trip: encode→try_from_encoded != orig"
+                    "Parser-5 round-trip: encode→parse_zcash_address != orig"
                 );
             }
         }
@@ -196,7 +208,7 @@ fuzz_target!(|data: &[u8]| {
 
     if upstream_parse_ok && convert_outcome.is_err() {
         eprintln!(
-            "DIVERGENCE: zcash_address parsed OK, primitives::Address::convert panicked (input len = {})",
+            "DIVERGENCE: parse_zcash_address parsed OK, primitives::Address::convert panicked (input len = {})",
             s.len()
         );
         // Re-trigger the panic so libfuzzer records this input as a crash.

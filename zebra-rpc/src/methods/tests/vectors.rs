@@ -22,7 +22,6 @@ use zebra_chain::{
     block_info::BlockInfo,
     chain_sync_status::MockSyncStatus,
     chain_tip::{mock::MockChainTip, NoChainTip},
-    history_tree::HistoryTree,
     parameters::{
         subsidy::FundingStreamReceiver,
         test_networks,
@@ -90,20 +89,11 @@ async fn rpc_getinfo() {
 
     // Make the mock service respond with
     let response_handler = read_state
-        .expect_request(zebra_state::ReadRequest::ChainInfo)
+        .expect_request(zebra_state::ReadRequest::BestChainNextDifficulty)
         .await;
-    response_handler.respond(zebra_state::ReadResponse::ChainInfo(
-        GetBlockTemplateChainInfo {
-            tip_hash: Mainnet.genesis_hash(),
-            tip_height: Height::MIN,
-            chain_history_root: HistoryTree::default().hash(),
-            expected_difficulty: Default::default(),
-            cur_time: zebra_chain::serialization::DateTime32::now(),
-            min_time: zebra_chain::serialization::DateTime32::now(),
-            max_time: zebra_chain::serialization::DateTime32::now(),
-            chain_value_pools: Default::default(),
-        },
-    ));
+    response_handler.respond(zebra_state::ReadResponse::BestChainNextDifficulty(Some(
+        Default::default(),
+    )));
 
     let get_info = getinfo_future
         .await
@@ -124,6 +114,58 @@ async fn rpc_getinfo() {
     // The queue task should continue without errors or panics
     let rpc_tx_queue_task_result = rpc_tx_queue.now_or_never();
     assert!(rpc_tx_queue_task_result.is_none());
+}
+
+/// `getinfo` and `getblockchaininfo` report a failed difficulty read instead of a made-up value.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_info_methods_return_difficulty_errors() {
+    let _init_guard = zebra_test::init();
+
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(MockService::build().for_unit_tests::<_, _, BoxError>(), 1),
+        Buffer::new(MockService::build().for_unit_tests::<_, _, BoxError>(), 1),
+        Buffer::new(read_state.clone(), 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let info = tokio::spawn({
+        let rpc = rpc.clone();
+        async move { rpc.get_info().await }
+    });
+    read_state
+        .expect_request(ReadRequest::BestChainNextDifficulty)
+        .await
+        .respond_error("headers are incomplete".into());
+    let error = info.await.unwrap().expect_err("the read failed");
+    assert!(error.message().contains("headers are incomplete"));
+
+    let info = tokio::spawn(async move { rpc.get_blockchain_info().await });
+    read_state
+        .expect_request(ReadRequest::UsageInfo)
+        .await
+        .respond(ReadResponse::UsageInfo(0));
+    read_state
+        .expect_request(ReadRequest::TipPoolValues)
+        .await
+        .respond_error("no tip".into());
+    read_state
+        .expect_request(ReadRequest::BestChainNextDifficulty)
+        .await
+        .respond_error("headers are incomplete".into());
+    let error = info.await.unwrap().expect_err("the read failed");
+    assert!(error.message().contains("headers are incomplete"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1910,11 +1952,11 @@ async fn rpc_getaddresstxids_invalid_arguments() {
 
     // call the method with an invalid address string
     let rpc_rsp = rpc
-        .get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses: vec!["t1invalidaddress".to_owned()],
-            start: Some(1),
-            end: Some(2),
-        })
+        .get_address_tx_ids(GetAddressTxIdsRequest::new(
+            vec!["t1invalidaddress".to_owned()],
+            Some(1),
+            Some(2),
+        ))
         .await
         .unwrap_err();
 
@@ -1930,11 +1972,7 @@ async fn rpc_getaddresstxids_invalid_arguments() {
     let start: Option<u32> = Some(2);
     let end: Option<u32> = Some(1);
     let error = rpc
-        .get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses: addresses.clone(),
-            start,
-            end,
-        })
+        .get_address_tx_ids(GetAddressTxIdsRequest::new(addresses.clone(), start, end))
         .await
         .unwrap_err();
     assert_eq!(
@@ -2100,13 +2138,13 @@ async fn rpc_getaddresstxids_response_with(
     // call the method with valid arguments
     let addresses = vec![address.to_string()];
     let response = rpc
-        .get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses,
-            start,
-            end,
-        })
+        .get_address_tx_ids(GetAddressTxIdsRequest::new(addresses, start, end))
         .await
         .expect("arguments are valid so no error can happen here");
+
+    let GetAddressTxIdsResponse::TxIds(response) = response else {
+        panic!("expected GetAddressTxIdsResponse::TxIds variant");
+    };
 
     // One founders reward output per coinbase transactions, no other transactions.
     assert_eq!(response.len(), expected_response_len);
@@ -2175,11 +2213,11 @@ async fn getaddresstxids_single_equals_object_full_range() {
     let addr_str = address.to_string();
 
     let object_response = rpc
-        .get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses: vec![addr_str.clone()],
-            start: None,
-            end: None,
-        })
+        .get_address_tx_ids(GetAddressTxIdsRequest::new(
+            vec![addr_str.clone()],
+            None,
+            None,
+        ))
         .await
         .expect("Object variant should succeed");
 
@@ -2455,11 +2493,11 @@ async fn rpc_address_queries_are_capped() {
     let addresses = vec!["t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd".to_string()];
     let invalid_params = i32::from(server::error::LegacyCode::InvalidParameter);
     let tx_ids = |end| {
-        rpc.get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses: addresses.clone(),
-            start: Some(1),
-            end: Some(end),
-        })
+        rpc.get_address_tx_ids(GetAddressTxIdsRequest::new(
+            addresses.clone(),
+            Some(1),
+            Some(end),
+        ))
     };
     let utxos = |max_entries| {
         rpc.get_address_utxos(
@@ -2467,7 +2505,10 @@ async fn rpc_address_queries_are_capped() {
         )
     };
 
-    assert_eq!(tx_ids(3).await.expect("at the cap").len(), 3);
+    let GetAddressTxIdsResponse::TxIds(at_cap) = tx_ids(3).await.expect("at the cap") else {
+        panic!("expected GetAddressTxIdsResponse::TxIds variant");
+    };
+    assert_eq!(at_cap.len(), 3);
     assert_eq!(tx_ids(4).await.unwrap_err().code(), invalid_params);
 
     assert!(utxos(3).await.is_ok());
@@ -5572,12 +5613,6 @@ async fn rpc_getdifficulty() {
     // nu5 block hash
     let fake_tip_hash =
         Hash::from_hex("0000000000d723156d9b65ffcf4984da7a19675ed7e2f06d9e5d5188af087bf8").unwrap();
-    //  nu5 block time + 1
-    let fake_min_time = DateTime32::from(1654008606);
-    // nu5 block time + 12
-    let fake_cur_time = DateTime32::from(1654008617);
-    // nu5 block time + 123
-    let fake_max_time = DateTime32::from(1654008728);
 
     let (mock_tip, mock_tip_sender) = MockChainTip::new();
     mock_tip_sender.send_best_tip_height(fake_tip_height);
@@ -5603,24 +5638,15 @@ async fn rpc_getdifficulty() {
         None,
     );
 
-    // Fake the ChainInfo response: smallest numeric difficulty
+    // Fake the BestChainNextDifficulty response: smallest numeric difficulty
     // (this is invalid on mainnet and testnet under the consensus rules)
     let fake_difficulty = CompactDifficulty::from(ExpandedDifficulty::from(U256::MAX));
     let mut read_state1 = read_state.clone();
     let mock_read_state_request_handler = async move {
         read_state1
-            .expect_request_that(|req| matches!(req, ReadRequest::ChainInfo))
+            .expect_request_that(|req| matches!(req, ReadRequest::BestChainNextDifficulty))
             .await
-            .respond(ReadResponse::ChainInfo(GetBlockTemplateChainInfo {
-                expected_difficulty: fake_difficulty,
-                tip_height: fake_tip_height,
-                tip_hash: fake_tip_hash,
-                cur_time: fake_cur_time,
-                min_time: fake_min_time,
-                max_time: fake_max_time,
-                chain_history_root: fake_history_tree(&Mainnet).hash(),
-                chain_value_pools: Default::default(),
-            }));
+            .respond(ReadResponse::BestChainNextDifficulty(Some(fake_difficulty)));
     };
 
     let get_difficulty_fut = rpc.get_difficulty();
@@ -5630,24 +5656,15 @@ async fn rpc_getdifficulty() {
     // of accuracy in our unit tests. (Most clients will hide more than 2-3.)
     assert_eq!(format!("{:.9}", get_difficulty.unwrap()), "0.000122072");
 
-    // Fake the ChainInfo response: difficulty limit - smallest valid difficulty
+    // Fake the BestChainNextDifficulty response: difficulty limit - smallest valid difficulty
     let pow_limit = Mainnet.target_difficulty_limit();
     let fake_difficulty = pow_limit.into();
     let mut read_state2 = read_state.clone();
     let mock_read_state_request_handler = async move {
         read_state2
-            .expect_request_that(|req| matches!(req, ReadRequest::ChainInfo))
+            .expect_request_that(|req| matches!(req, ReadRequest::BestChainNextDifficulty))
             .await
-            .respond(ReadResponse::ChainInfo(GetBlockTemplateChainInfo {
-                expected_difficulty: fake_difficulty,
-                tip_height: fake_tip_height,
-                tip_hash: fake_tip_hash,
-                cur_time: fake_cur_time,
-                min_time: fake_min_time,
-                max_time: fake_max_time,
-                chain_history_root: fake_history_tree(&Mainnet).hash(),
-                chain_value_pools: Default::default(),
-            }));
+            .respond(ReadResponse::BestChainNextDifficulty(Some(fake_difficulty)));
     };
 
     let get_difficulty_fut = rpc.get_difficulty();
@@ -5655,23 +5672,16 @@ async fn rpc_getdifficulty() {
 
     assert_eq!(format!("{:.5}", get_difficulty.unwrap()), "1.00000");
 
-    // Fake the ChainInfo response: fractional difficulty
+    // Fake the BestChainNextDifficulty response: fractional difficulty
     let fake_difficulty = pow_limit * 2 / 3;
     let mut read_state3 = read_state.clone();
     let mock_read_state_request_handler = async move {
         read_state3
-            .expect_request_that(|req| matches!(req, ReadRequest::ChainInfo))
+            .expect_request_that(|req| matches!(req, ReadRequest::BestChainNextDifficulty))
             .await
-            .respond(ReadResponse::ChainInfo(GetBlockTemplateChainInfo {
-                expected_difficulty: fake_difficulty.into(),
-                tip_height: fake_tip_height,
-                tip_hash: fake_tip_hash,
-                cur_time: fake_cur_time,
-                min_time: fake_min_time,
-                max_time: fake_max_time,
-                chain_history_root: fake_history_tree(&Mainnet).hash(),
-                chain_value_pools: Default::default(),
-            }));
+            .respond(ReadResponse::BestChainNextDifficulty(Some(
+                fake_difficulty.into(),
+            )));
     };
 
     let get_difficulty_fut = rpc.get_difficulty();
@@ -5679,23 +5689,16 @@ async fn rpc_getdifficulty() {
 
     assert_eq!(format!("{:.5}", get_difficulty.unwrap()), "1.50000");
 
-    // Fake the ChainInfo response: large integer difficulty
+    // Fake the BestChainNextDifficulty response: large integer difficulty
     let fake_difficulty = pow_limit / 4096;
     let mut read_state4 = read_state.clone();
     let mock_read_state_request_handler = async move {
         read_state4
-            .expect_request_that(|req| matches!(req, ReadRequest::ChainInfo))
+            .expect_request_that(|req| matches!(req, ReadRequest::BestChainNextDifficulty))
             .await
-            .respond(ReadResponse::ChainInfo(GetBlockTemplateChainInfo {
-                expected_difficulty: fake_difficulty.into(),
-                tip_height: fake_tip_height,
-                tip_hash: fake_tip_hash,
-                cur_time: fake_cur_time,
-                min_time: fake_min_time,
-                max_time: fake_max_time,
-                chain_history_root: fake_history_tree(&Mainnet).hash(),
-                chain_value_pools: Default::default(),
-            }));
+            .respond(ReadResponse::BestChainNextDifficulty(Some(
+                fake_difficulty.into(),
+            )));
     };
 
     let get_difficulty_fut = rpc.get_difficulty();
@@ -7560,4 +7563,169 @@ async fn send_raw_transaction_rejects_trailing_bytes() {
     }
 
     assert!(rpc_tx_queue.now_or_never().is_none());
+}
+
+/// `preciousblock` reports an unknown block with code -5, as `bitcoind` does, and other state
+/// errors with code -1.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_preciousblock_error_codes() {
+    let _init_guard = zebra_test::init();
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _rpc_tx_queue) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        Default::default(),
+        "0.0.1",
+        "RPC test",
+        Buffer::new(mempool, 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state, 1),
+        MockService::build().for_unit_tests(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    let hash = block::Hash([1; 32]);
+    for (error, code) in [
+        (zebra_state::PreciousError::MissingBlock(hash), -5),
+        (zebra_state::PreciousError::PreciousRequestDropped, -1),
+    ] {
+        let rpc = rpc.clone();
+        let call = tokio::spawn(async move { rpc.precious_block(hash.to_string()).await });
+
+        state
+            .expect_request(zebra_state::Request::PreciousBlock(hash))
+            .await
+            .respond_error(error.into());
+
+        let error = call
+            .await
+            .expect("preciousblock doesn't panic")
+            .expect_err("the state returned an error");
+        assert_eq!(error.code(), ErrorCode::ServerError(code).code());
+    }
+}
+
+/// Regression test for #12642: `getblockchaininfo` and `getdifficulty` work against a
+/// `ReadOnlySecondary` `ReadStateService` (reporting flushed SST `size_on_disk` after catch-up
+/// and difficulty without `ReadRequest::ChainInfo`) as well as an empty state (`difficulty == 1.0`
+/// for `getblockchaininfo` and error for `getdifficulty`).
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getblockchaininfo_on_read_only_secondary() {
+    let _init_guard = zebra_test::init();
+
+    let cache_dir = tempfile::tempdir().expect("temporary directory is writable");
+    let config = zebra_state::Config {
+        cache_dir: cache_dir.path().to_path_buf(),
+        ephemeral: false,
+        ..zebra_state::Config::default()
+    };
+
+    // Open a persistent primary state and wait for the version file before opening the secondary.
+    let mut primary = zebra_state::FinalizedState::new(&config, &Mainnet)
+        .expect("opening persistent primary state succeeds");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while zebra_state::state_database_format_version_on_disk(&config, &Mainnet)
+            .expect("reading version file succeeds")
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the version file is written");
+
+    // Open the read-only secondary while the primary is still empty.
+    let (secondary_read_state, secondary_db, _non_finalized_sender) =
+        zebra_state::init_read_only(config.clone(), &Mainnet)
+            .expect("opening read-only secondary succeeds");
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = RpcImpl::new(
+        Mainnet,
+        Default::default(),
+        false,
+        "0.0.1",
+        "RPC test",
+        Buffer::new(MockService::build().for_unit_tests::<_, _, BoxError>(), 1),
+        Buffer::new(MockService::build().for_unit_tests::<_, _, BoxError>(), 1),
+        secondary_read_state,
+        Buffer::new(MockService::build().for_unit_tests::<_, _, BoxError>(), 1),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+
+    // Empty state: `getblockchaininfo` returns `difficulty == 1.0` and `size_on_disk == 0`,
+    // while `getdifficulty` returns an error.
+    let empty_info = rpc
+        .get_blockchain_info()
+        .await
+        .expect("getblockchaininfo succeeds on empty state");
+    assert_eq!(empty_info.size_on_disk, 0);
+    assert_eq!(empty_info.difficulty, 1.0);
+    assert!(
+        rpc.get_difficulty().await.is_err(),
+        "getdifficulty must error when the state has no blocks"
+    );
+
+    // Commit blocks to the primary and flush SST files to disk.
+    let blocks: Vec<Arc<Block>> = zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS
+        .range(0..=10)
+        .map(|(_, bytes)| bytes.zcash_deserialize_into().unwrap())
+        .collect();
+    let expected_tip_hash = blocks.last().unwrap().hash();
+    for block in blocks {
+        primary
+            .commit_finalized_direct(block.into(), None, "test")
+            .expect("test block commits to primary");
+    }
+    for cf_name in ["hash_by_height", "block_header_by_height", "tx_by_loc"] {
+        let cf = primary
+            .db
+            .db()
+            .cf_handle(cf_name)
+            .expect("committed block column family exists");
+        primary
+            .db
+            .db()
+            .flush_cf(&cf)
+            .expect("primary column family flush succeeds");
+    }
+
+    secondary_db
+        .spawn_try_catch_up_with_primary()
+        .await
+        .expect("secondary catch-up succeeds");
+
+    let info = rpc
+        .get_blockchain_info()
+        .await
+        .expect("getblockchaininfo succeeds on read-only secondary");
+    assert!(info.size_on_disk > 0, "flushed SST size must be non-zero");
+    assert_eq!(
+        (
+            info.blocks,
+            info.best_block_hash,
+            info.size_on_disk,
+            info.difficulty
+        ),
+        (Height(10), expected_tip_hash, secondary_db.size(), 1.0),
+    );
+
+    let difficulty = rpc
+        .get_difficulty()
+        .await
+        .expect("getdifficulty succeeds on read-only secondary");
+    assert_eq!(difficulty, 1.0);
 }

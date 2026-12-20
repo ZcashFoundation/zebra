@@ -34,6 +34,13 @@ const P2PKH_STANDARD_INPUT_SIZE: usize = 150;
 /// in bytes.
 const NU8_P2PKH_STANDARD_INPUT_SIZE: usize = 160;
 
+/// The number of post-quantum (PQ) input bytes that count as much as one legacy transparent
+/// input byte in the ZIP-317 fee calculation from Revision 3 (NU8): a logical action is 160
+/// legacy input bytes or 800 PQ input bytes ([ZIP-273]).
+///
+/// [ZIP-273]: https://zips.z.cash/zip-0273#fees
+const NU8_LEGACY_INPUT_BYTE_WEIGHT: usize = 5;
+
 /// The standard size of p2pkh outputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
 
@@ -152,8 +159,9 @@ pub fn conventional_fee_weight_ratio(
 }
 
 /// Returns the conventional actions for `transaction`, `max(logical_actions, GRACE_ACTIONS)`,
-/// as defined by [ZIP-317].
+/// as defined by [ZIP-317], with the post-quantum input sizing of [ZIP-273].
 ///
+/// [ZIP-273]: https://zips.z.cash/zip-0273#fees
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
     // For V7 transactions (ZIP 248), each legacy transparent input contributes the size of its
@@ -165,18 +173,22 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         0
     };
 
-    // Post-quantum (PQ) inputs and outputs count as transparent inputs and outputs, at their
-    // encoded sizes. There is no discount for the bytes of their signatures.
-    let tx_in_total_size: usize = transaction
+    let legacy_in_total_size: usize = transaction
         .inputs()
         .iter()
         .map(|input| input.zcash_serialized_size() + v7_legacy_sighash_info_size)
-        .chain(transaction.pq_unlock_scripts().map(|script| {
+        .sum();
+
+    // Post-quantum (PQ) inputs and outputs count as transparent inputs and outputs, at their
+    // encoded sizes.
+    let pq_in_total_size: usize = transaction
+        .pq_unlock_scripts()
+        .map(|script| {
             let script_len = u64::try_from(script.len()).expect("script lengths fit in u64");
             PQ_INPUT_SIZE_WITHOUT_SCRIPT
                 + CompactSize64::from(script_len).zcash_serialized_size()
                 + script.len()
-        }))
+        })
         .sum();
 
     let pq_output_size =
@@ -199,17 +211,21 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
     // ZIP 317 Revision 3 raises `p2pkh_standard_input_size` from 150 to 160 bytes from NU8
     // activation for transactions of every version. From NU7 onward, every valid transaction is
     // V5 or later and embeds the consensus branch ID of its target block's network upgrade.
-    let p2pkh_standard_input_size = if transaction.tx_version() == TxVersion::V7
+    let is_revision_3 = transaction.tx_version() == TxVersion::V7
         || transaction
             .network_upgrade()
-            .is_some_and(|nu| nu >= NetworkUpgrade::Nu8)
-    {
-        NU8_P2PKH_STANDARD_INPUT_SIZE
-    } else {
-        P2PKH_STANDARD_INPUT_SIZE
-    };
+            .is_some_and(|nu| nu >= NetworkUpgrade::Nu8);
 
-    let tx_in_logical_actions = tx_in_total_size.div_ceil(p2pkh_standard_input_size);
+    let tx_in_logical_actions = if is_revision_3 {
+        // Revision 3 combines the legacy input bytes `T` and the PQ input bytes `P` before it
+        // rounds, as `ceiling((5 * T + P) / 800)` ([ZIP-273]). Without PQ inputs, that is
+        // `ceiling(T / 160)`. A transaction is at most 2 MB, so the weighted size can't overflow.
+        (NU8_LEGACY_INPUT_BYTE_WEIGHT * legacy_in_total_size + pq_in_total_size)
+            .div_ceil(NU8_LEGACY_INPUT_BYTE_WEIGHT * NU8_P2PKH_STANDARD_INPUT_SIZE)
+    } else {
+        // Only V7 transactions have PQ inputs.
+        legacy_in_total_size.div_ceil(P2PKH_STANDARD_INPUT_SIZE)
+    };
     let tx_out_logical_actions = tx_out_total_size.div_ceil(P2PKH_STANDARD_OUTPUT_SIZE);
 
     let logical_actions = max(tx_in_logical_actions, tx_out_logical_actions)

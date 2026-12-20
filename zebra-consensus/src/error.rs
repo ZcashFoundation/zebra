@@ -23,7 +23,9 @@ use zebra_state::ValidateContextError;
 
 use crate::{
     block::MAX_BLOCK_SIGOPS,
-    transaction::check::{MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIGOPS},
+    transaction::check::{
+        MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIGOPS, MAX_STANDARD_TX_SIZE,
+    },
     BoxError,
 };
 
@@ -298,6 +300,18 @@ pub enum TransactionError {
         sigops: u32,
     },
 
+    /// A mempool transaction exceeds the standard serialized transaction size limit ([ZIP 273]).
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273#relay-policy
+    #[error(
+        "mempool transaction is {size} bytes, \
+         above the {MAX_STANDARD_TX_SIZE} byte standardness limit"
+    )]
+    NonStandardTransactionSize {
+        /// The transaction's serialized size in bytes.
+        size: usize,
+    },
+
     /// A legacy transparent input spends a post-quantum (PQ) coin.
     ///
     /// A legacy input spends only a legacy coin, and a PQ input spends only a PQ coin. The txid
@@ -314,24 +328,6 @@ pub enum TransactionError {
     /// See [`TransactionError::LegacyInputSpendsPqCoin`].
     #[error("post-quantum transparent input {pq_input_index} spends a legacy coin")]
     PqInputSpendsLegacyCoin {
-        /// The index of the input among the PQ inputs.
-        pq_input_index: usize,
-    },
-
-    /// A post-quantum (PQ) transparent input of a mempool transaction doesn't spend an unspent
-    /// coin in the best chain.
-    ///
-    /// Relay policy: the mempool doesn't let a PQ input spend an unmined coin, so it never looks
-    /// for the coin in the mempool. Blocks have no such rule. This is stricter than the relay
-    /// policy of [ZIP 273], which says nodes SHOULD accept such a spend under the rules for
-    /// unmined legacy spends.
-    ///
-    /// [ZIP 273]: https://zips.z.cash/zip-0273
-    #[error(
-        "post-quantum transparent input {pq_input_index} doesn't spend an unspent coin in the \
-         best chain"
-    )]
-    PqInputNotInBestChain {
         /// The index of the input among the PQ inputs.
         pq_input_index: usize,
     },
@@ -505,7 +501,13 @@ impl TransactionError {
             | CoinbaseInMempool
             | NonCoinbaseHasCoinbaseInput
             | CoinbaseExpiryBlockHeight { .. }
+            | MaximumExpiryHeight { .. }
             | IncorrectFee
+            | DuplicateTransparentSpend(_)
+            | DuplicateSproutNullifier(_)
+            | DuplicateSaplingNullifier(_)
+            | DuplicateOrchardNullifier(_)
+            | DuplicateIronwoodNullifier(_)
             | Subsidy(_)
             | WrongVersion
             | NoInputs
@@ -537,10 +539,6 @@ impl TransactionError {
             | SpentValueDeltaMismatch
             | LegacyInputSpendsPqCoin { .. }
             | PqInputSpendsLegacyCoin { .. } => 100,
-
-            // Whether the coin is in the best chain depends on the tip, so a peer whose tip
-            // is ahead can honestly relay the transaction.
-            PqInputNotInBestChain { .. } => 0,
 
             // Nodes that haven't adopted a shielded pool freeze relay transactions and blocks
             // that break it honestly, so a peer that sends one isn't misbehaving.
@@ -673,6 +671,7 @@ impl BlockError {
             | BadMerkleRoot { .. }
             | WrongTransactionConsensusBranchId
             | TooManyTransparentSignatureOperations { .. }
+            | SummingMinerFees { .. }
             // A block over a ZIP 218 shielded action limit is unambiguously invalid from its own
             // contents, so an honest peer never relays one.
             | TooManyShieldedActions { .. }
@@ -680,6 +679,7 @@ impl BlockError {
             // nodes never produce one: it is the CVE-2012-2459 Merkle-malleability case,
             // checked in `block::check::merkle_root_validity()`.
             | DuplicateTransaction => 100,
+            Transaction(TransactionError::UnsupportedByNetworkUpgrade(..)) => 100,
             Transaction(err) => err.mempool_misbehavior_score(),
             _other => 0,
         }

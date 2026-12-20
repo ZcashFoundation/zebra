@@ -2,7 +2,8 @@
 //! seen, and what services they provide.
 
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Instant,
@@ -20,7 +21,7 @@ use crate::{
     constants::{self, ADDR_RESPONSE_LIMIT_DENOMINATOR, MAX_ADDRS_IN_MESSAGE},
     meta_addr::MetaAddrChange,
     protocol::external::{canonical_peer_addr, canonical_socket_addr, connection_limit_key},
-    types::MetaAddr,
+    types::{MetaAddr, PeerServices},
     AddressBookPeers, BanList, PeerAddrState, PeerSocketAddr,
 };
 
@@ -91,6 +92,9 @@ pub struct AddressBook {
 
     /// The local listener address.
     local_listener: SocketAddr,
+
+    /// Services the local listener offers to other peers.
+    local_services: PeerServices,
 
     /// The configured Zcash network.
     network: Network,
@@ -166,6 +170,7 @@ impl AddressBook {
             by_addr: IndexMap::new(),
             self_addrs: IndexMap::new(),
             local_listener: canonical_socket_addr(local_listener),
+            local_services: PeerServices::NODE_NETWORK,
             network: network.clone(),
             addr_limit: constants::MAX_ADDRS_IN_ADDRESS_BOOK,
             span,
@@ -267,6 +272,11 @@ impl AddressBook {
         self.address_metrics_tx.subscribe()
     }
 
+    pub(crate) fn with_local_services(mut self, services: PeerServices) -> Self {
+        self.local_services = services;
+        self
+    }
+
     /// Set the local listener address. Only for use in tests.
     #[cfg(any(test, feature = "proptest-impl"))]
     pub fn set_local_listener(&mut self, addr: SocketAddr) {
@@ -279,8 +289,10 @@ impl AddressBook {
     pub fn local_listener_meta_addr(&self, now: chrono::DateTime<Utc>) -> MetaAddr {
         let now: DateTime32 = now.try_into().expect("will succeed until 2038");
 
-        MetaAddr::new_local_listener_change(self.local_listener)
-            .local_listener_into_new_meta_addr(now)
+        let mut listener = MetaAddr::new_local_listener_change(self.local_listener)
+            .local_listener_into_new_meta_addr(now);
+        listener.services = Some(self.local_services);
+        listener
     }
 
     /// Get the local listener [`SocketAddr`].
@@ -289,7 +301,7 @@ impl AddressBook {
     }
 
     /// Get the active addresses in `self` in random order with sanitized timestamps,
-    /// including our local listener address.
+    /// including our local listener address if it serves blocks.
     ///
     /// Limited to the number of peer addresses Zebra should give out per `GetAddr` request.
     pub fn fresh_get_addr_response(&self) -> Vec<MetaAddr> {
@@ -302,7 +314,7 @@ impl AddressBook {
     }
 
     /// Get the active addresses in `self` in random order with sanitized timestamps,
-    /// including our local listener address.
+    /// including our local listener address if it serves blocks.
     pub(crate) fn sanitized(&self, now: chrono::DateTime<Utc>) -> Vec<MetaAddr> {
         use rand::seq::SliceRandom;
         let _guard = self.span.enter();
@@ -335,27 +347,38 @@ impl AddressBook {
         peers
     }
 
-    /// Get the active addresses in `self`, in preferred caching order,
-    /// excluding our local listener address.
+    /// Returns outbound peers that responded directly within the last three hours.
+    ///
+    /// Prefer live peers, then the most recent responses. When the cache would
+    /// overflow, give each IPv4 address or IPv6 /64 a slot before alternatives.
     pub fn cacheable(&self, now: chrono::DateTime<Utc>) -> Vec<MetaAddr> {
         let _guard = self.span.enter();
 
-        let peers = self.by_addr.clone();
-
-        // Get peers in preferred order, then keep the recently active ones
-        peers
+        // A gossiped last-seen time is useful for discovery but does not establish reachability.
+        let mut peers: Vec<_> = self
+            .by_addr
             .values()
-            // # Security
-            //
-            // Remove peers that:
-            //   - last responded more than three hours ago, or
-            //   - haven't responded yet but were reported last seen more than three hours ago
-            //
-            // This prevents Zebra from caching nodes that are likely unreachable,
-            // which improves startup time and reliability.
-            .filter(|addr| !addr.is_inbound() && addr.is_active_for_gossip(now))
-            .cloned()
-            .collect()
+            .filter(|peer| {
+                !peer.is_inbound()
+                    && peer.last_response().is_some_and(|time| {
+                        time.saturating_elapsed(now) <= constants::MAX_PEER_ACTIVE_FOR_GOSSIP
+                    })
+                    && peer.last_known_info_is_valid_for_outbound(&self.network)
+            })
+            .collect();
+
+        peers.sort_by_key(|peer| (!peer.was_recently_live(now), Reverse(peer.last_response())));
+        if peers.len() > constants::MAX_PEER_DISK_CACHE_SIZE {
+            let mut groups = HashSet::new();
+            let alternatives: Vec<_> = peers
+                .extract_if(.., |peer| {
+                    !groups.insert(connection_limit_key(peer.addr().ip()))
+                })
+                .collect();
+            peers.extend(alternatives);
+        }
+
+        peers.into_iter().cloned().collect()
     }
 
     /// Look up `addr` in the address book, and return its [`MetaAddr`].
@@ -726,6 +749,18 @@ impl AddressBook {
         !same_ip_peer.has_connection_recently_responded(chrono_now)
     }
 
+    fn is_reconnection_candidate(
+        &self,
+        peer: &MetaAddr,
+        instant_now: Instant,
+        chrono_now: chrono::DateTime<Utc>,
+    ) -> bool {
+        !peer.is_inbound()
+            && !self.bans.is_banned(peer.addr.ip())
+            && peer.is_ready_for_connection_attempt(instant_now, chrono_now, &self.network)
+            && self.is_ready_for_connection_attempt_with_ip(&peer.addr.ip(), chrono_now)
+    }
+
     /// Return an iterator over peers that are due for a reconnection attempt,
     /// in reconnection attempt order.
     pub fn reconnection_peers(
@@ -734,18 +769,35 @@ impl AddressBook {
         chrono_now: chrono::DateTime<Utc>,
     ) -> impl DoubleEndedIterator<Item = MetaAddr> + '_ {
         let _guard = self.span.enter();
-
-        // Skip live peers, banned peers, and peers pending a reconnect attempt.
-        // The peers are already stored in sorted order.
         self.by_addr
             .values()
-            .filter(move |peer| {
-                !peer.is_inbound()
-                    && !self.bans.is_banned(peer.addr.ip())
-                    && peer.is_ready_for_connection_attempt(instant_now, chrono_now, &self.network)
-                    && self.is_ready_for_connection_attempt_with_ip(&peer.addr.ip(), chrono_now)
-            })
+            .filter(move |peer| self.is_reconnection_candidate(peer, instant_now, chrono_now))
             .cloned()
+    }
+
+    /// Try untried bootstrap peers before retries, using address book order within each group.
+    pub(crate) fn next_reconnection_peer(
+        &self,
+        priority: &[(PeerSocketAddr, usize, bool)],
+        instant_now: Instant,
+        chrono_now: chrono::DateTime<Utc>,
+    ) -> Option<PeerSocketAddr> {
+        let eligible =
+            |peer: &MetaAddr| self.is_reconnection_candidate(peer, instant_now, chrono_now);
+        priority
+            .iter()
+            .filter_map(|&(addr, group, dialed_at_startup)| {
+                let (index, _, peer) = self.by_addr.get_full(&addr)?;
+                // Re-adding a failed seed resets its state but keeps the local attempt times.
+                let retry = dialed_at_startup
+                    || peer.last_attempt().is_some()
+                    || peer.last_failure().is_some();
+                eligible(peer).then_some(((retry, group, index), peer))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, peer)| peer)
+            .or_else(|| self.by_addr.values().find(|peer| eligible(peer)))
+            .map(|peer| peer.addr)
     }
 
     /// Return an iterator over all the peers in `state`,
@@ -1002,6 +1054,7 @@ impl Clone for AddressBook {
             by_addr: self.by_addr.clone(),
             self_addrs: self.self_addrs.clone(),
             local_listener: self.local_listener,
+            local_services: self.local_services,
             network: self.network.clone(),
             addr_limit: self.addr_limit,
             span: self.span.clone(),

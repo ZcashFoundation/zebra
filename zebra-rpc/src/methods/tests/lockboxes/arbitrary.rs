@@ -3,7 +3,10 @@
 use proptest::prelude::*;
 use zebra_chain::{
     block::{Hash, Height},
-    parameters::{ConsensusBranchId, Network, NetworkUpgrade},
+    parameters::{
+        ConsensusBranchId, FreezeHeightSource, Network, NetworkUpgrade, ShieldedPoolFreeze,
+    },
+    shielded_pool::ShieldedPool,
 };
 
 use super::{balance_strategy, state_balances};
@@ -26,6 +29,11 @@ impl Arbitrary for GetBlockchainInfoResponse {
             (1..=65_535_u16, 0..=1024_u16),
             prop::array::uniform8(balance_strategy()),
             any::<bool>(),
+            prop::collection::btree_map(
+                any::<ShieldedPool>(),
+                (any::<Height>(), any::<bool>()),
+                0..=ShieldedPool::ALL.len(),
+            ),
         )
             .prop_map(
                 |(
@@ -37,6 +45,7 @@ impl Arbitrary for GetBlockchainInfoResponse {
                     (difficulty, progress),
                     amounts,
                     report_nsm,
+                    freezes,
                 )| {
                     let height = Height(height);
                     let balances = state_balances(amounts);
@@ -73,6 +82,7 @@ impl Arbitrary for GetBlockchainInfoResponse {
                         estimated_height: Height(height.0 + remaining_blocks),
                         best_block_hash: Hash(hash),
                         difficulty: f64::from(difficulty),
+                        initial_block_download_complete: remaining_blocks == 0,
                         verification_progress: f64::from(progress) / 1024.0,
                         chain_work,
                         size_on_disk,
@@ -87,6 +97,17 @@ impl Arbitrary for GetBlockchainInfoResponse {
                             chain_tip: branch_at(height),
                             next_block: branch_at(Height(height.0 + 1)),
                         },
+                        shielded_pool_freezes: freezes
+                            .into_iter()
+                            .map(|(pool, (height, builtin))| {
+                                let source = if builtin {
+                                    FreezeHeightSource::Builtin
+                                } else {
+                                    FreezeHeightSource::Configured
+                                };
+                                (pool, ShieldedPoolFreeze { height, source })
+                            })
+                            .collect(),
                     }
                 },
             )

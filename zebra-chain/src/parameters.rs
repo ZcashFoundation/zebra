@@ -29,7 +29,10 @@ pub use network::{magic::Magic, subsidy, testnet, Network, NetworkKind};
 #[cfg(any(test, feature = "proptest-impl"))]
 pub use network::test_networks;
 pub use network_upgrade::*;
-pub use shielded_pool_freeze::{FreezeHeightSource, ShieldedPoolFreeze, ShieldedPoolFreezes};
+pub use shielded_pool_freeze::{
+    FreezeHeightSource, ShieldedPoolFreeze, ShieldedPoolFreezeError, ShieldedPoolFreezeHeights,
+    ShieldedPoolFreezes,
+};
 pub use transaction::*;
 
 #[cfg(test)]

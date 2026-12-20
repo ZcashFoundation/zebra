@@ -15,7 +15,7 @@ use tower::{buffer::Buffer, util::BoxService, Service, ServiceExt as _};
 
 use zebra_chain::{
     amount::DeferredPoolBalanceChange,
-    block::{self, Block, CountedHeader, Height},
+    block::{self, Block, CountedHeader, Height, SerializedBlock, MAX_BLOCK_BYTES},
     chain_tip::ChainTip,
     fmt::SummaryDebug,
     parameters::{
@@ -39,8 +39,8 @@ use crate::{
         StateService,
     },
     tests::setup::{partial_nu5_chain_strategy, transaction_v4_from_coinbase},
-    BoxError, CheckpointVerifiedBlock, CommitBlockError, Config, ReadRequest, Request, Response,
-    SemanticallyVerifiedBlock, ValidateContextError,
+    BoxError, CheckpointVerifiedBlock, CommitBlockError, Config, PreciousError, ReadRequest,
+    Request, Response, SemanticallyVerifiedBlock, ValidateContextError,
 };
 
 mod prop;
@@ -237,6 +237,117 @@ async fn mining_candidate_is_published_while_its_block_is_verified() {
     task.await.expect("the task doesn't panic");
 
     drop(guard);
+}
+
+/// `RawBlocksByHeightRange` returns each finalized block's consensus serialization, stops at the
+/// finalized tip, and tells a missing body apart from the tip.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_blocks_by_height_range_reads_finalized_serializations() {
+    use crate::{BlockReadError, DiskWriteBatch, ReadResponse, TransactionLocation, WriteDisk};
+
+    let _init_guard = zebra_test::init();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let serialized: Vec<_> = zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS
+            .iter()
+            .take(4)
+            .map(|(height, bytes)| (Height(*height), bytes.to_vec().into()))
+            .collect();
+        let blocks: Vec<Arc<Block>> = serialized
+            .iter()
+            .map(|(_, block): &(Height, SerializedBlock)| {
+                block.as_ref().zcash_deserialize_into().unwrap()
+            })
+            .collect();
+        let (_state, read_state, _, _) =
+            populated_state_with_debug(blocks, &Network::Mainnet, true).await;
+
+        let raw_blocks = |start, count| {
+            read_state
+                .clone()
+                .oneshot(ReadRequest::RawBlocksByHeightRange {
+                    start: Height(start),
+                    count,
+                })
+        };
+
+        // The range stops at the finalized tip, height 3, and is empty above it.
+        assert_eq!(
+            raw_blocks(1, 10).await.unwrap(),
+            ReadResponse::RawBlocks(serialized[1..].to_vec()),
+        );
+        assert_eq!(
+            raw_blocks(4, 10).await.unwrap(),
+            ReadResponse::RawBlocks(Vec::new()),
+        );
+
+        // At most `count` blocks are returned.
+        assert_eq!(
+            raw_blocks(0, 2).await.unwrap(),
+            ReadResponse::RawBlocks(serialized[..2].to_vec()),
+        );
+
+        // The size limit stops the range once the next block might not fit, but after the first.
+        for (max_bytes, expected) in [
+            (0, 1),
+            (MAX_BLOCK_BYTES, 1),
+            (MAX_BLOCK_BYTES + serialized[0].1.as_ref().len() as u64, 2),
+        ] {
+            let blocks = crate::service::read::raw_blocks_by_height_range(
+                read_state.db(),
+                Height(0),
+                10,
+                max_bytes,
+            );
+            assert_eq!(blocks.unwrap(), serialized[..expected]);
+        }
+
+        let tip = read_state.clone().oneshot(ReadRequest::FinalizedTip);
+        let ReadResponse::Tip(Some((tip, _hash))) = tip.await.unwrap() else {
+            panic!("the state has a finalized tip");
+        };
+        assert_eq!(tip, Height(3));
+
+        // A missing body stops the range before it, and fails a range that starts at it.
+        let height = Height(2);
+        let db = read_state.db();
+        let mut batch = DiskWriteBatch::new();
+        batch.zs_delete_range(
+            &db.cf_handle("tx_by_loc").unwrap(),
+            TransactionLocation::min_for_height(height),
+            TransactionLocation::min_for_height(height.next().unwrap()),
+        );
+        db.write_batch(batch).unwrap();
+
+        assert_eq!(
+            raw_blocks(0, 10).await.unwrap(),
+            ReadResponse::RawBlocks(serialized[..2].to_vec()),
+        );
+        let error = raw_blocks(2, 10).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<BlockReadError>(),
+            Some(&BlockReadError::BlockBodyUnavailable { height }),
+        );
+
+        // A block missing below the tip is an error, not the end of the chain.
+        let height = Height(1);
+        let mut batch = DiskWriteBatch::new();
+        for column_family in ["block_header_by_height", "hash_by_height"] {
+            batch.zs_delete(&db.cf_handle(column_family).unwrap(), height);
+        }
+        db.write_batch(batch).unwrap();
+
+        assert_eq!(
+            raw_blocks(0, 10).await.unwrap(),
+            ReadResponse::RawBlocks(serialized[..1].to_vec()),
+        );
+        let error = raw_blocks(1, 10).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<BlockReadError>(),
+            Some(&BlockReadError::CorruptBlock { height }),
+        );
+    })
+    .await
+    .unwrap();
 }
 
 async fn test_populated_state_responds_correctly(
@@ -1669,4 +1780,427 @@ async fn queued_identical_replacement_keeps_earliest_receipt_time() {
             "a block that waits for its parent is validated as usual"
         );
     }
+}
+
+/// Address RPCs combine transparent and post-quantum answers only when their tips match, so every
+/// address read has to report the tip of the state.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_address_read_reports_the_best_tip() {
+    use std::collections::HashSet;
+
+    use zebra_chain::parameters::NetworkKind;
+
+    use crate::{tests::setup::pq_lock, ReadResponse};
+
+    let _init_guard = zebra_test::init();
+
+    let blocks: Vec<Arc<Block>> = zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS
+        .range(0..=2)
+        .map(|(_, bytes)| bytes.zcash_deserialize_into().expect("valid block"))
+        .collect();
+    let expected = Some((Height(2), blocks[2].hash()));
+    let (_state, read_state, _, _) = populated_state(blocks, &Network::Mainnet).await;
+
+    let addresses = HashSet::from([transparent::Address::from_pub_key_hash(
+        NetworkKind::Mainnet,
+        [1; 20],
+    )]);
+    let keys = HashSet::from([pq_lock(1)]);
+    let height_range = Height(0)..=Height::MAX;
+
+    for request in [
+        ReadRequest::AddressBalance(addresses.clone()),
+        ReadRequest::TransactionIdsByAddresses {
+            addresses: addresses.clone(),
+            height_range: height_range.clone(),
+            max_entries: None,
+        },
+        ReadRequest::UtxosByAddresses {
+            addresses,
+            height_range: height_range.clone(),
+            max_entries: None,
+        },
+        ReadRequest::PqKeyBalance(keys.clone()),
+        ReadRequest::TransactionIdsByPqKeys {
+            keys: keys.clone(),
+            height_range: height_range.clone(),
+            max_entries: None,
+        },
+        ReadRequest::UtxosByPqKeys {
+            keys,
+            height_range,
+            max_entries: None,
+        },
+    ] {
+        let name = request.variant_name();
+        let response = read_state
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the read succeeds");
+        let tip = match response {
+            ReadResponse::AddressBalance { tip, .. }
+            | ReadResponse::AddressesTransactionIds { tip, .. }
+            | ReadResponse::PqKeyBalance { tip, .. }
+            | ReadResponse::PqKeysTransactionIds { tip, .. } => tip,
+            ReadResponse::AddressUtxos(utxos) => *utxos.last_height_and_hash(),
+            ReadResponse::PqKeyUtxos(utxos) => *utxos.last_height_and_hash(),
+            response => panic!("unexpected response to {name}: {response:?}"),
+        };
+        assert_eq!(tip, expected, "{name}");
+    }
+}
+
+/// `ReadRequest::AddressBalance` must re-sample the service's published best chain on each
+/// attempt, so a stale fork is replaced by the chain published during the retry.
+#[test]
+fn address_balance_uses_the_chain_published_during_retry() {
+    use std::{
+        collections::HashSet,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use zebra_chain::parameters::{Network::Mainnet, NetworkKind};
+
+    use crate::{
+        service::{
+            finalized_state::FinalizedState, non_finalized_state::NonFinalizedState,
+            watch_receiver::WatchReceiver,
+        },
+        tests::setup::new_state_with_mainnet_genesis,
+        ReadResponse, ReadStateService,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    fn mainnet_block(height: u32) -> Arc<Block> {
+        zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS[&height]
+            .zcash_deserialize_into()
+            .expect("mainnet test vector block should deserialize")
+    }
+
+    // A copy of `block` with a different hash and coinbase output address.
+    fn make_rival_block(
+        block: &Block,
+        rival_address: transparent::Address,
+        previous_block_hash: Option<block::Hash>,
+    ) -> Arc<Block> {
+        let mut rival = block.clone();
+        let header = Arc::make_mut(&mut rival.header);
+        header.nonce.0[0] ^= 0xff;
+        if let Some(prev_hash) = previous_block_hash {
+            header.previous_block_hash = prev_hash;
+        }
+
+        let coinbase = Arc::make_mut(&mut rival.transactions[0]);
+        let mut outputs = coinbase.outputs().to_vec();
+        outputs[1].lock_script = rival_address.script();
+        coinbase.set_outputs(outputs);
+
+        Arc::new(rival)
+    }
+
+    let commit_finalized = |state: &mut FinalizedState, block: Arc<Block>| {
+        state
+            .commit_finalized_direct(CheckpointVerifiedBlock::from(block).into(), None, "test")
+            .expect("finalized commit should succeed");
+    };
+
+    let (mut finalized_state, mut stale_non_finalized, _genesis) = new_state_with_mainnet_genesis();
+    for height in 1..=5 {
+        commit_finalized(&mut finalized_state, mainnet_block(height));
+    }
+
+    // The published chain starts as a fork that the finalized state then abandons.
+    let block_6 = mainnet_block(6);
+    let block_7 = mainnet_block(7);
+    stale_non_finalized
+        .commit_new_chain(block_6.clone().prepare(), &finalized_state.db)
+        .expect("block 6 commit should succeed");
+    stale_non_finalized
+        .commit_block(block_7.clone().prepare(), &finalized_state.db)
+        .expect("block 7 commit should succeed");
+
+    let rival_addr = transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [9; 20]);
+    let rival_6 = make_rival_block(&block_6, rival_addr, None);
+    let rival_6_hash = rival_6.hash();
+    let rival_6_value = u64::from(rival_6.transactions[0].outputs()[1].value);
+    commit_finalized(&mut finalized_state, rival_6);
+
+    // The replacement chain extends the finalized rival block.
+    let rival_7 = make_rival_block(&block_7, rival_addr, Some(rival_6_hash));
+    let rival_7_hash = rival_7.hash();
+    let rival_7_value = u64::from(rival_7.transactions[0].outputs()[1].value);
+    let mut replacement_non_finalized = NonFinalizedState::new(&Mainnet);
+    replacement_non_finalized
+        .commit_new_chain(rival_7.prepare(), &finalized_state.db)
+        .expect("rival block 7 commit should succeed");
+
+    let (sender, receiver) = tokio::sync::watch::channel(stale_non_finalized);
+    let service = ReadStateService::new(&finalized_state, None, WatchReceiver::new(receiver));
+
+    let attempts = AtomicUsize::new(0);
+    let response = service
+        .address_balance_with(HashSet::from([rival_addr]), |service| {
+            // Sample the published chain, then publish the replacement for the next attempt.
+            let chain = service.latest_best_chain();
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                sender.send_replace(replacement_non_finalized.clone());
+            }
+            chain
+        })
+        .expect("the retry should sample the replacement chain");
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let ReadResponse::AddressBalance {
+        balance,
+        received,
+        tip,
+    } = response
+    else {
+        panic!("unexpected response: {response:?}");
+    };
+    assert_eq!(u64::from(balance), rival_6_value + rival_7_value);
+    assert_eq!(received, rival_6_value + rival_7_value);
+    assert_eq!(tip, Some((Height(7), rival_7_hash)));
+}
+
+/// `Request::PreciousBlock` is answered from the database while the block write task is still
+/// committing checkpointed blocks, and by the block write task afterwards. Both answers find a
+/// finalized block and report an unknown one as [`PreciousError::MissingBlock`], which callers
+/// can still downcast to after the state is buffered.
+#[tokio::test(flavor = "multi_thread")]
+async fn precious_block_request_finds_blocks_in_both_write_phases() {
+    let _init_guard = zebra_test::init();
+    let (mut state, _, _, _) =
+        StateService::new(Config::ephemeral(), &Network::Mainnet, Height::MAX, 0).await;
+
+    let genesis: Arc<Block> = zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let unknown = block::Hash([0; 32]);
+    let is_missing = |error: &BoxError| {
+        matches!(
+            error.downcast_ref(),
+            Some(PreciousError::MissingBlock(hash)) if *hash == unknown
+        )
+    };
+
+    state
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::CommitCheckpointVerifiedBlock(
+            CheckpointVerifiedBlock::from(genesis.clone()),
+        ))
+        .await
+        .expect("genesis is a valid checkpointed block");
+
+    for is_committing_checkpoints in [true, false] {
+        if !is_committing_checkpoints {
+            // The block write task now reads the non-finalized channel.
+            drop(state.block_write_sender.finalized.take());
+        }
+        assert_eq!(
+            state.block_write_sender.finalized.is_some(),
+            is_committing_checkpoints
+        );
+
+        let response = state
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::PreciousBlock(genesis.hash()))
+            .await
+            .expect("a finalized block is known");
+        assert_eq!(response, Response::Precious(genesis.hash()));
+
+        let error = state
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::PreciousBlock(unknown))
+            .await
+            .expect_err("the block is unknown");
+        assert!(is_missing(&error), "unexpected error: {error:?}");
+    }
+
+    let state = Buffer::new(BoxService::new(state), 1);
+    let error = state
+        .oneshot(Request::PreciousBlock(unknown))
+        .await
+        .expect_err("the block is unknown");
+    assert!(is_missing(&error), "unexpected error: {error:?}");
+}
+
+/// Regression test for #12642:
+/// - `ReadRequest::UsageInfo` returns `cached_size()` on primary (updated by `export_metrics`) and
+///   on `ReadOnlySecondary` (updated by `try_catch_up_with_primary`).
+/// - `ReadRequest::BestChainNextDifficulty` returns `None` when empty and `Some(...)` once blocks
+///   are committed, on both primary and `ReadOnlySecondary`.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_state_usage_info_and_next_difficulty_on_primary_and_secondary() {
+    use tower::ServiceExt as _;
+
+    let _init_guard = zebra_test::init();
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let cache_dir = tempfile::tempdir().expect("temporary directory is writable");
+        let config = Config {
+            cache_dir: cache_dir.path().to_path_buf(),
+            ephemeral: false,
+            ..Config::default()
+        };
+        let network = Network::Mainnet;
+
+        let (mut primary_state, primary_read_state, _tip, _tip_change) =
+            StateService::new(config.clone(), &network, Height::MAX, 0).await;
+
+        // Empty state checks on primary.
+        assert_eq!(
+            primary_read_state
+                .clone()
+                .oneshot(ReadRequest::UsageInfo)
+                .await
+                .unwrap(),
+            crate::ReadResponse::UsageInfo(0)
+        );
+        assert_eq!(
+            primary_read_state
+                .clone()
+                .oneshot(ReadRequest::BestChainNextDifficulty)
+                .await
+                .unwrap(),
+            crate::ReadResponse::BestChainNextDifficulty(None)
+        );
+
+        // Wait until the startup format task writes the version file before opening a secondary.
+        while crate::state_database_format_version_on_disk(&config, &network)
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (secondary_read_state, secondary_db, _non_finalized_sender) =
+            super::init_read_only(config.clone(), &network)
+                .expect("read-only secondary opens against primary database");
+
+        assert_eq!(
+            secondary_read_state
+                .clone()
+                .oneshot(ReadRequest::UsageInfo)
+                .await
+                .unwrap(),
+            crate::ReadResponse::UsageInfo(0)
+        );
+        assert_eq!(
+            secondary_read_state
+                .clone()
+                .oneshot(ReadRequest::BestChainNextDifficulty)
+                .await
+                .unwrap(),
+            crate::ReadResponse::BestChainNextDifficulty(None)
+        );
+
+        // Commit blocks to the primary and flush SST files to disk.
+        let blocks: Vec<Arc<Block>> = zebra_test::vectors::CONTINUOUS_MAINNET_BLOCKS
+            .range(0..=10)
+            .map(|(_, bytes)| bytes.zcash_deserialize_into().unwrap())
+            .collect();
+        for block in blocks {
+            primary_state
+                .ready()
+                .await
+                .unwrap()
+                .call(Request::CommitCheckpointVerifiedBlock(
+                    CheckpointVerifiedBlock::from(block),
+                ))
+                .await
+                .unwrap();
+        }
+        for cf_name in ["hash_by_height", "block_header_by_height", "tx_by_loc"] {
+            let cf = primary_read_state
+                .db()
+                .db()
+                .cf_handle(cf_name)
+                .expect("committed block column family exists");
+            primary_read_state
+                .db()
+                .db()
+                .flush_cf(&cf)
+                .expect("primary column family flush succeeds");
+        }
+
+        let live_primary_size = primary_read_state.db().size();
+        assert!(
+            live_primary_size > 0,
+            "flushing committed blocks must produce non-zero SST size"
+        );
+
+        // Trigger metrics export on primary to refresh `cached_size`.
+        primary_read_state.db().export_metrics();
+        assert_eq!(
+            primary_read_state
+                .clone()
+                .oneshot(ReadRequest::UsageInfo)
+                .await
+                .unwrap(),
+            crate::ReadResponse::UsageInfo(live_primary_size)
+        );
+
+        // Secondary UsageInfo stays at 0 until `try_catch_up_with_primary`, then updates to live size.
+        assert_eq!(
+            secondary_read_state
+                .clone()
+                .oneshot(ReadRequest::UsageInfo)
+                .await
+                .unwrap(),
+            crate::ReadResponse::UsageInfo(0)
+        );
+        secondary_db
+            .spawn_try_catch_up_with_primary()
+            .await
+            .expect("secondary catch-up succeeds");
+
+        let live_secondary_size = secondary_db.size();
+        assert_eq!(live_secondary_size, live_primary_size);
+        assert_eq!(
+            secondary_read_state
+                .clone()
+                .oneshot(ReadRequest::UsageInfo)
+                .await
+                .unwrap(),
+            crate::ReadResponse::UsageInfo(live_secondary_size)
+        );
+
+        // BestChainNextDifficulty matches ChainInfo's expected_difficulty on Mainnet.
+        let crate::ReadResponse::ChainInfo(chain_info) = primary_read_state
+            .clone()
+            .oneshot(ReadRequest::ChainInfo)
+            .await
+            .unwrap()
+        else {
+            panic!("expected ChainInfo");
+        };
+        let expected_difficulty = Some(chain_info.expected_difficulty);
+        assert_eq!(
+            primary_read_state
+                .clone()
+                .oneshot(ReadRequest::BestChainNextDifficulty)
+                .await
+                .unwrap(),
+            crate::ReadResponse::BestChainNextDifficulty(expected_difficulty)
+        );
+        assert_eq!(
+            secondary_read_state
+                .clone()
+                .oneshot(ReadRequest::BestChainNextDifficulty)
+                .await
+                .unwrap(),
+            crate::ReadResponse::BestChainNextDifficulty(expected_difficulty)
+        );
+    })
+    .await
+    .expect("test must complete before timeout");
 }

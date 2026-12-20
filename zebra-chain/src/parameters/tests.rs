@@ -301,6 +301,22 @@ fn nu8_branch_id_and_configured_activation() {
     assert_eq!(Nu8.averaging_window(), Nu7.averaging_window());
 }
 
+/// Mainnet consensus and transaction signing switch to NU8 at the same block.
+#[test]
+fn mainnet_nu8_activation() {
+    let _test_guard = zebra_test::init();
+    let activation = block::Height(3_685_000);
+
+    assert_eq!(Nu8.activation_height(&Mainnet), Some(activation));
+    for (height, upgrade, branch) in [
+        (activation.previous().unwrap(), Nu7, BranchId::Nu7),
+        (activation, Nu8, BranchId::Nu8),
+    ] {
+        assert_eq!(NetworkUpgrade::current(&Mainnet, height), upgrade);
+        assert_eq!(BranchId::for_height(&Mainnet, height.0.into()), branch);
+    }
+}
+
 /// Public Testnet switches consensus and transaction signing to NU8 at its agreed height.
 #[test]
 fn public_testnet_nu8_activation() -> Result<(), color_eyre::Report> {
@@ -536,9 +552,7 @@ fn full_activation_list_contains_all_upgrades() {
     let network = Network::Mainnet;
     let full_list = network.full_activation_list();
 
-    // NU8 is unscheduled on Mainnet (no activation height committed), so it is absent from the
-    // full activation list even though it is always present in the iter.
-    assert_eq!(full_list.len(), NetworkUpgrade::iter().count() - 1);
+    assert_eq!(full_list.len(), NETWORK_UPGRADES_IN_ORDER.len());
 }
 
 /// Minimum difficulty keeps its historical start gate and strict timestamp boundary through NU7.
@@ -662,7 +676,8 @@ fn duration_between_heights_matches_per_block_sum() {
     );
 }
 
-/// No release builds in a shielded pool freeze height until the freeze has been enforced.
+/// No release builds in a shielded pool freeze height until the freeze has been enforced, or
+/// lists a superseded one until a freeze has been announced.
 #[test]
 fn no_shielded_pool_freeze_height_is_built_in() {
     let _init_guard = zebra_test::init();
@@ -677,6 +692,13 @@ fn no_shielded_pool_freeze_height_is_built_in() {
             ShieldedPoolFreezes::default(),
             "{network}",
         );
+        for pool in crate::shielded_pool::ShieldedPool::ALL {
+            assert_eq!(
+                shielded_pool_freeze::superseded_freeze_heights(&network, pool),
+                [],
+                "{network} {pool}",
+            );
+        }
     }
 }
 
@@ -743,4 +765,131 @@ fn shielded_pool_freeze_applies_from_its_height() {
             .map(|(pool, _)| pool),
         Some(Orchard)
     );
+}
+
+/// A configured freeze height applies when the pool has no built-in height, and is above the
+/// last checkpoint and not superseded. A built-in height takes precedence, and a different
+/// configured height is refused.
+#[test]
+fn configured_shielded_pool_freeze_heights_are_checked() {
+    use crate::shielded_pool::ShieldedPool::*;
+
+    let _init_guard = zebra_test::init();
+
+    let builtin_height = block::Height(1_000);
+    let superseded_height = block::Height(2_000);
+    let max_checkpoint_height = block::Height(500);
+
+    // Sapling has a built-in height, and Orchard a superseded one.
+    let builtin = |pool| (pool == Sapling).then_some(builtin_height);
+    let superseded = |pool| -> &'static [block::Height] {
+        if pool == Orchard {
+            &[block::Height(2_000)]
+        } else {
+            &[]
+        }
+    };
+    let freezes = |configured: ShieldedPoolFreezeHeights| {
+        ShieldedPoolFreezes::with_tables(builtin, superseded, &configured, max_checkpoint_height)
+    };
+    let freeze = |height, source| Some(ShieldedPoolFreeze { height, source });
+
+    // With no configured height, the built-in height applies.
+    let unconfigured = freezes(ShieldedPoolFreezeHeights::default()).expect("no height is refused");
+    assert_eq!(
+        unconfigured.get(Sapling),
+        freeze(builtin_height, FreezeHeightSource::Builtin)
+    );
+    assert_eq!(unconfigured.get(Orchard), None);
+
+    // The same height as the built-in one is accepted, and stays built-in.
+    let same = freezes(ShieldedPoolFreezeHeights {
+        sapling: Some(builtin_height),
+        ..Default::default()
+    })
+    .expect("the built-in height is accepted");
+    assert_eq!(same, unconfigured);
+
+    // Heights for pools without built-in heights apply, unless they are refused.
+    let configured = freezes(ShieldedPoolFreezeHeights {
+        orchard: Some(block::Height(3_000)),
+        ironwood: Some(block::Height(501)),
+        ..Default::default()
+    })
+    .expect("the heights are above the last checkpoint and not superseded");
+    assert_eq!(
+        configured.get(Orchard),
+        freeze(block::Height(3_000), FreezeHeightSource::Configured)
+    );
+    assert_eq!(
+        configured.get(Ironwood),
+        freeze(block::Height(501), FreezeHeightSource::Configured)
+    );
+    assert_eq!(
+        configured.get(Sapling),
+        freeze(builtin_height, FreezeHeightSource::Builtin)
+    );
+
+    let refused = [
+        (
+            ShieldedPoolFreezeHeights {
+                sapling: Some(block::Height(1_001)),
+                ..Default::default()
+            },
+            ShieldedPoolFreezeError::ConflictsWithBuiltin {
+                pool: Sapling,
+                configured: block::Height(1_001),
+                builtin: builtin_height,
+            },
+        ),
+        (
+            ShieldedPoolFreezeHeights {
+                orchard: Some(superseded_height),
+                ..Default::default()
+            },
+            ShieldedPoolFreezeError::Superseded {
+                pool: Orchard,
+                configured: superseded_height,
+            },
+        ),
+        (
+            ShieldedPoolFreezeHeights {
+                ironwood: Some(max_checkpoint_height),
+                ..Default::default()
+            },
+            ShieldedPoolFreezeError::AtOrBelowCheckpoint {
+                pool: Ironwood,
+                configured: max_checkpoint_height,
+                max_checkpoint_height,
+            },
+        ),
+    ];
+    for (configured, error) in refused {
+        assert_eq!(freezes(configured), Err(error), "{configured:?}");
+    }
+
+    // This release builds in no height, so a configured height above the last checkpoint applies
+    // on every network.
+    for network in [
+        Mainnet,
+        Network::new_default_testnet(),
+        Network::new_regtest(Default::default()),
+    ] {
+        let freezes = ShieldedPoolFreezes::new(
+            &network,
+            &ShieldedPoolFreezeHeights {
+                sapling: Some(block::Height(10)),
+                ..Default::default()
+            },
+            block::Height(9),
+        )
+        .expect("the height is above the last checkpoint");
+        assert_eq!(
+            freezes.get(Sapling),
+            freeze(block::Height(10), FreezeHeightSource::Configured),
+            "{network}",
+        );
+        assert_eq!(freezes.frozen_pools(block::Height(9)), []);
+        assert_eq!(freezes.frozen_pools(block::Height(10)), [Sapling]);
+    }
 }

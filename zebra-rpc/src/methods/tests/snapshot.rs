@@ -300,6 +300,31 @@ async fn test_rpc_response_data_for_network(network: &Network) {
         .expect("We should have a GetBlockChainInfo struct");
     snapshot_rpc_getblockchaininfo("", get_blockchain_info, &settings);
 
+    // `getblockchaininfo` with shielded pool freezes, which no network has built in yet
+    if network.is_mainnet() {
+        use zebra_chain::{
+            parameters::ShieldedPoolFreezes,
+            shielded_pool::ShieldedPool::{Ironwood, Sapling},
+        };
+
+        let freezes = ShieldedPoolFreezes::default()
+            .with_configured_height(Sapling, Height(3_500_000))
+            .with_configured_height(Ironwood, Height(3_600_000));
+        let get_blockchain_info = rpc
+            .clone()
+            .with_shielded_pool_freezes(freezes)
+            .get_blockchain_info()
+            .await
+            .expect("We should have a GetBlockChainInfo struct");
+        // The snapshot serializer doesn't support enum map keys, but the RPC server's
+        // `serde_json` does. The key order of a JSON value depends on `serde_json` features, so
+        // sort the keys.
+        let mut get_blockchain_info =
+            serde_json::to_value(get_blockchain_info).expect("the response serializes to JSON");
+        get_blockchain_info.sort_all_objects();
+        snapshot_rpc_getblockchaininfo("_shielded_pool_freezes", get_blockchain_info, &settings);
+    }
+
     // get the first transaction of the first block which is not the genesis
     let first_block_first_tx = &blocks[1].transactions[0];
 
@@ -309,9 +334,7 @@ async fn test_rpc_response_data_for_network(network: &Network) {
 
     // `getaddressbalance`
     let get_address_balance = rpc
-        .get_address_balance(GetAddressBalanceRequest {
-            addresses: addresses.clone(),
-        })
+        .get_address_balance(GetAddressBalanceRequest::new(addresses.clone()))
         .await
         .expect("We should have an AddressBalance struct");
     snapshot_rpc_getaddressbalance(get_address_balance, &settings);
@@ -565,51 +588,51 @@ async fn test_rpc_response_data_for_network(network: &Network) {
 
     // `getaddresstxids`
     let get_address_tx_ids = rpc
-        .get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses: addresses.clone(),
-            start: Some(1),
-            end: Some(10),
-        })
+        .get_address_tx_ids(GetAddressTxIdsRequest::new(
+            addresses.clone(),
+            Some(1),
+            Some(10),
+        ))
         .await
         .expect("We should have a vector of strings");
     snapshot_rpc_getaddresstxids_valid("multi_block", get_address_tx_ids, &settings);
 
     let get_address_tx_ids = rpc
-        .get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses: addresses.clone(),
-            start: Some(2),
-            end: Some(2),
-        })
+        .get_address_tx_ids(GetAddressTxIdsRequest::new(
+            addresses.clone(),
+            Some(2),
+            Some(2),
+        ))
         .await
         .expect("We should have a vector of strings");
     snapshot_rpc_getaddresstxids_valid("single_block", get_address_tx_ids, &settings);
 
     let get_address_tx_ids = rpc
-        .get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses: addresses.clone(),
-            start: Some(3),
-            end: Some(EXCESSIVE_BLOCK_HEIGHT),
-        })
+        .get_address_tx_ids(GetAddressTxIdsRequest::new(
+            addresses.clone(),
+            Some(3),
+            Some(EXCESSIVE_BLOCK_HEIGHT),
+        ))
         .await
         .expect("We should have a vector of strings");
     snapshot_rpc_getaddresstxids_valid("excessive_end", get_address_tx_ids, &settings);
 
     let get_address_tx_ids = rpc
-        .get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses: addresses.clone(),
-            start: Some(EXCESSIVE_BLOCK_HEIGHT),
-            end: Some(EXCESSIVE_BLOCK_HEIGHT + 1),
-        })
+        .get_address_tx_ids(GetAddressTxIdsRequest::new(
+            addresses.clone(),
+            Some(EXCESSIVE_BLOCK_HEIGHT),
+            Some(EXCESSIVE_BLOCK_HEIGHT + 1),
+        ))
         .await
         .expect("We should have a vector of strings");
     snapshot_rpc_getaddresstxids_valid("excessive_start", get_address_tx_ids, &settings);
 
     let get_address_tx_ids = rpc
-        .get_address_tx_ids(GetAddressTxIdsRequest {
-            addresses: addresses.clone(),
-            start: Some(2),
-            end: Some(1),
-        })
+        .get_address_tx_ids(GetAddressTxIdsRequest::new(
+            addresses.clone(),
+            Some(2),
+            Some(1),
+        ))
         .await;
     snapshot_rpc_getaddresstxids_invalid("end_greater_start", get_address_tx_ids, &settings);
 
@@ -740,7 +763,7 @@ fn snapshot_rpc_getinfo(
 /// Snapshot `getblockchaininfo` response, using `cargo insta` and JSON serialization.
 fn snapshot_rpc_getblockchaininfo(
     variant_suffix: &str,
-    info: GetBlockchainInfoResponse,
+    info: impl serde::Serialize,
     settings: &insta::Settings,
 ) {
     settings.bind(|| {
@@ -826,10 +849,10 @@ fn snapshot_rpc_getbestblockhash(tip_hash: GetBlockHashResponse, settings: &inst
     settings.bind(|| insta::assert_json_snapshot!("get_best_block_hash", tip_hash));
 }
 
-/// Snapshot valid `getaddressbalance` response, using `cargo insta` and JSON serialization.
+/// Snapshot valid `getaddresstxids` response, using `cargo insta` and JSON serialization.
 fn snapshot_rpc_getaddresstxids_valid(
     variant: &'static str,
-    transactions: Vec<String>,
+    transactions: GetAddressTxIdsResponse,
     settings: &insta::Settings,
 ) {
     settings.bind(|| {
@@ -837,10 +860,10 @@ fn snapshot_rpc_getaddresstxids_valid(
     });
 }
 
-/// Snapshot invalid `getaddressbalance` response, using `cargo insta` and JSON serialization.
+/// Snapshot invalid `getaddresstxids` response, using `cargo insta` and JSON serialization.
 fn snapshot_rpc_getaddresstxids_invalid(
     variant: &'static str,
-    transactions: Result<Vec<String>>,
+    transactions: Result<GetAddressTxIdsResponse>,
     settings: &insta::Settings,
 ) {
     settings.bind(|| {
@@ -1476,8 +1499,14 @@ pub async fn test_mining_rpcs<State, ReadState>(
     // `getdifficulty`
     // This RPC snapshot uses both the mock and populated states
 
-    // Fake the ChainInfo response using the mock state
-    let mock_read_state_request_handler = make_mock_read_state_request_handler();
+    // Fake the BestChainNextDifficulty response using the mock state
+    let mut read_state_for_difficulty = read_state.clone();
+    let mock_read_state_request_handler = async move {
+        read_state_for_difficulty
+            .expect_request_that(|req| matches!(req, ReadRequest::BestChainNextDifficulty))
+            .await
+            .respond(ReadResponse::BestChainNextDifficulty(Some(fake_difficulty)));
+    };
 
     let get_difficulty_fut = rpc_mock_state.get_difficulty();
 

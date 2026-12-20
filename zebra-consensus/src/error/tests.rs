@@ -83,8 +83,7 @@ fn v7_errors_have_their_misbehavior_scores() {
 }
 
 /// A transaction that breaks a rule for post-quantum (PQ) spends that holds on every chain earns a
-/// ban-worthy mempool misbehaviour score. Whether the coin of a PQ input is in the best chain
-/// depends on the tip, so a peer can relay that transaction honestly.
+/// ban-worthy mempool misbehaviour score.
 #[test]
 fn pq_spend_errors_have_their_misbehavior_scores() {
     for error in [
@@ -93,9 +92,56 @@ fn pq_spend_errors_have_their_misbehavior_scores() {
     ] {
         assert_eq!(error.mempool_misbehavior_score(), 100, "{error:?}");
     }
+}
+
+/// Internal double-spends (duplicate transparent outpoints or shielded nullifiers within a single
+/// transaction) and expiry heights above `MAX_EXPIRY_HEIGHT` are consensus-invalid on every chain
+/// and network upgrade, so they earn a ban-worthy misbehaviour score. Mempool rejections for an
+/// unsupported transaction version or exceeding the per-block ZIP 218 shielded action budget stay
+/// unpenalized (`0`).
+#[test]
+fn spend_conflict_and_max_expiry_errors_have_high_misbehavior_score() {
+    use zebra_chain::{parameters::NetworkUpgrade, transaction};
+
+    let orchard_nullifier =
+        orchard::Nullifier::try_from([0; 32]).expect("zero is a valid Orchard nullifier");
+    let tx_hash = transaction::Hash([0; 32]);
+
+    for error in [
+        TransactionError::DuplicateTransparentSpend(transparent::OutPoint {
+            hash: tx_hash,
+            index: 0,
+        }),
+        TransactionError::DuplicateSproutNullifier(sprout::Nullifier(zebra_chain::fmt::HexDebug(
+            [0; 32],
+        ))),
+        TransactionError::DuplicateSaplingNullifier(sapling::Nullifier(
+            zebra_chain::fmt::HexDebug([0; 32]),
+        )),
+        TransactionError::DuplicateOrchardNullifier(orchard_nullifier),
+        TransactionError::DuplicateIronwoodNullifier(ironwood::Nullifier::from(orchard_nullifier)),
+        TransactionError::MaximumExpiryHeight {
+            expiry_height: block::Height::MAX,
+            is_coinbase: false,
+            block_height: block::Height(1),
+            transaction_hash: tx_hash,
+        },
+    ] {
+        assert_eq!(error.mempool_misbehavior_score(), 100, "{error:?}");
+    }
 
     assert_eq!(
-        TransactionError::PqInputNotInBestChain { pq_input_index: 0 }.mempool_misbehavior_score(),
-        0
+        TransactionError::UnsupportedByNetworkUpgrade(4, NetworkUpgrade::Nu8)
+            .mempool_misbehavior_score(),
+        0,
+    );
+    assert_eq!(
+        TransactionError::TooManyShieldedActions {
+            pool: "Orchard actions",
+            count: 331,
+            limit: 330,
+        }
+        .mempool_misbehavior_score(),
+        0,
     );
 }

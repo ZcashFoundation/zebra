@@ -1,0 +1,24 @@
+# libFuzzer dictionary for ZIP 248 (V7) transactions
+
+# Header: version 7 with fOverwintered (0x80000007, little-endian)
+v7_header="\x07\x00\x00\x80"
+# A pre-Overwinter version 7 header, which isn't V7
+pre_overwinter_v7="\x07\x00\x00\x00"
+# nVersionGroupId 0x8787a320
+v7_version_group_id="\x20\xa3\x87\x87"
+# Consensus branch IDs: NU8 0x42e13092, NU6.1 0x4dec4df0, NU5 0xc2d6d0b4
+nu8_branch_id="\x92\x30\xe1\x42"
+nu6_1_branch_id="\xf0\x4d\xec\x4d"
+nu5_branch_id="\xb4\xd0\xd6\xc2"
+# ZIP 248 bundle types, each followed by the default variant 0
+bundle_transparent="\x00\x00"
+bundle_coinbase="\x01\x00"
+bundle_sapling="\x02\x00"
+bundle_orchard="\x03\x00"
+bundle_ironwood="\x04\x00"
+bundle_fee="\x05\x00"
+bundle_zip233_nsm="\x06\x00"
+# PQ lock: format 0, scheme 1 (Bonsai)
+pq_lock_bonsai="\x00\x01"
+op_checkpqsig="\xba"
+sequence_final="\xff\xff\xff\xff"

@@ -187,7 +187,6 @@ where
 ///
 /// The item with `hash_or_height` is included in the iterator.
 /// `hash_or_height` must be in `chain` or `db`.
-#[allow(dead_code)]
 pub(crate) fn known_chain_ancestor_iter<Item>(
     chain: Option<Arc<Chain>>,
     db: &ZebraDb,

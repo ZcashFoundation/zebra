@@ -21,7 +21,7 @@ use crate::common::{
     config::{
         default_test_config, os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir,
     },
-    launch::{wait_for_mempool_activation, ZebradTestDirExt},
+    launch::{kill_and_assert_stopped, wait_for_mempool_activation, ZebradTestDirExt},
     regtest::MiningRpcMethods,
 };
 
@@ -1577,4 +1577,96 @@ async fn invalidate_and_reconsider_block() -> Result<()> {
     output.assert_failure()?;
 
     Ok(())
+}
+
+/// Checks that `getblockchaininfo` reports `initial_block_download_complete: true` and stops
+/// extrapolating `estimatedheight` on Regtest from genesis and after mining blocks.
+#[tokio::test]
+async fn regtest_getblockchaininfo_initial_block_download_complete() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::new_regtest(Default::default());
+    let mut config = os_assigned_rpc_port_config(false, &network)?;
+    config.mempool.debug_enable_at_height = Some(0);
+
+    let mut zebrad = testdir()?
+        .with_config(&mut config)?
+        .spawn_child(args!["start"])?;
+    let rpc_address = read_listen_addr_from_logs(&mut zebrad, OPENED_RPC_ENDPOINT_MSG)?;
+
+    let client = RpcRequestClient::new(rpc_address);
+    wait_for_mempool_activation(&client).await?;
+
+    let genesis_info = client.blockchain_info().await?;
+    assert_eq!(genesis_info.blocks(), Height(0));
+    assert!(genesis_info.initial_block_download_complete());
+    assert_eq!(genesis_info.estimated_height(), Height(0));
+    assert_eq!(genesis_info.verification_progress(), 1.0);
+
+    client.generate(2).await?;
+
+    let mined_info = client.blockchain_info().await?;
+    assert_eq!(mined_info.blocks(), Height(2));
+    assert!(mined_info.initial_block_download_complete());
+    assert_eq!(mined_info.estimated_height(), Height(2));
+    assert_eq!(mined_info.verification_progress(), 1.0);
+
+    zebrad.kill(false)?;
+    let output = zebrad.wait_with_output()?;
+    output.assert_failure()?.assert_was_killed()?;
+
+    Ok(())
+}
+
+/// `preciousblock` accepts the best tip and a finalized block through the real RPC and state
+/// path, and reports an unknown block with the "Block not found" error (code -5).
+#[tokio::test(flavor = "multi_thread")]
+async fn precious_block_rpc_finds_known_blocks_and_rejects_unknown_blocks() -> Result<()> {
+    let _init_guard = zebra_test::init();
+    let net = Network::new_regtest(Default::default());
+    let mut config = os_assigned_rpc_port_config(false, &net)?;
+    config.state.ephemeral = false;
+
+    let test_dir = testdir()?.with_config(&mut config)?;
+
+    let mut child = test_dir.spawn_child(args!["start"])?;
+    let rpc_address = read_listen_addr_from_logs(&mut child, OPENED_RPC_ENDPOINT_MSG)?;
+
+    let rpc_client = RpcRequestClient::new(rpc_address);
+    wait_for_mempool_activation(&rpc_client).await?;
+    rpc_client.generate(3).await?;
+
+    let tip: String = rpc_client
+        .json_result_from_call("getbestblockhash", "[]")
+        .await
+        .map_err(|err| eyre!(err))?;
+    // The genesis block is the only checkpoint on Regtest, so it is finalized.
+    let finalized: String = rpc_client
+        .json_result_from_call("getblockhash", "[0]")
+        .await
+        .map_err(|err| eyre!(err))?;
+
+    for known_hash in [&tip, &finalized] {
+        let _: () = rpc_client
+            .json_result_from_call("preciousblock", serde_json::to_string(&[known_hash])?)
+            .await
+            .map_err(|err| eyre!(err))?;
+    }
+    let tip_after: String = rpc_client
+        .json_result_from_call("getbestblockhash", "[]")
+        .await
+        .map_err(|err| eyre!(err))?;
+    assert_eq!(tip_after, tip, "these calls must keep the best tip");
+
+    let unknown = serde_json::to_string(&["00".repeat(32)])?;
+    let response: serde_json::Value = serde_json::from_str(
+        &rpc_client
+            .text_from_call("preciousblock", unknown)
+            .await
+            .map_err(|err| eyre!(err))?,
+    )?;
+    assert_eq!(response["error"]["code"], -5, "response: {response}");
+    assert_eq!(response["error"]["message"], "Block not found");
+
+    kill_and_assert_stopped(child)
 }

@@ -14,7 +14,7 @@
 # - Manifests: a package whose Cargo.toml changes is released.
 # - Fragments: a released package's unreleased fragments are consumed.
 #
-# Writes the table to GITHUB_STEP_SUMMARY when it is set.
+# Writes the table and any zebrad release notes to GITHUB_STEP_SUMMARY.
 
 set -euo pipefail
 
@@ -146,7 +146,9 @@ run_check() {
   echo "::endgroup::"
 }
 
-run_check Changelogs "${scripts}/validate-release-changelogs.sh" "$base_revision" "$release_revision"
+notes="$(mktemp)"
+trap 'rm -f "$notes"' EXIT
+run_check Changelogs "${scripts}/validate-release-changelogs.sh" "$base_revision" "$release_revision" "$notes"
 run_check Versions check_versions
 run_check Manifests check_manifests
 run_check Fragments check_fragments
@@ -155,6 +157,10 @@ run_check Fragments check_fragments
   echo "| Validation | Result |"
   echo "| --- | --- |"
   printf '%s\n' "${rows[@]}"
+  if [[ -s "$notes" ]]; then
+    echo
+    cat "$notes"
+  fi
 } >> "${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 
 [[ "$failed" == "false" ]]

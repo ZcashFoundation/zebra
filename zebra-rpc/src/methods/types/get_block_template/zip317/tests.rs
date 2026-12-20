@@ -406,3 +406,80 @@ fn reserves_space_for_the_fees_of_a_v7_coinbase() {
         assert_eq!(selected(safe_budget + 1), 0, "{height:?}");
     }
 }
+
+/// Transaction selection leaves out the transactions in a frozen pool, and the transactions that
+/// depend on them.
+#[test]
+fn excludes_txs_in_frozen_pools() {
+    use zebra_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool::Sapling};
+
+    let _init_guard = zebra_test::init();
+    let network = Network::Mainnet;
+    let height = Height(1_000_000);
+    let unmined_txs: Vec<_> = network.unmined_transactions_in_blocks(..).collect();
+    let uses_sapling = |tx: &&_| {
+        let tx: &zebra_chain::transaction::VerifiedUnminedTx = tx;
+        tx.transaction.transaction.uses_shielded_pool(Sapling)
+    };
+    let sapling_tx = unmined_txs
+        .iter()
+        .find(uses_sapling)
+        .expect("the test blocks have a Sapling transaction")
+        .clone();
+    let mut other_txs = unmined_txs.iter().filter(|tx| !uses_sapling(tx));
+    let independent_tx = other_txs
+        .next()
+        .expect("the test blocks have transactions")
+        .clone();
+    let dependent_tx = other_txs
+        .next()
+        .expect("the test blocks have transactions")
+        .clone();
+
+    let mut mempool_tx_deps = TransactionDependencies::default();
+    mempool_tx_deps.add(
+        dependent_tx.transaction.id.mined_id(),
+        vec![OutPoint::from_usize(
+            sapling_tx.transaction.id.mined_id(),
+            0,
+        )],
+    );
+
+    let select = |freeze_height| {
+        let mut miner_params =
+            MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
+        miner_params.shielded_pool_freezes =
+            ShieldedPoolFreezes::default().with_configured_height(Sapling, freeze_height);
+        let selected = select_mempool_transactions(
+            &network,
+            height,
+            &miner_params,
+            vec![
+                sapling_tx.clone(),
+                independent_tx.clone(),
+                dependent_tx.clone(),
+            ],
+            mempool_tx_deps.clone(),
+            None,
+            None,
+        )
+        .expect("the transparent coinbase is valid");
+        let mut ids: Vec<_> = selected
+            .iter()
+            .map(|(_, tx)| tx.transaction.id.mined_id())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let ids = |txs: &[&zebra_chain::transaction::VerifiedUnminedTx]| {
+        let mut ids: Vec<_> = txs.iter().map(|tx| tx.transaction.id.mined_id()).collect();
+        ids.sort();
+        ids
+    };
+
+    assert_eq!(select(height), ids(&[&independent_tx]));
+    assert_eq!(
+        select(Height(height.0 + 1)),
+        ids(&[&sapling_tx, &independent_tx, &dependent_tx])
+    );
+}

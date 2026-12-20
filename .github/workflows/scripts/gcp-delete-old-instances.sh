@@ -43,11 +43,11 @@ delete_instances() {
 # are a subset of `[0-9a-f]`, so they match this pattern, but only incidentally: do not
 # tighten it to assume a hexadecimal commit hash, or those instances will never be reaped.
 #
-# Instances labelled `long-test=true` run tests whose job timeout is longer than the
-# default retention (see `is_long_test` in zfnd-deploy-integration-tests-gcp.yml), so
+# Instances labelled `long-test=true` run multi-hour disk builds in
+# zfnd-deploy-long-test-gcp.yml whose runtime can exceed the default retention, so
 # they get their own threshold: reaping them at the default one would delete the VM and
-# its state disk mid-test, days into a sync. An instance without the label falls only
-# under the first tier - `NOT labels.long-test=true` also matches instances that don't
-# carry the label at all.
+# its state disk mid-test. An instance without the label falls only under the first
+# tier - `NOT labels.long-test=true` also matches instances that don't carry the label
+# at all.
 delete_instances "name~-[0-9a-f]{7,}$ AND NOT labels.long-test=true" "${DELETE_INSTANCE_DAYS}"
 delete_instances "name~-[0-9a-f]{7,}$ AND labels.long-test=true" "${DELETE_LONG_TEST_INSTANCE_DAYS}"

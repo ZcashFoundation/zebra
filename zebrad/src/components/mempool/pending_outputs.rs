@@ -1,4 +1,4 @@
-//! Pending [`transparent::Output`] tracker for [`AwaitOutput` requests](zebra_node_services::mempool::Request::AwaitOutput).
+//! Pending [`transparent::CreatedOutput`] tracker for [`AwaitOutput` requests](zebra_node_services::mempool::Request::AwaitOutput).
 
 use std::{collections::HashMap, future::Future};
 
@@ -9,13 +9,15 @@ use zebra_chain::transparent;
 
 use zebra_node_services::mempool::Response;
 
-/// Pending [`transparent::Output`] tracker for handling the mempool's
+/// Pending [`transparent::CreatedOutput`] tracker for handling the mempool's
 /// [`AwaitOutput` requests](zebra_node_services::mempool::Request::AwaitOutput).
 #[derive(Debug, Default)]
-pub struct PendingOutputs(HashMap<transparent::OutPoint, broadcast::Sender<transparent::Output>>);
+pub struct PendingOutputs(
+    HashMap<transparent::OutPoint, broadcast::Sender<transparent::CreatedOutput>>,
+);
 
 impl PendingOutputs {
-    /// Returns a future that will resolve to the `transparent::Output` pointed
+    /// Returns a future that will resolve to the `transparent::CreatedOutput` pointed
     /// to by the given `transparent::OutPoint` when it is available.
     pub fn queue(
         &mut self,
@@ -39,11 +41,15 @@ impl PendingOutputs {
         }
     }
 
-    /// Notify all requests waiting for the [`transparent::Output`] pointed to by
-    /// the given [`transparent::OutPoint`] that the [`transparent::Output`] has
+    /// Notify all requests waiting for the [`transparent::CreatedOutput`] pointed to by
+    /// the given [`transparent::OutPoint`] that the [`transparent::CreatedOutput`] has
     /// arrived.
     #[inline]
-    pub fn respond(&mut self, outpoint: &transparent::OutPoint, output: transparent::Output) {
+    pub fn respond(
+        &mut self,
+        outpoint: &transparent::OutPoint,
+        output: transparent::CreatedOutput,
+    ) {
         if let Some(sender) = self.0.remove(outpoint) {
             // Adding the outpoint as a field lets us cross-reference
             // with the trace of the verification that made the request.

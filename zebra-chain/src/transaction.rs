@@ -120,7 +120,10 @@ impl Transaction {
     /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
     /// or if a V5 or later transaction isn't given one previous output for each transparent input
     /// and one PQ coin for each PQ input. Also returns an error for the shielded sighash of a V7
-    /// transaction, which has no shared one.
+    /// transaction, which has no shared one, or if `hash_type` is not [`sighash::HashType::ALL`]
+    /// on a V7 transaction ([ZIP 248]).
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248#variant-0-signature-digest
     pub fn sighash(
         &self,
         network_upgrade: NetworkUpgrade,
@@ -129,10 +132,17 @@ impl Transaction {
         pq_spent_outputs: std::sync::Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> Result<sighash::SigHash, Error> {
-        if self.tx_version() == TxVersion::V7 && input_index_script_code.is_none() {
-            return Err(Error::Conversion(
-                "a V7 transaction has no shared shielded sighash".into(),
-            ));
+        if self.tx_version() == TxVersion::V7 {
+            if input_index_script_code.is_none() {
+                return Err(Error::Conversion(
+                    "a V7 transaction has no shared shielded sighash".into(),
+                ));
+            }
+            if hash_type != sighash::HashType::ALL {
+                return Err(Error::Conversion(
+                    "V7 transparent inputs only support SIGHASH_ALL".into(),
+                ));
+            }
         }
 
         let hasher = sighash::SigHasher::new(
@@ -1865,6 +1875,30 @@ impl Transaction {
             data.expiry_height(),
             data.transparent_bundle().cloned(),
             bundle,
+        );
+        Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
+    }
+
+    /// Rebuild this transaction with a replaced Sapling bundle (recomputes txid).
+    ///
+    /// Test helper for synthesizing transactions with Sapling components that the test vectors
+    /// don't have.
+    #[cfg(any(test, feature = "proptest-impl"))]
+    pub fn with_sapling_bundle(
+        self,
+        bundle: Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>>,
+    ) -> Self {
+        let data = &*self.0;
+        let tx_data = compat::transaction_data_from_parts(
+            data.version(),
+            data.consensus_branch_id(),
+            data.lock_time(),
+            data.expiry_height(),
+            data.transparent_bundle().cloned(),
+            data.sprout_bundle().cloned(),
+            bundle,
+            data.orchard_bundle().cloned(),
+            data.ironwood_bundle().cloned(),
         );
         Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
     }

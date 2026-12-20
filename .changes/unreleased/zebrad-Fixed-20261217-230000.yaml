@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: '`getblockchaininfo` reports a `verificationprogress` of `0.0` instead of `NaN` at genesis when the block time is ahead of the local clock.'
+time: 2026-12-17T23:00:00.000000000Z

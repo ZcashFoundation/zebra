@@ -46,7 +46,7 @@ Tweak the following options in order to prepare for mining.
 A miner address is required. Zebra accepts:
 
 - a transparent `p2pkh` or `p2sh` address,
-- a Unified Address, or
+- a Unified Address, including one with a post-quantum (PQ) receiver (see [Post-quantum payouts](#post-quantum-payouts)), or
 - a Sapling shielded address, on a network with no NU8 activation height (see [Sapling payouts](#sapling-payouts)).
 
 ```toml
@@ -56,7 +56,7 @@ miner_address = 't3dvVE3SQEi7kqNzwrfNePxZ1d4hUyztBA1'
 
 The above address is the ZF Mainnet funding stream address. It is used here purely as an example.
 
-If `miner_address` is a Unified Address with more than one receiver, Zebra sends the block reward (and the [miner memo](#miner-memo), if set) to a single receiver, preferring Orchard, then Sapling, then transparent — whichever is the first of those present in the address. From NU8, Zebra skips the Sapling receiver.
+If `miner_address` is a Unified Address with more than one receiver, Zebra sends the block reward (and the [miner memo](#miner-memo), if set) to a single receiver, preferring Orchard, then Sapling, then transparent or post-quantum — whichever is the first of those present in the address. From NU8, Zebra skips the Sapling receiver. Before NU8, Zebra skips the post-quantum receiver.
 
 For a shielded payout, use a Unified Address with an Orchard receiver: from NU6.3, Zebra pays an Orchard receiver into the Ironwood pool. Otherwise, use a transparent address, or a Unified Address with a transparent receiver.
 
@@ -66,7 +66,25 @@ For a shielded payout, use a Unified Address with an Orchard receiver: from NU6.
 
 The draft [ZIP 219](https://zips.z.cash/zip-0219), [Disabling Sapling Pool Deposits](https://github.com/zcash/zips/blob/main/zips/draft-valargroup-sapling-disable-deposits.md), closes the Sapling pool to new value from NU8: from then on, coinbase transactions can't have Sapling outputs, and no transaction can move value into the Sapling pool.
 
+Mainnet activates NU8 at block 3,685,000. If your Mainnet miner address has only a Sapling receiver, configure a transparent or Orchard receiver before restarting with this release.
+
 Once the configured network has an NU8 activation height, Zebra refuses to start when `miner_address` has only a Sapling receiver, because it couldn't pay that address from NU8. Before NU8, a Sapling address and the Sapling receiver of a Unified Address are still paid. On Regtest, `generatetoaddress` returns an error that names ZIP 219 for such an address from the NU8 height.
+
+#### Post-quantum payouts
+
+[#post-quantum-payouts]: #post-quantum-payouts
+
+From NU8, a v7 coinbase transaction can pay a post-quantum (PQ) P2SH receiver ([ZIP 273](https://zips.z.cash/zip-0273)), such as a Bonsai key ([ZIP 274](https://zips.z.cash/zip-0274)), with a PQ output. A Unified Address can hold a PQ receiver, alone or beside an Orchard receiver. Zebra pays the Orchard receiver if the address has one that the coinbase can pay, and otherwise the PQ receiver.
+
+Before NU8, no coinbase transaction can pay a PQ receiver, so `getblocktemplate` returns an error that names ZIP 273 when `miner_address` has no other receiver. Zebra refuses to start with such an address on a network with no NU8 activation height. Zebra also refuses a PQ receiver whose signature scheme isn't Bonsai, the only scheme that the consensus rules define.
+
+Like a transparent coinbase output, a coinbase PQ output can only be spent 100 blocks after its block, and only by a transaction that has no transparent or PQ outputs ([ZIP 248](https://zips.z.cash/zip-0248#pq-transparent-coinbase-outputs)), so the reward must be shielded. Spending it needs a wallet that signs with the Bonsai key.
+
+#### Shielded pool freezes
+
+[#shielded-pool-freezes]: #shielded-pool-freezes
+
+From the freeze height of a [shielded pool freeze](shielded-pool-freeze.md), coinbase transactions can't pay into the frozen pool. The coinbase transaction of a block template skips each `miner_address` receiver in a pool that is frozen at its height, like a receiver in a [rejected pool][#rejected-shielded-pools]. When the frozen pools, alone or with the rejected pools, leave no receiver to pay, `getblocktemplate` returns an error that names them, and Zebra logs a warning at startup with the first height where that happens. A Unified Address with a transparent receiver can always be paid.
 
 ### Extra coinbase data
 

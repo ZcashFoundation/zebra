@@ -5,7 +5,11 @@ use std::{
     ops::RangeInclusive,
 };
 
-use zebra_chain::{block::Height, transaction, transparent};
+use derive_getters::Getters;
+use zebra_chain::{
+    block::{self, Height},
+    transaction, transparent,
+};
 
 use crate::{
     service::{
@@ -14,14 +18,21 @@ use crate::{
     BoxError, OutputLocation, TransactionLocation,
 };
 
-/// The unspent PQ coins of a PQ key read, and the IDs of the transactions that create them.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// The unspent PQ coins of a PQ key read, the IDs of the transactions that create them, and
+/// the tip of the chain snapshot that the read queried.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Getters)]
 pub struct PqKeyUtxos {
     /// The unspent PQ outputs. Each output holds the lock that its key comes from.
+    #[getter(skip)]
     utxos: BTreeMap<OutputLocation, transparent::PqOutput>,
 
     /// The transaction IDs for each [`OutputLocation`] in `utxos`.
+    #[getter(skip)]
     tx_ids: BTreeMap<TransactionLocation, transaction::Hash>,
+
+    /// The last height and hash that was queried to produce these UTXOs, if any.
+    /// It will be None if the state is empty.
+    last_height_and_hash: Option<(block::Height, block::Hash)>,
 }
 
 impl PqKeyUtxos {
@@ -29,8 +40,13 @@ impl PqKeyUtxos {
     pub fn new(
         utxos: BTreeMap<OutputLocation, transparent::PqOutput>,
         tx_ids: BTreeMap<TransactionLocation, transaction::Hash>,
+        last_height_and_hash: Option<(block::Height, block::Hash)>,
     ) -> Self {
-        Self { utxos, tx_ids }
+        Self {
+            utxos,
+            tx_ids,
+            last_height_and_hash,
+        }
     }
 
     /// Returns each unspent PQ output, the ID of its transaction, and its location, in chain
@@ -54,7 +70,8 @@ impl PqKeyUtxos {
 }
 
 /// Returns the unspent PQ coins locked to the supplied keys in `query_height_range`, in chain
-/// order, at most `max_entries` of them, and the IDs of the transactions that create them.
+/// order, at most `max_entries` of them, the IDs of the transactions that create them, and the
+/// tip of the chain snapshot that the read queried.
 ///
 /// Each attempt takes a new snapshot of the best non-finalized chain from `latest_chain`, so a
 /// retry sees the chain that replaced a fork finalization dropped.
@@ -71,8 +88,8 @@ pub fn pq_key_utxos<C>(
 where
     C: AsRef<Chain>,
 {
-    let (utxos, tx_ids, _last_height_and_hash) =
+    let (utxos, tx_ids, last_height_and_hash) =
         best_chain_utxos(latest_chain, db, &keys, query_height_range, max_entries)?;
 
-    Ok(PqKeyUtxos::new(utxos, tx_ids))
+    Ok(PqKeyUtxos::new(utxos, tx_ids, last_height_and_hash))
 }

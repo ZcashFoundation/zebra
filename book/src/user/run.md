@@ -34,6 +34,18 @@ in the [ZebradConfig documentation][config-options].
 [config-options]: https://docs.rs/zebrad/latest/zebrad/config/struct.ZebradConfig.html
 [config-locations]: https://docs.rs/dirs/latest/dirs/fn.preference_dir.html
 
+### Reconnecting to Peers After a Restart
+
+The [peer cache](./requirements.md#network-requirements-and-ports) helps Zebra reconnect
+when DNS seeders are unavailable. Zebra saves up to 75 addresses per network.
+Only outbound peers that replied directly in the last three hours can enter
+the cache. If none qualify, Zebra keeps the previous file.
+
+When fewer than 75 peers qualify, Zebra keeps older addresses in the remaining
+slots. These fallbacks can survive multiple restarts. Zebra lists them below
+`# fallback` in the same `.peers` file. The file contains no timestamps.
+Zebra 8.0.0 skips the marker and can still use every address.
+
 ### Configuring Progress Bars
 
 Configure `tracing.progress_bar` in your `zebrad.toml` to show key metrics in

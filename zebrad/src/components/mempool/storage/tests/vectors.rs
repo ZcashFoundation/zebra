@@ -576,6 +576,112 @@ fn insert_error(tx: VerifiedUnminedTx) -> Option<MempoolError> {
         .err()
 }
 
+/// The mempool stores a transaction of up to 320,000 bytes, and rejects one byte more, whether or
+/// not the transaction carries post-quantum transparent inputs ([ZIP 273]).
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273#relay-policy
+#[test]
+fn mempool_limit_transaction_size() {
+    let _init_guard = zebra_test::init();
+
+    assert_eq!(policy::MAX_STANDARD_TX_SIZE, 320_000);
+
+    // Two PQ inputs whose scripts are each within the 166,912-byte per-input limit, sized so the
+    // whole serialized transaction is 320,000 vs 320,001 bytes.
+    let second_outpoint = OutPoint {
+        hash: transaction::Hash([0x34; 32]),
+        index: 0,
+    };
+    let pq_tx_of_size = |target_size: usize| -> VerifiedUnminedTx {
+        let first_len = 160_000;
+        let probe_second_len = 159_000;
+        let build = |second_len: usize| -> UnminedTx {
+            Arc::new(Transaction::test_v7(
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    transparent::PqInput {
+                        outpoint: PQ_OUTPOINT,
+                        sequence: u32::MAX,
+                        unlock_script: transparent::Script::new(&vec![0; first_len]),
+                    },
+                    transparent::PqInput {
+                        outpoint: second_outpoint,
+                        sequence: u32::MAX,
+                        unlock_script: transparent::Script::new(&vec![0; second_len]),
+                    },
+                ],
+                vec![transparent::PqOutput::new(
+                    Amount::try_from(10_000).expect("a valid amount"),
+                    bonsai_lock(0),
+                )],
+                LockTime::unlocked(),
+                Height(100),
+            ))
+            .into()
+        };
+        let probe = build(probe_second_len);
+        let second_len = probe_second_len + target_size - probe.size;
+        assert!(second_len <= policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE);
+        let unmined = build(second_len);
+        assert_eq!(unmined.size, target_size);
+        let fee = unmined.conventional_fee;
+        VerifiedUnminedTx::new(unmined, fee, 0, 2, Arc::new(Vec::new()))
+            .expect("the transaction pays its ZIP 317 fee")
+    };
+
+    let at_limit = pq_tx_of_size(policy::MAX_STANDARD_TX_SIZE);
+    let oversized = pq_tx_of_size(policy::MAX_STANDARD_TX_SIZE + 1);
+    assert_eq!(
+        check_standard_transaction_size(&at_limit.transaction),
+        Ok(())
+    );
+    assert_eq!(
+        check_standard_transaction_size(&oversized.transaction),
+        Err(NonStandardTransactionError::TransactionTooLarge),
+    );
+    assert_eq!(insert_error(at_limit), None);
+    assert_eq!(
+        insert_error(oversized),
+        Some(MempoolError::NonStandardTransaction(
+            NonStandardTransactionError::TransactionTooLarge
+        )),
+    );
+
+    // ZIP 273 applies the 320,000-byte limit to all transactions, including legacy transactions
+    // with no PQ inputs. Each standard P2PKH output serializes to 34 bytes.
+    let v4_with_outputs = |output_count: usize| -> VerifiedUnminedTx {
+        let output = transparent::Output::new(
+            Amount::try_from(10_000).expect("a valid amount"),
+            p2pkh_lock_script(&[0x11; 20]),
+        );
+        let unmined: UnminedTx = Arc::new(Transaction::test_v4(
+            Vec::new(),
+            vec![output; output_count],
+            LockTime::unlocked(),
+            Height(100),
+        ))
+        .into();
+        let fee = unmined.conventional_fee;
+        // Use 0 sigops so the 320,000-byte transaction size rule is tested independently of the
+        // 4,000-sigop limit.
+        VerifiedUnminedTx::new(unmined, fee, 0, 0, Arc::new(Vec::new()))
+            .expect("the transaction pays its ZIP 317 fee")
+    };
+    let legacy_under = v4_with_outputs(policy::MAX_STANDARD_TX_SIZE / 34 - 2);
+    assert!(legacy_under.transaction.size <= policy::MAX_STANDARD_TX_SIZE);
+    assert_eq!(insert_error(legacy_under), None);
+
+    let legacy_over = v4_with_outputs(policy::MAX_STANDARD_TX_SIZE / 34 + 1);
+    assert!(legacy_over.transaction.size > policy::MAX_STANDARD_TX_SIZE);
+    assert_eq!(
+        insert_error(legacy_over),
+        Some(MempoolError::NonStandardTransaction(
+            NonStandardTransactionError::TransactionTooLarge
+        )),
+    );
+}
+
 /// The mempool stores a PQ input script of up to 166,912 bytes, and rejects one byte more.
 /// The legacy scriptSig limit of 1,650 bytes doesn't apply to PQ inputs.
 #[test]
@@ -708,4 +814,94 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
         storage.rejection_error(&first_pq.transaction.id),
         Some(SameEffectsChainRejectionError::DuplicateSpend.into()),
     );
+}
+
+/// Mempool storage indexes PQ outputs after legacy outputs in `created_outputs`, allows a child
+/// transaction to depend on an unmined PQ output, and transitively removes the child and its
+/// created outputs when the parent is removed.
+#[test]
+fn mempool_tracks_created_pq_outputs_and_transitive_removal() {
+    let _init_guard = zebra_test::init();
+
+    let legacy_out = transparent::Output::new(
+        Amount::try_from(10_000).expect("a valid amount"),
+        p2pkh_lock_script(&[0x31; 20]),
+    );
+    let pq_out = transparent::PqOutput::new(
+        Amount::try_from(10_000).expect("a valid amount"),
+        bonsai_lock(1),
+    );
+    let parent = VerifiedUnminedTx::new(
+        Arc::new(Transaction::test_v7(
+            Vec::new(),
+            vec![legacy_out.clone()],
+            vec![transparent::PqInput {
+                outpoint: PQ_OUTPOINT,
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&vec![0; 1_000]),
+            }],
+            vec![pq_out],
+            LockTime::unlocked(),
+            Height(100),
+        ))
+        .into(),
+        Amount::try_from(1_000_000).expect("a valid amount"),
+        0,
+        1,
+        Arc::new(Vec::new()),
+    )
+    .expect("the transaction pays its ZIP 317 fee");
+    let parent_hash = parent.transaction.id.mined_id();
+    // `parent` creates 1 legacy output (index 0) and 1 PQ output (index 1).
+    let parent_legacy_outpoint = OutPoint::from_usize(parent_hash, 0);
+    let parent_pq_outpoint = OutPoint::from_usize(parent_hash, 1);
+
+    // `verified_pq_spend` has 0 legacy outputs, so its PQ output is index 0.
+    let child = verified_pq_spend(parent_pq_outpoint, 1_000, 9_000, 100);
+    let child_hash = child.transaction.id.mined_id();
+    let child_pq_outpoint = OutPoint::from_usize(child_hash, 0);
+
+    // Inserting the child before the parent is in storage fails with MissingOutput.
+    assert_eq!(
+        Storage::new(&config::Config::default()).insert(
+            child.clone(),
+            vec![parent_pq_outpoint],
+            None
+        ),
+        Err(SameEffectsTipRejectionError::MissingOutput.into()),
+    );
+
+    let mut storage = Storage::new(&config::Config::default());
+    assert_eq!(
+        storage.insert(parent.clone(), Vec::new(), None),
+        Ok(parent.transaction.id),
+    );
+    assert_eq!(
+        storage.created_output(&parent_legacy_outpoint),
+        Some(transparent::CreatedOutput::Legacy(legacy_out)),
+    );
+    assert_eq!(
+        storage.created_output(&parent_pq_outpoint),
+        Some(transparent::CreatedOutput::Pq(pq_out)),
+    );
+
+    assert_eq!(
+        storage.insert(child.clone(), vec![parent_pq_outpoint], None),
+        Ok(child.transaction.id),
+    );
+    assert_eq!(storage.transaction_count(), 2);
+    assert_eq!(
+        storage
+            .transaction_dependencies()
+            .direct_dependencies(&child_hash),
+        HashSet::from([parent_hash]),
+    );
+    assert!(storage.created_output(&child_pq_outpoint).is_some());
+
+    // Removing the parent transitively removes the child and cleans up both transactions' outputs.
+    storage.remove_exact(&HashSet::from([parent.transaction.id]));
+    assert_eq!(storage.transaction_count(), 0);
+    assert_eq!(storage.created_output(&parent_legacy_outpoint), None);
+    assert_eq!(storage.created_output(&parent_pq_outpoint), None);
+    assert_eq!(storage.created_output(&child_pq_outpoint), None);
 }

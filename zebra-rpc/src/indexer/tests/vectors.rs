@@ -6,22 +6,24 @@ use futures::StreamExt;
 use tokio::{sync::broadcast, task::JoinHandle};
 use tower::BoxError;
 use zebra_chain::{
-    block::{genesis::regtest_genesis_block, Block, Height, SerializedBlock},
+    block::{self, genesis::regtest_genesis_block, Block, Height, SerializedBlock},
     chain_tip::mock::{MockChainTip, MockChainTipSender},
     parameters::Network::Mainnet,
     serialization::{BytesInDisplayOrder, ZcashDeserializeInto, ZcashSerialize},
     transaction::{self, UnminedTxId},
 };
 use zebra_node_services::mempool::{MempoolChange, MempoolTxSubscriber};
-use zebra_state::{HashOrHeight, NonFinalizedBlocksListener, ReadRequest, ReadResponse};
+use zebra_state::{
+    BlockReadError, HashOrHeight, NonFinalizedBlocksListener, ReadRequest, ReadResponse,
+};
 use zebra_test::{
     mock_service::{MockService, PanicAssertion},
     prelude::color_eyre::{eyre::eyre, Result},
 };
 
 use crate::indexer::{
-    self, indexer_client::IndexerClient, BlockAndHash, BlockRequest, Empty,
-    NonFinalizedStateChangeRequest,
+    self, indexer_client::IndexerClient, BlockAndHash, BlockAndHeight, BlockRangeRequest,
+    BlockRequest, Empty, NonFinalizedStateChangeRequest,
 };
 
 #[tokio::test]
@@ -39,6 +41,7 @@ async fn rpc_server_spawn() -> Result<()> {
     test_chain_tip_change(client.clone(), mock_chain_tip_sender).await?;
     test_mempool_change(client.clone(), mempool_transaction_sender).await?;
     test_get_block(client.clone(), mock_read_service.clone()).await?;
+    test_get_block_range(client.clone(), mock_read_service.clone()).await?;
     test_non_finalized_state_change(client.clone(), mock_read_service).await?;
 
     Ok(())
@@ -269,25 +272,41 @@ async fn test_get_block(
         .expect_err("mismatched block bytes should fail");
     assert_eq!(status.code(), tonic::Code::Internal);
 
-    // An incomplete/unavailable state read error returns Unavailable.
-    let mut request_client = client.clone();
-    let request_task = tokio::spawn(async move {
-        request_client
-            .get_block(tonic::Request::new(BlockRequest {
-                hash_or_height: height.0.to_be_bytes().to_vec(),
-            }))
+    // A block that can't be read fails with the same statuses as in `GetBlockRange`.
+    let read_errors: [(BoxError, tonic::Code, &str); 3] = [
+        (
+            BlockReadError::BlockBodyUnavailable { height }.into(),
+            tonic::Code::FailedPrecondition,
+            "block body at height 1 is not stored",
+        ),
+        (
+            BlockReadError::CorruptBlock { height }.into(),
+            tonic::Code::DataLoss,
+            "block at height 1 is missing or corrupt",
+        ),
+        (
+            "state is busy".into(),
+            tonic::Code::Unavailable,
+            "state is busy",
+        ),
+    ];
+    for (error, code, message) in read_errors {
+        let mut request_client = client.clone();
+        let request_task = tokio::spawn(async move {
+            request_client
+                .get_block(tonic::Request::new(BlockRequest {
+                    hash_or_height: height.0.to_be_bytes().to_vec(),
+                }))
+                .await
+        });
+        mock_read_service
+            .expect_request(ReadRequest::RawBlock(HashOrHeight::Height(height)))
             .await
-    });
-    mock_read_service
-        .expect_request(ReadRequest::RawBlock(HashOrHeight::Height(height)))
-        .await
-        .respond(Err(BoxError::from(
-            zebra_state::BlockReadError::BlockBodyUnavailable { height },
-        )));
-    let status = request_task
-        .await?
-        .expect_err("incomplete body read error should fail");
-    assert_eq!(status.code(), tonic::Code::Unavailable);
+            .respond_error(error);
+        let status = request_task.await?.expect_err("the read error is reported");
+        assert_eq!(status.code(), code);
+        assert!(status.message().contains(message), "{status:?}");
+    }
 
     Ok(())
 }
@@ -365,6 +384,214 @@ async fn get_block_raw_bytes_parity() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Tests how a `GetBlockRange` stream ends: after the whole range, at the finalized tip, at a
+/// missing or corrupt block, or on a state error. Invalid ranges are rejected without reading the
+/// state, and ranges above the tip without reading blocks.
+async fn test_get_block_range(
+    client: IndexerClient<tonic::transport::Channel>,
+    mut mock_read_service: MockService<ReadRequest, ReadResponse, PanicAssertion, BoxError>,
+) -> Result<()> {
+    for (start_height, end_height) in [(2, 1), (u32::MAX, u32::MAX), (0, Height::MAX.0 + 1)] {
+        let status = client
+            .clone()
+            .get_block_range(tonic::Request::new(BlockRangeRequest {
+                start_height,
+                end_height,
+            }))
+            .await
+            .expect_err("an invalid block range should be rejected");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    // A start above the finalized tip, or an empty state, is refused before streaming. The highest
+    // valid height gets this far.
+    let finalized_tip = |tip: Option<u32>| {
+        ReadResponse::Tip(tip.map(|height| (Height(height), block::Hash([0; 32]))))
+    };
+    for (start_height, tip, message) in [
+        (3, Some(2), "above the finalized tip"),
+        (Height::MAX.0, Some(2), "above the finalized tip"),
+        (0, None, "no finalized tip yet"),
+    ] {
+        let mut client = client.clone();
+        let (response, ()) = tokio::join!(
+            client.get_block_range(BlockRangeRequest {
+                start_height,
+                end_height: Height::MAX.0,
+            }),
+            async {
+                mock_read_service
+                    .expect_request(ReadRequest::FinalizedTip)
+                    .await
+                    .respond(finalized_tip(tip));
+            },
+        );
+        let status = response.expect_err("a range above the finalized tip should be rejected");
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert!(status.message().contains(message), "{status:?}");
+    }
+
+    let blocks: Vec<(Height, SerializedBlock)> = [
+        &zebra_test::vectors::BLOCK_MAINNET_1_BYTES[..],
+        &zebra_test::vectors::BLOCK_MAINNET_2_BYTES[..],
+    ]
+    .into_iter()
+    .map(|bytes| {
+        let block: Block = bytes.zcash_deserialize_into()?;
+        let height = block.coinbase_height().expect("test block has a height");
+        Ok((height, bytes.to_vec().into()))
+    })
+    .collect::<Result<_>>()?;
+    let raw_blocks =
+        |range: std::ops::Range<usize>| ReadResponse::RawBlocks(blocks[range].to_vec());
+    // Placeholder blocks for ranges longer than the test vectors: the server doesn't parse them.
+    let placeholder_blocks = |heights: std::ops::RangeInclusive<u32>| {
+        ReadResponse::RawBlocks(
+            heights
+                .map(|height| (Height(height), height.to_le_bytes().to_vec().into()))
+                .collect(),
+        )
+    };
+    let read = |start, count| ReadRequest::RawBlocksByHeightRange {
+        start: Height(start),
+        count,
+    };
+
+    // Each case is the requested range, the finalized tip, the state's answer to each read, and the
+    // final status, with part of its message.
+    type Reads = Vec<(ReadRequest, std::result::Result<ReadResponse, BoxError>)>;
+    type Case<'a> = (u32, u32, u32, Reads, Option<(tonic::Code, &'a str)>);
+    let cases: Vec<Case> = vec![
+        // The whole range: ends `OK` after the last requested block.
+        (1, 2, 9, vec![(read(1, 2), Ok(raw_blocks(0..2)))], None),
+        // The finalized tip is below the end: ends `OK` after the tip.
+        (1, 5, 2, vec![(read(1, 2), Ok(raw_blocks(0..2)))], None),
+        // More than one read: each starts after the last block of the one before. The second one
+        // is cut short by the state's size limit.
+        (
+            1,
+            70,
+            99,
+            vec![
+                (read(1, 64), Ok(placeholder_blocks(1..=64))),
+                (read(65, 6), Ok(placeholder_blocks(65..=67))),
+                (read(68, 3), Ok(placeholder_blocks(68..=70))),
+            ],
+            None,
+        ),
+        // A missing body at height 3: ends `FAILED_PRECONDITION` after the blocks before it.
+        (
+            1,
+            5,
+            9,
+            vec![
+                (read(1, 5), Ok(raw_blocks(0..2))),
+                (
+                    read(3, 3),
+                    Err(BlockReadError::BlockBodyUnavailable { height: Height(3) }.into()),
+                ),
+            ],
+            Some((tonic::Code::FailedPrecondition, "height 3")),
+        ),
+        // A corrupt or missing block won't come back: ends `DATA_LOSS`, so clients don't retry.
+        (
+            1,
+            2,
+            9,
+            vec![(
+                read(1, 2),
+                Err(BlockReadError::CorruptBlock { height: Height(1) }.into()),
+            )],
+            Some((tonic::Code::DataLoss, "height 1")),
+        ),
+        // A secondary that can't see a block below its tip yet: ends `UNAVAILABLE`, to retry.
+        (
+            1,
+            2,
+            9,
+            vec![(read(1, 2), Ok(raw_blocks(0..0)))],
+            Some((tonic::Code::Unavailable, "height 1 is not visible yet")),
+        ),
+        // A state read error: ends `UNAVAILABLE`.
+        (
+            1,
+            2,
+            9,
+            vec![(read(1, 2), Err("state read failed".into()))],
+            Some((tonic::Code::Unavailable, "failed to read blocks")),
+        ),
+    ];
+
+    for (start_height, end_height, tip, reads, expected_status) in cases {
+        let mut request_client = client.clone();
+        let request_task = tokio::spawn(async move {
+            request_client
+                .get_block_range(tonic::Request::new(BlockRangeRequest {
+                    start_height,
+                    end_height,
+                }))
+                .await
+        });
+
+        let expected_blocks: Vec<_> = reads
+            .iter()
+            .filter_map(|(_, response)| match response {
+                Ok(ReadResponse::RawBlocks(blocks)) => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .map(|(height, block)| (height.0, block.clone().into_bytes()))
+            .collect();
+        mock_read_service
+            .expect_request(ReadRequest::FinalizedTip)
+            .await
+            .respond(finalized_tip(Some(tip)));
+        for (request, response) in reads {
+            mock_read_service
+                .expect_request(request)
+                .await
+                .respond(response);
+        }
+
+        let stream = request_task
+            .await?
+            .expect("a valid block range should be accepted")
+            .into_inner();
+        let (received, status) = read_block_range(stream).await;
+
+        assert_eq!(received, expected_blocks);
+        assert_eq!(
+            status.as_ref().map(tonic::Status::code),
+            expected_status.map(|(code, _)| code)
+        );
+        if let (Some(status), Some((_, message))) = (status, expected_status) {
+            assert!(status.message().contains(message), "{status:?}");
+        }
+    }
+
+    // A read the cases don't expect fails the next case's `expect_request`, or this check.
+    mock_read_service.expect_no_requests().await;
+
+    Ok(())
+}
+
+/// Reads a `GetBlockRange` stream to its end, returning its blocks and its final error status.
+async fn read_block_range(
+    mut stream: tonic::Streaming<BlockAndHeight>,
+) -> (Vec<(u32, Vec<u8>)>, Option<tonic::Status>) {
+    let mut received = Vec::new();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("the stream should make progress before timeout");
+        match message {
+            Some(Ok(block)) => received.push((block.height, block.data)),
+            Some(Err(status)) => return (received, Some(status)),
+            None => return (received, None),
+        }
+    }
 }
 
 async fn test_chain_tip_change(
@@ -452,4 +679,98 @@ async fn start_server_and_get_client() -> Result<(
         mock_chain_tip_change_sender,
         mempool_transaction_sender,
     ))
+}
+
+/// Waits up to 2 seconds for `condition` to hold.
+async fn wait_for(condition: impl Fn() -> bool) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Tests that a real gRPC client receives every queued `MempoolChange` message, then the
+/// terminal `ABORTED` status, when the server's mempool subscription lags.
+#[tokio::test]
+async fn mempool_change_delivers_queued_messages_before_lag_status_over_grpc() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let (_server_task, mut client, _read_service, _tip_sender, mempool_sender) =
+        start_server_and_get_client().await?;
+    let mut response = client.mempool_change(Empty {}).await?.into_inner();
+    assert!(
+        wait_for(|| mempool_sender.receiver_count() == 1).await,
+        "mempool_change task should subscribe"
+    );
+
+    let queued_hashes: HashSet<Vec<u8>> = (1..=3u8).map(|byte| vec![byte; 32]).collect();
+    let queued_tx_ids = (1..=3u8)
+        .map(|byte| UnminedTxId::Legacy(transaction::Hash::from([byte; 32])))
+        .collect();
+    mempool_sender
+        .send(MempoolChange::added(queued_tx_ids))
+        .expect("mempool_change task should be subscribed");
+    assert!(
+        wait_for(|| mempool_sender.is_empty()).await,
+        "mempool_change task should receive the queued batch"
+    );
+
+    // Overflow the capacity-1 broadcast channel so the task's next receive lags.
+    for byte in [0xfeu8, 0xff] {
+        let tx_ids = [UnminedTxId::Legacy(transaction::Hash::from([byte; 32]))]
+            .into_iter()
+            .collect();
+        mempool_sender
+            .send(MempoolChange::added(tx_ids))
+            .expect("mempool_change task should still be subscribed");
+    }
+
+    let mut received_hashes = HashSet::new();
+    for _ in 0..queued_hashes.len() {
+        let message = tokio::time::timeout(Duration::from_secs(3), response.message())
+            .await
+            .expect("queued message should arrive before the timeout")?
+            .expect("queued message should arrive before the stream ends");
+        received_hashes.insert(message.tx_hash);
+    }
+    assert_eq!(received_hashes, queued_hashes);
+
+    let status = tokio::time::timeout(Duration::from_secs(3), response.message())
+        .await
+        .expect("terminal status should arrive before the timeout")
+        .expect_err("the stream should end with the lag status after the queued messages");
+    assert_eq!(status.code(), tonic::Code::Aborted);
+    assert!(
+        response.message().await?.is_none(),
+        "the stream should end after the terminal status"
+    );
+
+    Ok(())
+}
+
+/// Tests that cancelling a `MempoolChange` call on a real gRPC client stops its server task while
+/// the connection stays open.
+#[tokio::test]
+async fn mempool_change_task_stops_when_grpc_client_cancels() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let (_server_task, mut client, _read_service, _tip_sender, mempool_sender) =
+        start_server_and_get_client().await?;
+    let response = client.mempool_change(Empty {}).await?.into_inner();
+    assert!(
+        wait_for(|| mempool_sender.receiver_count() == 1).await,
+        "mempool_change task should subscribe"
+    );
+
+    drop(response);
+
+    assert!(
+        wait_for(|| mempool_sender.receiver_count() == 0).await,
+        "mempool_change task should stop after the client cancels the call"
+    );
+
+    Ok(())
 }

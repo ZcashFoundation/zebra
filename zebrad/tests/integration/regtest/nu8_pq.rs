@@ -444,3 +444,144 @@ async fn fund_and_spend_pq_coin_across_nu8() -> Result<()> {
     })
     .await?
 }
+
+/// A node whose miner address is a post-quantum (PQ) lookup string mines blocks whose V7 coinbase
+/// transactions pay the PQ key with a PQ output ([ZIP 273]). The address RPCs find the coinbase
+/// PQ coins, and a signed V7 transaction spends one through the mempool once it matures
+/// ([ZIP 248]).
+///
+/// The network allows unshielded coinbase spends, so the spend can pay a legacy output.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+/// [ZIP 273]: https://zips.z.cash/zip-0273
+#[tokio::test(flavor = "multi_thread")]
+async fn mine_to_a_pq_address_and_spend_the_coinbase_pq_coin() -> Result<()> {
+    let _init_guard = zebra_test::init();
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let network = Network::new_regtest(RegtestParameters {
+            activation_heights: ConfiguredActivationHeights {
+                nu7: Some(1),
+                nu8: Some(1),
+                ..Default::default()
+            },
+            should_allow_unshielded_coinbase_spends: Some(true),
+            ..Default::default()
+        });
+        let key = PqSigningKey::from_seed(&[0x17; PqSigningKey::SEED_BYTES]);
+        let lock = key.lock();
+        let lookup = pq_address::encode_lock(NetworkKind::Regtest, &lock)
+            .expect("a Bonsai lock has format 0");
+
+        let mut config = os_assigned_rpc_port_config(false, &network)?;
+        config.mempool.debug_enable_at_height = Some(0);
+        config.mining.miner_address = Some(lookup.parse()?);
+        let mut child = testdir()?
+            .with_config(&mut config)?
+            .spawn_child(args!["start"])?;
+        let rpc_address = read_listen_addr_from_logs(&mut child, OPENED_RPC_ENDPOINT_MSG)?;
+        let client = RpcRequestClient::new(rpc_address);
+        wait_for_mempool_activation(&client).await?;
+
+        // The coinbase transaction pays the miner reward to the PQ key, after any legacy outputs.
+        let coinbase = mine(&client, &network, 1).await?.transactions[0].clone();
+        assert_eq!(coinbase.version(), 7);
+        let [reward] = coinbase.pq_outputs()[..] else {
+            return Err(eyre!("the coinbase has one PQ output: {coinbase:?}"));
+        };
+        assert_eq!(reward.lock, lock);
+        assert!(u64::from(reward.value) > FEE);
+        let outpoint = transparent::OutPoint {
+            hash: coinbase.hash(),
+            index: u32::try_from(coinbase.outputs().len())?,
+        };
+        check_address_rpcs(
+            &client,
+            &lookup,
+            json!({ "balance": u64::from(reward.value), "received": u64::from(reward.value) }),
+            json!([coinbase.hash().to_string()]),
+            json!([{
+                "address": lookup,
+                "txid": coinbase.hash().to_string(),
+                "outputIndex": outpoint.index,
+                "script": "",
+                "satoshis": u64::from(reward.value),
+                "height": 1,
+            }]),
+        )
+        .await?;
+
+        // Spend the coinbase PQ coin to a legacy output. A signature digest doesn't cover input
+        // scripts, so signing the unsigned spend signs the spend.
+        let miner = transparent::Address::from_script_hash(network.kind(), OP_TRUE_SCRIPT_HASH);
+        let payment =
+            transparent::Output::new((u64::from(reward.value) - FEE).try_into()?, miner.script());
+        let pq_input = |unlock_script| transparent::PqInput {
+            outpoint,
+            sequence: u32::MAX,
+            unlock_script,
+        };
+        let unsigned = v7(
+            Vec::new(),
+            vec![payment.clone()],
+            vec![pq_input(transparent::Script::new(&[]))],
+            Vec::new(),
+        )?;
+        let sighasher = SigHasher::new(
+            &unsigned,
+            NetworkUpgrade::Nu8,
+            Arc::new(Vec::new()),
+            Arc::new(vec![(outpoint, reward)]),
+        )?;
+        let signature = key.sign_pq_input(&sighasher, 0);
+        let spend = v7(
+            Vec::new(),
+            vec![payment],
+            vec![pq_input(pq_unlock_script(&[&signature], &key.body()))],
+            Vec::new(),
+        )?;
+
+        // The coin matures 100 blocks after its coinbase, so the mempool refuses the spend for the
+        // block at height 100.
+        for height in 2..100 {
+            mine(&client, &network, height).await?;
+        }
+        let data = hex::encode(spend.zcash_serialize_to_vec()?);
+        let response: Value = serde_json::from_str(
+            &client
+                .text_from_call("sendrawtransaction", format!(r#"["{data}"]"#))
+                .await?,
+        )?;
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("immature transparent coinbase spend"),
+            "{response}"
+        );
+        mempool(&client, &[]).await?;
+
+        // The block at height 101 mines it.
+        mine(&client, &network, 100).await?;
+        send(&client, &spend).await?;
+        mempool(&client, &[spend.hash()]).await?;
+        mine_with(&client, &network, 101, &spend).await?;
+
+        // The spent coin is gone, and the 100 later coinbase transactions paid the key too.
+        let utxos = call(
+            &client,
+            "getaddressutxos",
+            json!([{ "addresses": [lookup] }]),
+        )
+        .await?;
+        let utxos = utxos.as_array().expect("the reply is an array");
+        assert_eq!(utxos.len(), 100);
+        assert!(utxos
+            .iter()
+            .all(|utxo| utxo["txid"] != json!(coinbase.hash().to_string())));
+
+        child.kill(false)?;
+        let output = child.wait_with_output()?;
+        output.assert_was_killed()?;
+        output.assert_failure()?;
+        Ok(())
+    })
+    .await?
+}

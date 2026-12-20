@@ -15,6 +15,7 @@ mod tests;
 
 pub mod methods;
 pub mod server;
+mod unsent;
 
 // The generated indexer proto
 tonic::include_proto!("zebra.indexer.rpc");

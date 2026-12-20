@@ -19,16 +19,15 @@ use zebra_chain::{
     block::{self, Block, Height},
     chain_sync_status::MockSyncStatus,
     chain_tip::{mock::MockChainTip, ChainTip, NoChainTip},
-    history_tree::HistoryTree,
     parameters::{ConsensusBranchId, Network, NetworkUpgrade},
-    serialization::{DateTime32, ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
+    serialization::{ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
     transaction::{self, Transaction, UnminedTx, VerifiedUnminedTx},
     transparent,
     value_balance::ValueBalance,
 };
 use zebra_network::address_book_peers::MockAddressBookPeers;
 use zebra_node_services::mempool;
-use zebra_state::{BoxError, GetBlockTemplateChainInfo};
+use zebra_state::BoxError;
 use zebra_test::mock_service::MockService;
 
 use crate::methods::{
@@ -416,28 +415,18 @@ proptest! {
                         .respond(Err(BoxError::from("no chain tip available yet")));
 
                     state
-                        .expect_request(zebra_state::ReadRequest::ChainInfo)
+                        .expect_request(zebra_state::ReadRequest::BestChainNextDifficulty)
                         .await
                         .expect("getblockchaininfo should call mock state service with correct request")
-                        .respond(zebra_state::ReadResponse::ChainInfo(GetBlockTemplateChainInfo {
-                            tip_hash: genesis_hash,
-                            tip_height: Height::MIN,
-                            chain_history_root: HistoryTree::default().hash(),
-                            expected_difficulty: Default::default(),
-                            cur_time: DateTime32::now(),
-                            min_time: DateTime32::now(),
-                            max_time: DateTime32::now(),
-                            chain_value_pools: Default::default(),
-                        }));
+                        .respond(zebra_state::ReadResponse::BestChainNextDifficulty(Some(Default::default())));
                 }
             };
 
             let (response, _) = tokio::join!(response_fut, mock_state_handler);
 
-            prop_assert_eq!(
-                response.unwrap().best_block_hash,
-                genesis_hash
-            );
+            let response = response.unwrap();
+            prop_assert_eq!(response.best_block_hash, genesis_hash);
+            prop_assert!(!response.initial_block_download_complete);
 
             mempool.expect_no_requests().await?;
             state.expect_no_requests().await?;
@@ -497,19 +486,10 @@ proptest! {
                         });
 
                     state
-                        .expect_request(zebra_state::ReadRequest::ChainInfo)
+                        .expect_request(zebra_state::ReadRequest::BestChainNextDifficulty)
                         .await
                         .expect("getblockchaininfo should call mock state service with correct request")
-                        .respond(zebra_state::ReadResponse::ChainInfo(GetBlockTemplateChainInfo {
-                            tip_hash: block_hash,
-                            tip_height: block_height,
-                            chain_history_root: HistoryTree::default().hash(),
-                            expected_difficulty: Default::default(),
-                            cur_time: DateTime32::now(),
-                            min_time: DateTime32::now(),
-                            max_time: DateTime32::now(),
-                            chain_value_pools: Default::default(),
-                        }));
+                        .respond(zebra_state::ReadResponse::BestChainNextDifficulty(Some(Default::default())));
                 }
             };
 
@@ -520,6 +500,7 @@ proptest! {
                 Ok(info) => {
                     prop_assert_eq!(info.chain, network.bip70_network_name());
                     prop_assert_eq!(info.blocks, block_height);
+                    prop_assert!(!info.initial_block_download_complete);
                     prop_assert_eq!(info.best_block_hash, block_hash);
                     prop_assert_eq!(info.size_on_disk, expected_size_on_disk);
                     prop_assert!(info.estimated_height < Height::MAX);
@@ -611,10 +592,10 @@ proptest! {
                     .respond(Err(BoxError::from("tip values not available")));
 
                 state
-                    .expect_request(zebra_state::ReadRequest::ChainInfo)
+                    .expect_request(zebra_state::ReadRequest::BestChainNextDifficulty)
                     .await
                     .expect("getblockchaininfo should call mock state service with correct request")
-                    .respond(Err(BoxError::from("chain info not available")));
+                    .respond(zebra_state::ReadResponse::BestChainNextDifficulty(None));
 
                 }
             };
@@ -623,9 +604,12 @@ proptest! {
 
             let response = response.expect("should succeed with genesis block info");
 
+            prop_assert_eq!(response.difficulty, 1.0);
+
             prop_assert_eq!(response.best_block_hash, genesis_block.header.hash());
             prop_assert_eq!(response.chain, network.bip70_network_name());
             prop_assert_eq!(response.blocks, Height::MIN);
+            prop_assert!(!response.initial_block_download_complete);
             prop_assert_eq!(response.value_pools, GetBlockchainInfoBalance::value_pools(ValueBalance::zero(), None));
             // The fallback tip has no balances, so the NSM value balance is not known.
             prop_assert_eq!(response.nsm_value_balance, None);
@@ -672,12 +656,12 @@ proptest! {
         tokio::time::pause();
 
         // Prepare the list of addresses.
-        let address_strings = GetAddressBalanceRequest {
-            addresses: addresses
+        let address_strings = GetAddressBalanceRequest::new(
+            addresses
                 .iter()
                 .map(|address| address.to_string())
                 .collect(),
-        };
+        );
 
         // Start RPC with the mocked `ChainTip`
         runtime.block_on(async move {
@@ -688,7 +672,11 @@ proptest! {
             let state_query = state
                 .expect_request(zebra_state::ReadRequest::AddressBalance(addresses))
                 .map_ok(|responder| {
-                    responder.respond(zebra_state::ReadResponse::AddressBalance { balance, received: balance.into() })
+                    responder.respond(zebra_state::ReadResponse::AddressBalance {
+                        balance,
+                        received: balance.into(),
+                        tip: None,
+                    })
                 });
 
             // Await the RPC call and the state query
@@ -699,7 +687,10 @@ proptest! {
             // Check that response contains the expected balance
             let received_balance = response?;
 
-            prop_assert_eq!(received_balance, GetAddressBalanceResponse { balance: balance.into(), received: balance.into() });
+            prop_assert_eq!(
+                received_balance,
+                GetAddressBalanceResponse::new(balance.into(), balance.into())
+            );
 
             // Check no further requests were made during this test
             mempool.expect_no_requests().await?;
@@ -734,9 +725,7 @@ proptest! {
 
         runtime.block_on(async move {
 
-            let address_strings = GetAddressBalanceRequest {
-                addresses: at_least_one_invalid_address,
-            };
+            let address_strings = GetAddressBalanceRequest::new(at_least_one_invalid_address);
 
             // Build the future to call the RPC
             let result = rpc.get_address_balance(address_strings).await;
@@ -1005,21 +994,12 @@ fn get_blockchain_info_reports_configured_nu8() {
                     });
 
                 state
-                    .expect_request(zebra_state::ReadRequest::ChainInfo)
+                    .expect_request(zebra_state::ReadRequest::BestChainNextDifficulty)
                     .await
-                    .expect("getblockchaininfo should request the chain info")
-                    .respond(zebra_state::ReadResponse::ChainInfo(
-                        GetBlockTemplateChainInfo {
-                            tip_hash: genesis_hash,
-                            tip_height,
-                            chain_history_root: HistoryTree::default().hash(),
-                            expected_difficulty: Default::default(),
-                            cur_time: DateTime32::now(),
-                            min_time: DateTime32::now(),
-                            max_time: DateTime32::now(),
-                            chain_value_pools: Default::default(),
-                        },
-                    ));
+                    .expect("getblockchaininfo should request the next difficulty")
+                    .respond(zebra_state::ReadResponse::BestChainNextDifficulty(Some(
+                        Default::default(),
+                    )));
             }
         };
 

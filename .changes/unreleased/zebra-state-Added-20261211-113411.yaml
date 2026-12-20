@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: '`ReadResponse::PqKeyBalance`, `ReadResponse::PqKeysTransactionIds` and `ReadResponse::PqKeyUtxos` now include the tip height and hash of the chain snapshot they were read from, like the transparent address responses. Added `PqKeyUtxos::last_height_and_hash` to read it from `PqKeyUtxos` ([#12840](https://github.com/ZcashFoundation/zebra/issues/12840)).'
+time: 2026-12-11T11:34:11.591756504Z

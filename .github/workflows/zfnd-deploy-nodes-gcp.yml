@@ -95,24 +95,21 @@ on:
       - .github/workflows/zfnd-deploy-prebuilt-nodes-gcp.yml
       - .github/workflows/zfnd-build-docker-image.yml
 
-  # Only runs the Docker image tests, doesn't deploy any instances
+  # Only runs the multi-arch build/publication path on PRs that touch packaging,
+  # dependencies, toolchain, or Docker workflows (#11203); source-only Rust PRs
+  # are covered by Test Docker Config and don't deploy any instances.
   pull_request:
     # `ready_for_review` builds the image once a skipped draft is ready;
     # `converted_to_draft` cancels a build in progress.
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
-    # Skip PRs where Rust code and dependencies aren't modified.
     paths:
-      # code and tests
-      - "**/*.rs"
-      # hard-coded checkpoints and proptest regressions
+      # embedded checkpoints and proptest regressions
       - "**/*.txt"
-      # dependencies
+      # dependencies and Cargo config
       - "**/Cargo.toml"
       - "**/Cargo.lock"
-      # configuration files
       - .cargo/config.toml
-      - "**/clippy.toml"
-      # workflow definitions
+      # Dockerfiles and publication workflows
       - docker/**
       - .dockerignore
       - .github/workflows/zfnd-deploy-nodes-gcp.yml
@@ -136,6 +133,7 @@ jobs:
     name: Resolve event deployment inputs
     if: >-
       ${{
+        github.repository == 'ZcashFoundation/zebra' &&
         !(github.event_name == 'release' &&
           contains(github.event.release.tag_name, '-') && !contains(github.event.release.tag_name, '-rc'))
       }}
@@ -237,14 +235,14 @@ jobs:
     # Build for:
     # - Pull requests that are not drafts, because the build uses billed larger runners
     # - Manual workflow_dispatch
-    # - Push to main and next branches
+    # - Push to main and next branches, the only branches the push trigger lists
     # - Releases in ZcashFoundation/zebra, because release builds write the shared version tags
     if: >-
       ${{
         (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork &&
           !github.event.pull_request.draft) ||
         github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'next')) ||
+        github.event_name == 'push' ||
         (github.event_name == 'release' && github.repository == 'ZcashFoundation/zebra' &&
           startsWith(github.event.release.tag_name, 'v'))
       }}
@@ -265,14 +263,13 @@ jobs:
   deploy:
     name: Deploy immutable image
     needs: [set-matrix, build]
+    # Deploy every non-PR build. `build` already limits pushes to `main` and `next`, and
+    # releases to v-prefixed tags, and this job only runs when `build` succeeded.
     if: >-
       ${{
         github.repository == 'ZcashFoundation/zebra' &&
-        (
-          (github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'next')) ||
-          (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) ||
-          github.event_name == 'workflow_dispatch'
-        )
+        (github.event_name == 'push' || github.event_name == 'release' ||
+          github.event_name == 'workflow_dispatch')
       }}
     permissions:
       contents: read
@@ -298,7 +295,7 @@ jobs:
   build-failure-issue:
     name: Open or update issues for image build failures
     needs: [build]
-    if: (failure() && github.event.pull_request == null) || (cancelled() && github.event.pull_request == null)
+    if: (failure() || cancelled()) && github.event.pull_request == null
     runs-on: ubuntu-26.04
     permissions:
       contents: read

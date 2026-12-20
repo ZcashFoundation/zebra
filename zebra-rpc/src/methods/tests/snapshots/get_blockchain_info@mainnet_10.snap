@@ -5,6 +5,7 @@ expression: info
 {
   "chain": "main",
   "blocks": 10,
+  "initial_block_download_complete": false,
   "headers": 10,
   "difficulty": 1.0,
   "verificationprogress": "[f64]",
@@ -123,6 +124,11 @@ expression: info
     "77190ad9": {
       "name": "NU7",
       "activationheight": 3543405,
+      "status": "pending"
+    },
+    "42e13092": {
+      "name": "NU8",
+      "activationheight": 3685000,
       "status": "pending"
     }
   },

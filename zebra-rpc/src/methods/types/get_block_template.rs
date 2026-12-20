@@ -33,9 +33,10 @@ use zebra_chain::{
     },
     chain_sync_status::ChainSyncStatus,
     chain_tip::ChainTip,
-    parameters::{subsidy::subsidy_is_valid, Network, NetworkUpgrade},
+    parameters::{subsidy::subsidy_is_valid, Network, NetworkUpgrade, ShieldedPoolFreezes},
     serialization::DateTime32,
     transaction::VerifiedUnminedTx,
+    transparent::{PqFormat, PqLock, PqScheme},
     work::difficulty::{CompactDifficulty, ExpandedDifficulty},
 };
 // Required for trait method `.bytes_in_display_order()` used indirectly in Debug impl
@@ -337,8 +338,8 @@ impl BlockTemplateResponse {
                 .transaction
                 .transparent_bundle()
                 .into_iter()
-                .flat_map(|bundle| bundle.vin())
-                .filter_map(|input| transaction_indices.get(input.prevout().hash()).copied())
+                .flat_map(|bundle| bundle.prevouts())
+                .filter_map(|prevout| transaction_indices.get(prevout.hash()).copied())
                 .collect();
             template.depends.sort_unstable();
             template.depends.dedup();
@@ -496,6 +497,9 @@ pub struct MinerParams {
 
     /// The shielded pools that the coinbase transaction must not pay into.
     pub(crate) rejected_pools: Vec<ShieldedPool>,
+
+    /// The shielded pool freezes. No block template has a component in a frozen pool.
+    pub(crate) shielded_pool_freezes: ShieldedPoolFreezes,
 }
 
 pub use zebra_chain::shielded_pool::ShieldedPool;
@@ -516,6 +520,23 @@ pub(crate) fn orchard_receiver_pool(net: &Network, height: block::Height) -> Opt
 /// ZIP 219 forbids Sapling outputs in coinbase transactions from NU8.
 pub(crate) fn sapling_receiver_pool(net: &Network, height: block::Height) -> Option<ShieldedPool> {
     (NetworkUpgrade::current(net, height) < NetworkUpgrade::Nu8).then_some(ShieldedPool::Sapling)
+}
+
+/// Returns `true` if the coinbase transaction of a block at `height` is a V7 transaction
+/// ([ZIP 248]).
+///
+/// From NU8, the coinbase is a V7 transaction, except at a height that has lockbox disbursements:
+/// a V7 coinbase states the whole funding stream as its deposit, so no V7 coinbase is valid in such
+/// a block, and an earlier version stays valid.
+///
+/// Only a V7 coinbase transaction can pay a post-quantum (PQ) P2SH receiver ([ZIP 273]), because
+/// PQ outputs are part of the V7 transparent bundle.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+/// [ZIP 273]: https://zips.z.cash/zip-0273
+pub(crate) fn coinbase_is_v7(net: &Network, height: block::Height) -> bool {
+    NetworkUpgrade::current(net, height) >= NetworkUpgrade::Nu8
+        && net.lockbox_disbursements(height).is_empty()
 }
 
 /// Builds the coinbase data for a block Zebra constructs: the [`ZEBRA_COINBASE_MARKER`],
@@ -540,6 +561,20 @@ impl MinerParams {
             .map(|addr| Address::try_from_zcash_address(net, addr))
             .ok_or(MinerParamsError::MissingAddr)??;
 
+        // Consensus rules reject an output that pays a scheme they don't define, so a block
+        // template can't pay a PQ receiver with such a scheme. `zcash_address` accepts every
+        // scheme byte, as a consumer of an address must.
+        if let Some(lock) = pq_receiver_lock(&addr) {
+            if !lock.is_defined() {
+                return Err(MinerParamsError::InvalidAddr(
+                    zcash_address::ConversionError::User(
+                        "the post-quantum receiver has a signature scheme that consensus rules \
+                         don't define",
+                    ),
+                ));
+            }
+        }
+
         // Always tag the coinbase with the Zebra marker, even without configured
         // `extra_coinbase_data`, so every block Zebra builds is identifiable. The type of
         // `extra_coinbase_data` bounds its length, so the marker, separator, and data always fit in
@@ -560,6 +595,7 @@ impl MinerParams {
             data,
             memo,
             rejected_pools: Vec::new(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(net),
         })
     }
 
@@ -578,14 +614,23 @@ impl MinerParams {
         self.memo.as_ref()
     }
 
+    /// Returns the post-quantum (PQ) P2SH receiver of the miner address ([ZIP 273]), as the lock
+    /// of the PQ output that pays it, if the address has one.
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273
+    pub fn pq_receiver(&self) -> Option<PqLock> {
+        pq_receiver_lock(&self.addr)
+    }
+
     /// Returns `true` if a coinbase transaction on `net` can pay the miner address outside `pools`
     /// once every network upgrade that `net` schedules is active.
     ///
     /// An Orchard receiver is judged by the pool it is paid into from then on: the Ironwood pool,
     /// or the Orchard pool on a network that never activates NU6.3. It can't be paid on a network
     /// that never activates NU5. A Sapling receiver can't be paid on a network that activates NU8.
-    /// On a network that has not reached its NU5 or NU6.3 height yet, a coinbase transaction can
-    /// still be left without a receiver.
+    /// A post-quantum (PQ) P2SH receiver can be paid only on a network that activates NU8.
+    /// On a network that has not reached its NU5, NU6.3 or NU8 height yet, a coinbase transaction
+    /// can still be left without a receiver.
     pub fn has_receiver_outside(&self, pools: &[ShieldedPool], net: &Network) -> bool {
         let is_scheduled = |upgrade: NetworkUpgrade| upgrade.activation_height(net).is_some();
         let orchard_pool = if is_scheduled(NetworkUpgrade::Nu6_3) {
@@ -596,8 +641,54 @@ impl MinerParams {
             None
         };
         let sapling_pool = (!is_scheduled(NetworkUpgrade::Nu8)).then_some(ShieldedPool::Sapling);
+        let pays_pq = is_scheduled(NetworkUpgrade::Nu8);
 
-        self.can_be_paid_outside(pools, orchard_pool, sapling_pool)
+        self.can_be_paid_outside(pools, orchard_pool, sapling_pool, pays_pq)
+    }
+
+    /// Returns the lowest height from which `freezes`, alone or with the `rejected_pools`, leave a
+    /// coinbase transaction on `net` without a receiver of the miner address to pay, or `None` if
+    /// they never do.
+    ///
+    /// A coinbase transaction pays into neither the frozen pools nor the rejected pools. This only
+    /// counts heights where the address has a receiver outside the rejected pools alone, so the
+    /// freezes are always part of the reason. Along with the height, it returns the pools frozen
+    /// there, and whether the `rejected_pools` are part of the reason too, because the frozen pools
+    /// alone leave a receiver.
+    pub fn first_height_frozen_pools_leave_without_receiver(
+        &self,
+        net: &Network,
+        freezes: &ShieldedPoolFreezes,
+        rejected_pools: &[ShieldedPool],
+    ) -> Option<(block::Height, Vec<ShieldedPool>, bool)> {
+        let first_freeze_height = freezes.heights().min()?;
+
+        // The receivers that a coinbase transaction can pay change only at freeze heights and at
+        // network upgrade activations.
+        let activations = net
+            .full_activation_list()
+            .into_iter()
+            .map(|(height, _)| height)
+            .filter(|height| *height > first_freeze_height);
+        let mut heights: Vec<block::Height> = freezes.heights().chain(activations).collect();
+        heights.sort();
+
+        heights.into_iter().find_map(|height| {
+            let frozen_pools = freezes.frozen_pools(height);
+            let excluded_pools: Vec<ShieldedPool> =
+                frozen_pools.iter().chain(rejected_pools).copied().collect();
+            let orchard_pool = orchard_receiver_pool(net, height);
+            let sapling_pool = sapling_receiver_pool(net, height);
+            let pays_pq = coinbase_is_v7(net, height);
+            let is_payable = |pools: &[ShieldedPool]| {
+                self.can_be_paid_outside(pools, orchard_pool, sapling_pool, pays_pq)
+            };
+
+            (is_payable(rejected_pools) && !is_payable(&excluded_pools)).then(|| {
+                let is_rejection_needed = is_payable(&frozen_pools);
+                (height, frozen_pools, is_rejection_needed)
+            })
+        })
     }
 
     /// Returns `true` if the miner address has a Sapling receiver, and a coinbase transaction on
@@ -619,13 +710,15 @@ impl MinerParams {
     }
 
     /// Returns `true` if a coinbase transaction that pays an Orchard receiver into `orchard_pool`
-    /// and a Sapling receiver into `sapling_pool`, or can't pay one when its pool is `None`, can
-    /// pay the miner address outside `pools`.
+    /// and a Sapling receiver into `sapling_pool`, or can't pay one when its pool is `None`, and
+    /// that can pay a post-quantum (PQ) P2SH receiver if `pays_pq` is `true`, can pay the miner
+    /// address outside `pools`.
     pub(crate) fn can_be_paid_outside(
         &self,
         pools: &[ShieldedPool],
         orchard_pool: Option<ShieldedPool>,
         sapling_pool: Option<ShieldedPool>,
+        pays_pq: bool,
     ) -> bool {
         let is_open = |pool: Option<ShieldedPool>| pool.is_some_and(|pool| !pools.contains(&pool));
 
@@ -634,6 +727,7 @@ impl MinerParams {
                 addr.transparent()
                     .and_then(zcash_keys::address::TransparentReceiver::legacy)
                     .is_some()
+                    || (addr.pq_p2sh().is_some() && pays_pq)
                     || (addr.sapling().is_some() && is_open(sapling_pool))
                     || (addr.orchard().is_some() && is_open(orchard_pool))
             }
@@ -690,8 +784,28 @@ impl From<Address> for MinerParams {
             data: None,
             memo: None,
             rejected_pools: Vec::new(),
+            shielded_pool_freezes: ShieldedPoolFreezes::default(),
         }
     }
+}
+
+/// Returns the lock of the PQ output that pays the post-quantum (PQ) P2SH receiver of `addr`, if
+/// it has one.
+///
+/// A PQ P2SH receiver selects PQ output format 0 ([ZIP 273]).
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273
+fn pq_receiver_lock(addr: &Address) -> Option<PqLock> {
+    let Address::Unified(addr) = addr else {
+        return None;
+    };
+    let receiver = addr.pq_p2sh()?;
+
+    Some(PqLock {
+        format: PqFormat::ZERO,
+        scheme: PqScheme::from_u8(receiver.scheme().to_u8()),
+        commitment: *receiver.commitment(),
+    })
 }
 
 /// Errors that can occur when creating [`MinerParams`].
@@ -816,6 +930,10 @@ where
     /// from the miner parameters, which can be missing and can be replaced.
     rejected_pools: Vec<ShieldedPool>,
 
+    /// The shielded pool freezes, kept apart from the miner parameters like
+    /// [`Self::rejected_pools`].
+    shielded_pool_freezes: ShieldedPoolFreezes,
+
     /// The chain verifier, used for submitting blocks.
     block_verifier_router: BlockVerifierRouter,
 
@@ -863,6 +981,7 @@ where
                 miner_params
             }),
             rejected_pools,
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(net),
             block_verifier_router,
             sync_status,
             mined_block_sender: mined_block_sender
@@ -871,6 +990,22 @@ where
             template_cache: Some(precompute::TemplateCache::default()),
             proposal_transactions: proposal::ProposalTransactions::default(),
         }
+    }
+
+    /// Sets the shielded pool freezes, which default to the built-in freeze heights of the
+    /// network.
+    ///
+    /// Call this before the handler builds a template: it doesn't clear the coinbase transaction
+    /// or template caches.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        if let Some(miner_params) = &mut self.miner_params {
+            miner_params.shielded_pool_freezes = shielded_pool_freezes;
+        }
+        self
     }
 
     /// Returns the miner parameters, including the address, data, and memo.
@@ -884,6 +1019,7 @@ where
     /// address on a cloned handler, without changing the configured default.
     pub fn set_miner_params(&mut self, mut miner_params: MinerParams) {
         miner_params.rejected_pools = self.rejected_pools.clone();
+        miner_params.shielded_pool_freezes = self.shielded_pool_freezes;
         self.miner_params = Some(miner_params);
         // Cached coinbases pay the previous miner address, and this handler shares
         // its cache with the handler it was cloned from. Detach to a fresh cache so
@@ -1168,7 +1304,9 @@ where
     if !sync_status.is_close_to_tip()
         || (matches!(network, Network::Mainnet) && time_since_tip > MAX_TIME_SINCE_CHAIN_TIP)
     {
-        tracing::info!(
+        // The returned error carries the same details, and the template precompute task polls
+        // this check every second until Zebra is synced, so this can't be logged at info.
+        tracing::debug!(
             ?time_since_tip,
             ?local_tip_height,
             "Zebra has not synced to the chain tip. \

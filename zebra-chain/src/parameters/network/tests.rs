@@ -448,6 +448,7 @@ fn nsm_mainnet_like_testnet_with_initial_balance(
     testnet::Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu7: Some(nu7),
+            nu8: None,
             ..(&Network::Mainnet.activation_list()).into()
         })
         .unwrap()
@@ -794,6 +795,7 @@ fn check_nsm_reissuance_starts_at_deployment_height() -> Result<(), Report> {
     let network = testnet::Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu7: Some(nu7.0),
+            nu8: None,
             ..(&Network::Mainnet.activation_list()).into()
         })?
         .clear_funding_streams()
@@ -878,6 +880,7 @@ fn check_nsm_reissuance_height_must_follow_nu7() -> Result<(), Report> {
         testnet::Parameters::build()
             .with_activation_heights(ConfiguredActivationHeights {
                 nu7,
+                nu8: None,
                 ..(&Network::Mainnet.activation_list()).into()
             })
             .unwrap()
@@ -976,6 +979,7 @@ fn check_zip235_nsm_fee_contribution() -> Result<(), Report> {
     let network = testnet::Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu7: Some(nu7.0),
+            nu8: None,
             ..(&Network::Mainnet.activation_list()).into()
         })?
         .to_network()?;

@@ -751,10 +751,20 @@ fn non_blocking_logger() -> Result<()> {
         let result: Result<()> = async {
             // This test configures zebrad to drop log lines, so it can't learn an OS-assigned port
             // by reading the logs: the line reporting that port is dropped like any other line.
-            // TODO: release-before-spawn still races; a non-log address channel would remove it.
-            let port_reservation = TcpListener::bind("127.0.0.1:0")?;
-            let mut config =
-                rpc_port_config(port_reservation.local_addr()?.port(), false, &Mainnet)?;
+            //
+            // So it picks the port, below the ranges that operating systems assign automatically.
+            // An OS-assigned port that is released for zebrad to reuse can be taken first by any
+            // port 0 listener, including zebrad's own Zcash listener.
+            let (rpc_port, port_reservation) =
+                std::iter::repeat_with(|| rand::random_range(10_000..32_768))
+                    .take(100)
+                    .find_map(|port| {
+                        TcpListener::bind(("127.0.0.1", port))
+                            .ok()
+                            .map(|listener| (port, listener))
+                    })
+                    .ok_or_else(|| eyre!("could not find an unused port for the RPC server"))?;
+            let mut config = rpc_port_config(rpc_port, false, &Mainnet)?;
             config.tracing.filter = Some("trace".to_string());
             config.tracing.buffer_limit = 100;
 
@@ -1234,6 +1244,60 @@ fn config_mempool_reject_shielded_pools() {
         env.set_var("ZEBRA_MEMPOOL__REJECT_SHIELDED_POOLS", invalid);
         load().expect_err("an unknown or empty pool name is a config error");
     }
+}
+
+/// `consensus.shielded_pool_freeze_heights` sets a freeze height for each pool, in TOML or in a
+/// three-level environment variable. An unknown pool is a config error.
+#[test]
+fn config_consensus_shielded_pool_freeze_heights() {
+    use zebra_chain::block::Height;
+
+    let env = EnvGuard::new();
+    let mut file = Builder::new()
+        .suffix(".toml")
+        .tempfile()
+        .expect("create temp file");
+    file.write_all(
+        b"[consensus.shielded_pool_freeze_heights]\nsapling = 3000000\nironwood = 3100000\n",
+    )
+    .expect("write");
+    let load = || ZebradConfig::load(Some(file.path().to_path_buf()));
+    let heights = load()
+        .expect("the freeze heights are valid")
+        .consensus
+        .shielded_pool_freeze_heights;
+    assert_eq!(heights.sapling, Some(Height(3_000_000)));
+    assert_eq!(heights.orchard, None);
+    assert_eq!(heights.ironwood, Some(Height(3_100_000)));
+
+    // No environment variable is set yet, so only the unknown pool can make this load fail.
+    let mut typo_file = Builder::new()
+        .suffix(".toml")
+        .tempfile()
+        .expect("create temp file");
+    typo_file
+        .write_all(b"[consensus.shielded_pool_freeze_heights]\nsaplnig = 3000000\n")
+        .expect("write");
+    let error = ZebradConfig::load(Some(typo_file.path().to_path_buf()))
+        .expect_err("an unknown pool is a config error");
+    assert!(error.to_string().contains("saplnig"), "{error}");
+
+    env.set_var(
+        "ZEBRA_CONSENSUS__SHIELDED_POOL_FREEZE_HEIGHTS__ORCHARD",
+        "3200000",
+    );
+    let heights = load()
+        .expect("the freeze heights are valid")
+        .consensus
+        .shielded_pool_freeze_heights;
+    assert_eq!(heights.sapling, Some(Height(3_000_000)));
+    assert_eq!(heights.orchard, Some(Height(3_200_000)));
+
+    env.set_var(
+        "ZEBRA_CONSENSUS__SHIELDED_POOL_FREEZE_HEIGHTS__ORCHARD",
+        "not a height",
+    );
+    load().expect_err("an invalid height is a config error");
 }
 
 // --- Sensitive env deny-list behaviour ---
