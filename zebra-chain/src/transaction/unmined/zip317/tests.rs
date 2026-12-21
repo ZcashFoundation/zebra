@@ -3,7 +3,10 @@
 use std::{cmp::max, sync::Arc};
 
 use proptest::{collection::vec, prelude::*};
-use zcash_primitives::transaction::fees::{transparent::InputSize, zip317::FeeRule, FeeRule as _};
+use zcash_primitives::transaction::{
+    self as zp_tx,
+    fees::{transparent::InputSize, zip317::FeeRule, FeeRule as _},
+};
 use zcash_protocol::consensus::{BlockHeight, MainNetwork};
 
 use super::{
@@ -14,7 +17,7 @@ use crate::{
     block::{Height, MAX_BLOCK_BYTES},
     parameters::NetworkUpgrade,
     serialization::ZcashSerialize,
-    transaction::{self, LockTime, Transaction, UnminedTx},
+    transaction::{self, arbitrary::fake_bundle_for_branch, LockTime, Transaction, UnminedTx},
     transparent::{self, PqFormat, PqScheme},
 };
 
@@ -88,6 +91,35 @@ fn bonsai_lock(byte: u8) -> transparent::PqLock {
     }
 }
 
+/// Returns `transaction` with an Ironwood bundle of `actions` fake actions added.
+fn with_ironwood_actions(transaction: Transaction, actions: usize) -> Transaction {
+    let data = transaction.0.into_data();
+    let ironwood = fake_bundle_for_branch(
+        data.consensus_branch_id(),
+        ::orchard::ValuePool::Ironwood,
+        actions,
+        1,
+    )
+    .expect("V7 transactions have Ironwood bundles");
+    let data = zp_tx::TransactionData::from_parts_with_value_pool_deltas(
+        data.version(),
+        data.consensus_branch_id(),
+        data.lock_time(),
+        data.expiry_height(),
+        Default::default(),
+        data.transparent_bundle().cloned(),
+        None,
+        None,
+        None,
+        Some(ironwood),
+        None,
+        Default::default(),
+    )
+    .expect("a transparent and Ironwood V7 transaction has no conflicting bundles");
+
+    Transaction(data.freeze().expect("built from valid components"))
+}
+
 /// Returns a V7 transaction whose only transparent entries are `inputs` legacy transparent inputs,
 /// each with a `script_len`-byte input script, and the given `lock_time`.
 fn v7_legacy_transaction(inputs: usize, script_len: usize, lock_time: LockTime) -> Transaction {
@@ -159,10 +191,84 @@ fn zip317_counts_pq_inputs_and_outputs() {
 
     // From Revision 3 (NU8) and ZIP 273, PQ inputs count one logical action per 800 encoded input
     // bytes. Each PQ input is 42 bytes, then its script with a CompactSize length prefix. Three
-    // inputs with 755-byte scripts (`42 + 3 + 755 = 800` bytes each) are 2,400 bytes, three
-    // 800-byte PQ input actions. One more script byte each (`2,403` bytes) needs a fourth action.
-    assert_eq!(conventional_actions(&pq_only_transaction(3, 755, 0)), 3);
-    assert_eq!(conventional_actions(&pq_only_transaction(3, 756, 0)), 4);
+    // inputs with 1,555-byte scripts (`42 + 3 + 1,555 = 1,600` bytes each) are 4,800 bytes, which
+    // the consolidation discount halves to 2,400 bytes, three 800-byte PQ input actions. One more
+    // script byte each (4,803 bytes, 2,402 after the discount) needs a fourth action.
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 1_555, 0)), 3);
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 1_556, 0)), 4);
+}
+
+/// Shielding 20 single-key Bonsai rewards into Ironwood pays for half of the 158,060 PQ input
+/// bytes, 99 input actions, plus its 2 Ironwood actions. The serialized size is unchanged, so
+/// the size-based minimum fee still applies to the whole transaction.
+#[test]
+fn shielding_pq_rewards_pays_full_price_for_ironwood() {
+    let tx = UnminedTx::from(Arc::new(with_ironwood_actions(
+        pq_only_transaction(20, 7_858, 0),
+        2,
+    )));
+    assert_eq!(conventional_actions(&tx.transaction), 101);
+    assert!(tx.size > 158_000);
+
+    for (fee, expected) in [(40_400, Ok(())), (40_399, Err(Error::UnpaidActions))] {
+        let fee = Amount::try_from(fee).expect("the fee is far below MAX_MONEY");
+        assert_eq!(
+            mempool_checks(unpaid_actions(&tx, fee), fee, tx.size),
+            expected,
+            "fee = {fee:?}"
+        );
+    }
+}
+
+/// The consolidation discount credits each PQ input that removes a transparent output: every
+/// legacy or PQ transparent output offsets one removal, and legacy inputs earn no credit.
+#[test]
+fn consolidation_counts_all_transparent_outputs_and_only_discounts_pq_inputs() {
+    // Two single-key inputs are 15,806 bytes. No outputs halve them to 7,903 bytes, 10 actions,
+    // one output keeps three quarters, 11,855 bytes or 15 actions, and two or more outputs keep
+    // all of them, 20 actions.
+    for (outputs, actions) in [(0, 10), (1, 15), (2, 20), (3, 20)] {
+        assert_eq!(
+            conventional_actions(&pq_only_transaction(2, 7_858, outputs)),
+            actions,
+            "outputs = {outputs}"
+        );
+    }
+
+    // A legacy input and a legacy output beside 20 single-key inputs and one PQ output: the 160
+    // legacy input bytes count in full, and two outputs leave 18 removals, so 55% of the 158,060
+    // PQ input bytes count, `ceiling((5 * 160 + 86,933) / 800) = 110` actions.
+    let pq_input = transparent::PqInput {
+        outpoint: transparent::OutPoint {
+            hash: transaction::Hash([1; 32]),
+            index: 0,
+        },
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[0x51; 7_858]),
+    };
+    let legacy_input = transparent::Input::PrevOut {
+        outpoint: transparent::OutPoint {
+            hash: transaction::Hash([2; 32]),
+            index: 0,
+        },
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[0x51; 117]),
+    };
+    let tx = Transaction::test_v7(
+        vec![legacy_input],
+        vec![transparent::Output::new(
+            Amount::try_from(1_000).unwrap(),
+            transparent::Script::new(&[0x51; 25]),
+        )],
+        vec![pq_input; 20],
+        vec![transparent::PqOutput::new(
+            Amount::try_from(1_000).unwrap(),
+            bonsai_lock(2),
+        )],
+        LockTime::unlocked(),
+        Height(1),
+    );
+    assert_eq!(conventional_actions(&tx), 110);
 }
 
 /// The size of each PQ input is `36 + 4 + 2 + CompactSizeLen(L) + L` bytes, where `L` is the
@@ -205,14 +311,15 @@ fn zip317_pq_input_and_output_size_vectors() {
 
     // Verify the 1-byte -> 3-byte CompactSize jump at 252/253 across an action boundary above
     // GRACE_ACTIONS: pairing a 252-byte script (295 bytes) vs a 253-byte script (298 bytes) with
-    // a 2,058-byte script (`42 + 3 + 2,058 = 2,103` bytes) moves total PQ input bytes from 2,398
-    // (3 actions) to 2,401 (4 actions).
+    // a 4,460-byte script (`42 + 3 + 4,460 = 4,505` bytes) moves total PQ input bytes from 4,800
+    // to 4,803. The consolidation discount halves two inputs without outputs, so that is 2,400
+    // (3 actions) or 2,402 (4 actions).
     assert_eq!(
-        conventional_actions(&v7_transaction_with_inputs(&[], &[252, 2_058])),
+        conventional_actions(&v7_transaction_with_inputs(&[], &[252, 4_460])),
         3
     );
     assert_eq!(
-        conventional_actions(&v7_transaction_with_inputs(&[], &[253, 2_058])),
+        conventional_actions(&v7_transaction_with_inputs(&[], &[253, 4_460])),
         4
     );
 
@@ -431,8 +538,9 @@ fn zip317_revision_3_applies_to_all_versions_from_nu8() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// `conventional_actions` matches the [ZIP 248] / [ZIP 273] / [ZIP 317] Revision 3 formula for
-    /// V7 transactions with a mix of legacy and PQ inputs and outputs.
+    /// `conventional_actions` matches the [ZIP 248] / [ZIP 273] / [ZIP 317] Revision 3 formula,
+    /// with the PQ consolidation discount, for V7 transactions with a mix of legacy and PQ inputs
+    /// and outputs.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     /// [ZIP 273]: https://zips.z.cash/zip-0273
@@ -441,7 +549,7 @@ proptest! {
     fn prop_zip317_v7_conventional_actions_matches_revision_3(
         legacy_input_lens in vec(0usize..=300, 0..=4),
         legacy_output_lens in vec(0usize..=64, 0..=4),
-        pq_input_lens in vec(0usize..=16_000, 0..=4),
+        pq_input_lens in vec(0usize..=16_000, 0..=8),
         pq_output_count in 0usize..=10,
     ) {
         let inputs: Vec<transparent::Input> = legacy_input_lens
@@ -500,6 +608,16 @@ proptest! {
             .map(ZcashSerialize::zcash_serialized_size)
             .sum::<usize>()
             + pq_outputs.len() * 42;
+
+        // Independently round up the retained share of the PQ input bytes, instead of rounding
+        // down the consolidation credit.
+        let n = pq_inputs.len();
+        let m = outputs.len() + pq_outputs.len();
+        let pq_in_total_size = if n >= 2 && n > m {
+            (pq_in_total_size * (n + m)).div_ceil(2 * n)
+        } else {
+            pq_in_total_size
+        };
 
         let expected_logical_actions = max(
             (5 * legacy_in_total_size + pq_in_total_size).div_ceil(800),

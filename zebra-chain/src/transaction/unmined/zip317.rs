@@ -158,8 +158,34 @@ pub fn conventional_fee_weight_ratio(
     uncapped_weight.min(BLOCK_PRODUCTION_WEIGHT_RATIO_CAP)
 }
 
+/// Returns the post-quantum (PQ) input bytes that count towards the conventional fee, after a
+/// consolidation discount of up to half of `pq_input_bytes`.
+///
+/// A transaction that spends at least two PQ inputs and creates fewer transparent outputs
+/// shrinks the transparent UTXO set. Each removed output earns a credit of `1 / (2 * inputs)`
+/// of the PQ input bytes, so removing every output halves them, and each new legacy or PQ
+/// transparent output offsets one removal. Legacy inputs earn no credit.
+fn pq_input_bytes_after_consolidation_discount(
+    pq_input_bytes: usize,
+    pq_inputs: usize,
+    transparent_outputs: usize,
+) -> usize {
+    if pq_inputs < 2 || pq_inputs <= transparent_outputs {
+        return pq_input_bytes;
+    }
+
+    // Widen before multiplying so the product also fits on 32-bit targets. A transaction is at
+    // most 2 MB, so its byte and item counts fit in u128. The credit is rounded down.
+    let credit = (pq_input_bytes as u128 * (pq_inputs - transparent_outputs) as u128)
+        / (2 * pq_inputs as u128);
+
+    pq_input_bytes
+        - usize::try_from(credit).expect("the credit is at most half of the PQ input bytes")
+}
+
 /// Returns the conventional actions for `transaction`, `max(logical_actions, GRACE_ACTIONS)`,
-/// as defined by [ZIP-317], with the post-quantum input sizing of [ZIP-273].
+/// as defined by [ZIP-317], with the post-quantum input sizing of [ZIP-273] and a consolidation
+/// discount for PQ inputs.
 ///
 /// [ZIP-273]: https://zips.z.cash/zip-0273#fees
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
@@ -193,12 +219,21 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
 
     let pq_output_size =
         usize::try_from(transparent::PqOutput::SERIALIZED_SIZE).expect("42 bytes fit in usize");
+    let pq_output_count = transaction.pq_output_count();
     let tx_out_total_size: usize = transaction
         .outputs()
         .iter()
         .map(|output| output.zcash_serialized_size())
         .sum::<usize>()
-        + transaction.pq_output_count() * pq_output_size;
+        + pq_output_count * pq_output_size;
+
+    // Spending many PQ inputs into fewer transparent outputs, such as shielding a batch of mining
+    // rewards, is discounted. The serialized size used by the other mempool checks is unchanged.
+    let pq_in_total_size = pq_input_bytes_after_consolidation_discount(
+        pq_in_total_size,
+        transaction.pq_unlock_scripts().count(),
+        transaction.outputs().len() + pq_output_count,
+    );
 
     let n_join_split = transaction.joinsplit_count();
     let n_spends_sapling = transaction.sapling_spends_count();
@@ -217,9 +252,9 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
             .is_some_and(|nu| nu >= NetworkUpgrade::Nu8);
 
     let tx_in_logical_actions = if is_revision_3 {
-        // Revision 3 combines the legacy input bytes `T` and the PQ input bytes `P` before it
-        // rounds, as `ceiling((5 * T + P) / 800)` ([ZIP-273]). Without PQ inputs, that is
-        // `ceiling(T / 160)`. A transaction is at most 2 MB, so the weighted size can't overflow.
+        // Revision 3 combines the legacy input bytes `T` and the discounted PQ input bytes `P`
+        // before it rounds, as `ceiling((5 * T + P) / 800)` ([ZIP-273]). Without PQ inputs, that
+        // is `ceiling(T / 160)`. A transaction is at most 2 MB, so the weighted size can't overflow.
         (NU8_LEGACY_INPUT_BYTE_WEIGHT * legacy_in_total_size + pq_in_total_size)
             .div_ceil(NU8_LEGACY_INPUT_BYTE_WEIGHT * NU8_P2PKH_STANDARD_INPUT_SIZE)
     } else {

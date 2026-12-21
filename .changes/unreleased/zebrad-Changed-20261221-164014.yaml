@@ -1,0 +1,7 @@
+project: zebrad
+kind: Changed
+body: Lowered the minimum relay and mining fee for transactions that spend at least two post-quantum (PQ) transparent inputs into fewer transparent outputs, such as shielding a batch of PQ mining rewards. Without transparent outputs, half of the PQ input bytes count towards the ZIP 317 conventional fee, and each transparent output reduces the discount proportionally. Nodes without this change can decline to relay a transaction that pays only the lower fee.
+time: 2026-12-21T16:40:14.657216424Z
+custom:
+  Area: network-mempool
+  Impact: none
