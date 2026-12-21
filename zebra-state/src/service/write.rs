@@ -635,13 +635,10 @@ impl WriteBlockWorkerTask {
             //       and send the result on rsp_tx here
 
             if let Err(ref error) = result {
-                if non_finalized_state.any_chain_contains(&child_hash) {
-                    // A copy of a block can arrive while that block is being reconsidered. A
-                    // chain has the block, so the copy's error says nothing about the block or
-                    // its descendants, and the state service must go on treating it as sent.
-                    let _ = non_finalized_rejected_sender
-                        .send(NonFinalizedWriteOutcome::Committed(child_hash));
-                } else {
+                // A copy of a block can arrive while that block is being reconsidered. A chain
+                // then has the block, so the copy's error says nothing about the block or its
+                // descendants, and the state service goes on treating the block as sent.
+                if !non_finalized_state.any_chain_contains(&child_hash) {
                     // If the block is invalid, mark any descendant blocks as rejected.
                     parent_error_map.insert(child_hash, error.clone());
 
