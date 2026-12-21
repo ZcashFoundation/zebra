@@ -20,9 +20,10 @@ concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}-${{
       github.base_ref != 'next' &&
-      (github.event.action == 'labeled' &&
-      github.event.label.name != 'release' ||
-      github.event.action == 'edited') &&
+      (
+        github.event.action == 'labeled' && github.event.label.name != 'release' ||
+        github.event.action == 'edited'
+      ) &&
       format('ignored-event-{0}', github.run_id) ||
       'required'
     }}
@@ -54,9 +55,11 @@ jobs:
       run_tests: >-
         ${{
           (steps.filter.outputs.unit_tests || 'true') == 'true' &&
-          (github.base_ref == 'next' ||
-          (github.event.action != 'labeled' && github.event.action != 'edited') ||
-          github.event.label.name == 'release')
+          (
+            github.base_ref == 'next' ||
+            (github.event.action != 'labeled' && github.event.action != 'edited') ||
+            github.event.label.name == 'release'
+          )
         }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -82,10 +85,17 @@ jobs:
     # repository use `CI_FAST_RUNNER` (or `ubuntu-latest-xl` on ZcashFoundation).
     # External fork pull requests and unconfigured forks use the standard runner.
     runs-on: >-
-      ${{ (github.event_name != 'pull_request' ||
-           github.event.pull_request.head.repo.full_name == github.repository)
-          && (vars.CI_FAST_RUNNER || (github.repository_owner == 'ZcashFoundation' && 'ubuntu-latest-xl'))
-          || 'ubuntu-26.04' }}
+      ${{
+        (
+          github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository
+        ) &&
+        (
+          vars.CI_FAST_RUNNER ||
+          (github.repository_owner == 'ZcashFoundation' && 'ubuntu-latest-xl')
+        ) ||
+        'ubuntu-26.04'
+      }}
     timeout-minutes: 120
     env:
       JUNIT_REPORT: target/nextest/ci/junit.xml
@@ -257,7 +267,10 @@ jobs:
   check-no-git-dependencies:
     name: Check no git dependencies
     needs: changes
-    if: needs.changes.outputs.unit_tests == 'true' && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'release')
+    if: >-
+      needs.changes.outputs.unit_tests == 'true' &&
+      github.event_name == 'pull_request' &&
+      contains(github.event.pull_request.labels.*.name, 'release')
     permissions:
       contents: read
     runs-on: ubuntu-26.04

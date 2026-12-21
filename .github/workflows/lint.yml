@@ -37,9 +37,24 @@ jobs:
     outputs:
       # Edits report the checks as skipped for `main`, whose merge queue reruns them.
       # `next` has no queue, so edits there, such as a retarget, rerun the filter.
-      lint: ${{ github.event.action == 'edited' && github.base_ref != 'next' && 'false' || steps.filter.outputs.lint || 'true' }}
-      hadolint: ${{ github.event.action == 'edited' && github.base_ref != 'next' && 'false' || steps.filter.outputs.hadolint || 'true' }}
-      shellcheck: ${{ github.event.action == 'edited' && github.base_ref != 'next' && 'false' || steps.filter.outputs.shellcheck || 'true' }}
+      lint: >-
+        ${{
+          github.event.action == 'edited' && github.base_ref != 'next' && 'false' ||
+          steps.filter.outputs.lint ||
+          'true'
+        }}
+      hadolint: >-
+        ${{
+          github.event.action == 'edited' && github.base_ref != 'next' && 'false' ||
+          steps.filter.outputs.hadolint ||
+          'true'
+        }}
+      shellcheck: >-
+        ${{
+          github.event.action == 'edited' && github.base_ref != 'next' && 'false' ||
+          steps.filter.outputs.shellcheck ||
+          'true'
+        }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
