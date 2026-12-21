@@ -19,7 +19,8 @@
 //! 4. appends the batch, or replaces the stored headers above the fork point
 //!    when the batch has more work than the headers it replaces. Forks are
 //!    chosen by work alone, however deep they are below the header tip, but
-//!    never below the finalized tip or the last checkpoint.
+//!    never below the finalized tip, or below a checkpoint that the stored
+//!    headers have reached.
 //!
 //! A header can pass every header check although its block is invalid. When the
 //! fully checked block is rejected, [`Request::RejectHeader`](crate::Request::RejectHeader)
@@ -162,7 +163,10 @@ pub enum CommitHeadersError {
         source: Box<ValidateContextError>,
     },
 
-    #[error("the fork at {fork_parent:?} is below the last checkpoint {checkpoint:?}")]
+    #[error(
+        "the fork at {fork_parent:?} is below {checkpoint:?}, the last checkpoint that the header \
+         chain has reached"
+    )]
     BelowLastCheckpoint {
         fork_parent: Height,
         checkpoint: Height,
@@ -409,7 +413,7 @@ pub(crate) fn collect_stale_headers(db: &ZebraDb) {
 /// checkpoint they reach has another hash, or if they stop below the next
 /// checkpoint.
 ///
-/// A fork below the last checkpoint is never replaced, so headers stored above
+/// A fork below a checkpoint that the stored headers have reached is never replaced, so headers stored above
 /// an older Zebra's last checkpoint must still match the checkpoints a newer
 /// Zebra adds there. Headers that stop below a checkpoint can't be checked
 /// against it, so they are dropped too, and headers-first sync downloads them
@@ -620,16 +624,20 @@ pub(crate) fn commit_headers(
         }
     }
 
-    // A fork below the last checkpoint replaces the checkpointed header there,
-    // so no batch can continue it to a valid chain. Rejecting it also bounds
-    // the stored headers a fork's work is compared with by the headers above
-    // the last checkpoint.
+    // The stored headers match every checkpoint that they have reached. A fork below the highest
+    // of those replaces the checkpointed header there, so no batch can continue it to a valid
+    // chain. Rejecting it also bounds the stored headers that a fork's work is compared with.
+    //
+    // Stored headers that stop between two checkpoints are not pinned by the next one yet, and
+    // nothing checked their difficulty and time. A fork with more work replaces them.
     let checkpoints = network.checkpoint_list();
-    let last_checkpoint = checkpoints.max_height();
-    if fork_parent < last_checkpoint && fork_parent < tip.0 {
+    if let Some(checkpoint) = checkpoints
+        .max_height_in_range(..=tip.0)
+        .filter(|reached| fork_parent < *reached)
+    {
         return Err(CommitHeadersError::BelowLastCheckpoint {
             fork_parent,
-            checkpoint: last_checkpoint,
+            checkpoint,
         });
     }
 

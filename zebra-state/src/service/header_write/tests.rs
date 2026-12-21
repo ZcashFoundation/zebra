@@ -514,6 +514,40 @@ fn the_difficulty_after_nu7_is_checked_against_the_longer_window() {
     );
 }
 
+/// Stored headers that stop below the next checkpoint are not pinned by it, and nothing checked
+/// them. A fork with more work replaces them. Once the headers reach the checkpoint, a fork below
+/// it is refused.
+#[test]
+fn headers_that_stop_below_a_checkpoint_can_be_replaced() {
+    let _init_guard = zebra_test::init();
+
+    let chain = headers_above(&regtest_genesis_block().header, Height(0), 5, 0);
+    let network = regtest_with_checkpoints(&[(Height(5), chain[4].hash())]);
+    let (state, genesis) = genesis_state(&network);
+
+    // Headers of another branch, which can't reach the checkpoint at 5.
+    let other = headers_above(&genesis.header, Height(0), 3, 1);
+    commit_headers(&state.db, &network, other).expect("nothing checks these headers yet");
+
+    assert_eq!(
+        commit_headers(&state.db, &network, chain.clone()),
+        Ok(HeadersCommitted {
+            tip: tip_of(&chain, 5),
+            added: 5,
+            reorged: true,
+        })
+    );
+
+    let fork = headers_above(&chain[1], Height(2), 10, 2);
+    assert_eq!(
+        commit_headers(&state.db, &network, fork),
+        Err(CommitHeadersError::BelowLastCheckpoint {
+            fork_parent: Height(2),
+            checkpoint: Height(5),
+        })
+    );
+}
+
 /// Headers up to the last checkpoint are pinned by its hash, so their difficulty
 /// and time aren't checked, like those of their blocks. A batch that crosses
 /// the last checkpoint is checked above it.
