@@ -5,9 +5,10 @@
 //! 1. **Raw string mode** (default): feeds raw bytes directly as UTF-8 into Zebra's decoder and
 //!    `zcash_address`.
 //! 2. **Structured Bech32m mode** (when `data` starts with `0x00`, which is never valid
-//!    Bech32m): builds a valid Bech32m-checksummed Revision 0 or Revision 2 Unified Address from
-//!    fuzzer-controlled receivers and metadata items via `zcash_address`, then checks the resulting
-//!    string through the same differential oracle so mutations reach F4Jumble and item parsing.
+//!    Bech32m): builds a raw ZIP 316 item sequence with fuzzer-chosen HRP, typecodes, and lengths
+//!    (including `ExpiryHeight`, `ExpiryTime`, unknown SHOULD/MUST-understand metadata,
+//!    wrong-length metadata, and unknown data receivers), applies F4Jumble, and encodes with a
+//!    valid Bech32m checksum before running the same differential oracle.
 //!
 //! Differential contract:
 //! - If Zebra accepts a string, `zcash_address` decodes it as a Revision 2 Unified Address for
@@ -20,10 +21,14 @@
 //! For each accepted string, the oracle also checks canonical lowercase re-encoding, uppercase
 //! acceptance, mixed-case rejection, network isolation, and `PqLock` round-tripping.
 
-use zcash_address::unified::{self, Container, Encoding, MetadataItem, Receiver, Uitem};
+use bech32::Hrp;
+use zcash_address::unified::{
+    self, Bech32mZip316, Container, Encoding, MetadataItem, Receiver, Uitem,
+};
 use zcash_protocol::consensus::NetworkType;
 
 use zebra_chain::parameters::NetworkKind;
+use zebra_chain::serialization::{CompactSize64, ZcashSerialize};
 use zebra_chain::transparent::pq_address::{self, PqLookup, PqLookupError, MAX_LENGTH};
 use zebra_chain::transparent::{PqFormat, PqLock, PqScheme};
 
@@ -31,6 +36,19 @@ const NETWORKS: [NetworkKind; 3] = [
     NetworkKind::Mainnet,
     NetworkKind::Testnet,
     NetworkKind::Regtest,
+];
+
+/// Every Unified Address HRP across Mainnet, Testnet, and Regtest (R2 `tu`, R2 `zu`, R0 `u`).
+const UA_HRPS: [&str; 9] = [
+    "tu",
+    "tutest",
+    "turegtest",
+    "zu",
+    "zutest",
+    "zuregtest",
+    "u",
+    "utest",
+    "uregtest",
 ];
 
 /// Tag byte selecting structured Bech32m re-encoding mode (never valid in raw Bech32m).
@@ -72,11 +90,11 @@ pub enum Outcome {
 /// Runs every check on `data`. Panics if a check fails.
 ///
 /// Inputs starting with `0x00` are interpreted as structured Unified Address specifications
-/// re-encoded with a valid Bech32m checksum before running the differential oracle; all other
-/// inputs are checked directly as raw UTF-8 strings.
+/// encoded with F4Jumble and a valid Bech32m checksum before running the differential oracle; all
+/// other inputs are checked directly as raw UTF-8 strings.
 pub fn check_pq_lookup_string(data: &[u8]) -> Outcome {
     if let Some(rest) = data.strip_prefix(&[STRUCTURED_MODE_TAG]) {
-        return match encode_structured_ua(rest) {
+        return match StructuredUaSpec::from_bytes(rest).and_then(StructuredUaSpec::encode) {
             Some(encoded) => check_raw_lookup_string(&encoded),
             None => Outcome::Rejected,
         };
@@ -221,72 +239,94 @@ fn check_lock_round_trip(lookup: &PqLookup, canonical: &str, network: NetworkKin
     assert_eq!(pq_address::encode_lock(network, &other_format), None);
 }
 
-/// Decodes a small structured byte specification into a valid Bech32m-checksummed Unified Address.
-fn encode_structured_ua(spec: &[u8]) -> Option<String> {
-    if spec.len() < 3 {
-        return None;
+/// Fuzzer-controlled raw ZIP 316 item specification re-encoded with F4Jumble and Bech32m.
+struct StructuredUaSpec<'a> {
+    hrp: &'static str,
+    uppercase: bool,
+    include_pq: bool,
+    extra_count: usize,
+    payload: &'a [u8],
+}
+
+impl<'a> StructuredUaSpec<'a> {
+    fn from_bytes(spec: &'a [u8]) -> Option<Self> {
+        let (&flags, payload) = spec.split_first()?;
+        if payload.is_empty() {
+            return None;
+        }
+        let hrp_index = usize::from(flags & 0x0f) % UA_HRPS.len();
+        Some(Self {
+            hrp: UA_HRPS[hrp_index],
+            uppercase: flags & 0x10 != 0,
+            include_pq: flags & 0x20 == 0,
+            extra_count: usize::from((flags >> 6) & 0x03),
+            payload,
+        })
     }
-    let flags = spec[0];
-    let network = NETWORKS[usize::from(flags & 0x03) % NETWORKS.len()];
-    let revision = if flags & 0x04 == 0 {
-        unified::Revision::R2
+
+    fn encode(self) -> Option<String> {
+        let mut raw = Vec::new();
+        let mut cursor = self.payload;
+
+        if self.include_pq {
+            let mut pq_data = [0u8; 33];
+            let copy_len = cursor.len().min(pq_data.len());
+            pq_data[..copy_len].copy_from_slice(&cursor[..copy_len]);
+            append_zip316_item(&mut raw, 0x04, &pq_data);
+            cursor = &cursor[copy_len..];
+        }
+
+        for _ in 0..self.extra_count {
+            let Some((typecode, item_data, next)) = take_fuzzed_item(cursor) else {
+                break;
+            };
+            append_zip316_item(&mut raw, typecode, item_data);
+            cursor = next;
+        }
+
+        let mut pad = [0u8; 16];
+        pad[..self.hrp.len()].copy_from_slice(self.hrp.as_bytes());
+        raw.extend_from_slice(&pad);
+
+        f4jumble::f4jumble_mut(&mut raw).ok()?;
+        let encoded = bech32::encode::<Bech32mZip316>(Hrp::parse_unchecked(self.hrp), &raw).ok()?;
+        Some(if self.uppercase {
+            encoded.to_ascii_uppercase()
+        } else {
+            encoded
+        })
+    }
+}
+
+fn append_zip316_item(out: &mut Vec<u8>, typecode: u64, data: &[u8]) {
+    let data_len = u64::try_from(data.len()).expect("fuzz slice length fits in u64");
+    for value in [typecode, data_len] {
+        CompactSize64::from(value)
+            .zcash_serialize(&mut *out)
+            .expect("writing to a Vec cannot fail");
+    }
+    out.extend_from_slice(data);
+}
+
+/// Reads one fuzzer-controlled `(typecode, data)` item covering 1-byte and multi-byte typecodes
+/// (including `0xE0` ExpiryHeight, `0xE1` ExpiryTime, `0xE2..=0xFC` MUST-understand metadata,
+/// `0xC0..=0xDF` SHOULD-understand metadata, and unknown data receivers) with arbitrary lengths.
+fn take_fuzzed_item(input: &[u8]) -> Option<(u64, &[u8], &[u8])> {
+    let (&tc_byte, rest) = input.split_first()?;
+    let (typecode, rest) = if tc_byte == 0xFF {
+        let (hdr, tail) = rest.split_at_checked(2)?;
+        (u64::from(u16::from_le_bytes([hdr[0], hdr[1]])), tail)
     } else {
-        unified::Revision::R0
+        (u64::from(tc_byte), rest)
     };
-    let uppercase = flags & 0x08 != 0;
-    let items = build_structured_items(flags, &spec[1..]);
-
-    let address = unified::Address::try_from_items(revision, items).ok()?;
-    let encoded = address.encode(&network_type(network));
-    Some(if uppercase {
-        encoded.to_ascii_uppercase()
-    } else {
-        encoded
-    })
-}
-
-fn build_structured_items(flags: u8, payload: &[u8]) -> Vec<Uitem<Receiver>> {
-    let mut items = Vec::new();
-    let pq_bytes = padded_bytes::<33>(payload, 0);
-    if flags & 0x10 == 0 {
-        items.push(Uitem::Data(Receiver::PqP2sh(
-            unified::PqP2shReceiver::from_bytes(pq_bytes),
-        )));
-    }
-    if flags & 0x20 != 0 {
-        items.push(Uitem::Data(Receiver::P2pkh(padded_bytes::<20>(payload, 1))));
-    }
-    if flags & 0x40 != 0 {
-        let height = u32::from_le_bytes(padded_bytes::<4>(payload, 2));
-        items.push(Uitem::Metadata(MetadataItem::ExpiryHeight(height)));
-    }
-    if flags & 0x80 != 0 {
-        let meta_tc = 0xC0 + u32::from(payload[0] & 0x1f); // SHOULD-understand 0xC0..=0xDF
-        let meta_len = usize::from(payload.get(1).copied().unwrap_or(0) % 16);
-        let meta_data = payload
-            .iter()
-            .skip(2)
-            .take(meta_len)
-            .copied()
-            .collect::<Vec<_>>();
-        items.push(Uitem::Metadata(MetadataItem::Unknown {
-            typecode: meta_tc,
-            data: meta_data,
-        }));
-    }
-    items
-}
-
-fn padded_bytes<const N: usize>(src: &[u8], start: usize) -> [u8; N] {
-    let mut out = [0u8; N];
-    let slice = src.get(start..).unwrap_or(&[]);
-    let copy_len = slice.len().min(N);
-    out[..copy_len].copy_from_slice(&slice[..copy_len]);
-    out
+    let (&len_byte, tail) = rest.split_first()?;
+    let len = usize::from(len_byte).min(tail.len());
+    let (data, next) = tail.split_at(len);
+    Some((typecode, data, next))
 }
 
 /// Returns valid lookup strings for the seed corpus: each network, with the Bonsai scheme,
-/// undefined schemes, and metadata-bearing strings (ExpiryHeight and SHOULD-understand metadata).
+/// undefined schemes, and metadata-bearing strings (ExpiryHeight, ExpiryTime, SHOULD-understand).
 pub fn seed_lookup_strings() -> Vec<String> {
     let mut seeds = Vec::new();
     for network in NETWORKS {
@@ -299,7 +339,7 @@ pub fn seed_lookup_strings() -> Vec<String> {
         }
     }
 
-    // Metadata-bearing valid lookup string (ExpiryHeight + SHOULD-understand metadata).
+    // Metadata-bearing valid lookup string (ExpiryHeight + ExpiryTime + SHOULD-understand).
     let mut pq_bytes = [0x33u8; 33];
     pq_bytes[0] = PqScheme::BONSAI.to_u8();
     let with_meta = unified::Address::try_from_items(
@@ -309,6 +349,7 @@ pub fn seed_lookup_strings() -> Vec<String> {
                 pq_bytes,
             ))),
             Uitem::Metadata(MetadataItem::ExpiryHeight(4_800_000)),
+            Uitem::Metadata(MetadataItem::ExpiryTime(1_800_000_000)),
             Uitem::Metadata(MetadataItem::Unknown {
                 typecode: 0xC0,
                 data: vec![0xaa, 0xbb],
@@ -326,13 +367,25 @@ pub fn seed_inputs() -> Vec<Vec<u8>> {
         .into_iter()
         .map(String::into_bytes)
         .collect();
-    // Structured seeds: canonical R2 PQ, R2 PQ + ExpiryHeight + SHOULD metadata, R2 PQ + P2PKH,
-    // and R0 PQ (rejected by Zebra).
-    for flags in [0x00u8, 0x40, 0xC0, 0x20, 0x04, 0xC9] {
+
+    // Helper for structured seeds: `tu` HRP + PQ receiver + 1 extra fuzzed item.
+    let make_structured = |flags: u8, extra: &[u8]| {
         let mut seed = vec![STRUCTURED_MODE_TAG, flags, PqScheme::BONSAI.to_u8()];
         seed.extend_from_slice(&[0x44; 32]);
-        seeds.push(seed);
-    }
+        seed.extend_from_slice(extra);
+        seed
+    };
+
+    // Canonical R2 PQ, valid ExpiryTime (0xE1, 8 bytes), wrong-length ExpiryHeight (0xE0, 3 bytes),
+    // unknown MUST-understand metadata (0xE2), unknown SHOULD-understand (0xC0), unknown receiver
+    // (0x05), and R0 HRP (`u`).
+    seeds.push(make_structured(0x00, &[]));
+    seeds.push(make_structured(0x40, &[0xE1, 8, 1, 2, 3, 4, 5, 6, 7, 8]));
+    seeds.push(make_structured(0x40, &[0xE0, 3, 1, 2, 3]));
+    seeds.push(make_structured(0x40, &[0xE2, 2, 0xaa, 0xbb]));
+    seeds.push(make_structured(0x40, &[0xC0, 2, 0x11, 0x22]));
+    seeds.push(make_structured(0x40, &[0x05, 4, 9, 8, 7, 6]));
+    seeds.push(make_structured(0x06, &[])); // HRP index 6 = "u" (Revision 0)
     seeds
 }
 
@@ -352,14 +405,34 @@ mod tests {
     }
 
     #[test]
-    fn structured_mode_covers_metadata_and_rejects_extra_receivers() {
-        let mut with_meta = vec![STRUCTURED_MODE_TAG, 0xC0, PqScheme::BONSAI.to_u8()];
-        with_meta.extend_from_slice(&[0x55; 32]);
-        assert_eq!(check_pq_lookup_string(&with_meta), Outcome::Accepted);
+    fn structured_mode_covers_expiry_time_must_understand_and_unknown_receivers() {
+        let make = |extra: &[u8]| {
+            let mut seed = vec![STRUCTURED_MODE_TAG, 0x40, PqScheme::BONSAI.to_u8()];
+            seed.extend_from_slice(&[0x55; 32]);
+            seed.extend_from_slice(extra);
+            seed
+        };
 
-        let mut with_p2pkh = vec![STRUCTURED_MODE_TAG, 0x20, PqScheme::BONSAI.to_u8()];
-        with_p2pkh.extend_from_slice(&[0x66; 32]);
-        assert_eq!(check_pq_lookup_string(&with_p2pkh), Outcome::Rejected);
+        // Valid ExpiryTime (0xE1, 8 bytes) is accepted.
+        assert_eq!(
+            check_pq_lookup_string(&make(&[0xE1, 8, 1, 2, 3, 4, 5, 6, 7, 8])),
+            Outcome::Accepted
+        );
+        // Wrong-length ExpiryHeight (0xE0, 3 bytes) is rejected by both parsers.
+        assert_eq!(
+            check_pq_lookup_string(&make(&[0xE0, 3, 1, 2, 3])),
+            Outcome::Rejected
+        );
+        // Unknown MUST-understand metadata (0xE2) is rejected by both parsers.
+        assert_eq!(
+            check_pq_lookup_string(&make(&[0xE2, 2, 0xaa, 0xbb])),
+            Outcome::Rejected
+        );
+        // Unknown data receiver (0x05) beside PQ receiver is rejected by Zebra.
+        assert_eq!(
+            check_pq_lookup_string(&make(&[0x05, 4, 1, 2, 3, 4])),
+            Outcome::Rejected
+        );
     }
 
     #[test]

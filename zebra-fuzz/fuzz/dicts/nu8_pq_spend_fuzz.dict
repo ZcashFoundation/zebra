@@ -2,6 +2,8 @@
 op_0="\x00"
 op_1="\x51"
 op_checkpqsig="\xba"
+op_checkpqsigverify="\xbb"
+op_checkpqsigadd="\xbc"
 op_cltv="\xb1"
 op_drop="\x75"
 op_pushdata1="\x4c"

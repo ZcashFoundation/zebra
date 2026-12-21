@@ -333,10 +333,11 @@ impl PqVerificationCase {
         if !self.coin.lock.is_defined() {
             assert_eq!(valid_res, Err(ScriptError::PqLockUndefined));
         }
-        if self.auth_res.is_err() {
-            assert!(
-                valid_res.is_err(),
-                "is_valid_pq must fail whenever authenticate_pq_input fails",
+        if let Err(error) = &self.auth_res {
+            assert_eq!(
+                valid_res.as_ref(),
+                Err(error),
+                "is_valid_pq must return the same error as authenticate_pq_input",
             );
         }
     }
@@ -449,6 +450,8 @@ enum TamperField {
     OutputCommitment,
     LockTime,
     ExpiryHeight,
+    Sequence,
+    Outpoint,
 }
 
 /// Fuzzer-directed mutation applied to a [`TamperedSpend`].
@@ -465,14 +468,16 @@ impl TamperMutation {
         if data.len() < 3 {
             return None;
         }
-        let field = match data[0] % 7 {
+        let field = match data[0] % 9 {
             0 => TamperField::Signature,
             1 => TamperField::ScriptBody,
             2 => TamperField::SpentCoinValue,
             3 => TamperField::OutputValue,
             4 => TamperField::OutputCommitment,
             5 => TamperField::LockTime,
-            _ => TamperField::ExpiryHeight,
+            6 => TamperField::ExpiryHeight,
+            7 => TamperField::Sequence,
+            _ => TamperField::Outpoint,
         };
         let raw_mask = data.get(3).copied().unwrap_or(1);
         let xor_mask = if raw_mask == 0 { 1 } else { raw_mask };
@@ -491,6 +496,7 @@ struct TamperedSpend {
     body: Vec<u8>,
     spent_outpoint: transparent::OutPoint,
     spent_coin: PqOutput,
+    sequence: u32,
     output_value: u64,
     output_lock: PqLock,
     lock_time: u32,
@@ -504,6 +510,7 @@ impl TamperedSpend {
             body: base.key_body.clone(),
             spent_outpoint: base.spent_outpoint,
             spent_coin: base.spent_coin,
+            sequence: u32::MAX,
             output_value: base.output_value,
             output_lock: base.output_lock,
             lock_time: base.lock_time,
@@ -557,6 +564,17 @@ impl TamperedSpend {
                     .expiry_height
                     .saturating_add(u32::from(mutation.xor_mask));
             }
+            TamperField::Sequence => {
+                self.sequence ^= u32::from(mutation.xor_mask);
+            }
+            TamperField::Outpoint => {
+                if mutation.recommit {
+                    self.spent_outpoint.index ^= u32::from(mutation.xor_mask);
+                } else {
+                    let idx = mutation.offset % self.spent_outpoint.hash.0.len();
+                    self.spent_outpoint.hash.0[idx] ^= mutation.xor_mask;
+                }
+            }
         }
     }
 
@@ -572,7 +590,7 @@ impl TamperedSpend {
             Vec::new(),
             vec![transparent::PqInput {
                 outpoint: self.spent_outpoint,
-                sequence: u32::MAX,
+                sequence: self.sequence,
                 unlock_script: unlock,
             }],
             vec![PqOutput::new(
@@ -630,7 +648,24 @@ pub fn seed_inputs() -> Vec<Vec<u8>> {
     large_arg.push(0x51);
     seeds.push(large_arg);
 
-    for field in 0..7 {
+    // Signature-sized argument (7,812 bytes) + 32-byte key push + OP_CHECKPQSIG, plus a padded
+    // variant leaving headroom above the exact size so libFuzzer's default max_len reaches full
+    // Bonsai signatures and mutations can grow the input.
+    let base = baseline();
+    let sig_len = u16::try_from(base.signature.len()).expect("Bonsai signature fits in u16");
+    let mut full_sig = Vec::with_capacity(4 + base.signature.len() + base.key_body.len());
+    full_sig.extend_from_slice(&[1, 0x04]); // mode 1, final sequence, 1 argument
+    full_sig.extend_from_slice(&sig_len.to_le_bytes());
+    full_sig.extend_from_slice(&base.signature);
+    full_sig.extend_from_slice(&base.key_body);
+    seeds.push(full_sig.clone());
+
+    let mut sig_headroom = full_sig;
+    sig_headroom[1] = 0x05; // non-final sequence
+    sig_headroom.resize(sig_headroom.len() + 512, 0x61); // OP_NOP padding headroom
+    seeds.push(sig_headroom);
+
+    for field in 0..9 {
         for recommit in [0, 1] {
             seeds.push(vec![2, field, 0x05, 0x00, 0x80, recommit]);
         }
@@ -696,7 +731,7 @@ mod tests {
 
     #[test]
     fn tamper_oracle_rejects_every_committed_field_mutation() {
-        for field in 0..7u8 {
+        for field in 0..9u8 {
             for extra in [0u8, 1u8] {
                 check_pq_spend(&[2, field, 0, 0, 0x01, extra]);
                 check_pq_spend(&[3, field, 7, 0, 0x80, extra]);

@@ -7447,9 +7447,11 @@ name = "zebra-fuzz-targets"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "bech32",
  "bytes",
  "chrono",
  "equihash",
+ "f4jumble",
  "futures",
  "halo2_proofs",
  "hex",
