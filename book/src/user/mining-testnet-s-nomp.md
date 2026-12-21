@@ -17,7 +17,7 @@ The `zebra-mining` branch of the ZcashFoundation s-nomp fork includes fixes that
    - change the `network.network` config to `Testnet`
    - add your testnet transparent address in `mining.miner_address`, or you can use the ZF testnet address `t27eWDgjFYJGVXmzrXeVjnb5J3uXDM9xH9v`
    - ensure that there is an `rpc.listen_addr` in the config to enable the RPC server
-   - disable the cookie auth system by changing `rpc.enable_cookie_auth` to `false`
+   - disable the cookie auth system by changing `rpc.enable_cookie_auth` to `false`. Keep `rpc.listen_addr` on localhost, and don't use a web browser on this machine: any web page could send commands to your node. See [Securing the RPC Server](./rpc-security.md)
 
    Example config:
    <details>

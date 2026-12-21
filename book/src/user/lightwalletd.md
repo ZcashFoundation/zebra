@@ -51,7 +51,7 @@ for Zebra is:
 - `8232` for Mainnet, and
 - `18232` for Testnet.
 
-Starting with Zebra v2.0.0, a cookie authentication method like the one used by the `zcashd` node is enabled by default for the RPC server. For lightwalletd, configure [static credentials](./docker.md#static-credentials) when supported by your Zebra build. Set matching `rpcuser` and `rpcpassword` values in lightwalletd's protected `zcash.conf`. The loopback-only example below is for Zebra 7.1.0 on a trusted host.
+Starting with Zebra v2.0.0, a cookie authentication method like the one used by the `zcashd` node is enabled by default for the RPC server. For lightwalletd, configure [static credentials](./rpc-security.md#static-credentials) when supported by your Zebra build. Set matching `rpcuser` and `rpcpassword` values in lightwalletd's protected `zcash.conf`. The loopback-only example below is for Zebra 7.1.0 on a trusted host.
 
 For example, to use Zebra as a `lightwalletd` backend on Mainnet, give it this
 `~/.config/zebrad.toml`:
@@ -64,6 +64,8 @@ listen_addr = '127.0.0.1:8232'
 # disable cookie auth
 enable_cookie_auth = false
 ```
+
+**WARNING:** Without authentication, anything that can reach the RPC port can control your node, including web pages open in a browser on the same machine. Use this config only on a dedicated host where you don't use a web browser. See [Securing the RPC Server](./rpc-security.md).
 
 **WARNING:** This config allows multiple Zebra instances to share the same RPC port.
 See the [RPC config documentation](https://docs.rs/zebra-rpc/latest/zebra_rpc/config/rpc/struct.Config.html) for details.

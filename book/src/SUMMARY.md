@@ -10,6 +10,7 @@
   - [Running Zebra](user/run.md)
     - [Syncing from a State Snapshot](user/snapshots.md)
   - [Zebra with Docker](user/docker.md)
+  - [Securing the RPC Server](user/rpc-security.md)
   - [Tracing Zebra](user/tracing.md)
   - [Zebra Metrics](user/metrics.md)
   - [Zebra Health Endpoints](user/health.md)

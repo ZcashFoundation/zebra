@@ -114,68 +114,46 @@ Zebra's RPC server is disabled by default. Enable and configure it via the TOML 
 - **Using a config file:** Add or uncomment the `[rpc]` section in your `zebrad.toml`. Set `listen_addr` (e.g., `"0.0.0.0:8232"` for Mainnet).
 - **Using environment variables:** Set `ZEBRA_RPC__LISTEN_ADDR` (e.g., `0.0.0.0:8232`). To disable cookie auth, set `ZEBRA_RPC__ENABLE_COOKIE_AUTH=false`. To change the cookie directory, set `ZEBRA_RPC__COOKIE_DIR=/path/inside/container`.
 
-**Cookie Authentication:**
+See [Securing the RPC Server](./rpc-security.md) for the authentication options and
+how to use them safely. The rest of this section covers what is specific to Docker.
 
-By default, Zebra uses cookie-based authentication for RPC requests (`enable_cookie_auth = true`). When enabled, Zebra generates a unique, random cookie file required for client authentication.
+#### Reaching the RPC port
 
-- **Cookie Location:** By default, the cookie is stored at `<cache_dir>/.cookie`, where `<cache_dir>` is Zebra's cache directory (for the `zebra` user in the container this is typically `/home/zebra/.cache/zebra/.cookie`).
-- **Viewing the Cookie:** If the container is running and RPC is enabled with authentication, you can view the cookie content using:
+Inside a container, `listen_addr` must be `0.0.0.0` for clients outside the
+container to connect. Limit who can reach the port using Docker instead:
 
-  ```bash
-  docker exec <container_name> cat /home/zebra/.cache/zebra/.cookie
-  ```
+- Clients on the same user-defined Docker network can reach a container named
+  `zebra` at `zebra:8232` without publishing a port.
+- For clients on the Docker host, publish the port on host loopback with
+  `-p 127.0.0.1:8232:8232`. `-p 8232:8232` publishes it on every host interface.
 
-  (Replace `<container_name>` with your container's name, typically `zebra` if using the default `docker-compose.yml`). Your RPC client will need this value.
+#### Cookie authentication
 
-- **Disabling Authentication:** If you need to disable cookie authentication (e.g., for compatibility with tools like `lightwalletd`):
-  - If using a **config file**, set `enable_cookie_auth = false` within the `[rpc]` section:
+Cookie authentication is on by default. In the container, the cookie is typically
+at `/home/zebra/.cache/zebra/.cookie`. To view it, run this command, replacing
+`<container_name>` with your container's name (`zebra` in the default
+`docker-compose.yml`):
 
-    ```toml
-    [rpc]
-    # listen_addr = ...
-    enable_cookie_auth = false
-    ```
-
-  - If using **environment variables**, set `ZEBRA_RPC__ENABLE_COOKIE_AUTH=false`.
-
-Remember that Zebra only generates the cookie file if the RPC server is enabled _and_ `enable_cookie_auth` is set to `true` (or omitted, as `true` is the default). Configuring static credentials also stops Zebra from creating the cookie.
+```bash
+docker exec <container_name> cat /home/zebra/.cache/zebra/.cookie
+```
 
 #### Static credentials
 
-Static credentials give clients a fixed username and password that survive
-restarts, so they don't need to read the validator's cookie. They are not
-available in Zebra 7.1.0, which supports only cookie authentication.
+To use [static credentials](./rpc-security.md#static-credentials), mount the
+password file read-only, for example at `/run/secrets/rpc_password`. The container
+user that runs Zebra must be able to read it. Then set these environment variables:
 
-On a private Docker network, use this configuration to accept RPC connections
-from outside the container.
-
-```toml
-[rpc]
-listen_addr = "0.0.0.0:8232"
-rpc_user = "zebra"
-rpc_password_file = "/run/secrets/rpc_password"
+```bash
+ZEBRA_RPC__RPC_USER=zebra
+ZEBRA_RPC__RPC_PASSWORD_FILE=/run/secrets/rpc_password
 ```
 
-Clients on the same user-defined Docker network can reach a container named
-`zebra` at `zebra:8232` without publishing a port. For clients on the Docker
-host, publish RPC on host loopback with `-p 127.0.0.1:8232:8232`.
+#### Disabling authentication
 
-Store a long, randomly generated password in the file and mount it read-only.
-Restrict read access to the user running Zebra (for example, mode
-`0400` with that user as owner). Apply the same permissions to any TOML file
-containing an inline `rpc_password`. The password file takes precedence. Zebra
-reads it at listener startup and trims trailing line endings. Set both a
-password and a username. The username cannot contain a colon.
-
-For a container, set `ZEBRA_RPC__RPC_USER` and `ZEBRA_RPC__RPC_PASSWORD_FILE`.
-Zebra rejects `ZEBRA_RPC__RPC_PASSWORD`. Configure clients such as `zcash-cli`
-with matching `rpcuser` and `rpcpassword`. Coordinate client updates with
-server restarts when rotating the password.
-
-Zebra's JSON-RPC listener serves plain HTTP. For cross-host clients, terminate
-TLS at a reverse proxy or use an encrypted tunnel. Keep the listener on
-loopback or a private network so remote clients can reach it only through the
-proxy or tunnel. These settings protect only JSON-RPC.
+Read [Before you disable authentication](./rpc-security.md#before-you-disable-authentication)
+first, then set `ZEBRA_RPC__ENABLE_COOKIE_AUTH=false`. Don't publish the RPC port
+on every host interface, and don't use a web browser on the Docker host.
 
 ### Health Endpoints
 
@@ -256,6 +234,12 @@ Note that Docker will run Zebra with the RPC server enabled and the cookie
 authentication mechanism disabled when running `docker compose -f docker/docker-compose.lwd.yml up`, since Lightwalletd doesn't support cookie authentication. In this
 example, the RPC server is configured by setting `ZEBRA_` environment variables
 directly in `docker/docker-compose.lwd.yml` (or an accompanying `.env` file).
+
+**WARNING:** This example also publishes the unauthenticated RPC port on every
+host interface. Unless you need that, remove the `8232:8232` port mapping, or
+change it to `127.0.0.1:8232:8232`. Lightwalletd doesn't use the mapping, because
+it connects over the Docker network. See
+[Securing the RPC Server](./rpc-security.md).
 
 ### Running Zebra with Prometheus and Grafana
 
