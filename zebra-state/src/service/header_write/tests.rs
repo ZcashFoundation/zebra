@@ -7,15 +7,17 @@ use chrono::Duration;
 use zebra_chain::{
     block::{self, genesis::regtest_genesis_block, Block, Height},
     parameters::{
-        testnet::{ConfiguredActivationHeights, ConfiguredCheckpoints, RegtestParameters},
+        testnet::{self, ConfiguredActivationHeights, ConfiguredCheckpoints, RegtestParameters},
         Network,
     },
+    work::difficulty::CompactDifficulty,
 };
 
 use crate::constants::MAX_BLOCK_REORG_HEIGHT;
 
 use crate::{
     service::{
+        check::{difficulty::MAX_POW_ADJUSTMENT_BLOCK_SPAN, AdjustedDifficulty},
         finalized_state::{DiskWriteBatch, FinalizedState, ZebraDb},
         read,
     },
@@ -393,6 +395,157 @@ fn a_fork_below_the_last_checkpoint_is_rejected() {
         })
     );
     assert_eq!(state.db.header_chain_hash(Height(0)), Some(genesis.hash()));
+}
+
+/// A Testnet with the Regtest genesis block, where NU7 is active from block 2. Its difficulty
+/// changes with every block. From NU7 the difficulty is averaged over 102 headers, not 17, so the
+/// difficulty of a header depends on the 113 headers below it, not on 28.
+fn testnet_with_nu7() -> Network {
+    let genesis_hash = regtest_genesis_block().hash();
+
+    testnet::Parameters::build()
+        .with_genesis_hash(genesis_hash)
+        .expect("a block hash is a valid genesis hash")
+        .with_slow_start_interval(Height::MIN)
+        .with_activation_heights(ConfiguredActivationHeights {
+            blossom: Some(1),
+            // The checkpoints only have to cover the blocks before Canopy.
+            canopy: Some(1),
+            nu7: Some(2),
+            ..Default::default()
+        })
+        .expect("the activation heights are in order")
+        .with_funding_streams(Vec::new())
+        .with_checkpoints(ConfiguredCheckpoints::HeightsAndHashes(vec![(
+            Height(0),
+            genesis_hash,
+        )]))
+        .expect("the genesis checkpoint is valid")
+        .to_network()
+        .expect("the parameters are valid")
+}
+
+/// The difficulty of a header at `height` and `time` above `below`, which are in height order,
+/// if only the last `context_len` of them count.
+fn difficulty_above(
+    network: &Network,
+    below: &[Arc<block::Header>],
+    height: u32,
+    time: chrono::DateTime<chrono::Utc>,
+    context_len: usize,
+) -> CompactDifficulty {
+    AdjustedDifficulty::new_from_header_time(
+        time,
+        Height(height - 1),
+        network,
+        below
+            .iter()
+            .rev()
+            .take(context_len)
+            .map(|header| (header.difficulty_threshold, header.time)),
+    )
+    .expected_difficulty_threshold()
+}
+
+/// After NU7, a header's difficulty is checked against the 113 headers below it, whether they
+/// are in the batch or in the database. A header with the difficulty that the 28 headers of the
+/// rule before NU7 give is refused.
+#[test]
+fn the_difficulty_after_nu7_is_checked_against_the_longer_window() {
+    const COUNT: usize = 260;
+    // The difficulty changes with every block once the chain is longer than the window.
+    const CHANGING_FROM: usize = 130;
+    const OLD_SPAN: usize = 28;
+
+    let _init_guard = zebra_test::init();
+
+    let network = testnet_with_nu7();
+    assert_eq!(MAX_POW_ADJUSTMENT_BLOCK_SPAN, 102 + 11);
+    let (state, genesis) = genesis_state(&network);
+
+    // Blocks that come much faster than every 25 seconds, so each one is harder than the last.
+    let mut chain = vec![genesis.header.clone()];
+    for height in 1..=COUNT {
+        let height = u32::try_from(height).expect("the chain is short");
+        let mut header = *chain[chain.len() - 1];
+        header.previous_block_hash = header.hash();
+        header.time += Duration::seconds(1 + i64::from(height % 3));
+        header.difficulty_threshold =
+            difficulty_above(&network, &chain, height, header.time, usize::MAX);
+        chain.push(Arc::new(header));
+    }
+    // `chain[height]` is the header at `height`.
+    assert!(
+        chain[CHANGING_FROM..]
+            .windows(2)
+            .all(|pair| pair[0].difficulty_threshold != pair[1].difficulty_threshold),
+        "the difficulty changes with every block"
+    );
+
+    // The context is in the batch, then in both, then in the database.
+    for batch in [1..=200, 201..=230] {
+        commit_headers(&state.db, &network, chain[batch].to_vec()).expect("the headers are valid");
+    }
+    for header in &chain[231..=240] {
+        commit_headers(&state.db, &network, vec![header.clone()]).expect("the header is valid");
+    }
+
+    let mut wrong = *chain[241];
+    wrong.difficulty_threshold =
+        difficulty_above(&network, &chain[..=240], 241, wrong.time, OLD_SPAN);
+    assert_ne!(wrong.difficulty_threshold, chain[241].difficulty_threshold);
+    let error = commit_headers(&state.db, &network, vec![Arc::new(wrong)])
+        .expect_err("the difficulty is the one of a shorter window");
+    assert!(
+        matches!(
+            error,
+            CommitHeadersError::InvalidContext {
+                height: Height(241),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+
+    commit_headers(&state.db, &network, chain[241..].to_vec()).expect("the headers are valid");
+    assert_eq!(
+        state.db.header_chain_tip(),
+        Some((Height(260), chain[COUNT].hash()))
+    );
+}
+
+/// Stored headers that stop below the next checkpoint are not pinned by it, and nothing checked
+/// them. A fork with more work replaces them. Once the headers reach the checkpoint, a fork below
+/// it is refused.
+#[test]
+fn headers_that_stop_below_a_checkpoint_can_be_replaced() {
+    let _init_guard = zebra_test::init();
+
+    let chain = headers_above(&regtest_genesis_block().header, Height(0), 5, 0);
+    let network = regtest_with_checkpoints(&[(Height(5), chain[4].hash())]);
+    let (state, genesis) = genesis_state(&network);
+
+    // Headers of another branch, which can't reach the checkpoint at 5.
+    let other = headers_above(&genesis.header, Height(0), 3, 1);
+    commit_headers(&state.db, &network, other).expect("nothing checks these headers yet");
+
+    assert_eq!(
+        commit_headers(&state.db, &network, chain.clone()),
+        Ok(HeadersCommitted {
+            tip: tip_of(&chain, 5),
+            added: 5,
+            reorged: true,
+        })
+    );
+
+    let fork = headers_above(&chain[1], Height(2), 10, 2);
+    assert_eq!(
+        commit_headers(&state.db, &network, fork),
+        Err(CommitHeadersError::BelowLastCheckpoint {
+            fork_parent: Height(2),
+            checkpoint: Height(5),
+        })
+    );
 }
 
 /// Headers up to the last checkpoint are pinned by its hash, so their difficulty

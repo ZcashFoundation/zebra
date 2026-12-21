@@ -43,6 +43,7 @@ use crate::{
     Request, Response, SemanticallyVerifiedBlock, ValidateContextError,
 };
 
+mod invalidated;
 mod prop;
 
 const LAST_BLOCK_HEIGHT: u32 = 10;
