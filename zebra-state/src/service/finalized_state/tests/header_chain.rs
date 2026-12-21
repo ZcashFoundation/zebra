@@ -17,6 +17,7 @@ use zebra_chain::{
 };
 
 use crate::{
+    config::database_format_version_on_disk,
     constants::STATE_DATABASE_KIND,
     service::{
         finalized_state::{FinalizedState, ZebraDb, STATE_COLUMN_FAMILIES_IN_CODE},
@@ -399,7 +400,8 @@ fn open_as_previous_release(config: &Config) -> FinalizedState {
         STATE_DATABASE_KIND,
         &Version::new(30, 0, 0),
         &network(),
-        true,
+        // The format change runs, as it does in a node.
+        false,
         STATE_COLUMN_FAMILIES_IN_CODE
             .iter()
             .filter(|cf| !header_column_families.contains(cf))
@@ -457,6 +459,12 @@ fn reopened_after_the_previous_release_added_blocks(same_branch: bool) {
                 .expect("the previous release commits blocks");
         }
     }
+    assert_eq!(
+        database_format_version_on_disk(&config, STATE_DATABASE_KIND, 30, &network())
+            .expect("the version file is readable"),
+        Some(Version::new(30, 0, 0)),
+        "the previous release marks the database with its own format version"
+    );
 
     let mut node = Node::start(config);
     let tip = added.last().expect("blocks were added");
