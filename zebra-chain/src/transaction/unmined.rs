@@ -275,6 +275,10 @@ impl From<&Arc<Transaction>> for UnminedTx {
 /// A verified unmined transaction, and the corresponding transaction fee.
 ///
 /// This transaction has been fully verified, in the context of the mempool.
+///
+/// Its ZIP 317 fee values, and the conventional fee of its [`UnminedTx`], include a discount for
+/// post-quantum (PQ) input consolidations that ZIP 317 doesn't have, see
+/// [`zip317::conventional_actions`].
 //
 // This struct can't be `Eq`, because it contains a `f32`.
 #[derive(Clone, PartialEq)]
