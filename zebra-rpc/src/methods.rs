@@ -4724,7 +4724,7 @@ pub struct EndOfService {
 }
 
 /// Issued pool entries in RPC wire order.
-pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 7];
+pub use types::get_blockchain_info::BlockchainValuePoolBalances;
 
 /// Response to a `getblockchaininfo` RPC request.
 ///
@@ -5605,8 +5605,11 @@ pub struct BlockObject {
     chain_supply: Option<GetBlockchainInfoBalance>,
 
     /// Value pool balances
-    #[serde(rename = "valuePools")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "valuePools",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
     value_pools: Option<BlockchainValuePoolBalances>,
 
     /// The Network Sustainability Mechanism (NSM) value balance (NU7) after this block, and the
