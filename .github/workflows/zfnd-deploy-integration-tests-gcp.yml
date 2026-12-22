@@ -161,7 +161,7 @@ jobs:
     runs-on: ubuntu-26.04
     needs: [determine-environment, get-disk-name]
     environment: ${{ needs.determine-environment.outputs.environment }}
-    if: ${{ !cancelled() && !failure() && (needs.get-disk-name.result == 'success' || needs.get-disk-name.result == 'skipped') }}
+    if: ${{ !cancelled() && !failure() }}
     continue-on-error: ${{ inputs.allow_failure }}
     timeout-minutes: 180
     outputs:
@@ -474,6 +474,10 @@ jobs:
         uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
         with:
           jobs: ${{ toJSON(needs) }}
+          # create-state-image may be skipped only when this run does not save to disk,
+          # and upload-checkpoint-artifact only when it is not a generate-checkpoints-* test.
+          # Each entry is `condition && 'job' || ''`: the old `condition && '' || 'job'`
+          # form was always 'job', because '' is falsy. alls-green drops the empty entries.
           allowed-skips: >-
             ${{ !(inputs.needs_zebra_state || inputs.needs_lwd_state || inputs.saves_to_disk || inputs.force_save_to_disk) && 'get-disk-name' || '' }},
             ${{ (!(inputs.saves_to_disk || inputs.force_save_to_disk) || inputs.allow_failure) && 'create-state-image' || '' }},
