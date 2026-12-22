@@ -251,39 +251,45 @@ where
         // Check to see if the worker has returned or panicked.
         //
         // Correctness: Registers this task for wakeup when the worker finishes.
-        if let Some(worker_handle) = self
+        let mut worker_handle = self
             .worker_handle
             .lock()
-            .expect("previous task panicked while holding the worker handle mutex")
+            .expect("previous task panicked while holding the worker handle mutex");
+        let worker_poll = worker_handle
             .as_mut()
-        {
-            // # Correctness
-            //
-            // The inner service used with `Batch` MUST NOT return recoverable errors from its:
-            // - `poll_ready` method, or
-            // - `call` method when called with a `BatchControl::Flush` request.
-            //
-            // If the inner service returns an error in those cases, this `poll_ready` method will
-            // return an error the first time its called, and will panic the second time its called
-            // as it attempts to call `poll` on a `JoinHandle` that has already completed.
-            match Pin::new(worker_handle).poll(cx) {
-                Poll::Ready(Ok(())) => {
-                    let worker_error = self.get_worker_error();
-                    tracing::warn!(?worker_error, "batch worker finished unexpectedly");
-                    return Poll::Ready(Err(worker_error));
-                }
-                Poll::Ready(Err(task_cancelled)) if task_cancelled.is_cancelled() => {
-                    tracing::warn!(
-                        "batch task cancelled: {task_cancelled}\n\
-                         Is Zebra shutting down?"
-                    );
+            .map(|worker_handle| Pin::new(worker_handle).poll(cx));
 
-                    return Poll::Ready(Err(task_cancelled.into()));
-                }
-                Poll::Ready(Err(task_panic)) => {
-                    std::panic::resume_unwind(task_panic.into_panic());
-                }
-                Poll::Pending => {}
+        match worker_poll {
+            None | Some(Poll::Pending) => {}
+            Some(Poll::Ready(Ok(()))) => {
+                // Remove the completed handle before returning, so a second poll
+                // does not poll it again and panic.
+                worker_handle.take();
+                drop(worker_handle);
+
+                let worker_error = self.get_worker_error();
+                tracing::warn!(?worker_error, "batch worker finished unexpectedly");
+                return Poll::Ready(Err(worker_error));
+            }
+            Some(Poll::Ready(Err(task_cancelled))) if task_cancelled.is_cancelled() => {
+                // Remove the cancelled handle before returning, so later clones
+                // do not poll it again.
+                worker_handle.take();
+                drop(worker_handle);
+
+                tracing::warn!(
+                    "batch task cancelled: {task_cancelled}\n\
+                     Is Zebra shutting down?"
+                );
+
+                return Poll::Ready(Err(task_cancelled.into()));
+            }
+            Some(Poll::Ready(Err(task_panic))) => {
+                // Drop the guard before unwinding so the panic cannot poison the
+                // shared mutex.
+                worker_handle.take();
+                drop(worker_handle);
+                std::panic::resume_unwind(task_panic.into_panic());
             }
         }
 
