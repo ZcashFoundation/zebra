@@ -39,7 +39,10 @@ futures = { workspace = true }
 jsonrpsee = { workspace = true, features = ["server"] }
 serde_json = { workspace = true }
 
-# address_fuzz third oracle uses zebra-chain's address conversion traits.
+# address_fuzz third oracle uses zebra-chain's address conversion traits;
+# nu8_pq_address_fuzz structured mode encodes raw ZIP 316 items with valid Bech32m checksums.
+bech32 = { workspace = true }
+f4jumble = { workspace = true }
 zcash_address = { workspace = true }
 # note_commitment_tree_fuzz tree types
 halo2 = { workspace = true }
@@ -79,6 +82,18 @@ doc = false
 [[bin]]
 name = "address_fuzz"
 path = "fuzz_targets/address_fuzz.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "nu8_pq_address_fuzz"
+path = "fuzz_targets/nu8_pq_address_fuzz.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "nu8_pq_spend_fuzz"
+path = "fuzz_targets/nu8_pq_spend_fuzz.rs"
 test = false
 doc = false
 

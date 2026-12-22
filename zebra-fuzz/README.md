@@ -18,7 +18,7 @@ target; see [Running locally](#running-locally).
 zebra-fuzz/
 └── fuzz/                    # cargo-fuzz crate, a member of Zebra's workspace
     ├── Cargo.toml
-    ├── fuzz_targets/        # 16 targets, one file each
+    ├── fuzz_targets/        # 18 targets, one file each
     ├── dicts/               # libFuzzer dictionaries, named <target>.dict
     ├── src/                 # oracles shared by targets, with unit tests
     ├── seed_gen.rs          # helper binary, not a fuzz target
@@ -61,7 +61,7 @@ dependencies. Building the fuzz package enables it, including in a whole
 workspace build. Default root builds exclude the fuzz package. Build the
 production node with `cargo build -p zebrad` (and `--release` for release mode)
 to explicitly select only the node and its dependencies.
-The remaining ten targets use public APIs only.
+The remaining twelve targets use public APIs only.
 
 `fuzzing` is a test-only feature in the same category as `proptest-impl`: it is
 not part of the crates' stability surface, and the items it exposes carry no
@@ -80,6 +80,8 @@ semver guarantee.
 | `equihash_fuzz` | `Solution::check()` and the `equihash_solution_is_valid` consensus wrapper — the PoW verifier every inbound header passes through |
 | `script_verify_fuzz` | `CachedFfiTransaction::is_valid` and sigop counting, where transparent scripts reach the Rust script interpreter |
 | `address_fuzz` | Transparent and shielded address decoding, cross-checked between three parsers |
+| `nu8_pq_address_fuzz` | ZIP 273 post-quantum lookup strings, cross-checked between Zebra's decoder and `zcash_address` in both directions, plus canonical form, case, network and lock round trips |
+| `nu8_pq_spend_fuzz` | ZIP 273 / ZIP 274 post-quantum spends: arbitrary unlock scripts and locks through `authenticate_pq_input`, `mempool_standard_pq_inputs` and `is_valid_pq`, and a tamper check that changes one committed field of a Bonsai-signed spend |
 | `note_commitment_tree_fuzz` | Append/root/read op sequences against the Sprout, Sapling and Orchard note-commitment trees in parallel |
 | `rpc_handler_fuzz` | `RpcImpl` trait dispatch with always-fail Tower mocks, exercising each method's pre-service input parsing |
 | `jsonrpsee_envelope_fuzz` | Raw JSON-RPC envelope deserialization via `RpcModule::raw_json_request` |
