@@ -758,10 +758,20 @@ impl ParametersBuilder {
                 nu9,
                 #[cfg(zcash_unstable = "zfuture")]
                 zfuture,
-            ]
-            .into_iter()
-            .zip(NetworkUpgrade::iter().skip(1))
-            .filter_map(|(height, upgrade)| height.map(|height| (height, upgrade)));
+            ];
+
+            // Each height pairs with the upgrade at the same position, so a missing or repeated
+            // entry would move every later height onto the wrong upgrade.
+            debug_assert_eq!(
+                activation_heights.len(),
+                NetworkUpgrade::iter().skip(1).count(),
+                "one configured height for each network upgrade after Genesis",
+            );
+
+            let activation_heights = activation_heights
+                .into_iter()
+                .zip(NetworkUpgrade::iter().skip(1))
+                .filter_map(|(height, upgrade)| height.map(|height| (height, upgrade)));
 
             let branch_ids = NetworkUpgrade::branch_id_list();
             let mut previous_height = Height::MIN;
