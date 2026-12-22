@@ -196,6 +196,20 @@ fn zip317_counts_pq_inputs_and_outputs() {
     // script byte each (4,803 bytes, 2,402 after the discount) needs a fourth action.
     assert_eq!(conventional_actions(&pq_only_transaction(3, 1_555, 0)), 3);
     assert_eq!(conventional_actions(&pq_only_transaction(3, 1_556, 0)), 4);
+
+    // With as many PQ outputs as PQ inputs there is no discount. Two inputs with 1,555-byte
+    // scripts are 3,200 bytes, four actions, and one more script byte each (3,202 bytes) needs a
+    // fifth.
+    assert_eq!(conventional_actions(&pq_only_transaction(2, 1_555, 2)), 4);
+    assert_eq!(conventional_actions(&pq_only_transaction(2, 1_556, 2)), 5);
+
+    // The credit is rounded down, so the retained bytes are rounded up: 295 + 4,506 = 4,801
+    // bytes earn a 2,400-byte credit, and the 2,401 bytes left need four actions. Rounding the
+    // credit up would leave 2,400 bytes, three actions.
+    assert_eq!(
+        conventional_actions(&v7_transaction_with_inputs(&[], &[252, 4_461])),
+        4
+    );
 }
 
 /// Shielding 20 single-key Bonsai rewards into Ironwood pays for half of the 158,060 PQ input
@@ -235,9 +249,10 @@ fn consolidation_counts_all_transparent_outputs_and_only_discounts_pq_inputs() {
         );
     }
 
-    // A legacy input and a legacy output beside 20 single-key inputs and one PQ output: the 160
-    // legacy input bytes count in full, and two outputs leave 18 removals, so 55% of the 158,060
-    // PQ input bytes count, `ceiling((5 * 160 + 86,933) / 800) = 110` actions.
+    // Three legacy inputs and a legacy output beside 20 single-key inputs and one PQ output: the
+    // 480 legacy input bytes count in full, and two outputs leave 18 removals, so 55% of the
+    // 158,060 PQ input bytes count, `ceiling((5 * 480 + 86,933) / 800) = 112` actions. Counting
+    // the legacy inputs as removals too would give fewer.
     let pq_input = transparent::PqInput {
         outpoint: transparent::OutPoint {
             hash: transaction::Hash([1; 32]),
@@ -255,7 +270,7 @@ fn consolidation_counts_all_transparent_outputs_and_only_discounts_pq_inputs() {
         unlock_script: transparent::Script::new(&[0x51; 117]),
     };
     let tx = Transaction::test_v7(
-        vec![legacy_input],
+        vec![legacy_input; 3],
         vec![transparent::Output::new(
             Amount::try_from(1_000).unwrap(),
             transparent::Script::new(&[0x51; 25]),
@@ -268,7 +283,7 @@ fn consolidation_counts_all_transparent_outputs_and_only_discounts_pq_inputs() {
         LockTime::unlocked(),
         Height(1),
     );
-    assert_eq!(conventional_actions(&tx), 110);
+    assert_eq!(conventional_actions(&tx), 112);
 }
 
 /// The size of each PQ input is `36 + 4 + 2 + CompactSizeLen(L) + L` bytes, where `L` is the
@@ -311,15 +326,16 @@ fn zip317_pq_input_and_output_size_vectors() {
 
     // Verify the 1-byte -> 3-byte CompactSize jump at 252/253 across an action boundary above
     // GRACE_ACTIONS: pairing a 252-byte script (295 bytes) vs a 253-byte script (298 bytes) with
-    // a 4,460-byte script (`42 + 3 + 4,460 = 4,505` bytes) moves total PQ input bytes from 4,800
-    // to 4,803. The consolidation discount halves two inputs without outputs, so that is 2,400
-    // (3 actions) or 2,402 (4 actions).
+    // a 4,459-byte script (`42 + 3 + 4,459 = 4,504` bytes) moves total PQ input bytes from 4,799
+    // to 4,802. The consolidation discount halves two inputs without outputs, rounding the kept
+    // bytes up, so that is 2,400 (3 actions) or 2,401 (4 actions). Sizing either script with the
+    // wrong prefix length gives 4,800 or 4,801 bytes and flips the result.
     assert_eq!(
-        conventional_actions(&v7_transaction_with_inputs(&[], &[252, 4_460])),
+        conventional_actions(&v7_transaction_with_inputs(&[], &[252, 4_459])),
         3
     );
     assert_eq!(
-        conventional_actions(&v7_transaction_with_inputs(&[], &[253, 4_460])),
+        conventional_actions(&v7_transaction_with_inputs(&[], &[253, 4_459])),
         4
     );
 
