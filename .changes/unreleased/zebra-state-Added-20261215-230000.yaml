@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: Added `ValidateContextError::OrchardAnchorAfterNoteCreationClosure`. From the note creation closure height of the Orchard pool in the `shielded_pool_freezes` that `init` is given, the state returns it for a block, and for a transaction in `ReadRequest::CheckBestChainTipNullifiersAndAnchors`, whose Orchard anchor is not the final treestate of a block below that height. The `ChainTipChange` that `init` returns also resets at the note creation closure heights.
+time: 2026-12-15T23:00:00.000000000Z

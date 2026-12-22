@@ -481,6 +481,13 @@ impl WriteBlockWorkerTask {
             );
         }
 
+        // The checkpoint-verified blocks were committed without a check of their Orchard
+        // anchors, so the roots that they changed the Orchard tree to from a note creation
+        // closure height haven't been read. Read them once, before the first check of an anchor.
+        if let Some(closure) = &non_finalized_state.orchard_anchor_closure {
+            closure.load_finalized_roots(&finalized_state.db);
+        }
+
         // Save any errors to propagate down to queued child blocks
         let mut parent_error_map: IndexMap<block::Hash, ValidateContextError> = IndexMap::new();
 

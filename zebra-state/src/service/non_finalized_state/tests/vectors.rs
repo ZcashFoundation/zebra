@@ -3941,3 +3941,52 @@ fn backup_restore_drops_blocks_in_frozen_shielded_pools() -> Result<()> {
 
     Ok(())
 }
+
+/// The non-finalized state applies the rule on Orchard anchors of the note creation closure in
+/// the shielded pool freezes that it is given, and so do the copies of it that the read state
+/// service gets from its channel. Without them, it applies no closure. It reads the Orchard roots
+/// of the finalized blocks from the closure height when it gets the closure.
+#[tokio::test]
+async fn note_creation_closure_reaches_the_orchard_anchor_checks() {
+    use zebra_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool};
+
+    use crate::tests::setup::new_state_with_mainnet_genesis;
+
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let finalized_state = FinalizedState::new(&Config::ephemeral(), &network)
+        .expect("opening an ephemeral finalized state succeeds");
+    let closure_height = |state: &NonFinalizedState| {
+        state
+            .orchard_anchor_closure
+            .as_ref()
+            .map(|closure| closure.height())
+    };
+
+    let closed = ShieldedPoolFreezes::default()
+        .with_unchecked_note_creation_closure_height(ShieldedPool::Orchard, Height(3));
+    let (state, _sender, receiver) = NonFinalizedState::new(&network)
+        .with_backup_and_shielded_pool_freezes(None, &finalized_state.db, false, true, closed)
+        .await;
+    assert_eq!(closure_height(&state), Some(Height(3)));
+    assert_eq!(
+        receiver.borrow_mapped(|state| closure_height(&state)),
+        Some(Height(3))
+    );
+
+    assert_eq!(closure_height(&NonFinalizedState::new(&network)), None);
+
+    // With a finalized block at the closure height, the roots are read before the first lookup.
+    let (finalized_state, _non_finalized_state, _genesis) = new_state_with_mainnet_genesis();
+    let closed = ShieldedPoolFreezes::default()
+        .with_unchecked_note_creation_closure_height(ShieldedPool::Orchard, Height(0));
+    let (state, _sender, _receiver) = NonFinalizedState::new(&network)
+        .with_backup_and_shielded_pool_freezes(None, &finalized_state.db, false, true, closed)
+        .await;
+    let read_up_to = state
+        .orchard_anchor_closure
+        .as_ref()
+        .and_then(|closure| closure.finalized_roots_read_up_to());
+    assert_eq!(read_up_to, Some(Height(0)));
+}
