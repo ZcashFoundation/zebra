@@ -1,0 +1,4 @@
+project: zebrad
+kind: Fixed
+body: 'Fixed `getblocksubsidy` to return `"lockboxstreams": []` when no lockbox streams are active, so clients can always iterate the field.'
+time: 2026-12-14T16:39:34.487902117Z

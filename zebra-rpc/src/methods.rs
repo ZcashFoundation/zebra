@@ -810,7 +810,7 @@ pub trait Rpc {
     /// `fundingstreams` is always an array, empty when no stream pays an address.
     /// An active FDLDF stream follows Deferred in `lockboxstreams` when both are present.
     /// Each has a per-block value in ZEC and zatoshis, contributes to `lockboxtotal`, and omits
-    /// `address`.
+    /// `address`. When no lockbox streams are active, `lockboxstreams` is an empty array.
     #[method(name = "getblocksubsidy")]
     async fn get_block_subsidy(&self, height: Option<u32>) -> Result<GetBlockSubsidyResponse>;
 

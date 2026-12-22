@@ -19,13 +19,8 @@ pub struct GetBlockSubsidyResponse {
     #[serde(default, rename = "fundingstreams")]
     pub(crate) funding_streams: Vec<FundingStream>,
 
-    /// An array of lockbox stream descriptions.
-    /// Empty arrays are omitted on the wire and deserialize as empty.
-    #[serde(
-        default,
-        rename = "lockboxstreams",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    /// Lockbox streams, serialized as an empty array when none are active.
+    #[serde(default, rename = "lockboxstreams")]
     pub(crate) lockbox_streams: Vec<FundingStream>,
 
     /// The mining reward amount in ZEC.
