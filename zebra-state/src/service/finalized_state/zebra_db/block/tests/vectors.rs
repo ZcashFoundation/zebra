@@ -34,7 +34,8 @@ use crate::{
         disk_db::{DiskWriteBatch, WriteDisk as _},
         ZebraDb, STATE_COLUMN_FAMILIES_IN_CODE,
     },
-    CheckpointVerifiedBlock, Config, SemanticallyVerifiedBlock, TransactionLocation,
+    write_state_database_format_version_to_disk, CheckpointVerifiedBlock, Config,
+    SemanticallyVerifiedBlock, TransactionLocation,
 };
 
 /// Storage round-trip test for block and transaction data in the finalized state database.
@@ -419,6 +420,13 @@ fn secondary_block_reads_wait_for_complete_cross_column_view() {
     let (primary, block) = complete_body_test_db(&config);
     let height = block.coinbase_height().unwrap();
     primary.db.flush().unwrap();
+    // The test database skips the format task, which writes the version file.
+    write_state_database_format_version_to_disk(
+        &config,
+        &state_database_format_version_in_code(),
+        &Mainnet,
+    )
+    .unwrap();
     let secondary = ZebraDb::new(
         &config,
         STATE_DATABASE_KIND,

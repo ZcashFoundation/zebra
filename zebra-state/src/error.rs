@@ -116,6 +116,38 @@ pub enum StateInitError {
          delete it; set `ephemeral = false`, or do not request a read-only state"
     )]
     ReadOnlyEphemeralConflict,
+
+    /// A read-only state was requested, but the database doesn't have all the column families
+    /// that this version of `zebra-state` reads.
+    ///
+    /// Only the primary can add them, when a Zebra version that uses them opens the database.
+    #[error(
+        "cannot open read-only state: the database at {path:?} is missing the column families \
+         {missing:?}. \
+         Hint: start a Zebra node on that database, with the same major state version and at least \
+         as new as this program, and try again once it has opened it"
+    )]
+    ReadOnlyMissingColumnFamilies {
+        /// The path of the database.
+        path: PathBuf,
+        /// The names of the missing column families.
+        missing: Vec<String>,
+    },
+
+    /// A read-only state with the `indexer` feature was requested, but the database doesn't have
+    /// the spending transaction index.
+    ///
+    /// Without this error, every spend would look unspent.
+    #[error(
+        "cannot open read-only state: the database at {path:?} doesn't have the spending \
+         transaction index. \
+         Hint: run a Zebra node built with the `indexer` feature on that database. If it has just \
+         started or is upgrading the database, try again later"
+    )]
+    ReadOnlySpendIndexNotFound {
+        /// The path of the database.
+        path: PathBuf,
+    },
 }
 
 /// An error describing why a block could not be queued to be committed to the state.
