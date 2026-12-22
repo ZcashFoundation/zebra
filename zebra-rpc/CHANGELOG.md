@@ -5,6 +5,39 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [26.0.0] - 2026-12-22
+
+### Breaking Changes
+
+- The generated `indexer::indexer_server::Indexer` trait has a new required `get_block_range` method and `GetBlockRangeStream` associated type. Implementers of the trait must add them.
+- `client::GetBlockchainInfoResponse::new` takes a new `initial_block_download_complete: bool` parameter after `blocks`. ([#12643](https://github.com/ZcashFoundation/zebra/issues/12643))
+- Changed `methods::{Rpc, RpcServer}::get_address_tx_ids` to return `Result<GetAddressTxIdsResponse>` instead of `Result<Vec<String>>`. Match on `GetAddressTxIdsResponse::TxIds` for requests without `chainInfo`.
+
+### Added
+
+- Added the `GetBlockRange` indexer gRPC method, with the `indexer::BlockRangeRequest` and `indexer::BlockAndHeight` messages, and `indexer::indexer_client::IndexerClient::get_block_range`.
+- Added `client::GetBlockchainInfoResponse::initial_block_download_complete` for the `initial_block_download_complete` field of `getblockchaininfo` responses. Responses from older nodes that omit the field deserialize as `false`. ([#12643](https://github.com/ZcashFoundation/zebra/issues/12643))
+- Added `GetAddressTxIdsRequest::with_chain_info`, `GetAddressTxIdsRequest::chain_info`, and `client::{GetAddressTxIdsResponse, GetAddressTxIdsResponseObject}` for `getaddresstxids` `chainInfo` support.
+- Added `rpc.requests.rejected.total`, which counts JSON-RPC HTTP requests rejected with HTTP 429, the `rpc.request.size_bytes`, `rpc.response.size_bytes`, and `rpc.batch.size` histograms, and the indexer gRPC metrics `indexer.grpc.request.duration_seconds` and `indexer.grpc.streams.active`, by `method`.
+- Added `GetAddressBalanceRequest::{new_with_chain_info, with_chain_info, chain_info}` and `GetAddressBalanceResponse::{with_chain_info, tip_hash, tip_height}` for `getaddressbalance` `chainInfo` support.
+
+### Changed
+
+- `chain_tip_difficulty` now reads `ReadRequest::BestChainNextDifficulty` instead of `ReadRequest::ChainInfo`. With `should_use_default`, it returns `1.0` on an empty state. It returns any state error, whatever `should_use_default` is.
+- Capped incoming indexer gRPC request decoding at 16 KiB, raised the per-connection concurrent HTTP/2 stream limit from 20 to 64, and capped active streaming subscriptions per connection at 20.
+- Required h2 0.4.21 or later so higher indexer gRPC stream concurrency doesn't trigger HTTP/2 disconnects.
+- The indexer gRPC server now accepts at most 32 connections at once, closes connections that don't complete the HTTP/2 handshake within 10 seconds or accept no data for 90 seconds while the server has some to write, waits 60 seconds instead of 10 for an answer to a keepalive ping, runs at most 64 block lookups at once, and fails calls with `CANCELLED` if the request body doesn't arrive and the handler doesn't start a response within 30 seconds of the server receiving the request headers.
+- The indexer gRPC method `GetBlock` now fails with `FAILED_PRECONDITION` for a block whose body isn't stored, and with `DATA_LOSS` for a corrupt block, like `GetBlockRange`. Before, it returned `UNAVAILABLE` in both cases, like for a temporary failure, so clients that match on `UNAVAILABLE` or on the old message need to handle the new statuses.
+
+### Fixed
+
+- Fixed indexer gRPC stream tasks leaking on client disconnect before an upstream event arrives, bounded terminal error status sends, and reported lagged `MempoolChange` subscriptions with gRPC `ABORTED` instead of `UNAVAILABLE`.
+- Fixed `RpcImpl::get_address_balance`, `get_address_tx_ids` and `get_address_utxos` so they read transparent addresses and post-quantum lookup strings from the same state snapshot and retry when the snapshots disagree, instead of comparing the best chain tip before and after the reads ([#12840](https://github.com/ZcashFoundation/zebra/issues/12840)).
+- `check_synced_to_tip()` now logs at debug level instead of info, so callers that poll it don't flood the logs
+- Indexer gRPC streams now end with an `INTERNAL` status instead of a clean end of stream when the server task feeding them exits or panics without reporting a status
+- Fixed `rpc.active_requests` staying raised after a JSON-RPC request is cancelled.
+- Clients of the indexer gRPC server that stopped reading their responses but still answered keepalive pings could hold a connection slot and about 128 MB of unread `GetBlock` responses each, for as long as they liked. The server now closes a connection when it has response data to send but can't send any of it for 90 seconds, even if the client keeps making and cancelling calls.
+
 ## [25.0.0] - 2026-12-15
 
 ### Breaking Changes
