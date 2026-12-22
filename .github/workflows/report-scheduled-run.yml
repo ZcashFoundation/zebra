@@ -1,0 +1,111 @@
+name: Report Scheduled Run
+
+# Keeps one open issue per scheduled workflow on `main`. A failed run opens the
+# issue, or adds a comment listing the failed jobs, and assigns this week's CI
+# triage owner. The next successful run closes the issue.
+on:
+  workflow_call:
+    inputs:
+      result:
+        description: "The caller's result: failure, success, or cancelled. A cancelled run reports nothing."
+        required: true
+        type: string
+      label:
+        description: The label that marks this workflow's open failure issue.
+        required: true
+        type: string
+      title:
+        description: The title of a new failure issue.
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  report:
+    name: Report the result
+    if: inputs.result != 'cancelled'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RESULT: ${{ inputs.result }}
+      LABEL: ${{ inputs.label }}
+      TITLE: ${{ inputs.title }}
+      # Comma-separated GitHub logins. The owner changes every week.
+      ROTATION: ${{ vars.CI_TRIAGE_ROTATION }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+      WORKFLOW: ${{ github.workflow }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: Open, update, or close the failure issue
+        run: |
+          set -euo pipefail
+
+          issue=$(gh issue list --state open --label "$LABEL" --json number --jq '.[0].number // empty')
+          run_link="[$WORKFLOW run $RUN_ID]($RUN_URL)"
+          # Run ids only grow, and a rerun keeps its id, so the marker orders reports.
+          marker="<!-- scheduled-run-id: $RUN_ID -->"
+
+          if [[ "$RESULT" != "success" && "$RESULT" != "failure" ]]; then
+            echo "::warning::Unexpected result '$RESULT', so nothing is reported."
+            exit 0
+          fi
+
+          if [[ "$RESULT" == "success" ]]; then
+            if [[ -z "$issue" ]]; then
+              exit 0
+            fi
+            # Only this workflow's markers count, so other comments can't keep the issue open.
+            latest_failure=$(gh issue view "$issue" --json author,body,comments --jq '
+              [{author, body}] + .comments
+              | map(select(.author.login | ltrimstr("app/") == "github-actions") | .body
+                | capture("scheduled-run-id: (?<id>[0-9]+)").id | tonumber)
+              | max // 0')
+            if (( RUN_ID < latest_failure )); then
+              echo "Run $RUN_ID is older than the failure in run $latest_failure, so the issue stays open."
+              exit 0
+            fi
+            gh issue close "$issue" --comment "$run_link passed on \`main\` at $SHA."
+            exit 0
+          fi
+
+          failed_jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | "- [\(.name)](\(.html_url))"')
+          body="$run_link failed on \`main\` at $SHA."$'\n\nFailed jobs:\n\n'"${failed_jobs:-- (none listed)}"$'\n\n'"$marker"
+
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh label create "$LABEL" --color d73a4a --description "A scheduled workflow failed on main" 2>/dev/null || true
+            issue=$(gh issue create --title "$TITLE" --label "$LABEL" --body "$body" | sed 's#.*/##')
+          fi
+
+          # Assign this week's owner and unassign earlier owners. Without a
+          # rotation, leave the assignees as they are. Logins may be separated
+          # by commas, spaces, or newlines.
+          read -r -d '' -a owners < <(tr ',\r@' '  ' <<< "$ROTATION") || true
+          if (( ${#owners[@]} == 0 )); then
+            exit 0
+          fi
+          owner=${owners[$(( $(date +%s) / 604800 % ${#owners[@]} ))]}
+          # Add the new owner first, so a login that can't be assigned leaves the
+          # issue with its earlier owner.
+          if ! gh issue edit "$issue" --add-assignee "$owner"; then
+            echo "::warning::Could not assign $owner from CI_TRIAGE_ROTATION"
+            exit 0
+          fi
+          if ! assignees=$(gh issue view "$issue" --json assignees); then
+            echo "::warning::Could not read the assignees of issue $issue"
+            exit 0
+          fi
+          previous=$(jq -r --arg owner "$owner" '[.assignees[].login | select(ascii_downcase != ($owner | ascii_downcase))] | join(",")' <<< "$assignees")
+          if [[ -n "$previous" ]]; then
+            gh issue edit "$issue" --remove-assignee "$previous" || echo "::warning::Could not unassign $previous"
+          fi
