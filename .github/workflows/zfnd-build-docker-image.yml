@@ -111,8 +111,8 @@ jobs:
     needs: prepare-matrix
     timeout-minutes: 210
     runs-on: ${{ matrix.runner }}
-    # Keep in sync with `merge` so both jobs route to the same dev/stage/prod environment.
-    environment: >-
+    # `merge` reuses this anchor so both jobs route to the same dev/stage/prod environment.
+    environment: &docker-environment >-
       ${{
         inputs.environment ||
         (
@@ -124,20 +124,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
-    outputs:
-      image_digest: ${{ steps.docker_build.outputs.digest || steps.docker_build_no_attestations.outputs.digest }}
-      image_name: >-
-        ${{
-          fromJSON(
-            steps.docker_build.outputs.metadata ||
-            steps.docker_build_no_attestations.outputs.metadata ||
-            '{}'
-          )['image.name']
-        }}
     permissions:
       contents: read
       id-token: write
-      pull-requests: write # for `docker-scout` to be able to write the comment
     env:
       DOCKER_BUILD_SUMMARY: ${{ vars.DOCKER_BUILD_SUMMARY }}
       # Docker Build Cloud and Docker Hub credentials belong to ZcashFoundation/zebra, so copies build locally.
@@ -211,10 +200,8 @@ jobs:
 
       # Build and push image by digest to Google Artifact Registry
       # Images are pushed by digest only and will be merged into multi-arch manifest in the merge job
-      # With provenance and SBOM (ZcashFoundation/zebra only)
-      - name: Build & push (with attestations)
+      - name: Build & push
         id: docker_build
-        if: github.repository == 'ZcashFoundation/zebra'
         uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f #v7.1.0
         with:
           platforms: ${{ matrix.platform }}
@@ -229,33 +216,12 @@ jobs:
             FEATURES=${{ env.FEATURES }}
             SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
           outputs: type=image,name=us-docker.pkg.dev/${{ vars.GCP_PROJECT }}/zebra/${{ inputs.image_name }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
-          # It's recommended to build images with max-level provenance attestations
+          # ZcashFoundation/zebra builds max-level provenance and an SBOM:
           # https://docs.docker.com/build/ci/github-actions/attestations/
-          provenance: mode=max
-          sbom: true
-          # Don't read from the cache if the caller disabled it.
-          # https://docs.docker.com/engine/reference/commandline/buildx_build/#options
-          no-cache: ${{ inputs.no_cache }}
-
-      # Build and push image by digest without attestations (forks and other copies)
-      # Images are pushed by digest only and will be merged into multi-arch manifest in the merge job
-      - name: Build & push (without attestations)
-        id: docker_build_no_attestations
-        if: github.repository != 'ZcashFoundation/zebra'
-        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f #v7.1.0
-        with:
-          platforms: ${{ matrix.platform }}
-          target: ${{ inputs.dockerfile_target }}
-          context: .
-          file: ${{ inputs.dockerfile_path }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            SHORT_SHA=${{ inputs.short_sha == 'auto' && env.SOURCE_SHA_SHORT || inputs.short_sha }}
-            RUST_LOG=${{ env.RUST_LOG }}
-            CARGO_INCREMENTAL=${{ env.CARGO_INCREMENTAL }}
-            FEATURES=${{ env.FEATURES }}
-            SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
-          outputs: type=image,name=us-docker.pkg.dev/${{ vars.GCP_PROJECT }}/zebra/${{ inputs.image_name }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
+          # Copies pass an empty string, which the action treats as unset, so they keep its default
+          # provenance and no SBOM. Don't use `false` here: it disables that default provenance.
+          provenance: ${{ github.repository == 'ZcashFoundation/zebra' && 'mode=max' || '' }}
+          sbom: ${{ github.repository == 'ZcashFoundation/zebra' && 'true' || '' }}
           # Don't read from the cache if the caller disabled it.
           # https://docs.docker.com/engine/reference/commandline/buildx_build/#options
           no-cache: ${{ inputs.no_cache }}
@@ -263,7 +229,7 @@ jobs:
       # Export digest for multi-arch manifest merge
       - name: Export digest
         env:
-          IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest || steps.docker_build_no_attestations.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
           touch "/tmp/digests/${IMAGE_DIGEST#sha256:}"
@@ -284,16 +250,7 @@ jobs:
     name: Create multi-arch manifest
     runs-on: ubuntu-26.04
     needs: build
-    # Keep in sync with `build`.
-    environment: >-
-      ${{
-        inputs.environment ||
-        (
-          github.event_name == 'release' && 'prod' ||
-          github.event_name == 'pull_request' && 'dev' ||
-          'stage'
-        )
-      }}
+    environment: *docker-environment
     permissions:
       contents: read
       id-token: write
