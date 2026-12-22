@@ -91,7 +91,8 @@ pub const MIN_MEMPOOL_TX_FEE_RATE: usize = 100;
 /// This is a `usize` to simplify transaction size-based calculation code.
 pub const MEMPOOL_TX_FEE_REQUIREMENT_CAP: usize = 800;
 
-/// Returns the conventional fee for `transaction`, as defined by [ZIP-317].
+/// Returns the conventional fee for `transaction`, as defined by [ZIP-317], with the post-quantum
+/// (PQ) input sizing and the PQ consolidation discount of [`conventional_actions`].
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_fee(transaction: &Transaction) -> Amount<NonNegative> {
@@ -158,8 +159,51 @@ pub fn conventional_fee_weight_ratio(
     uncapped_weight.min(BLOCK_PRODUCTION_WEIGHT_RATIO_CAP)
 }
 
+/// Returns the post-quantum (PQ) input bytes that count towards the conventional fee, after a
+/// consolidation discount of up to half of `pq_input_bytes`.
+///
+/// This discount is not part of [ZIP-317] or [ZIP-273]: ZIP 273 counts every PQ input byte at 800
+/// bytes per action, with no discount for consolidation. It is ported from Zakura's fee policy
+/// ([Zakura #3068]), which doesn't follow those ZIPs here. Zebra needs the same rule so that both
+/// nodes agree on which transactions pay the conventional fee, and relay and mine the same
+/// transactions.
+///
+/// A transaction that spends at least two PQ inputs and creates fewer transparent outputs
+/// shrinks the transparent UTXO set. Each removed output earns a credit of `1 / (2 * inputs)`
+/// of the PQ input bytes, so removing every output halves them, and each new legacy or PQ
+/// transparent output offsets one removal. Legacy inputs earn no credit.
+///
+/// The credit is based on the average PQ input size, not on the sizes of the inputs that are
+/// removed, so adding small PQ inputs to a spend that gets no discount can earn one. Zakura
+/// computes it the same way.
+///
+/// [ZIP-273]: https://zips.z.cash/zip-0273#fees
+/// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
+/// [Zakura #3068]: https://github.com/zakura-core/zakura/pull/3068
+fn pq_input_bytes_after_consolidation_discount(
+    pq_input_bytes: usize,
+    pq_inputs: usize,
+    transparent_outputs: usize,
+) -> usize {
+    if pq_inputs < 2 || pq_inputs <= transparent_outputs {
+        return pq_input_bytes;
+    }
+
+    // Widen before multiplying so the product also fits on 32-bit targets. A transaction is at
+    // most 2 MB, so its byte and item counts fit in u128. The credit is rounded down.
+    let credit = (pq_input_bytes as u128 * (pq_inputs - transparent_outputs) as u128)
+        / (2 * pq_inputs as u128);
+
+    pq_input_bytes
+        - usize::try_from(credit).expect("the credit is at most half of the PQ input bytes")
+}
+
 /// Returns the conventional actions for `transaction`, `max(logical_actions, GRACE_ACTIONS)`,
-/// as defined by [ZIP-317], with the post-quantum input sizing of [ZIP-273].
+/// as defined by [ZIP-317], with the post-quantum (PQ) input sizing of [ZIP-273].
+///
+/// Unlike those ZIPs, PQ inputs that consolidate transparent outputs get a discount of up to half
+/// of their bytes. This rule is ported from Zakura, which doesn't follow the ZIPs here, to keep
+/// both nodes counting the same conventional actions.
 ///
 /// [ZIP-273]: https://zips.z.cash/zip-0273#fees
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
@@ -193,12 +237,21 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
 
     let pq_output_size =
         usize::try_from(transparent::PqOutput::SERIALIZED_SIZE).expect("42 bytes fit in usize");
-    let tx_out_total_size: usize = transaction
-        .outputs()
+    let pq_output_count = transaction.pq_output_count();
+    let outputs = transaction.outputs();
+    let tx_out_total_size: usize = outputs
         .iter()
         .map(|output| output.zcash_serialized_size())
         .sum::<usize>()
-        + transaction.pq_output_count() * pq_output_size;
+        + pq_output_count * pq_output_size;
+
+    // Spending many PQ inputs into fewer transparent outputs, such as shielding a batch of mining
+    // rewards, is discounted. The serialized size used by the other mempool checks is unchanged.
+    let pq_in_total_size = pq_input_bytes_after_consolidation_discount(
+        pq_in_total_size,
+        transaction.pq_unlock_scripts().count(),
+        outputs.len() + pq_output_count,
+    );
 
     let n_join_split = transaction.joinsplit_count();
     let n_spends_sapling = transaction.sapling_spends_count();
@@ -220,6 +273,8 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         // Revision 3 combines the legacy input bytes `T` and the PQ input bytes `P` before it
         // rounds, as `ceiling((5 * T + P) / 800)` ([ZIP-273]). Without PQ inputs, that is
         // `ceiling(T / 160)`. A transaction is at most 2 MB, so the weighted size can't overflow.
+        //
+        // `P` is after the consolidation discount ported from Zakura, which ZIP 273 doesn't have.
         (NU8_LEGACY_INPUT_BYTE_WEIGHT * legacy_in_total_size + pq_in_total_size)
             .div_ceil(NU8_LEGACY_INPUT_BYTE_WEIGHT * NU8_P2PKH_STANDARD_INPUT_SIZE)
     } else {

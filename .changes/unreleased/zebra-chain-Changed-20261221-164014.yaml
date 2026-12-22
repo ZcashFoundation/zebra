@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: 'Changed `zip317::conventional_actions`, `zip317::conventional_fee` and `zip317::unpaid_actions` to discount up to half of the PQ input bytes of a transaction that spends at least two PQ inputs into fewer transparent outputs, so they no longer return plain ZIP 317 values. The discount matches Zakura, which does not follow ZIP 317 and ZIP 273 here.'
+time: 2026-12-21T16:40:14.674030143Z
