@@ -50,9 +50,12 @@ default on `listen_addr`. Zebra writes a random cookie to `<cookie_dir>/.cookie`
 at startup (`[rpc] cookie_dir`, which defaults to Zebra's cache directory).
 
 If your indexer cannot read the cookie file or connects over a private network,
-configure [static credentials](./docker.md#static-credentials) with `rpc_user`
+configure [static credentials](./rpc-security.md#static-credentials) with `rpc_user`
 and `rpc_password_file`. Configuring static credentials disables cookie
 generation.
+
+Avoid disabling authentication. If you must, read
+[Securing the RPC Server](./rpc-security.md) first.
 
 ## Security boundaries
 

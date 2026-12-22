@@ -80,3 +80,5 @@ enable_cookie_auth = false
 ```
 
 in Zebra's config file before you start the container.
+
+**WARNING:** Without authentication, anything that can reach the RPC port can control your node, including web pages open in a browser on the same machine. The `-p 18232:18232` option above also publishes the port on every host interface, so change it to `-p 127.0.0.1:18232:18232` before you disable authentication, and don't use a web browser on that machine. See [Securing the RPC Server](./rpc-security.md).

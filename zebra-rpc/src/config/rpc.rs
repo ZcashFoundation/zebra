@@ -163,6 +163,15 @@ pub struct Config {
     /// Enable cookie-based authentication for RPCs.
     ///
     /// Ignored when static credentials are configured, see [`Self::rpc_user`].
+    ///
+    /// # Security
+    ///
+    /// If this is `false` and no static credentials are configured, anyone who can reach
+    /// `listen_addr` can call every RPC method, including ones that change the node's state.
+    ///
+    /// A loopback address is not enough protection: any local process can connect to it, and
+    /// so can web pages loaded in a browser on that machine. Do not use a web browser on a
+    /// machine that runs Zebra without RPC authentication.
     pub enable_cookie_auth: bool,
 
     /// Username for static HTTP Basic RPC authentication.

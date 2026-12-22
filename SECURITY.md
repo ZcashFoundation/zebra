@@ -24,6 +24,32 @@ appropriate timeline and perform a coordinated release, giving credit to the
 reporter if they would like. We align our reporting channels with the broader
 Zcash ecosystem disclosure process.
 
+### Scope
+
+We do not accept reports of attacks that depend on an RPC server the operator
+left unprotected. Zebra's RPC servers are disabled by default, and JSON-RPC
+authentication is on by default when that server is enabled. Protecting them is
+the operator's responsibility, as described in
+[Securing the RPC Server](https://zebra.zfnd.org/user/rpc-security.html).
+
+Out of scope, for example:
+
+- attacks on a JSON-RPC server with authentication disabled, including requests
+  sent by a web page open in a browser that can reach the RPC port
+- attacks that need direct access to a gRPC port, which has no authentication by
+  design, from a network the operator should not have exposed it to
+
+Still in scope:
+
+- bypassing RPC authentication, or leaking its credentials
+- vulnerabilities that an untrusted user can trigger through a service in front
+  of an RPC server they can't reach directly, such as a light client connected
+  to `lightwalletd`
+- vulnerabilities that can also be triggered without RPC access, such as by a
+  network peer, block, or transaction
+
+If you are unsure whether an issue is in scope, report it privately.
+
 ### Before You Report
 
 Before submitting a report, confirm that the issue affects the latest Zebra
