@@ -70,6 +70,9 @@ pub enum NetworkUpgrade {
     /// The Zcash protocol after the NU8 upgrade.
     #[serde(rename = "NU8")]
     Nu8,
+    /// The Zcash protocol after the NU9 upgrade.
+    #[serde(rename = "NU9")]
+    Nu9,
 
     #[cfg(zcash_unstable = "zfuture")]
     ZFuture,
@@ -250,6 +253,10 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     (Nu7, ConsensusBranchId(0x77190ad9)),
     // ZIP 280, matching zcash_protocol's `BranchId::Nu8`.
     (Nu8, ConsensusBranchId(0x42e13092)),
+    // TODO(NU9): replace this placeholder with the consensus branch ID a ZIP assigns. It matches
+    // Zakura's provisional NU9 branch ID (`zakura-protocol` 8.0.0-alpha.2), so test networks with
+    // both nodes agree.
+    (Nu9, ConsensusBranchId(0x3d9f4c21)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
 ];
@@ -460,7 +467,7 @@ impl NetworkUpgrade {
                 POST_BLOSSOM_POW_TARGET_SPACING.into()
             }
             // ZIP 218 drops the target spacing to 25 seconds from NU7 onward.
-            Nu7 | Nu8 => POST_NU7_POW_TARGET_SPACING.into(),
+            Nu7 | Nu8 | Nu9 => POST_NU7_POW_TARGET_SPACING.into(),
 
             #[cfg(zcash_unstable = "zfuture")]
             ZFuture => POST_NU7_POW_TARGET_SPACING.into(),

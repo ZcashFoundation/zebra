@@ -338,6 +338,7 @@ fn stale_branch_id_at_max_nu6_3_height_has_no_mempool_score() {
             nu6_3: Some(Height::MAX.0),
             nu7: None,
             nu8: None,
+            nu9: None,
         })
         .expect("activation heights at Height::MAX are valid")
         .clear_funding_streams()
@@ -1425,6 +1426,7 @@ async fn mempool_cancel_downloads_after_network_upgrade() -> Result<(), Report> 
             nu6_3: Some(11),
             nu7: Some(12),
             nu8: None,
+            nu9: None,
         })
         .expect("activation heights are valid")
         .extend_funding_streams()
@@ -1673,6 +1675,7 @@ async fn mempool_reset_keeps_active_state_when_sync_status_falls_behind() -> Res
             nu6_3: Some(11),
             nu7: Some(12),
             nu8: None,
+            nu9: None,
         })
         .expect("activation heights are valid")
         .extend_funding_streams()

@@ -102,7 +102,7 @@ fn activates_network_upgrades_correctly() {
     let network = testnet::Parameters::build()
         .with_slow_start_interval(Height(0))
         .with_activation_heights(ConfiguredActivationHeights {
-            nu8: Some(expected_activation_height),
+            nu9: Some(expected_activation_height),
             ..Default::default()
         })
         .expect("failed to set activation heights")
@@ -318,6 +318,48 @@ fn activation_order_is_checked_before_coalescing_heights() {
         testnet::Parameters::build().with_activation_heights(activation_heights),
         Err(ParametersBuilderError::OutOfOrderUpgrades),
     ));
+}
+
+/// NU9 follows NU8 with a placeholder branch ID, is unscheduled on public networks, and can be
+/// scheduled on Regtest.
+#[test]
+fn nu9_placeholder_branch_id_and_configured_activation() {
+    use crate::parameters::ConsensusBranchId;
+    use NetworkUpgrade::*;
+
+    let _init_guard = zebra_test::init();
+
+    // TODO(NU9): check the branch ID a ZIP assigns instead of this placeholder.
+    let branch_id = Nu9.branch_id().expect("NU9 has a placeholder branch ID");
+    // Zakura's provisional NU9 branch ID.
+    assert_eq!(u32::from(branch_id), 0x3d9f_4c21);
+    assert_eq!(
+        NetworkUpgrade::try_from(0x3d9f_4c21).expect("the branch ID is in the list"),
+        Nu9
+    );
+    assert_eq!(Nu8.next_upgrade(), Some(Nu9));
+    assert_eq!(Nu9.previous_upgrade(), Some(Nu8));
+
+    for network in test_networks::all_kinds() {
+        assert_eq!(Nu9.activation_height(&network), None, "{network}");
+    }
+
+    let activation_heights: ConfiguredActivationHeights =
+        serde_json::from_str(r#"{ "NU8": 10, "NU9": 20 }"#).expect("valid activation heights");
+    assert_eq!(activation_heights.nu9, Some(20));
+
+    let regtest = test_networks::with_activations(activation_heights);
+    let nu9_height = Height(20);
+    assert_eq!(Nu9.activation_height(&regtest), Some(nu9_height));
+    assert_eq!(NetworkUpgrade::current(&regtest, nu9_height), Nu9);
+    assert_eq!(NetworkUpgrade::current(&regtest, Height(19)), Nu8);
+    assert_eq!(
+        ConsensusBranchId::current(&regtest, nu9_height),
+        Some(branch_id)
+    );
+
+    assert_eq!(Nu9.target_spacing(), Nu8.target_spacing());
+    assert_eq!(Nu9.averaging_window(), Nu8.averaging_window());
 }
 
 /// An upgrade with no consensus branch ID in this build can't be given an activation height.

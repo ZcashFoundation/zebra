@@ -139,7 +139,7 @@ impl Commitment {
                 }
             }
             (Heartwood | Canopy, _) => Ok(ChainHistoryRoot(ChainHistoryMmrRootHash(bytes))),
-            (Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8, _) => Ok(
+            (Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8 | Nu9, _) => Ok(
                 ChainHistoryBlockTxAuthCommitment(ChainHistoryBlockTxAuthCommitmentHash(bytes)),
             ),
 

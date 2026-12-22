@@ -123,6 +123,7 @@ async fn rejected_checkpoint_twin_is_downloaded_again() -> Result<(), crate::Box
             nu6_3: None,
             nu7: None,
             nu8: None,
+            nu9: None,
         })
         .expect("valid activation heights")
         .with_target_difficulty_limit(U256::MAX)

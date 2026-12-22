@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: 'Added `parameters::NetworkUpgrade::Nu9`, with placeholder consensus branch ID `0x3d9f4c21` (matching Zakura''s provisional NU9 branch ID), and `parameters::testnet::ConfiguredActivationHeights::nu9` (the `NU9` activation height key). NU9 has no Mainnet or default Testnet activation height yet.'
+time: 2026-12-17T17:16:32.917658649Z
