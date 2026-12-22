@@ -34,9 +34,14 @@ For performance and security, we want to update the Zebra checkpoints in every r
   release supports. Estimate it from the height of the chain at the predicted
   release time plus the support length (3,456 blocks a day with 25-second
   blocks). Consider:
+  - Only stable releases (`X.Y.Z`) participate in Mainnet end-of-support
+    continuity. Never rely on an alpha, beta, or release candidate to keep
+    Mainnet nodes running past a stable release's cutoff.
+  - Do not set a newer stable release's `EOS_HEIGHT` earlier than the previous
+    stable release's `EOS_HEIGHT` unless an emergency requires it.
   - If there is an upcoming network upgrade and the EoS would happen _after_ the
     rough planned mainnet activation, then reduce the length so EoS happens before
-    it.
+    it, while still leaving enough runway for the next stable release.
   - If the length was reduced for the previous reason and you're now releasing a
     NU mainnet-supporting release, then restore the previous length being used.
 - [ ] Double-check `EOS_WARN_DAYS` in `end_of_support.rs`, the number of days
@@ -122,8 +127,8 @@ Follow the [release process](https://github.com/ZcashFoundation/zebra/blob/main/
 - [ ] Approve and merge the release PR.
 - [ ] Approve the Release workflow (https://github.com/ZcashFoundation/zebra/actions/workflows/release.yml in the `release-...` branch)
 - [ ] Confirm that the Release workflow completed successfully
-- [ ] If it is a RC release, edit the just-created GitHub release to move it
-  from pre-release to latest.
+- [ ] If it is a pre-release (including an RC), confirm it remains marked as a
+  pre-release on GitHub and does not replace Latest.
 - [ ] Confirm the Release binaries workflow completed after the Release job created the GitHub release (https://github.com/ZcashFoundation/zebra/actions/workflows/release-binaries.yml)
 - [ ] Post in #communications that the release is done
 
