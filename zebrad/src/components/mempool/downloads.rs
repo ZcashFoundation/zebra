@@ -27,7 +27,7 @@
 //! [`Mempool::poll_ready`]: super::Mempool::poll_ready
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -241,7 +241,7 @@ where
         (
             oneshot::Sender<CancelDownloadAndVerify>,
             Gossip,
-            Option<SocketAddr>,
+            Option<PeerSocketAddr>,
         ),
     >,
 
@@ -410,7 +410,7 @@ where
     pub fn download_if_needed_and_verify(
         &mut self,
         gossiped_tx: Gossip,
-        source: Option<SocketAddr>,
+        source: Option<PeerSocketAddr>,
         mut rsp_tx: Option<oneshot::Sender<Result<(), BoxError>>>,
     ) -> Result<(), MempoolError> {
         let txid = gossiped_tx.id();
@@ -467,7 +467,6 @@ where
         let mut state = self.state.clone();
         let max_datacarrier_bytes = self.max_datacarrier_bytes;
         let reject_shielded_pools = self.reject_shielded_pools.clone();
-        let pushed_advertiser_addr = source.map(PeerSocketAddr::from);
 
         let gossiped_tx_req = gossiped_tx.clone();
 
@@ -523,7 +522,7 @@ where
                         "mempool.pushed.transactions.total",
                         "version" => format!("{}",tx.transaction.version()),
                     ).increment(1);
-                    (tx, pushed_advertiser_addr)
+                    (tx, source)
                 }
             };
 
@@ -707,7 +706,7 @@ where
 
     /// Decrement the per-host pending count for `source`'s IP, removing the entry
     /// when it reaches zero.
-    fn release_peer_slot(pending_per_peer: &mut HashMap<IpAddr, usize>, source: SocketAddr) {
+    fn release_peer_slot(pending_per_peer: &mut HashMap<IpAddr, usize>, source: PeerSocketAddr) {
         let ip = source.ip();
         if let Some(count) = pending_per_peer.get_mut(&ip) {
             *count = count.saturating_sub(1);

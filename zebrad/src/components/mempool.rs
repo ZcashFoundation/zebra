@@ -1147,6 +1147,8 @@ impl Service<Request> for Mempool {
                 // or a directly pushed transaction). Per-peer accounting is
                 // enforced inside the downloader.
                 Request::QueueFromPeer { candidates, source } => {
+                    // Wrap the raw address before it reaches any log or span.
+                    let source = zn::PeerSocketAddr::from(source);
                     trace!(req_count = ?candidates.len(), ?source, "got mempool QueueFromPeer request");
 
                     for candidate in candidates {

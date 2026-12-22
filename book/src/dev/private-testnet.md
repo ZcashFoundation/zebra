@@ -149,21 +149,16 @@ root. The file contains cached addresses, not a list of current connections.
 
 ### Unredact IPs
 
-Zebra redacts IPs when logging for privacy reasons. However, for a test like
-this it can be annoying. You can disable that by editing `peer_addr.rs`
-with something like
+Zebra redacts IPs when logging for privacy reasons. It shows each address as
+tags from a keyed hash, which identify a peer (and an IPv6 peer's `/64`) within
+one run, but not the IP itself. For a test like this it can be annoying. You can
+show the real addresses by editing `PeerSocketAddr`'s `Display` impl in
+`zebra-network/src/meta_addr/peer_addr.rs`, so that its body is:
 
-```diff
---- a/zebra-network/src/meta_addr/peer_addr.rs
-+++ b/zebra-network/src/meta_addr/peer_addr.rs
-@@ -30,7 +30,7 @@ impl fmt::Display for PeerSocketAddr {
-         let ip_version = if self.is_ipv4() { "v4" } else { "v6" };
-
-         // The port is usually not sensitive, and it's useful for debugging.
--        f.pad(&format!("{}redacted:{}", ip_version, self.port()))
-+        f.pad(&format!("{}:{}", self.ip(), self.port()))
-     }
- }
+```rust,ignore
+fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Display::fmt(&self.0, f)
+}
 ```
 
 ### Sample config file
