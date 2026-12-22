@@ -238,8 +238,8 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
     let pq_output_size =
         usize::try_from(transparent::PqOutput::SERIALIZED_SIZE).expect("42 bytes fit in usize");
     let pq_output_count = transaction.pq_output_count();
-    let tx_out_total_size: usize = transaction
-        .outputs()
+    let outputs = transaction.outputs();
+    let tx_out_total_size: usize = outputs
         .iter()
         .map(|output| output.zcash_serialized_size())
         .sum::<usize>()
@@ -250,7 +250,7 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
     let pq_in_total_size = pq_input_bytes_after_consolidation_discount(
         pq_in_total_size,
         transaction.pq_unlock_scripts().count(),
-        transaction.outputs().len() + pq_output_count,
+        outputs.len() + pq_output_count,
     );
 
     let n_join_split = transaction.joinsplit_count();
