@@ -756,7 +756,6 @@ impl ParametersBuilder {
                 nu7,
                 nu8,
                 nu9,
-                nu9,
                 #[cfg(zcash_unstable = "zfuture")]
                 zfuture,
             ]
