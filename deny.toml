@@ -157,6 +157,13 @@ skip-tree = [
     # zcash_encoding 0.5.x pulled by zcash_history 0.6.0; 0.6.x by the other librustzcash crates.
     # remove once zcash_history updates zcash_encoding.
     { name = "zcash_encoding", version = "=0.5.1" },
+
+    # ratatui 0.30 pulls strum 0.28 (via ratatui-core), darling 0.24 (via instability),
+    # and convert_case 0.10 (via crossterm's derive_more) into zebra-tui.
+    # remove once the rest of the workspace updates to these versions.
+    { name = "strum", version = "=0.28.0" },
+    { name = "darling", version = "=0.24.1" },
+    { name = "convert_case", version = "=0.10.0" },
 ]
 
 # This section is considered when running `cargo deny check sources`.
