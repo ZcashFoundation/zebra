@@ -28,7 +28,7 @@ use zebra_chain::{
 /// [`rule_activations_inside_upgrades`]. Otherwise the block verifier reuses verifications from
 /// before the rule activated in blocks after it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VerificationRulesEpoch {
+pub struct VerificationRulesEpoch {
     /// The network upgrade at every height in the epoch.
     network_upgrade: NetworkUpgrade,
     /// The first height in the epoch.
@@ -39,7 +39,7 @@ pub(crate) struct VerificationRulesEpoch {
 
 impl VerificationRulesEpoch {
     /// Returns the epoch that contains `height` on `network`, with `shielded_pool_freezes`.
-    pub(crate) fn containing(
+    pub fn containing(
         network: &Network,
         shielded_pool_freezes: &ShieldedPoolFreezes,
         height: Height,
@@ -83,12 +83,12 @@ impl VerificationRulesEpoch {
     }
 
     /// Returns `true` if `height` is in this epoch.
-    pub(crate) fn contains(&self, height: Height) -> bool {
+    pub fn contains(&self, height: Height) -> bool {
         self.start <= height && self.end.is_none_or(|end| height < end)
     }
 
     /// Returns the network upgrade at every height in this epoch.
-    pub(crate) fn network_upgrade(&self) -> NetworkUpgrade {
+    pub fn network_upgrade(&self) -> NetworkUpgrade {
         self.network_upgrade
     }
 

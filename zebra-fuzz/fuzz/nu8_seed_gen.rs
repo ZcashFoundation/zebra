@@ -44,7 +44,7 @@ use zebra_chain::transaction::{
 };
 use zebra_chain::transparent::{self, PqOutput};
 use zebra_fuzz_targets::v7_transaction::{check_v7_transaction, Outcome};
-use zebra_fuzz_targets::{nu8_pq_address, nu8_pq_spend};
+use zebra_fuzz_targets::{nu8_freeze, nu8_pq_address, nu8_pq_spend};
 
 type ShieldedV7Bundle = Bundle<Authorized, ZatBalance>;
 type SaplingV7Bundle = sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>;
@@ -535,6 +535,20 @@ fn main() -> ExitCode {
 
     write_seeds(&root, "nu8_pq_address_fuzz", nu8_pq_address::seed_inputs());
     write_seeds(&root, "nu8_pq_spend_fuzz", nu8_pq_spend::seed_inputs());
+
+    // The freeze target takes a header, then a transaction: reuse the V7 seeds.
+    let mut v7_seeds: Vec<_> = fs::read_dir(&writer.out_dir)
+        .expect("read the V7 seeds")
+        .map(|entry| entry.expect("a directory entry").path())
+        .collect();
+    v7_seeds.sort();
+    write_seeds(
+        &root,
+        "nu8_freeze_and_rules_fuzz",
+        v7_seeds.iter().enumerate().map(|(index, path)| {
+            nu8_freeze::seed_inputs(&fs::read(path).expect("read a V7 seed"), index)
+        }),
+    );
 
     if writer.skipped != 0 {
         eprintln!("seed generation incomplete: fix skipped candidates before using corpus");

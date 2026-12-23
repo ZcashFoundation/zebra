@@ -1,0 +1,17 @@
+# libFuzzer dictionary for nu8_freeze_and_rules_fuzz
+# Header byte 0: network bit, then Sapling, Orchard and Ironwood freeze bits
+header_all_freezes_testnet="\x0f"
+header_all_freezes_mainnet="\x0e"
+# Transaction headers
+v7_header="\x07\x00\x00\x80"
+v6_header="\x06\x00\x00\x80"
+v5_header="\x05\x00\x00\x80"
+v7_version_group_id="\x20\xa3\x87\x87"
+nu8_branch_id="\x92\x30\xe1\x42"
+# ZIP 248 bundle types, each followed by the default variant 0
+bundle_transparent="\x00\x00"
+bundle_sapling="\x02\x00"
+bundle_orchard="\x03\x00"
+bundle_ironwood="\x04\x00"
+bundle_fee="\x05\x00"
+bundle_zip233_nsm="\x06\x00"
