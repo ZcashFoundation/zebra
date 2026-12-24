@@ -178,7 +178,7 @@ where
 
         // Dropping the set stops the task.
         let mut header_task = JoinSet::new();
-        header_task.spawn(header_sync.run(engine.chain_tip.clone(), restart));
+        header_task.spawn(header_sync.run(restart));
 
         tokio::select! {
             Some(result) = header_task.join_next() => {

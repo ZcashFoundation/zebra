@@ -51,7 +51,7 @@ pub(super) fn chain(count: u32) -> Vec<Arc<Block>> {
 }
 
 /// Regtest with checkpoints at `heights` of `chain`, where no network upgrade is active.
-fn network(chain: &[Arc<Block>], heights: &[u32]) -> Network {
+pub(super) fn network(chain: &[Arc<Block>], heights: &[u32]) -> Network {
     let checkpoints = heights
         .iter()
         .map(|height| (Height(*height), chain[*height as usize].hash()))
