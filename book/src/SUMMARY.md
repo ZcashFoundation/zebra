@@ -9,6 +9,7 @@
   - [Building and Installing Zebra](user/install.md)
   - [Running Zebra](user/run.md)
     - [Syncing from a State Snapshot](user/snapshots.md)
+    - [Choosing the Block Syncer](user/sync-engine.md)
   - [Zebra with Docker](user/docker.md)
   - [Securing the RPC Server](user/rpc-security.md)
   - [Tracing Zebra](user/tracing.md)

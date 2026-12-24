@@ -123,6 +123,26 @@ fn describe_sync() {
         Unit::Count,
         "Block download and verify errors, by kind."
     );
+    describe_gauge!(
+        "sync.headers.tip.height",
+        Unit::Count,
+        "Height of the tip of the header chain, as the block sync engine last saw it."
+    );
+    describe_counter!(
+        "sync.headers.committed.count",
+        Unit::Count,
+        "Headers that the block sync engine stored ahead of their blocks."
+    );
+    describe_counter!(
+        "sync.headers.reorg.count",
+        Unit::Count,
+        "Times that a fork with more work replaced stored headers."
+    );
+    describe_counter!(
+        "sync.headers.invalid.count",
+        Unit::Count,
+        "Header answers from peers that failed a check."
+    );
     describe_histogram!(
         "sync.stage.duration_seconds",
         Unit::Seconds,
