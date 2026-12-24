@@ -5,19 +5,31 @@
 //! Test functions in this file will not be run.
 //! This file is only for test library code.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use tempfile::TempDir;
+use tokio::sync::watch;
 use tower::{service_fn, BoxError};
 
 use zebra_chain::{
-    block::{Block, Height},
+    block::{self, Block, Height},
     chain_tip::NoChainTip,
     parameters::Network,
-    serialization::ZcashDeserializeInto,
+    serialization::{ZcashDeserializeInto, MAX_HEADERS_PER_MESSAGE},
+    transparent,
 };
-use zebra_network::{AddressBook, InventoryResponse, Request, Response};
+use zebra_network::{
+    constants::MAX_FIND_BLOCKS_RESPONSE_HASHES, AddressBook, InventoryResponse, Request, Response,
+};
 use zebra_rpc::server::OPENED_RPC_ENDPOINT_MSG;
 use zebrad::{components::sync, config::ZebradConfig};
 
@@ -516,18 +528,82 @@ pub fn sync_full(network: Network) -> Result<()> {
     )
 }
 
-/// The maximum number of connections a [`GenesisPeer`] accepts from each IP address.
-const GENESIS_PEER_MAX_CONNECTIONS_PER_IP: usize = 8;
+/// The maximum number of connections a [`ChainPeer`] accepts from each IP address.
+const CHAIN_PEER_MAX_CONNECTIONS_PER_IP: usize = 8;
 
-/// A local peer that serves the genesis block of a network, so sync tests can download it
-/// without connecting to live network peers.
+/// The blocks that a [`ChainPeer`] serves, by hash, in height order from the genesis block.
+type ServedChain = IndexMap<block::Hash, Arc<Block>>;
+
+/// A way in which a [`ChainPeer`] differs from an honest peer.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PeerFault {
+    /// The peer sends the hash and header of the block at this height, but says that it doesn't
+    /// have the block.
+    WithholdsBlock(Height),
+
+    /// The peer sends at most this many hashes in one answer. Honest peers send up to
+    /// [`MAX_FIND_BLOCKS_RESPONSE_HASHES`].
+    SendsFewHashes(usize),
+
+    /// The peer never answers a request for blocks.
+    NeverAnswersBodies,
+
+    /// The peer answers a request for blocks with at most this many blocks, and says nothing
+    /// about the rest.
+    AnswersShort(usize),
+
+    /// The peer serves the block at this height with other authorizing data. From NU5 on the
+    /// block keeps its hash and its Merkle root, so only the check of its authorizing data
+    /// commitment tells it apart.
+    ChangesAuthorizingData(Height),
+
+    /// The peer serves the block at this height with a changed transaction, so the block's
+    /// transactions don't match the Merkle root in its header.
+    ChangesTransaction(Height),
+
+    /// In header answers, the header at this height names a parent that is not the header before
+    /// it. The headers above it connect to the changed header.
+    HeadersDoNotConnect(Height),
+
+    /// In header answers, the header at this height has another nonce, so its proof of work fails
+    /// on a network that checks it. The headers above it connect to the changed header.
+    BadProofOfWork(Height),
+}
+
+/// The last byte of the next local address that a [`ChainPeer`] listens on.
 ///
-/// Runs `zebra-network` on an OS-assigned IPv4 localhost port, with an inbound service that
-/// answers block requests with the genesis block (or `Missing` for any other block), answers
-/// peer requests with an empty list, and returns `Nil` for everything else.
-pub struct GenesisPeer {
+/// A node bans a misbehaving peer by its IP address, and every local peer would otherwise share
+/// 127.0.0.1. Linux accepts every address in 127.0.0.0/8.
+static NEXT_PEER_ADDRESS: AtomicU8 = AtomicU8::new(2);
+
+/// Returns an IP address of its own for the next [`ChainPeer`] on `network`.
+///
+/// A node on Regtest only dials initial peers at 127.0.0.1, so every peer on Regtest listens
+/// there.
+fn listen_ip(network: &Network) -> Ipv4Addr {
+    if network.is_regtest() {
+        return Ipv4Addr::LOCALHOST;
+    }
+
+    let last = NEXT_PEER_ADDRESS.fetch_add(1, Ordering::Relaxed);
+    assert!(last >= 2, "a test process starts at most 254 local peers");
+
+    Ipv4Addr::new(127, 0, 0, last)
+}
+
+/// A local peer that serves a chain of blocks, so sync tests can download it without connecting
+/// to live network peers.
+///
+/// Runs `zebra-network` on an OS-assigned port of an IPv4 local address, with an inbound service that
+/// answers block, block hash and block header requests like a node whose best chain is the served
+/// chain, answers peer requests with an empty list, and returns `Nil` for everything else. It
+/// never announces a block.
+pub struct ChainPeer {
     /// The address the peer listens on.
     listen_addr: SocketAddr,
+
+    /// The chain that the peer serves.
+    chain: watch::Sender<Arc<ServedChain>>,
 
     /// Keeps the peer's network tasks running until the peer is dropped.
     _network_handles: (
@@ -542,11 +618,11 @@ pub struct GenesisPeer {
     _runtime: tokio::runtime::Runtime,
 }
 
-impl GenesisPeer {
-    /// Starts a local peer that serves the genesis block of `network`.
+impl ChainPeer {
+    /// Starts a local peer that serves only the genesis block of `network`.
     ///
     /// Only Mainnet and the default Testnet have genesis block test vectors.
-    pub fn spawn(network: &Network) -> Result<Self> {
+    pub fn spawn_with_genesis(network: &Network) -> Result<Self> {
         let genesis_bytes = match network {
             Network::Mainnet => zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES.as_slice(),
             _ if network.is_default_testnet() => {
@@ -554,45 +630,37 @@ impl GenesisPeer {
             }
             _ => return Err(eyre!("no genesis block test vector for {network}")),
         };
-        let genesis: Arc<Block> = genesis_bytes.zcash_deserialize_into()?;
-        let genesis_hash = genesis.hash();
 
-        if genesis_hash != network.genesis_hash() {
-            return Err(eyre!(
-                "genesis block test vector for {network} has the wrong hash: {genesis_hash:?}"
-            ));
-        }
+        Self::spawn(network, [genesis_bytes.zcash_deserialize_into()?])
+    }
 
+    /// Starts an honest local peer on `network` that serves `chain`, which starts at the genesis
+    /// block.
+    pub fn spawn(network: &Network, chain: impl IntoIterator<Item = Arc<Block>>) -> Result<Self> {
+        Self::spawn_with_faults(network, chain, [])
+    }
+
+    /// Starts a local peer on `network` that serves `chain`, which starts at the genesis block,
+    /// with `faults`.
+    pub fn spawn_with_faults(
+        network: &Network,
+        chain: impl IntoIterator<Item = Arc<Block>>,
+        faults: impl Into<Vec<PeerFault>>,
+    ) -> Result<Self> {
+        let faults = faults.into();
+        let (chain, served_chain) = watch::channel(Arc::new(served_chain(network, chain)?));
+
+        let listen_ip = listen_ip(network);
         let inbound_service = service_fn(move |request: Request| {
-            let genesis = genesis.clone();
+            let chain = served_chain.borrow().clone();
+            let response = answer(&chain, &faults, request);
 
-            async move {
-                let response = match request {
-                    Request::BlocksByHash(hashes) => Response::Blocks(
-                        hashes
-                            .into_iter()
-                            .map(|hash| {
-                                if hash == genesis_hash {
-                                    InventoryResponse::Available((genesis.clone(), None))
-                                } else {
-                                    InventoryResponse::Missing(hash)
-                                }
-                            })
-                            .collect(),
-                    ),
-                    Request::Peers => Response::Peers(Vec::new()),
-                    _ => Response::Nil,
-                };
-
-                Ok::<_, BoxError>(response)
-            }
+            async move { Ok::<_, BoxError>(response) }
         });
 
         // The peer only accepts connections: it must never dial the public network.
         let config = zebra_network::Config {
-            listen_addr: "127.0.0.1:0"
-                .parse()
-                .expect("hard-coded IPv4 localhost address is valid"),
+            listen_addr: SocketAddr::new(listen_ip.into(), 0),
             network: network.clone(),
             initial_mainnet_peers: IndexSet::new(),
             initial_testnet_peers: IndexSet::new(),
@@ -600,7 +668,7 @@ impl GenesisPeer {
             // Every `zebrad` under test connects from 127.0.0.1. The default limit of one
             // connection per IP would make the peer reject a restarted `zebrad` for about two
             // minutes, so a test that needs to sync again would stall rather than fail quickly.
-            max_connections_per_ip: GENESIS_PEER_MAX_CONNECTIONS_PER_IP,
+            max_connections_per_ip: CHAIN_PEER_MAX_CONNECTIONS_PER_IP,
             ..zebra_network::Config::default()
         };
 
@@ -614,7 +682,7 @@ impl GenesisPeer {
                 config,
                 inbound_service,
                 NoChainTip,
-                "Genesis test peer".to_string(),
+                "Chain test peer".to_string(),
             ));
 
         let listen_addr = address_book
@@ -624,13 +692,214 @@ impl GenesisPeer {
 
         Ok(Self {
             listen_addr,
+            chain,
             _network_handles: (peer_set, address_book, misbehavior_tx),
             _runtime: runtime,
         })
+    }
+
+    /// Makes the peer serve `chain` from now on, without announcing it.
+    pub fn serve(
+        &self,
+        network: &Network,
+        chain: impl IntoIterator<Item = Arc<Block>>,
+    ) -> Result<()> {
+        self.chain
+            .send_replace(Arc::new(served_chain(network, chain)?));
+
+        Ok(())
+    }
+
+    /// Returns the address that the peer listens on.
+    pub fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
     }
 
     /// Returns a peer list containing only this peer, for `zebrad`'s initial peer config.
     pub fn initial_peers(&self) -> IndexSet<String> {
         [self.listen_addr.to_string()].into_iter().collect()
     }
+}
+
+/// Returns `chain` indexed by hash, after checking that it starts at the genesis block of
+/// `network` and that each block is the child of the one before it.
+fn served_chain(
+    network: &Network,
+    chain: impl IntoIterator<Item = Arc<Block>>,
+) -> Result<ServedChain> {
+    let chain: ServedChain = chain
+        .into_iter()
+        .map(|block| (block.hash(), block))
+        .collect();
+
+    if chain.first().map(|(&hash, _)| hash) != Some(network.genesis_hash()) {
+        return Err(eyre!(
+            "a served chain must start at the genesis block of {network}"
+        ));
+    }
+    if !chain
+        .keys()
+        .zip(chain.values().skip(1))
+        .all(|(&parent, block)| block.header.previous_block_hash == parent)
+    {
+        return Err(eyre!("a served chain must be connected"));
+    }
+
+    Ok(chain)
+}
+
+/// Returns the answer to `request` of a node whose best chain is `chain`, changed by `faults`.
+fn answer(chain: &ServedChain, faults: &[PeerFault], request: Request) -> Response {
+    let is_withheld = |block: &Block| {
+        block
+            .coinbase_height()
+            .is_some_and(|height| faults.contains(&PeerFault::WithholdsBlock(height)))
+    };
+    let max_hashes = faults
+        .iter()
+        .find_map(|fault| match fault {
+            PeerFault::SendsFewHashes(max_hashes) => Some(*max_hashes),
+            _ => None,
+        })
+        .unwrap_or(MAX_FIND_BLOCKS_RESPONSE_HASHES);
+
+    // A locator lists known blocks from the highest to the lowest, so the answer starts after the
+    // first one in the chain, or at the genesis block if there is none.
+    let blocks_after = |known_blocks: Vec<block::Hash>, stop: Option<block::Hash>| {
+        let start = known_blocks
+            .iter()
+            .find_map(|hash| chain.get_index_of(hash))
+            .map_or(0, |index| index + 1);
+        let end = stop
+            .and_then(|hash| chain.get_index_of(&hash))
+            .map_or(chain.len(), |index| index + 1);
+
+        chain.iter().take(end).skip(start)
+    };
+
+    let max_blocks = faults
+        .iter()
+        .find_map(|fault| match fault {
+            PeerFault::AnswersShort(max_blocks) => Some(*max_blocks),
+            _ => None,
+        })
+        .unwrap_or(usize::MAX);
+    let has_fault = |block: &Block, fault: fn(Height) -> PeerFault| {
+        block
+            .coinbase_height()
+            .is_some_and(|height| faults.contains(&fault(height)))
+    };
+    let served_body = |block: &Arc<Block>| {
+        if has_fault(block, PeerFault::ChangesAuthorizingData) {
+            Arc::new(change_authorizing_data(block))
+        } else if has_fault(block, PeerFault::ChangesTransaction) {
+            Arc::new(change_transaction(block))
+        } else {
+            block.clone()
+        }
+    };
+
+    match request {
+        Request::BlocksByHash(_) if faults.contains(&PeerFault::NeverAnswersBodies) => {
+            Response::Nil
+        }
+        Request::BlocksByHash(hashes) => {
+            let mut answer = Vec::new();
+            let mut available = 0;
+            for hash in hashes {
+                match chain.get(&hash) {
+                    Some(block) if !is_withheld(block) => {
+                        if available == max_blocks {
+                            break;
+                        }
+                        available += 1;
+                        answer.push(InventoryResponse::Available((served_body(block), None)));
+                    }
+                    _ => answer.push(InventoryResponse::Missing(hash)),
+                }
+            }
+            Response::Blocks(answer)
+        }
+        Request::FindBlocks { known_blocks, stop } => Response::BlockHashes(
+            blocks_after(known_blocks, stop)
+                .map(|(&hash, _)| hash)
+                .take(max_hashes)
+                .collect(),
+        ),
+        Request::FindHeaders { known_blocks, stop } => {
+            // The real hash and the served hash of the header before, if they differ.
+            let mut changed_parent: Option<(block::Hash, block::Hash)> = None;
+            let mut headers = Vec::new();
+            for (&hash, block) in blocks_after(known_blocks, stop).take(MAX_HEADERS_PER_MESSAGE) {
+                let mut header = *block.header;
+                if let Some((real, served)) = changed_parent {
+                    if header.previous_block_hash == real {
+                        header.previous_block_hash = served;
+                    }
+                }
+                if has_fault(block, PeerFault::HeadersDoNotConnect) {
+                    header.previous_block_hash = block::Hash([0xff; 32]);
+                }
+                if has_fault(block, PeerFault::BadProofOfWork) {
+                    header.nonce[0] ^= 1;
+                }
+
+                let served = block::Hash::from(&header);
+                changed_parent = (served != hash).then_some((hash, served));
+                headers.push(block::CountedHeader {
+                    header: Arc::new(header),
+                });
+            }
+            Response::BlockHeaders(headers)
+        }
+        Request::Peers => Response::Peers(Vec::new()),
+        _ => Response::Nil,
+    }
+}
+
+/// Returns `block` with other data in its coinbase input. From NU5 on, that data is authorizing
+/// data, so the block keeps its hash.
+pub fn change_authorizing_data(block: &Block) -> Block {
+    let mut changed = block.clone();
+    let coinbase = Arc::make_mut(
+        changed
+            .transactions
+            .first_mut()
+            .expect("every block has a coinbase transaction"),
+    );
+    // The transaction's inputs are owned by `zcash_primitives`, so the coinbase input is changed
+    // in a copy, and the transaction is rebuilt from it.
+    let mut inputs = coinbase.inputs();
+    let Some(transparent::Input::Coinbase { data, .. }) = inputs.first_mut() else {
+        panic!("the first input of a coinbase transaction is a coinbase input");
+    };
+    match data.last_mut() {
+        Some(byte) => *byte ^= 1,
+        None => data.push(1),
+    }
+    *coinbase = coinbase.clone().with_transparent_inputs(inputs);
+
+    changed
+}
+
+/// Returns `block` with a changed output in its coinbase transaction, so its transactions don't
+/// match the Merkle root in its header.
+pub fn change_transaction(block: &Block) -> Block {
+    let mut changed = block.clone();
+    let coinbase = Arc::make_mut(
+        changed
+            .transactions
+            .first_mut()
+            .expect("every block has a coinbase transaction"),
+    );
+    let mut outputs = coinbase.outputs();
+    let output = outputs
+        .first_mut()
+        .expect("a mined coinbase transaction pays the miner");
+    let mut script = output.lock_script.as_raw_bytes().to_vec();
+    script.push(0);
+    output.lock_script = transparent::Script::new(&script);
+    *coinbase = coinbase.clone().with_transparent_outputs(outputs);
+
+    changed
 }

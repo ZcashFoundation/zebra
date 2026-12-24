@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use color_eyre::eyre::{eyre, Context, Result};
+use tempfile::TempDir;
 use tower::BoxError;
 
 use zebra_chain::{
@@ -24,11 +25,11 @@ use zebra_rpc::{
     proposal_block_from_template,
     server::{self, OPENED_RPC_ENDPOINT_MSG},
 };
-use zebra_test::args;
+use zebra_test::{args, command::TestChild};
 
 use crate::common::{
     config::{os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir},
-    launch::{wait_for_mempool_activation, ZebradTestDirExt},
+    launch::{kill_and_assert_stopped, wait_for_mempool_activation, ZebradTestDirExt},
 };
 
 /// Number of blocks that should be submitted before the test is considered successful.
@@ -77,6 +78,79 @@ pub(crate) async fn submit_blocks_test() -> Result<()> {
     output
         .assert_was_killed()
         .wrap_err("Possible port conflict. Are there other zebrad tests running?")
+}
+
+/// A child `zebrad` that mines a chain on a network without proof of work, for tests that need
+/// its blocks.
+pub struct Miner {
+    zebrad: TestChild<TempDir>,
+    client: RpcRequestClient,
+}
+
+impl Miner {
+    /// Starts a miner with only the genesis block of `network`.
+    pub async fn start(network: &Network) -> Result<Self> {
+        let mut config = os_assigned_rpc_port_config(false, network)?;
+        config.mempool.debug_enable_at_height = Some(0);
+
+        let mut zebrad = testdir()?
+            .with_config(&mut config)?
+            .spawn_child(args!["start"])?;
+        let rpc_address = read_listen_addr_from_logs(&mut zebrad, OPENED_RPC_ENDPOINT_MSG)?;
+        let client = RpcRequestClient::new(rpc_address);
+
+        // On Regtest, `zebrad` commits the genesis block itself.
+        if !network.is_regtest() {
+            let genesis = network
+                .block_parsed_iter()
+                .next()
+                .ok_or_else(|| eyre!("no genesis block for {network}"))?;
+            client.submit_block(genesis).await?;
+        }
+        wait_for_mempool_activation(&client).await?;
+
+        Ok(Self { zebrad, client })
+    }
+
+    /// Mines `num_blocks` blocks on the best chain, and returns the whole chain from the genesis
+    /// block.
+    pub async fn mine(&self, num_blocks: u32) -> Result<Vec<Arc<Block>>> {
+        self.client.generate(num_blocks).await?;
+
+        let tip = self.client.blockchain_info().await?.blocks();
+        let mut chain = Vec::new();
+        for height in 0..=tip.0 {
+            let block = self
+                .client
+                .get_block(height.try_into()?)
+                .await
+                .map_err(|err| eyre!(err))?
+                .ok_or_else(|| eyre!("no block at height {height} below the tip"))?;
+            chain.push(block);
+        }
+
+        Ok(chain)
+    }
+
+    /// Removes the blocks above `height` from the best chain, so the next mined block is a
+    /// different one at the height after it.
+    pub async fn rewind(&self, height: u32) -> Result<()> {
+        let hash: GetBlockHash = self
+            .client
+            .json_result_from_call("getblockhash", format!("[{}]", height + 1))
+            .await
+            .map_err(|err| eyre!(err))?;
+
+        self.client
+            .json_result_from_call("invalidateblock", format!(r#"["{}"]"#, hash.hash()))
+            .await
+            .map_err(|err| eyre!(err))
+    }
+
+    /// Stops the miner.
+    pub fn stop(self) -> Result<()> {
+        kill_and_assert_stopped(self.zebrad)
+    }
 }
 
 #[allow(dead_code)]
