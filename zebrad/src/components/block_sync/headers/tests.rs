@@ -177,7 +177,7 @@ fn header_sync(
     let (misbehavior, _reports) = mpsc::channel(1);
     let net = PeerSetNet::new(peers, misbehavior, 1);
 
-    HeaderSync::new(network, net, state, concurrency, watch::Sender::new(None))
+    HeaderSync::new(network, net, state, concurrency, watch::Sender::default())
 }
 
 /// Runs a round, and returns how many new headers it stored.
@@ -760,7 +760,8 @@ async fn the_task_waits_for_room_at_the_limit() {
         sync.sync_once().await.expect("the headers are valid"),
         Round {
             stored: 0,
-            at_limit: true
+            at_limit: true,
+            quiet: true
         }
     );
     assert_eq!(
@@ -1326,4 +1327,63 @@ async fn a_round_uses_the_first_new_headers() {
         header_tip(&mut state).await,
         Some((Height(5), headers[5].hash()))
     );
+}
+
+/// A round is quiet when a peer answered, and no peer has a valid header that the header chain
+/// follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_without_news_is_quiet() {
+    let _init_guard = zebra_test::init();
+
+    let headers = chain(5, 0);
+    let fork = fork_of(&headers, 3, 2, 1);
+    let network = regtest(&headers, &[0]);
+    let state = state(&network).await;
+
+    // The same peer answers all calls, unless the call has this number.
+    let peers = |other_call: usize, other: Option<Vec<Arc<block::Header>>>| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let honest = honest_peers(headers.clone(), Arc::default(), Arc::default());
+        let other = other.map(|other| honest_peers(other, Arc::default(), Arc::default()));
+        tower::util::BoxCloneService::new(service_fn(move |request: zn::Request| {
+            let is_other = calls.fetch_add(1, Ordering::SeqCst) == other_call;
+            let answer = match (&other, is_other) {
+                (Some(other), true) => other.clone().oneshot(request).boxed(),
+                (None, true) => async { Err("the peer doesn't answer".into()) }.boxed(),
+                (_, false) => honest.clone().oneshot(request).boxed(),
+            };
+            answer
+        }))
+    };
+
+    let mut sync = header_sync(&network, peers(9, None), state.clone(), 1);
+    let round = sync.sync_once().await.expect("the headers are valid");
+    assert_eq!(
+        round,
+        Round {
+            stored: 5,
+            ..Round::default()
+        }
+    );
+
+    for (other, quiet) in [
+        // A peer that is behind, and one that doesn't answer.
+        (Some(headers[..3].to_vec()), true),
+        (None, true),
+        // Headers that don't connect to the node's chain.
+        (Some(chain(5, 2)[3..].to_vec()), true),
+        // A branch without more work isn't stored. A peer that is on it can't keep the node from
+        // being close to the tip.
+        (Some(fork), true),
+    ] {
+        let mut sync = header_sync(&network, peers(1, other), state.clone(), 1);
+        let round = sync.sync_once().await.expect("a peer answers");
+        assert_eq!(
+            round,
+            Round {
+                quiet,
+                ..Round::default()
+            }
+        );
+    }
 }

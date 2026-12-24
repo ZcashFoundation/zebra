@@ -607,6 +607,7 @@ impl StartCmd {
                         net,
                         block_verifier_router.clone(),
                         state.clone(),
+                        read_only_state_service.clone(),
                         latest_chain_tip.clone(),
                     );
                     (syncer.sync().boxed(), sync_status)

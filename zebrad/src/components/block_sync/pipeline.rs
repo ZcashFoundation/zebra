@@ -122,17 +122,7 @@ pub enum Answer {
 }
 
 /// The answer of the check that a header commits to its body and to the chain below it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Checked {
-    /// The header commits to all of the body.
-    Valid,
-    /// The body's authorizing data isn't what the header commits to, so its sender lied.
-    Mismatch,
-    /// The state doesn't have the block's parent.
-    ParentUnknown,
-    /// The header is too old to commit to authorizing data.
-    BeforeNu5,
-}
+pub use zebra_state::BlockCommitments as Checked;
 
 /// What a sync that makes no progress is waiting for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -593,6 +583,9 @@ impl<P: Clone + Eq> Pipeline<P> {
                 *check = Check::Due(now + RETRY);
                 self.read_line = true;
             }
+            // A header whose own commitment is wrong gives the same answer for every body. That
+            // can't be told from a changed body, and a cut for a changed body would leave a valid
+            // chain. So the block is asked for again, until another branch has more work.
             Checked::Mismatch => self.blame_for_auth_data(height, now),
         }
     }
@@ -814,6 +807,30 @@ impl<P: Clone + Eq> Pipeline<P> {
         }
     }
 
+    /// What the sync is waiting for, and since when no block was committed. `None` if the state has
+    /// every block on the line, so there is nothing to sync.
+    pub fn waiting(&self, now: Instant) -> Option<(WaitingFor, Duration)> {
+        self.is_behind().then(|| {
+            let waiting_for = match self.slots.front() {
+                Some(slot) if !slot.is_missing() => WaitingFor::Verifier,
+                _ => WaitingFor::Peers,
+            };
+            (waiting_for, now.saturating_duration_since(self.last_commit))
+        })
+    }
+
+    /// Whether the block with `hash` at `height` is the last one that was committed since the line
+    /// was read.
+    ///
+    /// The blocks leave the line in the order of the chain. So a best chain tip at this block is
+    /// the pipeline's own progress, and a tip at a block that left before it is not: the best
+    /// chain has moved back.
+    pub fn left_last(&self, height: Height, hash: block::Hash) -> bool {
+        self.left
+            .back()
+            .is_some_and(|(left_height, left_hash, _)| (*left_height, *left_hash) == (height, hash))
+    }
+
     /// How many blocks are on the line.
     pub fn line_len(&self) -> usize {
         self.slots.len()
@@ -974,12 +991,12 @@ impl<P: Clone + Eq> Pipeline<P> {
             self.steps.push(Step::RestartRound);
         }
 
-        if self.is_behind() && now >= self.last_told + NO_COMMIT {
+        if let Some((waiting_for, since)) = self
+            .waiting(now)
+            .filter(|_| now >= self.last_told + NO_COMMIT)
+        {
             self.last_told = now;
-            self.steps.push(Step::TellOperator {
-                waiting_for: self.waiting_for(),
-                since: now.saturating_duration_since(self.last_commit),
-            });
+            self.steps.push(Step::TellOperator { waiting_for, since });
         }
 
         // A commit that never answers.
@@ -1039,14 +1056,6 @@ impl<P: Clone + Eq> Pipeline<P> {
         }
 
         restarts
-    }
-
-    /// What the next block is waiting for.
-    fn waiting_for(&self) -> WaitingFor {
-        match self.slots.front() {
-            Some(slot) if !slot.is_missing() => WaitingFor::Verifier,
-            _ => WaitingFor::Peers,
-        }
     }
 
     // # Handing down

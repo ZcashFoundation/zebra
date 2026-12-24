@@ -16,7 +16,8 @@
 //! - [`pipeline`] decides which block to ask for, hold or hand to the verifier next. It does no
 //!   work itself: [`Engine::run`] does its steps and feeds the results back.
 //! - [`net`] is what the engine asks of the network.
-//! - [`checkpoint`] has the rules up to the last checkpoint.
+//! - [`checkpoint`] has the rules up to the last checkpoint, and [`tip`] those above it. The second
+//!   ones start when the state has the last checkpoint.
 //!
 //! Two tasks do the work: one for the headers, and one that owns the pipeline. They share nothing
 //! but channels.
@@ -28,9 +29,9 @@ use futures::future::BoxFuture;
 use tokio::{
     sync::watch,
     task::JoinSet,
-    time::{sleep, sleep_until, timeout, Instant},
+    time::{interval, sleep, sleep_until, timeout, Instant},
 };
-use tower::{Service, ServiceExt};
+use tower::{util::BoxCloneService, Service, ServiceExt};
 
 use zebra_chain::{
     block::{self, Block, Height},
@@ -52,12 +53,15 @@ pub mod fetch;
 pub mod headers;
 pub mod net;
 pub mod pipeline;
+pub mod tip;
 
 use commit::classify;
 use fetch::{fetch, CallSizes, Fetched};
-use headers::HeaderSync;
+use headers::{HeaderProgress, HeaderSync};
 use net::SyncNet;
-use pipeline::{Answer, Attempt, Pipeline, Rules, Step, Unit, NO_PROGRESS, RETRY};
+use pipeline::{
+    Answer, Attempt, Checked, Pipeline, Rules, Step, Unit, WaitingFor, NO_PROGRESS, RETRY,
+};
 
 #[cfg(test)]
 mod tests;
@@ -80,6 +84,12 @@ const SHORT_LINE: usize = MAX_LINE as usize / 2;
 /// is all that this loses.
 const ANSWER_TIMEOUT: Duration = NO_PROGRESS.saturating_mul(4);
 
+/// How often the metrics are updated while nothing happens.
+const METRICS_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The part of the state that only reads.
+type ReadState = BoxCloneService<zs::ReadRequest, zs::ReadResponse, BoxError>;
+
 /// A part of the header chain, from the lowest block on it that the state doesn't have.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
@@ -93,14 +103,8 @@ pub struct Line {
 
 /// The headers-first block sync engine. See the [module docs](self).
 pub struct BlockSync<N, V, S, T> {
-    network: Network,
-    max_checkpoint_height: Height,
-    net: N,
-    verifier: V,
-    state: S,
-    chain_tip: T,
-    close_to_tip: watch::Sender<bool>,
-    diagnostics: watch::Sender<SyncDiagnostics>,
+    engine: Engine<N, V, S, T>,
+    header_sync: HeaderSync<N, S>,
 }
 
 impl<N, V, S, T> BlockSync<N, V, S, T>
@@ -119,65 +123,73 @@ where
     /// close to the tip.
     ///
     /// `max_checkpoint_height` is the last height that `verifier` verifies with checkpoints.
-    pub fn new(
+    pub fn new<R>(
         network: &Network,
         max_checkpoint_height: Height,
         net: N,
         verifier: V,
         state: S,
+        read_state: R,
         chain_tip: T,
-    ) -> (Self, SyncStatus) {
+    ) -> (Self, SyncStatus)
+    where
+        R: Service<zs::ReadRequest, Response = zs::ReadResponse, Error = BoxError>
+            + Clone
+            + Send
+            + 'static,
+        R::Future: Send + 'static,
+    {
         let (diagnostics, diagnostics_receiver) = watch::channel(SyncDiagnostics::default());
         let (close_to_tip, close_to_tip_receiver) = watch::channel(false);
         let sync_status =
             SyncStatus::from_syncer(network, close_to_tip_receiver, diagnostics_receiver);
+        let (progress_sender, header_progress) = watch::channel(HeaderProgress::default());
 
-        let block_sync = Self {
+        let header_sync = HeaderSync::new(
+            network,
+            net.clone(),
+            state.clone(),
+            headers::DEFAULT_HEADER_SYNC_CONCURRENCY,
+            progress_sender,
+        );
+        let engine = Engine {
             network: network.clone(),
             max_checkpoint_height,
             net,
             verifier,
             state,
+            read_state: BoxCloneService::new(read_state),
             chain_tip,
+            header_progress,
+            restart_headers: watch::Sender::default(),
             close_to_tip,
             diagnostics,
         };
 
-        (block_sync, sync_status)
+        (
+            Self {
+                engine,
+                header_sync,
+            },
+            sync_status,
+        )
     }
 
     /// Syncs the chain, and keeps it synced.
     ///
     /// Only returns if the state or the header task fails.
     pub async fn sync(self) -> Result<(), Report> {
-        let (header_tip_sender, header_tip) = watch::channel(None);
-        let (restart_headers, restart) = watch::channel(());
-
-        let header_sync = HeaderSync::new(
-            &self.network,
-            self.net.clone(),
-            self.state.clone(),
-            headers::DEFAULT_HEADER_SYNC_CONCURRENCY,
-            header_tip_sender,
-        );
-        let mut engine = Engine {
-            network: self.network,
-            max_checkpoint_height: self.max_checkpoint_height,
-            net: self.net,
-            verifier: self.verifier,
-            state: self.state,
-            chain_tip: self.chain_tip,
-            header_tip,
-            restart_headers,
-            _close_to_tip: self.close_to_tip,
-            diagnostics: self.diagnostics,
-        };
+        let Self {
+            mut engine,
+            header_sync,
+        } = self;
 
         // The first headers link to the genesis block.
         engine.commit_genesis().await?;
 
         // Dropping the set stops the task.
         let mut header_task = JoinSet::new();
+        let restart = engine.restart_headers.subscribe();
         header_task.spawn(header_sync.run(restart));
 
         tokio::select! {
@@ -202,6 +214,8 @@ enum Event {
         hash: block::Hash,
         held: bool,
     },
+    /// The commitments of a block were checked.
+    Checked { height: Height, answer: Checked },
 }
 
 /// The part of the engine that downloads blocks and hands them to the verifier.
@@ -211,12 +225,12 @@ struct Engine<N, V, S, T> {
     net: N,
     verifier: V,
     state: S,
+    read_state: ReadState,
     chain_tip: T,
-    header_tip: watch::Receiver<Option<(Height, block::Hash)>>,
+    header_progress: watch::Receiver<HeaderProgress>,
     /// Tells the header task to start its round again.
     restart_headers: watch::Sender<()>,
-    /// Stays `false`, because the engine doesn't sync to the tip yet. The status needs its sender.
-    _close_to_tip: watch::Sender<bool>,
+    close_to_tip: watch::Sender<bool>,
     diagnostics: watch::Sender<SyncDiagnostics>,
 }
 
@@ -265,19 +279,25 @@ where
     /// Downloads and commits the blocks above the genesis block.
     async fn sync_blocks(&mut self) -> Result<(), Report> {
         checkpoint::run(self).await;
-
-        warn!(
+        info!(
             last_checkpoint = ?self.max_checkpoint_height,
-            "the headers-first sync engine doesn't sync past the last checkpoint yet. \
-             Set sync.engine to \"chain_sync\" to sync to the tip"
+            "the state has the last checkpoint, syncing to the tip"
         );
-        std::future::pending().await
+        tip::run(self).await;
+
+        Ok(())
     }
 
     /// Runs a pipeline with `rules` along the lines that `read_line` returns, until the best chain
-    /// tip is at `end`.
-    async fn run<L>(&mut self, rules: Rules, read_line: impl Fn() -> L, end: Height)
-    where
+    /// tip is at `end`, if there is one.
+    ///
+    /// `read_line` first cuts the header chain at the headers that it gets.
+    async fn run<L>(
+        &mut self,
+        rules: Rules,
+        read_line: impl Fn(Vec<block::Hash>) -> L,
+        end: Option<Height>,
+    ) where
         L: Future<Output = Line> + Send + 'static,
     {
         let mut pipeline = Pipeline::new(rules, now());
@@ -288,10 +308,16 @@ where
         // At most one read of the line runs at a time. Another one can be due after it.
         let mut is_reading = false;
         let mut read_again = true;
+        let mut rejected = Vec::new();
+        let mut header_tip = None;
+        let mut metrics_interval = interval(METRICS_INTERVAL);
 
         loop {
-            if self.chain_tip.best_tip_height() >= Some(end) {
+            if end.is_some() && self.chain_tip.best_tip_height() >= end {
                 return;
+            }
+            if rules.careful {
+                self.update_close_to_tip();
             }
 
             for step in pipeline.steps(now()) {
@@ -331,17 +357,25 @@ where
                     Step::TellOperator { waiting_for, since } => error!(
                         ?waiting_for,
                         tip = ?self.chain_tip.best_tip_height(),
-                        header_tip = ?self.header_tip.borrow().map(|(height, _hash)| height),
+                        header_tip = ?self.header_progress.borrow().tip.map(|(height, _hash)| height),
                         "no block was committed for {} minutes. If this goes on, restart Zebra, \
                          or set sync.engine to \"chain_sync\"",
                         since.as_secs() / 60,
                     ),
-                    // The rules up to the last checkpoint never ask for these.
-                    Step::Check { .. } | Step::RejectHeader { .. } => {}
+                    Step::Check { bound } => {
+                        let height = bound.height;
+                        let answer = tip::check_commitments(self.read_state.clone(), bound);
+                        work.spawn(async move {
+                            let answer = answer.await;
+                            Some(Event::Checked { height, answer })
+                        });
+                    }
+                    // This always comes with a step to read the line again.
+                    Step::RejectHeader { hash } => rejected.push(hash),
                 }
             }
             if read_again && !is_reading {
-                let line = read_line();
+                let line = read_line(std::mem::take(&mut rejected));
                 work.spawn(async move { Some(Event::Line(line.await)) });
                 is_reading = true;
                 read_again = false;
@@ -378,24 +412,63 @@ where
                     Some(Event::StateAnswered { height, hash, held }) => {
                         pipeline.state_answered(height, hash, held, now());
                     }
+                    Some(Event::Checked { height, answer }) => {
+                        pipeline.checked(height, answer, now());
+                    }
                     None => {}
                 },
 
                 Ok(()) = self.chain_tip.best_tip_changed() => {
                     if let Some((height, hash)) = self.chain_tip.best_tip_height_and_hash() {
                         let blocks = pipeline.line_up_to(height, hash);
+                        // Someone else committed this block, for example a block that came from
+                        // gossip, or the best chain is another branch, or it has moved back to a
+                        // block that the engine committed before.
+                        read_again |= rules.careful
+                            && blocks.is_empty()
+                            && !pipeline.left_last(height, hash);
                         pipeline.best_chain(height, &blocks, now());
                         self.record_progress();
                     }
                 }
 
-                Ok(()) = self.header_tip.changed() => {
-                    read_again |= pipeline.line_len() < SHORT_LINE || !pipeline.has_lowest_range();
+                Ok(()) = self.header_progress.changed() => {
+                    let tip = self.header_progress.borrow_and_update().tip;
+                    if std::mem::replace(&mut header_tip, tip) != tip {
+                        // Above the last checkpoint, the new tip can be on another branch.
+                        read_again |= rules.careful
+                            || pipeline.line_len() < SHORT_LINE
+                            || !pipeline.has_lowest_range();
+                    }
                 }
+
+                _ = metrics_interval.tick() => record_waiting(pipeline.waiting(now())),
 
                 () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {}
             }
         }
+    }
+
+    /// Publishes whether the node is close to the tip.
+    fn update_close_to_tip(&self) {
+        let HeaderProgress { tip, quiet } = *self.header_progress.borrow();
+        let Some((header_tip, _hash)) = tip else {
+            return;
+        };
+        let block_tip = self.chain_tip.best_tip_height().unwrap_or(Height(0));
+        let lag = header_tip.0.saturating_sub(block_tip.0);
+
+        self.close_to_tip.send_if_modified(|close_to_tip| {
+            let is_close = tip::is_close_to_tip(*close_to_tip, lag, quiet);
+            let changed = std::mem::replace(close_to_tip, is_close) != is_close;
+            if changed {
+                info!(
+                    is_close,
+                    lag, "the node's distance from the tip has changed"
+                );
+            }
+            changed
+        });
     }
 
     /// Counts a round that started again because nothing progressed.
@@ -421,6 +494,18 @@ where
             std::mem::take(&mut diagnostics.restarts_without_progress) != 0
         });
     }
+}
+
+/// Records how long the sync has been waiting for each side.
+fn record_waiting(waiting: Option<(WaitingFor, Duration)>) {
+    let seconds = |side| {
+        waiting
+            .filter(|(waiting_for, _since)| *waiting_for == side)
+            .map_or(0.0, |(_waiting_for, since)| since.as_secs_f64())
+    };
+
+    metrics::gauge!("sync.waiting_for_peers.seconds").set(seconds(WaitingFor::Peers));
+    metrics::gauge!("sync.waiting_for_verifier.seconds").set(seconds(WaitingFor::Verifier));
 }
 
 /// The time for the pipeline, which follows tokio's clock.

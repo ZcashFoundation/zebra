@@ -310,12 +310,12 @@ pub struct Config {
     ///
     /// - `chain_sync`: follows the lists of block hashes that peers send. This is the default.
     /// - `headers_first`: verifies the block headers first, then downloads the blocks of verified
-    ///   headers. This is incomplete: it doesn't sync past the last checkpoint yet.
+    ///   headers. This is new, and has not been used for long.
     ///
     /// Zebra reads this when it starts. Both syncers use the same state, so it can be changed
     /// between two runs.
     ///
-    /// `zebrad generate` leaves out the default, because the other engine is only for testing.
+    /// `zebrad generate` leaves out the default, because the other engine is new.
     #[serde(skip_serializing_if = "SyncEngine::is_default")]
     pub engine: SyncEngine,
 

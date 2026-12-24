@@ -64,6 +64,19 @@ fn verifier_errors_are_classified() {
             )),
             Answer::WrongAuthData,
         ),
+        // The block itself is wrong.
+        (
+            Err(router(
+                VerifyBlockError::from(BlockError::WrongTransactionConsensusBranchId).into(),
+            )),
+            Answer::Rejected,
+        ),
+        (
+            Err(router(
+                VerifyBlockError::from(BlockError::DuplicateTransaction).into(),
+            )),
+            Answer::Rejected,
+        ),
         // Nothing is known about the block.
         (
             Err(router(VerifyCheckpointError::QueuedLimit.into())),

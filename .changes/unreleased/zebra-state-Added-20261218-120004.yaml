@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: 'Added `ReadRequest::CheckParentBlockCommitments`, which checks that a header from NU5 on commits to the chain below it and to its block''s authorizing data. The parent can be on any chain of the state. The answer is a `BlockCommitments`.'
+time: 2026-12-18T12:00:04Z

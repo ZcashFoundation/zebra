@@ -608,3 +608,89 @@ fn template_block_context(
         })
         .collect()
 }
+
+/// The commitments of a child of the finalized tip are checked against that tip's history tree,
+/// and a parent that the state doesn't have is never mixed up with it.
+#[test]
+fn parent_block_commitments_are_checked_against_the_parent() {
+    use zebra_chain::{
+        block::{
+            genesis::regtest_genesis_block, merkle::AuthDataRoot,
+            ChainHistoryBlockTxAuthCommitmentHash, CHAIN_HISTORY_ACTIVATION_RESERVED,
+        },
+        parameters::testnet::ConfiguredActivationHeights,
+        serialization::BytesInDisplayOrder,
+    };
+
+    use crate::{
+        service::{
+            finalized_state::FinalizedState, non_finalized_state::NonFinalizedState,
+            read::difficulty::check_parent_block_commitments,
+        },
+        BlockCommitments, CheckpointVerifiedBlock, Config,
+    };
+
+    let _init_guard = zebra_test::init();
+
+    let genesis = regtest_genesis_block();
+    let auth_data_root = genesis.auth_data_root();
+    let other_root: AuthDataRoot =
+        std::iter::empty::<zebra_chain::transaction::AuthDigest>().collect();
+
+    // The header of a block 1 with the authorizing data of the genesis block.
+    let mut header = *genesis.header;
+    header.previous_block_hash = genesis.hash();
+    header.commitment_bytes = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
+        &CHAIN_HISTORY_ACTIVATION_RESERVED.into(),
+        &auth_data_root,
+    )
+    .bytes_in_serialized_order()
+    .into();
+    let mut orphan = header;
+    orphan.previous_block_hash = block::Hash([1; 32]);
+
+    for nu5 in [1, 10] {
+        let network = Network::new_regtest(
+            ConfiguredActivationHeights {
+                nu5: Some(nu5),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let mut state = FinalizedState::new_with_debug(&Config::ephemeral(), &network, true, false)
+            .expect("opening an ephemeral database should succeed");
+        state
+            .commit_finalized_direct(
+                CheckpointVerifiedBlock::from(genesis.clone()).into(),
+                None,
+                "commitment test",
+            )
+            .expect("the genesis block is valid");
+        let non_finalized_state = NonFinalizedState::new(&network);
+
+        for (header, height, root, expected) in [
+            (&header, 1, auth_data_root, BlockCommitments::Valid),
+            (&header, 1, other_root, BlockCommitments::Mismatch),
+            (&header, 2, auth_data_root, BlockCommitments::ParentUnknown),
+            (&orphan, 1, auth_data_root, BlockCommitments::ParentUnknown),
+        ] {
+            let expected = if nu5 == 1 {
+                expected
+            } else {
+                BlockCommitments::BeforeNu5
+            };
+            assert_eq!(
+                check_parent_block_commitments(
+                    &non_finalized_state,
+                    &state.db,
+                    &network,
+                    header,
+                    Height(height),
+                    root,
+                ),
+                Ok(expected),
+                "NU5 at {nu5}, height {height}"
+            );
+        }
+    }
+}

@@ -153,9 +153,37 @@ pub struct Round {
     pub stored: usize,
     /// Whether a peer has headers that are too far above the block chain to be stored.
     pub at_limit: bool,
+    /// Whether at least one peer answered, and no answer had valid headers that the header chain
+    /// follows. Headers that the node can't use are no news: those that don't connect, that are
+    /// too far above the block chain, that the state refuses, or that are a branch without more
+    /// work than the header chain. So a peer on a branch that lost can't keep a round from being
+    /// quiet.
+    ///
+    /// One answer is enough, so a node with one peer can reach the tip. A peer that hides its
+    /// headers can make a round quiet. The next round asks again.
+    pub quiet: bool,
+}
+
+/// How far the header chain is.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderProgress {
+    /// The tip of the header chain. The hash is there because the tip can move to another branch at
+    /// the same height.
+    pub tip: Option<(Height, block::Hash)>,
+    /// Whether the latest round above the last checkpoint was [quiet](Round::quiet). Then the tip is
+    /// likely the tip of the network's chain.
+    pub quiet: bool,
 }
 
 impl Round {
+    /// A round in which a peer answered without anything new.
+    fn no_news() -> Self {
+        Self {
+            quiet: true,
+            ..Self::default()
+        }
+    }
+
     /// A round that stored this many new headers.
     fn stored(stored: usize) -> Self {
         Self {
@@ -194,9 +222,7 @@ pub struct HeaderSync<N, ZS> {
     net: N,
     state: ZS,
     concurrency: usize,
-    /// Publishes the header chain tip. The hash is there because the tip can
-    /// move to another branch at the same height.
-    tip_sender: watch::Sender<Option<(Height, block::Hash)>>,
+    progress: watch::Sender<HeaderProgress>,
     /// The headers of the latest round that the state had no room for, in height order.
     unstored: Vec<Arc<block::Header>>,
 }
@@ -210,14 +236,14 @@ where
     /// Returns a header syncer for `network` that downloads up to `concurrency`
     /// checkpoint spans at a time from `net`, and stores them in `state`.
     ///
-    /// Publishes the header chain tip to `tip_sender` whenever the task reads
-    /// or moves it.
+    /// Publishes to `progress` whenever the task reads or moves the header chain
+    /// tip, and after each round.
     pub fn new(
         network: &Network,
         net: N,
         state: ZS,
         concurrency: usize,
-        tip_sender: watch::Sender<Option<(Height, block::Hash)>>,
+        progress: watch::Sender<HeaderProgress>,
     ) -> Self {
         Self {
             network: network.clone(),
@@ -225,17 +251,23 @@ where
             net,
             state,
             concurrency: concurrency.max(1),
-            tip_sender,
+            progress,
             unstored: Vec::new(),
         }
     }
 
-    /// Records the header chain `tip` in the metrics and publishes it.
+    /// Records the header chain `tip` in the metrics and publishes it. A new tip
+    /// ends a quiet time.
     fn publish_tip(&self, tip: (Height, block::Hash)) {
         metrics::gauge!("sync.headers.tip.height").set(f64::from(tip.0 .0));
-        self.tip_sender.send_if_modified(|published| {
-            let changed = *published != Some(tip);
-            *published = Some(tip);
+        self.progress.send_if_modified(|progress| {
+            let changed = progress.tip != Some(tip);
+            if changed {
+                *progress = HeaderProgress {
+                    tip: Some(tip),
+                    quiet: false,
+                };
+            }
             changed
         });
     }
@@ -254,6 +286,10 @@ where
                 Ok(()) = restart.changed() => continue,
                 round = self.sync_once() => round,
             };
+            let quiet = round.as_ref().is_ok_and(|round| round.quiet);
+            self.progress.send_if_modified(|progress| {
+                std::mem::replace(&mut progress.quiet, quiet) != quiet
+            });
             let wait = match round {
                 // The state had no room for some of the round's headers. They fit when the limit
                 // has moved up, and only then the task asks for more.
@@ -408,7 +444,9 @@ where
             match result {
                 Ok(answer) if answer.stored > 0 => return Ok(answer),
                 Ok(answer) => {
-                    round.get_or_insert(Round::default()).at_limit |= answer.at_limit;
+                    let round = round.get_or_insert(Round::no_news());
+                    round.at_limit |= answer.at_limit;
+                    round.quiet &= answer.quiet;
                 }
                 Err(error) => last_error = Some(error),
             }
@@ -444,18 +482,18 @@ where
         for _ in 0..MAX_KNOWN_RESPONSES {
             let Some(first) = headers.first() else {
                 debug!(tip = ?locator[0], "{HEADER_SYNC_CAUGHT_UP}");
-                return Ok(Round::default());
+                return Ok(Round::no_news());
             };
 
             // A continuation must start at the last shared header, so a peer
             // can't spend the responses resending headers from lower down.
             if shared.is_some_and(|shared| first.previous_block_hash != shared) {
                 debug!("dropping headers that don't continue the shared headers");
-                return Ok(Round::default());
+                return Ok(Round::no_news());
             }
             let Some(parent_height) = heights.get(&first.previous_block_hash) else {
                 debug!("dropping headers that don't connect to the header chain locator");
-                return Ok(Round::default());
+                return Ok(Round::no_news());
             };
             let parent_height = *parent_height;
 
@@ -475,7 +513,7 @@ where
             };
             if headers.len() < MAX_HEADERS_PER_RESPONSE {
                 debug!(tip = ?locator[0], "{HEADER_SYNC_CAUGHT_UP}");
-                return Ok(Round::default());
+                return Ok(Round::no_news());
             }
 
             // The peer shares all these headers, so a fork could start above them: continue from
@@ -489,7 +527,7 @@ where
         }
 
         debug!("a peer only sent headers the header chain already has");
-        Ok(Round::default())
+        Ok(Round::no_news())
     }
 
     /// How many of the first `headers` are on the header chain.
@@ -524,14 +562,7 @@ where
         first_height: Height,
         mut headers: Vec<Arc<block::Header>>,
     ) -> Result<Round, Report> {
-        verify_headers(&self.network, first_height, headers.clone(), Utc::now())
-            .await
-            .map_err(|error| {
-                if error.is_misbehavior() {
-                    metrics::counter!("sync.headers.invalid.count").increment(1);
-                }
-                eyre!("a peer sent invalid headers: {error}")
-            })?;
+        checked_hashes(&self.network, first_height, headers.clone()).await?;
 
         match self.commit(headers.clone()).await {
             Ok(committed) => {
@@ -549,9 +580,12 @@ where
             Err(error) => match error.downcast_ref::<zs::CommitHeadersError>() {
                 Some(zs::CommitHeadersError::LessWork { fork_parent }) => {
                     let fork_parent = *fork_parent;
-                    self.extend_fork(fork_parent, first_height, headers)
-                        .await
-                        .map(Round::stored)
+                    let added = self.extend_fork(fork_parent, first_height, headers).await?;
+                    Ok(if added > 0 {
+                        Round::stored(added)
+                    } else {
+                        Round::no_news()
+                    })
                 }
                 Some(zs::CommitHeadersError::AboveLookahead { limit, .. }) => {
                     debug!(
@@ -561,12 +595,13 @@ where
                     self.unstored = headers;
                     Ok(Round {
                         at_limit: true,
+                        quiet: true,
                         ..Round::default()
                     })
                 }
                 Some(commit_error) if !commit_error.is_misbehavior() => {
                     debug!(?commit_error, "headers are not on the best header chain");
-                    Ok(Round::default())
+                    Ok(Round::no_news())
                 }
                 _ => Err(error),
             },
@@ -620,14 +655,7 @@ where
 
             // The fork fits in a commit batch, so its length fits in a u32.
             let next_height = Height(first_height.0 + headers.len() as u32);
-            verify_headers(&self.network, next_height, response.clone(), Utc::now())
-                .await
-                .map_err(|error| {
-                    if error.is_misbehavior() {
-                        metrics::counter!("sync.headers.invalid.count").increment(1);
-                    }
-                    eyre!("a peer sent invalid fork headers: {error}")
-                })?;
+            checked_hashes(&self.network, next_height, response.clone()).await?;
             headers.extend(response);
 
             match self.commit(headers.clone()).await {
@@ -830,13 +858,9 @@ async fn fetch_span(
 
         // The span is shorter than the gap between two checkpoints, so this fits in a u32.
         let first_height = Height(span.first_height().0 + base_len as u32);
-        let hashes = match verify_headers(network, first_height, response.clone(), Utc::now()).await
-        {
+        let hashes = match checked_hashes(network, first_height, response.clone()).await {
             Ok(hashes) => hashes,
             Err(error) => {
-                if error.is_misbehavior() {
-                    metrics::counter!("sync.headers.invalid.count").increment(1);
-                }
                 debug!(
                     ?error,
                     ?span,
@@ -883,6 +907,23 @@ async fn fetch_span(
     Err(eyre!(
         "no peer continued the checkpoint span {span:?} in {MAX_SPAN_FAILURES} requests"
     ))
+}
+
+/// Checks `headers`, which start at `first_height`, and returns their hashes. Counts the headers
+/// that their sender is to blame for.
+async fn checked_hashes(
+    network: &Network,
+    first_height: Height,
+    headers: Vec<Arc<block::Header>>,
+) -> Result<Vec<block::Hash>, Report> {
+    verify_headers(network, first_height, headers, Utc::now())
+        .await
+        .map_err(|error| {
+            if error.is_misbehavior() {
+                metrics::counter!("sync.headers.invalid.count").increment(1);
+            }
+            eyre!("a peer sent invalid headers: {error}")
+        })
 }
 
 /// Requests the headers after the first of `known_blocks` that a peer has, up

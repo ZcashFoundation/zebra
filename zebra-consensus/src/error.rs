@@ -478,6 +478,103 @@ impl From<BoxError> for TransactionError {
 }
 
 impl TransactionError {
+    /// Returns `true` if a block with this transaction can't be accepted, whoever sends it.
+    ///
+    /// See [`VerifyBlockError::rejects_block()`](crate::VerifyBlockError::rejects_block). A new
+    /// kind of error must be added here, so there is no wildcard.
+    pub fn rejects_block(&self) -> bool {
+        use TransactionError::*;
+
+        match self {
+            CoinbasePosition
+            | CoinbaseAfterFirst
+            | CoinbaseHasJoinSplit
+            | CoinbaseHasSpend
+            | CoinbaseHasOutputPreHeartwood
+            | CoinbaseHasEnableSpendsOrchard
+            | CoinbaseHasEnableSpendsIronwood
+            | CoinbaseHasOrchardActions
+            | CoinbaseHasSaplingOutputs
+            | OrchardHasEnableCrossAddress
+            | CoinbaseOutputsNotDecryptable
+            | NonCoinbaseHasCoinbaseInput
+            | NotCoinbase
+            | LockedUntilAfterBlockHeight(_)
+            | LockedUntilAfterBlockTime(_)
+            | MaximumExpiryHeight { .. }
+            | ExpiredTransaction { .. }
+            | Subsidy(_)
+            | WrongVersion
+            | UnsupportedByNetworkUpgrade(..)
+            | NoInputs
+            | NoOutputs
+            | BadBalance
+            | Script(_)
+            | SmallOrder
+            | Groth16(_)
+            | MalformedGroth16(_)
+            | Ed25519(_)
+            | RedJubjub(_)
+            | RedPallas(_)
+            | SaplingVerificationFailed
+            | Halo2VerificationFailed
+            | BothVPubsNonZero
+            | DisabledAddToSproutPool
+            | NegativeOrchardValueBalance
+            | NegativeSaplingValueBalance
+            | IncorrectFee
+            | DuplicateTransparentSpend(_)
+            | DuplicateSproutNullifier(_)
+            | DuplicateSaplingNullifier(_)
+            | DuplicateOrchardNullifier(_)
+            | DuplicateIronwoodNullifier(_)
+            | NotEnoughOrchardFlags
+            | NotEnoughIronwoodFlags
+            | ImmatureTransparentCoinbaseSpend { .. }
+            | UnshieldedTransparentCoinbaseSpend { .. }
+            | LegacyInputSpendsPqCoin { .. }
+            | PqInputSpendsLegacyCoin { .. }
+            | WrongConsensusBranchId
+            | MissingConsensusBranchId
+            | Amount(_)
+            | Balance(_)
+            | OrchardProofSize
+            | IronwoodProofSize
+            | V7ConsensusRule(_)
+            | SpentValueDeltaMismatch
+            | V7NsmAddsValue
+            // This node has adopted the freeze, whatever the node that sent the block does.
+            | FrozenShieldedPool { .. } => true,
+
+            ValidateContextError(err) => err.rejects_block(),
+
+            // The body isn't the one that the header commits to.
+            CoinbaseExpiryBlockHeight { .. }
+            // The lookup gives up after some time, and the output can still arrive. A block that
+            // spends an output that never existed gets the same error, and the two can't be
+            // told apart here. A wrong "yes" would make a syncer leave a valid chain, so such a
+            // block is only left when another branch has more work.
+            | TransparentInputNotFound
+            // Nothing is known about the transaction.
+            | InternalDowncastError(_)
+            | Io(_)
+            | TryFromSlice(_)
+            | Other(_)
+            // Only for building a block.
+            | CoinbaseConstruction(_)
+            // Only for the mempool. The same transactions are valid in blocks.
+            | CoinbaseInMempool
+            | ValidateMempoolLockTimeError(_)
+            | Zip317(_)
+            | TooManyShieldedActions { .. }
+            | NonStandardScriptSigSize { .. }
+            | NonStandardScriptSigNotPushOnly { .. }
+            | NonStandardInputs
+            | NonStandardSigops { .. }
+            | NonStandardTransactionSize { .. } => false,
+        }
+    }
+
     /// Returns a suggested misbehaviour score increment for a certain error when
     /// verifying a mempool transaction.
     pub fn mempool_misbehavior_score(&self) -> u32 {
@@ -655,6 +752,34 @@ impl BlockError {
     /// Some duplicate requests might not be detected, and therefore return `false`.
     pub fn is_duplicate_request(&self) -> bool {
         matches!(self, BlockError::AlreadyInChain(..))
+    }
+
+    /// Returns `true` if the block can't be accepted, whoever sends it.
+    ///
+    /// See [`VerifyBlockError::rejects_block()`](crate::VerifyBlockError::rejects_block). A new
+    /// kind of error must be added here, so there is no wildcard.
+    pub fn rejects_block(&self) -> bool {
+        use BlockError::*;
+
+        match self {
+            Transaction(err) => err.rejects_block(),
+            MissingHeight(_)
+            | MaxHeight(..)
+            | InvalidDifficulty(..)
+            | TargetDifficultyLimit(..)
+            | DifficultyFilter(..)
+            | WrongTransactionConsensusBranchId
+            | TooManyShieldedActions { .. }
+            | TooManyTransparentSignatureOperations { .. }
+            | SummingMinerFees { .. } => true,
+
+            // The body isn't the one that the header commits to.
+            NoTransactions
+            | BadMerkleRoot { .. }
+            | DuplicateTransaction
+            | AlreadyInChain(..)
+            | Other(_) => false,
+        }
     }
 
     /// Returns a suggested misbehaviour score increment for a certain error.

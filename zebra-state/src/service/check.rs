@@ -5,7 +5,9 @@ use std::sync::Arc;
 use chrono::Duration;
 
 use zebra_chain::{
-    block::{self, Block, ChainHistoryBlockTxAuthCommitmentHash, CommitmentError},
+    block::{
+        self, merkle::AuthDataRoot, Block, ChainHistoryBlockTxAuthCommitmentHash, CommitmentError,
+    },
     history_tree::HistoryTree,
     parameters::{Network, NetworkUpgrade},
     work::difficulty::CompactDifficulty,
@@ -178,7 +180,34 @@ pub(crate) fn block_commitment_is_valid_for_chain_history(
     network: &Network,
     history_tree: &HistoryTree,
 ) -> Result<(), ValidateContextError> {
-    match block.commitment(network)? {
+    let height = block
+        .coinbase_height()
+        .ok_or_else(|| CommitmentError::MissingBlockHeight {
+            block_hash: block.hash(),
+        })?;
+
+    header_commitment_is_valid_for_chain_history(
+        &block.header,
+        height,
+        || block.auth_data_root(),
+        network,
+        history_tree,
+    )
+}
+
+/// Check that the commitment in `header`, at `height`, is contextually valid for `network`, using
+/// the `history_tree` up to and including the previous block.
+///
+/// `auth_data_root` returns the authorizing data root of the block's transactions. It is only
+/// called for headers that commit to it, from NU5 on.
+pub(crate) fn header_commitment_is_valid_for_chain_history(
+    header: &block::Header,
+    height: block::Height,
+    auth_data_root: impl FnOnce() -> AuthDataRoot,
+    network: &Network,
+    history_tree: &HistoryTree,
+) -> Result<(), ValidateContextError> {
+    match header.commitment(network, height)? {
         block::Commitment::PreSaplingReserved(_)
         | block::Commitment::FinalSaplingRoot(_)
         | block::Commitment::ChainHistoryActivationReserved => {
@@ -204,7 +233,7 @@ pub(crate) fn block_commitment_is_valid_for_chain_history(
             //
             // https://zips.z.cash/protocol/protocol.pdf#blockheader
             //
-            // The network is checked by [`Block::commitment`] above; it will only
+            // The network is checked by [`block::Header::commitment`] above; it will only
             // return the chain history root if it's Heartwood or Canopy.
             let history_tree_root = history_tree
                 .hash()
@@ -226,20 +255,19 @@ pub(crate) fn block_commitment_is_valid_for_chain_history(
             // > [NU5 onward] hashBlockCommitments MUST be set to the value of
             // > hashBlockCommitments for this block, as specified in [ZIP-244].
             //
-            // The network is checked by [`Block::commitment`] above; it will only
+            // The network is checked by [`block::Header::commitment`] above; it will only
             // return the block commitments if it's NU5 onward.
             let history_tree_root = history_tree
                 .hash()
                 .or_else(|| {
-                    (NetworkUpgrade::Heartwood.activation_height(network)
-                        == block.coinbase_height())
-                    .then_some(block::CHAIN_HISTORY_ACTIVATION_RESERVED.into())
+                    (NetworkUpgrade::Heartwood.activation_height(network) == Some(height))
+                        .then_some(block::CHAIN_HISTORY_ACTIVATION_RESERVED.into())
                 })
                 .expect(
                     "the history tree of the previous block must exist \
                  since the current block has a ChainHistoryBlockTxAuthCommitment",
                 );
-            let auth_data_root = block.auth_data_root();
+            let auth_data_root = auth_data_root();
 
             let hash_block_commitments = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
                 &history_tree_root,
