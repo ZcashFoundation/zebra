@@ -101,8 +101,10 @@ Then use the commands above to regenerate the checkpoints.
 
 This command encodes and checks Miner Ballots, and tallies Miner Polls, which gauge miners'
 sentiment on upcoming network upgrades as specified in the
-[draft ZIP "Miner Sentiment Polling"](https://github.com/zcash/zips/pull/1421). Miners cast
-ballots with Zebra's mining options, as described in
+[draft ZIP "Miner Sentiment Polling"](https://github.com/zcash/zips/blob/f0ef61170599fbec2f5f9dfd0d35da6980cc431b/zips/draft-marek-miner-sentiment-polling.md),
+at the linked revision. Later revisions specify a different ballot. In a v7 coinbase transaction,
+which the linked revision doesn't cover, the Miner Data is `coinbaseData` in the coinbase bundle.
+Miners cast ballots with Zebra's mining options, as described in
 [the Zebra book](https://zebra.zfnd.org/user/mining.html#miner-sentiment-polls).
 
 Install it with:

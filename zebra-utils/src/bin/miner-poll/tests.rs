@@ -324,47 +324,52 @@ fn multiple_choice_tally_results() {
 }
 
 /// Miner Ballots cast with Zebra's `extra_coinbase_data` and `miner_memo` options are found in
-/// the coinbase transactions Zebra builds, with the Miner Data taking precedence.
+/// the coinbase transactions Zebra builds, with the Miner Data taking precedence. From NU8, those
+/// are V7 transactions, which have no coinbase script.
 #[test]
 fn ballots_in_zebra_coinbase_transactions() {
     let network = Network::new_default_testnet();
-    let height = NetworkUpgrade::Nu6_3
-        .activation_height(&network)
-        .expect("NU6.3 is scheduled on Testnet");
     let miner_address = default_miner_address(network.kind(), &MinerAddressType::Unified);
 
-    let coinbase = |extra_coinbase_data: Option<&str>| -> Transaction {
-        let config: Config = serde_json::from_value(json!({
-            "miner_address": miner_address,
-            "extra_coinbase_data": extra_coinbase_data,
-            "miner_memo": "zpoll:nu8:1111-",
-        }))
-        .expect("valid mining config");
-        let miner_params = MinerParams::new(&network, config).expect("valid miner params");
+    for upgrade in [NetworkUpgrade::Nu6_3, NetworkUpgrade::Nu8] {
+        let height = upgrade
+            .activation_height(&network)
+            .expect("the upgrade is scheduled on Testnet");
 
-        TransactionTemplate::new_coinbase(&network, height, &miner_params, Amount::zero())
-            .expect("valid coinbase transaction")
-            .data()
-            .as_ref()
-            .zcash_deserialize_into()
-            .expect("Zebra builds valid coinbase transactions")
-    };
+        let coinbase = |extra_coinbase_data: Option<&str>| -> Transaction {
+            let config: Config = serde_json::from_value(json!({
+                "miner_address": miner_address,
+                "extra_coinbase_data": extra_coinbase_data,
+                "miner_memo": "zpoll:nu8:1111-",
+            }))
+            .expect("valid mining config");
+            let miner_params = MinerParams::new(&network, config).expect("valid miner params");
 
-    assert_eq!(
-        coinbase_ballot(
-            &coinbase(Some("/Pool/ zpoll:nu8:2311-")),
-            &network,
-            height,
-            &nu8()
-        ),
-        Some(answers("2,3,1,1,-")),
-        "the Miner Data ballot takes precedence over the memo ballot",
-    );
-    assert_eq!(
-        coinbase_ballot(&coinbase(None), &network, height, &nu8()),
-        Some(answers("1,1,1,1,-")),
-        "the memo ballot counts without a Miner Data ballot",
-    );
+            TransactionTemplate::new_coinbase(&network, height, &miner_params, Amount::zero())
+                .expect("valid coinbase transaction")
+                .data()
+                .as_ref()
+                .zcash_deserialize_into()
+                .expect("Zebra builds valid coinbase transactions")
+        };
+
+        let data_and_memo = coinbase(Some("/Pool/ zpoll:nu8:2311-"));
+        assert_eq!(
+            data_and_memo.version() == 7,
+            upgrade == NetworkUpgrade::Nu8,
+            "{upgrade:?}",
+        );
+        assert_eq!(
+            coinbase_ballot(&data_and_memo, &network, height, &nu8()),
+            Some(answers("2,3,1,1,-")),
+            "{upgrade:?}: the Miner Data ballot takes precedence over the memo ballot",
+        );
+        assert_eq!(
+            coinbase_ballot(&coinbase(None), &network, height, &nu8()),
+            Some(answers("1,1,1,1,-")),
+            "{upgrade:?}: the memo ballot counts without a Miner Data ballot",
+        );
+    }
 }
 
 /// Starts a fake node that answers each JSON-RPC request with `respond(method, params)`, and

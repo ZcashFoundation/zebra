@@ -1,5 +1,8 @@
-//! Checks Miner Ballots and tallies Miner Polls, as specified in the draft ZIP "Miner Sentiment
-//! Polling".
+//! Checks Miner Ballots and tallies Miner Polls, as specified in [this revision] of the draft ZIP
+//! "Miner Sentiment Polling". Later revisions specify a different ballot, which this program
+//! doesn't read.
+//!
+//! [this revision]: https://github.com/zcash/zips/blob/f0ef61170599fbec2f5f9dfd0d35da6980cc431b/zips/draft-marek-miner-sentiment-polling.md
 //!
 //! For usage please refer to the program help: `miner-poll --help`
 
@@ -406,6 +409,9 @@ fn is_text_memo(memo: &[u8; 512]) -> bool {
 
 /// Returns the answers of the Miner Ballot of the block at `height` whose coinbase transaction is
 /// `coinbase`: the first valid one in the Miner Data, else in its text memos, in output order.
+///
+/// The Miner Data is the coinbase data of a V7 coinbase transaction, and the script data after the
+/// block height in earlier versions.
 fn coinbase_ballot(
     coinbase: &Transaction,
     network: &Network,
@@ -413,7 +419,14 @@ fn coinbase_ballot(
     poll: &Poll,
 ) -> Option<Answers> {
     let inputs = coinbase.inputs();
-    let miner_data = inputs.first().and_then(|input| input.miner_data());
+    // A V7 coinbase transaction has no input.
+    let miner_data = match coinbase.coinbase_bundle() {
+        Some(bundle) => Some(bundle.coinbase_data()),
+        None => inputs
+            .first()
+            .and_then(|input| input.miner_data())
+            .map(Vec::as_slice),
+    };
 
     miner_data
         .and_then(|data| find_ballot(data, poll))

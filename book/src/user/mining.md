@@ -297,7 +297,7 @@ If your mining pool software needs additional support, or if you as a miner need
 
 [#miner-sentiment-polls]: #miner-sentiment-polls
 
-Miners can answer the questions of ZCAP polls on upcoming network upgrades by putting a ballot in the blocks they mine, as specified in the [draft ZIP "Miner Sentiment Polling"](https://github.com/zcash/zips/pull/1421). Each poll announces an Election Identifier, its questions, and a Voting Period of block heights. Every block in the Voting Period counts as one vote.
+Miners can answer the questions of ZCAP polls on upcoming network upgrades by putting a ballot in the blocks they mine, as specified in [this revision](https://github.com/zcash/zips/blob/f0ef61170599fbec2f5f9dfd0d35da6980cc431b/zips/draft-marek-miner-sentiment-polling.md) of the draft ZIP "Miner Sentiment Polling". Each poll announces an Election Identifier, its questions, and a Voting Period of block heights. Every block in the Voting Period counts as one vote.
 
 A ballot is `zpoll:<election>:<answers>`, with one answer per question, in order: `1` to `9` select options 1 to 9, `A` to `Z` select options 10 to 35, and `-` leaves the question unanswered. For an Election `nu8` with five questions, `zpoll:nu8:2311-` selects options 2, 3, 1, and 1 for the first four questions, and leaves the fifth unanswered. The answer to a question that allows selecting several options lists them in ascending order in parentheses, such as `(135)` for options 1, 3, and 5.
 
@@ -322,4 +322,4 @@ extra_coinbase_data = "/MyPoolName/ zpoll:nu8:2311-"
 
 Before the Voting Period, check the ballot with [`miner-poll check`](https://github.com/ZcashFoundation/zebra/tree/main/zebra-utils/README.md#miner-poll). During and after it, [`miner-poll tally`](https://github.com/ZcashFoundation/zebra/tree/main/zebra-utils/README.md#miner-poll) shows how many blocks carried a ballot.
 
-Mining software that builds its own coinbase transactions can append the ballot to the data after the block height in the coinbase script.
+Mining software that builds its own coinbase transactions can append the ballot to the data after the block height in the coinbase script, or to `coinbaseData` in a v7 coinbase transaction.
