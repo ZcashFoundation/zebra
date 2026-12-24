@@ -103,6 +103,10 @@ pub(crate) enum NonFinalizedWriteOutcome {
 
     /// The block was committed, and the state published to readers contains it.
     Committed(block::Hash),
+
+    /// The block was invalidated and is back in a chain, at this height, so the state has it
+    /// again.
+    Reconsidered(block::Hash, block::Height),
 }
 
 /// Sends the hashes of blocks evicted from the non-finalized state on `non_finalized_rejected_sender`,
@@ -536,6 +540,19 @@ impl WriteBlockWorkerTask {
                         non_finalized_state_sender,
                         backup_dir_path.as_deref(),
                     );
+                    // The blocks are reported after readers can see them, so a request that waits
+                    // for one of their outputs finds it.
+                    for &hash in result.iter().flatten() {
+                        // A copy of the block that arrived while it was invalidated was refused.
+                        // That no longer holds for the blocks above it.
+                        parent_error_map.shift_remove(&hash);
+
+                        if let Some(height) = non_finalized_state.any_height_by_hash(hash) {
+                            // If the receiver was dropped, the state service is shutting down.
+                            let _ = non_finalized_rejected_sender
+                                .send(NonFinalizedWriteOutcome::Reconsidered(hash, height));
+                        }
+                    }
                     let _ = rsp_tx.send(result);
                     continue;
                 }
@@ -618,26 +635,31 @@ impl WriteBlockWorkerTask {
             //       and send the result on rsp_tx here
 
             if let Err(ref error) = result {
-                // If the block is invalid, mark any descendant blocks as rejected.
-                parent_error_map.insert(child_hash, error.clone());
+                // A copy of a block can arrive while that block is being reconsidered. A chain
+                // then has the block, so the copy's error says nothing about the block or its
+                // descendants, and the state service goes on treating the block as sent.
+                if !non_finalized_state.any_chain_contains(&child_hash) {
+                    // If the block is invalid, mark any descendant blocks as rejected.
+                    parent_error_map.insert(child_hash, error.clone());
 
-                // Make sure the error map doesn't get too big.
-                if parent_error_map.len() > PARENT_ERROR_MAP_LIMIT {
-                    // We only add one hash at a time, so we only need to remove one extra here.
-                    parent_error_map.shift_remove_index(0);
+                    // Make sure the error map doesn't get too big.
+                    if parent_error_map.len() > PARENT_ERROR_MAP_LIMIT {
+                        // We only add one hash at a time, so we only need to remove one extra here.
+                        parent_error_map.shift_remove_index(0);
+                    }
+
+                    // Signal the StateService to drop this hash from
+                    // `non_finalized_block_write_sent_hashes`, so a subsequent
+                    // re-delivery of a block at the same hash is not short-circuited
+                    // as a "duplicate" against a rejected variant that never reached
+                    // any chain.
+                    //
+                    // If the receiver was dropped (the StateService is shutting
+                    // down), ignore the error: the lockout cannot matter once the
+                    // service exits.
+                    let _ = non_finalized_rejected_sender
+                        .send(NonFinalizedWriteOutcome::Rejected(child_hash));
                 }
-
-                // Signal the StateService to drop this hash from
-                // `non_finalized_block_write_sent_hashes`, so a subsequent
-                // re-delivery of a block at the same hash is not short-circuited
-                // as a "duplicate" against a rejected variant that never reached
-                // any chain.
-                //
-                // If the receiver was dropped (the StateService is shutting
-                // down), ignore the error: the lockout cannot matter once the
-                // service exits.
-                let _ = non_finalized_rejected_sender
-                    .send(NonFinalizedWriteOutcome::Rejected(child_hash));
 
                 // Update the caller with the error.
                 let _ = rsp_tx.send(result.map(|()| child_hash).map_err(Into::into));

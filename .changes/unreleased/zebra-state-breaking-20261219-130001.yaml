@@ -1,0 +1,4 @@
+project: zebra-state
+kind: breaking
+body: Changed `NonFinalizedState::invalidated_blocks` to key the invalidated blocks by the hash of the block that was invalidated, not by its height.
+time: 2026-12-19T13:00:01Z

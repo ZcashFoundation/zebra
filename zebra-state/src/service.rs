@@ -853,6 +853,8 @@ impl StateService {
     /// block keeps its hash recorded as "sent", so a subsequent honest re-delivery of a block at
     /// the same hash is not short-circuited as a false "duplicate". Committed blocks stay sent,
     /// but their UTXOs are forgotten, because readers then find them in the non-finalized state.
+    /// Invalidated blocks are removed like evicted ones, and are sent again once they are
+    /// reconsidered.
     ///
     /// # Correctness & Performance
     ///
@@ -863,6 +865,7 @@ impl StateService {
         use tokio::sync::mpsc::error::TryRecvError;
 
         let mut rejected_hashes = Vec::new();
+        let mut reconsidered_hashes = Vec::new();
 
         loop {
             match self.non_finalized_rejected_receiver.try_recv() {
@@ -870,6 +873,14 @@ impl StateService {
                 Ok(write::NonFinalizedWriteOutcome::Committed(hash)) => {
                     self.non_finalized_block_write_sent_hashes
                         .forget_utxos(&hash);
+                }
+                Ok(write::NonFinalizedWriteOutcome::Reconsidered(hash, height)) => {
+                    // The block was removed when it was invalidated, so remove it first.
+                    self.non_finalized_block_write_sent_hashes
+                        .remove_all(std::mem::take(&mut rejected_hashes));
+                    self.non_finalized_block_write_sent_hashes
+                        .add_reconsidered(hash, height);
+                    reconsidered_hashes.push(hash);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -884,6 +895,30 @@ impl StateService {
 
         self.non_finalized_block_write_sent_hashes
             .remove_all(rejected_hashes);
+
+        if reconsidered_hashes.is_empty() {
+            return;
+        }
+        // Readers can see the reconsidered blocks. So answer the requests that wait for their
+        // outputs, and send the queued blocks that wait for them as a parent.
+        self.read_service
+            .non_finalized_state_receiver
+            .borrow_mapped(|non_finalized_state| {
+                self.pending_utxos
+                    .respond_with(|outpoint| non_finalized_state.any_utxo(outpoint))
+            });
+        for hash in &reconsidered_hashes {
+            // A copy that was queued while the block was invalidated would be committed twice.
+            if let Some(queued) = self.non_finalized_state_queued_blocks.remove_queued(hash) {
+                Self::send_semantically_verified_block_error(
+                    queued,
+                    CommitBlockError::new_duplicate(Some((*hash).into()), KnownBlock::WriteChannel),
+                );
+            }
+        }
+        for hash in reconsidered_hashes {
+            self.send_ready_non_finalized_queued(hash);
+        }
     }
 
     /// Drops all finalized state queue blocks, and sends an error on their result channels.

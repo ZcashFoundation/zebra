@@ -376,6 +376,15 @@ impl SentHashes {
         self.add_outputs(block.hash, block.height, block.new_outputs.iter());
     }
 
+    /// Stores the hash and height of a block that was invalidated and is back in a chain, so the
+    /// state has it again, and blocks above it can be committed.
+    ///
+    /// The block is committed, so UTXO lookups find its outputs in that chain.
+    pub fn add_reconsidered(&mut self, hash: block::Hash, height: block::Height) {
+        self.add_outputs(hash, height, std::iter::empty());
+        self.finish_batch();
+    }
+
     /// Stores borrowed block metadata without materializing another verified block.
     fn add_outputs<'a>(
         &mut self,

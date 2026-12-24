@@ -43,6 +43,7 @@ use crate::{
     Request, Response, SemanticallyVerifiedBlock, ValidateContextError,
 };
 
+mod invalidated;
 mod prop;
 
 const LAST_BLOCK_HEIGHT: u32 = 10;
@@ -1482,6 +1483,117 @@ fn queued_children_of_final_checkpoint_commit_after_any_request() -> Result<()> 
             .expect("the block is answered")?;
         assert_eq!(committed, block.hash());
     }
+
+    Ok(())
+}
+
+/// A block that was invalidated is not a block that the state has. The state doesn't know it, and
+/// refuses a new copy as invalidated, not as a duplicate. After the block is reconsidered, the
+/// state knows it again. A block that was queued above it then commits, and a request that waited
+/// for one of its outputs is answered.
+#[test]
+fn an_invalidated_block_is_not_known_until_it_is_reconsidered() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let blocks: Vec<Arc<Block>> = network
+        .blockchain_map()
+        .range(0..=10)
+        .map(|(_height, bytes)| bytes.zcash_deserialize_into().map(Arc::new))
+        .collect::<Result<_, _>>()?;
+    let invalidated = blocks[9].hash();
+
+    let runtime = Runtime::new()?;
+    let (mut state, _, _, _) = runtime.block_on(StateService::new(
+        Config::ephemeral(),
+        &network,
+        Height(7),
+        0,
+    ));
+
+    for block in &blocks[..=7] {
+        state
+            .queue_and_commit_to_finalized_state(CheckpointVerifiedBlock::from(block.clone()))
+            .blocking_recv()
+            .expect("write task responds")
+            .expect("checkpoint verified block commits");
+    }
+    let commit = |state: &mut StateService, height: usize| {
+        let rx =
+            state.queue_and_commit_to_non_finalized_state(blocks[height].clone().prepare(), None);
+        runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(30), rx).await })
+            .expect("the block is answered in time")
+            .expect("the block is answered")
+    };
+    let call = |state: &mut StateService, request: Request| {
+        runtime
+            .block_on(async { state.ready().await?.call(request).await })
+            .expect("the state answers")
+    };
+    let is_known = |state: &mut StateService| match call(state, Request::KnownBlock(invalidated)) {
+        Response::KnownBlock(location) => location.is_some(),
+        response => panic!("unexpected response to KnownBlock: {response:?}"),
+    };
+
+    assert_eq!(commit(&mut state, 8)?, blocks[8].hash());
+    assert_eq!(commit(&mut state, 9)?, invalidated);
+    assert!(is_known(&mut state));
+
+    call(&mut state, Request::InvalidateBlock(invalidated));
+    assert!(
+        !is_known(&mut state),
+        "no chain of the state has an invalidated block"
+    );
+    let error = commit(&mut state, 9).expect_err("an invalidated block is refused");
+    assert!(
+        matches!(
+            error.inner(),
+            CommitBlockError::ValidateContextError(error)
+                if matches!(**error, ValidateContextError::BlockPreviouslyInvalidated { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(!is_known(&mut state), "a refused block is not known either");
+
+    // A block above the invalidated block waits for it, and so does a request for its output.
+    let mut child_rx =
+        state.queue_and_commit_to_non_finalized_state(blocks[10].clone().prepare(), None);
+    let outpoint = transparent::OutPoint::from_usize(blocks[9].transactions[0].hash(), 0);
+    runtime
+        .block_on(async { state.ready().await.map(|_state| ()) })
+        .expect("the state is ready");
+    let mut utxo = {
+        let _runtime = runtime.enter();
+        state.call(Request::AwaitUtxo(outpoint))
+    };
+    runtime.block_on(async {
+        // The request looks in the chains before it waits.
+        let waits = tokio::time::timeout(Duration::from_millis(500), &mut utxo).await;
+        assert!(waits.is_err(), "no chain has the output: {waits:?}");
+    });
+    assert!(
+        child_rx.try_recv().is_err(),
+        "the block waits for its parent"
+    );
+
+    call(&mut state, Request::ReconsiderBlock(invalidated));
+    assert!(is_known(&mut state));
+    runtime.block_on(async {
+        let utxo = tokio::time::timeout(Duration::from_secs(30), &mut utxo).await;
+        assert!(
+            matches!(utxo, Ok(Ok(Response::Utxo(_)))),
+            "the waiting request is answered: {utxo:?}"
+        );
+        let committed = tokio::time::timeout(Duration::from_secs(30), &mut child_rx)
+            .await
+            .expect("the block is answered in time")
+            .expect("the block is answered");
+        assert_eq!(
+            committed.expect("a block that waited for a reconsidered block commits"),
+            blocks[10].hash()
+        );
+    });
 
     Ok(())
 }

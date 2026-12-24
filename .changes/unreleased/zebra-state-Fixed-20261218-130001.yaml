@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Fixed
+body: 'Fixed the answers for a block that was invalidated: `Request::KnownBlock` no longer reports it as known, and a new copy of it is refused as previously invalidated, not as a duplicate. After `Request::ReconsiderBlock` the block is known again, the blocks that were queued above it are committed, and the requests that wait for its outputs are answered.'
+time: 2026-12-18T13:00:01Z
