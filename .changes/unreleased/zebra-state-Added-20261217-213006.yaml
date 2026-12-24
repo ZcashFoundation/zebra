@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: 'Added `check::check_header_context`, which checks the difficulty threshold and time of a block header against the previous headers of its chain.'
+time: 2026-12-17T21:30:06Z

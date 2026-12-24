@@ -1,0 +1,4 @@
+project: zebra-state
+kind: breaking
+body: 'Added the variants `CommitHeaders`, `RejectHeader`, `HeaderTip`, `HeaderLocator` and `HeaderChainHashes` to `Request`, `HeadersCommitted`, `HeaderRejected`, `HeaderTip`, `HeaderLocator` and `HeaderChainHashes` to `Response`, and `HeaderTip`, `HeaderLocator` and `HeaderChainHashes` to `ReadRequest` and `ReadResponse`. Exhaustive matches on these enums must handle the new variants.'
+time: 2026-12-17T21:30:03Z

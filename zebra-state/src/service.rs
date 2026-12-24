@@ -72,6 +72,7 @@ pub mod watch_receiver;
 pub mod check;
 
 pub(crate) mod finalized_state;
+pub(crate) mod header_write;
 pub(crate) mod non_finalized_state;
 mod pending_utxos;
 mod precomputed_trees;
@@ -146,6 +147,11 @@ pub(crate) struct StateService {
 
     /// Channels to send blocks to the block write task.
     block_write_sender: write::BlockWriteSender,
+
+    /// The only writer of the header chain.
+    ///
+    /// Declared before `read_service`, so its thread stops before the database is closed.
+    header_writer: header_write::HeaderWriter,
 
     /// The [`block::Hash`] of the most recent block sent on
     /// `finalized_block_write_sender` or `non_finalized_block_write_sender`.
@@ -564,6 +570,20 @@ impl StateService {
         let non_finalized_state_queued_blocks = QueuedBlocks::default();
         let pending_utxos = PendingUtxos::default();
 
+        // The stored headers are checked before this returns, so no request is
+        // answered from headers that the finalized chain has left.
+        let header_writer = {
+            let db = finalized_state.db.clone();
+            let network = network.clone();
+            let span = Span::current();
+            tokio::task::spawn_blocking(move || span.in_scope(|| header_write::spawn(db, network)))
+                .await
+                .expect(
+                    "the check of the stored headers is not cancelled, and it only panics on a \
+                     database error",
+                )
+        };
+
         let finalized_block_write_last_sent_hash =
             tokio::task::spawn_blocking(move || finalized_state.db.finalized_tip_hash())
                 .await
@@ -576,6 +596,7 @@ impl StateService {
             non_finalized_state_queued_blocks,
             finalized_state_queued_blocks: HashMap::new(),
             block_write_sender,
+            header_writer,
             finalized_block_write_last_sent_hash,
             finalized_reset_next_height: None,
             non_finalized_block_write_sent_hashes,
@@ -1820,6 +1841,54 @@ impl Service<Request> for StateService {
                 .boxed()
             }
 
+            // Used by headers-first sync to store verified headers ahead of their bodies.
+            //
+            // The expected error type for this request is `CommitHeadersError`.
+            Request::CommitHeaders(headers) => {
+                let (rsp_tx, rsp_rx) = oneshot::channel();
+                // `call` must not block, so a full queue is an error here, not a wait.
+                let queued = self
+                    .header_writer
+                    .try_send::<header_write::CommitHeadersError>(
+                        header_write::HeaderWriteMessage::Commit { headers, rsp_tx },
+                    );
+
+                async move {
+                    queued?;
+
+                    let committed = rsp_rx
+                        .await
+                        .map_err(|_recv_error| header_write::CommitHeadersError::WriterStopped)??;
+
+                    Ok(Response::HeadersCommitted(committed))
+                }
+                .boxed()
+            }
+
+            // Used by headers-first sync when the fully checked block of a header is invalid.
+            //
+            // The expected error type for this request is `RejectHeaderError`.
+            Request::RejectHeader(hash) => {
+                let (rsp_tx, rsp_rx) = oneshot::channel();
+                // `call` must not block, so a full queue is an error here, not a wait.
+                let queued = self
+                    .header_writer
+                    .try_send::<header_write::RejectHeaderError>(
+                        header_write::HeaderWriteMessage::Reject { hash, rsp_tx },
+                    );
+
+                async move {
+                    queued?;
+
+                    rsp_rx
+                        .await
+                        .map_err(|_recv_error| header_write::RejectHeaderError::WriterStopped)??;
+
+                    Ok(Response::HeaderRejected)
+                }
+                .boxed()
+            }
+
             // Used by sync, inbound, and block verifier to check if a block is already in the state
             // before downloading or validating it.
             Request::KnownBlock(hash) => {
@@ -1879,6 +1948,14 @@ impl Service<Request> for StateService {
 
             // The expected error type for this request is `ReconsiderError`
             Request::ReconsiderBlock(block_hash) => {
+                // The header of an invalidated block can have been rejected with it. If the queue
+                // is full, it stays rejected until Zebra restarts.
+                let _ = self
+                    .header_writer
+                    .try_send::<header_write::RejectHeaderError>(
+                        header_write::HeaderWriteMessage::Forget { hash: block_hash },
+                    );
+
                 let rsp_rx = tokio::task::block_in_place(move || {
                     span.in_scope(|| self.send_reconsider_block(block_hash))
                 });
@@ -1936,6 +2013,9 @@ impl Service<Request> for StateService {
             | Request::BestChainNextMedianTimePast
             | Request::BestChainBlockHash(_)
             | Request::BlockLocator
+            | Request::HeaderTip
+            | Request::HeaderLocator
+            | Request::HeaderChainHashes { .. }
             | Request::Transaction(_)
             | Request::AnyChainTransaction(_)
             | Request::UnspentBestChainUtxo(_)
@@ -2190,6 +2270,25 @@ impl Service<ReadRequest> for ReadStateService {
             ReadRequest::BlockLocator => Ok(ReadResponse::BlockLocator(
                 read::block_locator(state.latest_best_chain(), &state.db).unwrap_or_default(),
             )),
+
+            // Used by headers-first sync.
+            ReadRequest::HeaderTip => Ok(ReadResponse::HeaderTip(state.db.header_chain_tip())),
+
+            // Used by headers-first sync.
+            ReadRequest::HeaderLocator => Ok(ReadResponse::HeaderLocator(read::header_locator(
+                &state.db,
+                &state.network,
+            ))),
+
+            // Used by headers-first sync to choose the bodies to download.
+            ReadRequest::HeaderChainHashes {
+                known_blocks,
+                limit,
+            } => Ok(ReadResponse::HeaderChainHashes(read::header_chain_hashes(
+                &state.db,
+                &known_blocks,
+                limit,
+            ))),
 
             // Used by the StateService.
             ReadRequest::FindBlockHashes { known_blocks, stop } => {

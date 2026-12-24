@@ -169,6 +169,14 @@ PQ key index starts empty.
 A development build can have written a v30 cache before `balance_by_pq_key` was added. A read-only
 reader can't create the column family, so start the writer on that cache once before the readers.
 
+Format 30.1.0 adds the `header_by_height` and `height_by_header_hash` column families. They hold
+block headers that were verified ahead of their block bodies, apart from `hash_by_height`,
+`height_by_hash` and `block_header_by_height`, so a stored header never looks like a block. A row
+counts only above the finalized tip. Once its block is finalized, the row is a stale duplicate that
+the header writer deletes. The column families are created empty, so there is no migration. A
+30.0.0 writer keeps them when it opens a 30.1.0 database, and ignores them. A read-only reader can't
+create them, so start a 30.1.0 writer once on a 30.0.0 cache before the 30.1.0 readers.
+
 Stop Zebra and direct database readers before upgrading. Keep a v29 backup
 outside the active cache for rollback. Disabling `state.delete_old_database`
 only disables cleanup; the upgrade still moves the directory. Restore the backup
@@ -357,6 +365,9 @@ We use the following rocksdb column families:
 | `hash_by_height`                   | `block::Height`        | `block::Hash`                 | Create  |
 | `height_by_hash`                   | `block::Hash`          | `block::Height`               | Create  |
 | `block_header_by_height`           | `block::Height`        | `block::Header`               | Create  |
+| _Header chain_                     |                        |                               |         |
+| `header_by_height`                 | `block::Height`        | `block::Header`               | Delete  |
+| `height_by_header_hash`            | `block::Hash`          | `block::Height`               | Delete  |
 | _Transactions_                     |                        |                               |         |
 | `tx_by_loc`                        | `TransactionLocation`  | `Transaction`                 | Create  |
 | `hash_by_tx_loc`                   | `TransactionLocation`  | `transaction::Hash`           | Create  |
