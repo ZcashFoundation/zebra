@@ -23,9 +23,13 @@
 //! headers. That goes on until no peer returns new headers, or the header chain
 //! reaches the state's lookahead limit, [`zs::MAX_HEADER_LOOKAHEAD`] above the
 //! final checkpoint or the finalized tip's reorg window. Then the task polls
-//! again on a timer. At the limit, it first sends the headers that didn't fit to
-//! the state again, until the limit has moved up. A response that doesn't connect to the locator is dropped
+//! again on a timer. A response that doesn't connect to the locator is dropped
 //! without a penalty: an honest peer on another chain sends those.
+//!
+//! The state stores the headers of a response that fit below its limit. The
+//! task keeps the others, and sends them to the state again until the limit has
+//! moved up, before it asks its peers for more. So it asks for each response
+//! once, and not again for each block that is committed.
 //!
 //! A response that forks below the header tip, but has less work than the
 //! stored headers above the fork point, is continued from its last header over
@@ -251,9 +255,10 @@ where
                 round = self.sync_once() => round,
             };
             let wait = match round {
-                Ok(Round { stored, .. }) if stored > 0 => continue,
-                // The headers fit when the limit has moved up.
+                // The state had no room for some of the round's headers. They fit when the limit
+                // has moved up, and only then the task asks for more.
                 Ok(Round { at_limit: true, .. }) => self.store_when_room().boxed(),
+                Ok(Round { stored, .. }) if stored > 0 => continue,
                 Ok(_) => sleep(HEADER_POLL_INTERVAL).boxed(),
                 Err(error) => {
                     // No peer answering is expected, for example before the node has peers,
@@ -517,7 +522,7 @@ where
     async fn store_tip_headers(
         &mut self,
         first_height: Height,
-        headers: Vec<Arc<block::Header>>,
+        mut headers: Vec<Arc<block::Header>>,
     ) -> Result<Round, Report> {
         verify_headers(&self.network, first_height, headers.clone(), Utc::now())
             .await
@@ -529,7 +534,18 @@ where
             })?;
 
         match self.commit(headers.clone()).await {
-            Ok(committed) => Ok(Round::stored(committed.added)),
+            Ok(committed) => {
+                // The state only stores the headers that fit below its lookahead limit.
+                let at_limit = committed.added < headers.len();
+                if at_limit {
+                    self.unstored = headers.split_off(committed.added);
+                }
+
+                Ok(Round {
+                    at_limit,
+                    ..Round::stored(committed.added)
+                })
+            }
             Err(error) => match error.downcast_ref::<zs::CommitHeadersError>() {
                 Some(zs::CommitHeadersError::LessWork { fork_parent }) => {
                     let fork_parent = *fork_parent;

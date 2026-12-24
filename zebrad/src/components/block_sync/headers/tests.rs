@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use tower::{service_fn, Service, ServiceExt};
 
 use zebra_chain::{
-    block::{self, genesis::regtest_genesis_block, CountedHeader, Height},
+    block::{self, genesis::regtest_genesis_block, Block, CountedHeader, Height},
     parameters::{
         testnet::{ConfiguredCheckpoints, RegtestParameters},
         Network,
@@ -1053,6 +1053,172 @@ async fn the_task_asks_again_slowly_while_the_limit_stays() {
     assert_eq!(tip.load(Ordering::SeqCst), SCRIPTED_LIMIT);
 
     task.abort();
+}
+
+/// The task keeps the headers of a response that the state had no room for, and the state stores
+/// them when its lookahead limit has moved up. The task doesn't ask its peers for them again.
+#[tokio::test(start_paused = true)]
+async fn the_headers_that_did_not_fit_are_not_asked_for_again() {
+    let _init_guard = zebra_test::init();
+
+    // The peers have 200 more headers, and 100 of them fit.
+    let ScriptedTask {
+        limit_sender,
+        tip,
+        requests,
+        task,
+        ..
+    } = scripted_task(1_800, 1_900);
+
+    assert!(
+        within(Duration::from_secs(60), || {
+            tip.load(Ordering::SeqCst) == 1_900
+        })
+        .await,
+        "the first round stores the headers that fit"
+    );
+    tokio::time::sleep(3 * HEADER_LIMIT_RETRY_DELAY).await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        HEADER_CALLS,
+        "the task doesn't ask its peers while no header fits"
+    );
+    assert_eq!(tip.load(Ordering::SeqCst), 1_900);
+
+    // All the headers fit. The state stores the rest of the first response, the second round
+    // brings the last headers, and the third one brings nothing.
+    limit_sender.send_replace(2_050);
+    assert!(
+        within(Duration::from_secs(60), || {
+            requests.load(Ordering::SeqCst) >= 3 * HEADER_CALLS
+        })
+        .await,
+        "the task asks for the headers above the first response"
+    );
+    assert_eq!(tip.load(Ordering::SeqCst), 2_000);
+    tokio::time::sleep(2 * HEADER_LIMIT_RETRY_DELAY).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 3 * HEADER_CALLS);
+
+    task.abort();
+}
+
+/// A round that stored all the headers that its peers had is followed by the next one at once,
+/// also when less than a response fits below the lookahead limit. So the task finds out that it
+/// has reached its peers' tip.
+#[tokio::test(start_paused = true)]
+async fn a_short_answer_is_followed_by_the_next_round() {
+    let _init_guard = zebra_test::init();
+
+    // The peers have 100 more headers, and 150 fit.
+    let ScriptedTask {
+        tip,
+        requests,
+        task,
+        ..
+    } = scripted_task(1_900, 2_050);
+
+    assert!(
+        within(Duration::from_secs(10), || {
+            requests.load(Ordering::SeqCst) >= 2 * HEADER_CALLS
+        })
+        .await,
+        "the next round follows the last headers"
+    );
+    assert_eq!(tip.load(Ordering::SeqCst), 2_000);
+
+    task.abort();
+}
+
+/// A sync that follows the lookahead limit asks for each response of headers once, while the
+/// block chain moves up block by block. It doesn't ask again every few blocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_at_the_limit_asks_for_each_response_once() {
+    let _init_guard = zebra_test::init();
+
+    // Half of the headers fit above the genesis block. The other half only fits as blocks are
+    // committed.
+    let limit = zs::MAX_BLOCK_REORG_HEIGHT + zs::MAX_HEADER_LOOKAHEAD;
+    let blocks = block_chain(2 * limit);
+    let headers: Vec<_> = blocks.iter().map(|block| block.header.clone()).collect();
+    let hashes: Vec<_> = headers.iter().map(|header| header.hash()).collect();
+    let tip = (Height(2 * limit), hashes[hashes.len() - 1]);
+    let network = block_network(&blocks, &[0]);
+
+    let mut state = state(&network).await;
+    let commit = |block: Arc<Block>| {
+        state
+            .clone()
+            .oneshot(zs::Request::CommitCheckpointVerifiedBlock(block.into()))
+    };
+
+    // A peer takes as long to answer as the state takes to commit two blocks, or a moment once
+    // the block chain has stopped.
+    let (committed_sender, committed) = watch::channel(0_u32);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let peers = {
+        let (headers, hashes) = (Arc::new(headers), Arc::new(hashes));
+        let requests = requests.clone();
+        tower::util::BoxCloneService::new(service_fn(move |request: zn::Request| {
+            let (headers, hashes) = (headers.clone(), hashes.clone());
+            let requests = requests.clone();
+            let mut committed = committed.clone();
+            async move {
+                let zn::Request::FindHeaders { known_blocks, .. } = request else {
+                    panic!("headers-first sync only sends FindHeaders");
+                };
+                requests.fetch_add(1, Ordering::SeqCst);
+
+                let asked_at = *committed.borrow();
+                let two_blocks = committed.wait_for(|height| *height >= asked_at + 2);
+                let _ = tokio::time::timeout(Duration::from_millis(100), two_blocks).await;
+
+                let known = known_blocks
+                    .iter()
+                    .find_map(|known| hashes.iter().position(|hash| hash == known))
+                    .expect("the locator ends at the genesis block");
+                Ok::<_, BoxError>(zn::Response::BlockHeaders(
+                    headers[known + 1..]
+                        .iter()
+                        .take(super::MAX_HEADERS_PER_RESPONSE)
+                        .map(|header| CountedHeader {
+                            header: header.clone(),
+                        })
+                        .collect(),
+                ))
+            }
+        }))
+    };
+
+    let sync = header_sync(&network, peers, state.clone(), 1);
+    let (_, restart) = watch::channel(());
+    let task = tokio::spawn(sync.run(restart));
+
+    // The block chain moves up at a steady pace, until all the headers fit.
+    let last_block = usize::try_from(limit).expect("the limit fits in a usize");
+    for (block, height) in blocks[1..=last_block].iter().zip(1_u32..) {
+        commit(block.clone())
+            .await
+            .expect("the synthetic blocks are valid checkpoint blocks");
+        committed_sender.send_replace(height);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while header_tip(&mut state).await != Some(tip) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the header chain reaches the peer's tip");
+    task.abort();
+
+    // A few more rounds are fine. The last one finds no new headers.
+    let asked = requests.load(Ordering::SeqCst);
+    let responses = blocks.len().div_ceil(super::MAX_HEADERS_PER_RESPONSE);
+    assert!(
+        asked <= HEADER_CALLS * (responses + 8),
+        "the task asked its peers {asked} times for {responses} responses of headers"
+    );
 }
 
 /// Headers that find the state's queue full are sent again.
