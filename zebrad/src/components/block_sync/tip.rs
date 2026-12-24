@@ -71,7 +71,7 @@ where
         async move {
             for hash in rejected {
                 reject_header(state.clone(), hash).await;
-                // The header task can be waiting for blocks above the headers that are gone now.
+                // The header task can be waiting to store headers above the ones that are gone now.
                 restart_headers.send_replace(());
             }
             read_until_ok(move || read_line(state.clone())).await
