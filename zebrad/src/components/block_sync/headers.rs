@@ -23,8 +23,13 @@
 //! headers. That goes on until no peer returns new headers, or the header chain
 //! reaches the state's lookahead limit, [`zs::MAX_HEADER_LOOKAHEAD`] above the
 //! final checkpoint or the finalized tip's reorg window. Then the task polls
-//! again on a timer, or when the block chain has moved up. A response that doesn't connect to the locator is dropped
+//! again on a timer. A response that doesn't connect to the locator is dropped
 //! without a penalty: an honest peer on another chain sends those.
+//!
+//! The state stores the headers of a response that fit below its limit. The
+//! task keeps the others, and sends them to the state again until the limit has
+//! moved up, before it asks its peers for more. So it asks for each response
+//! once, and not again for each block that is committed.
 //!
 //! A response that forks below the header tip, but has less work than the
 //! stored headers above the fork point, is continued from its last header over
@@ -52,7 +57,6 @@ use tower::{Service, ServiceExt};
 
 use zebra_chain::{
     block::{self, Height},
-    chain_tip::ChainTip,
     parameters::{checkpoint::list::CheckpointList, Network},
 };
 use zebra_consensus::header::verify_headers;
@@ -121,6 +125,15 @@ pub const HEADER_ANSWER_GRACE: Duration = Duration::from_secs(5);
 
 /// How long the task waits after a failed round.
 pub const HEADER_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// How long the task waits before it sends headers to the state again, when the state has no
+/// room for them below its lookahead limit: as long as when the state's queue is full.
+pub const HEADER_LIMIT_RETRY_DELAY: Duration = QUEUE_FULL_DELAY;
+
+/// The longest time that the task keeps headers that the state has no room for, before it asks
+/// its peers again: as long as the block syncer makes no progress before it starts its round
+/// again.
+pub const HEADER_LIMIT_WAIT: Duration = super::pipeline::NO_PROGRESS;
 
 /// How long the task waits before it sends headers to the state again, when the
 /// state's queue for them is full.
@@ -210,6 +223,8 @@ pub struct HeaderSync<N, ZS> {
     state: ZS,
     concurrency: usize,
     progress: watch::Sender<HeaderProgress>,
+    /// The headers of the latest round that the state had no room for, in height order.
+    unstored: Vec<Arc<block::Header>>,
 }
 
 impl<N, ZS> HeaderSync<N, ZS>
@@ -237,6 +252,7 @@ where
             state,
             concurrency: concurrency.max(1),
             progress,
+            unstored: Vec::new(),
         }
     }
 
@@ -258,16 +274,11 @@ where
 
     /// Runs headers-first sync until Zebra shuts down.
     ///
-    /// `chain_tip` is the tip of the block chain. A change of `restart` ends the
-    /// current round or wait, and starts a new round.
-    pub async fn run(
-        mut self,
-        mut chain_tip: impl ChainTip + Send,
-        mut restart: watch::Receiver<()>,
-    ) {
+    /// A change of `restart` ends the current round or wait, and starts a new
+    /// round.
+    pub async fn run(mut self, mut restart: watch::Receiver<()>) {
         info!("starting headers-first sync");
 
-        let last_checkpoint = self.checkpoints.max_height();
         let mut last_failure_log: Option<Instant> = None;
         loop {
             let round = tokio::select! {
@@ -280,11 +291,10 @@ where
                 std::mem::replace(&mut progress.quiet, quiet) != quiet
             });
             let wait = match round {
+                // The state had no room for some of the round's headers. They fit when the limit
+                // has moved up, and only then the task asks for more.
+                Ok(Round { at_limit: true, .. }) => self.store_when_room().boxed(),
                 Ok(Round { stored, .. }) if stored > 0 => continue,
-                // More headers fit when the block chain has moved up.
-                Ok(Round { at_limit: true, .. }) => {
-                    wait_for_blocks(last_checkpoint, &mut chain_tip).boxed()
-                }
                 Ok(_) => sleep(HEADER_POLL_INTERVAL).boxed(),
                 Err(error) => {
                     // No peer answering is expected, for example before the node has peers,
@@ -398,6 +408,8 @@ where
     /// behind, doesn't hide the headers of another one. The round ends with the
     /// first answer that has new headers.
     async fn extend_header_tip(&mut self) -> Result<Round, Report> {
+        self.unstored.clear();
+
         let locator = match self.call_state(zs::Request::HeaderLocator).await? {
             zs::Response::HeaderLocator(locator) => locator,
             response => unreachable!("unexpected response to HeaderLocator: {response:?}"),
@@ -548,12 +560,23 @@ where
     async fn store_tip_headers(
         &mut self,
         first_height: Height,
-        headers: Vec<Arc<block::Header>>,
+        mut headers: Vec<Arc<block::Header>>,
     ) -> Result<Round, Report> {
         checked_hashes(&self.network, first_height, headers.clone()).await?;
 
         match self.commit(headers.clone()).await {
-            Ok(committed) => Ok(Round::stored(committed.added)),
+            Ok(committed) => {
+                // The state only stores the headers that fit below its lookahead limit.
+                let at_limit = committed.added < headers.len();
+                if at_limit {
+                    self.unstored = headers.split_off(committed.added);
+                }
+
+                Ok(Round {
+                    at_limit,
+                    ..Round::stored(committed.added)
+                })
+            }
             Err(error) => match error.downcast_ref::<zs::CommitHeadersError>() {
                 Some(zs::CommitHeadersError::LessWork { fork_parent }) => {
                     let fork_parent = *fork_parent;
@@ -569,6 +592,7 @@ where
                         ?limit,
                         "the header chain is at its lookahead limit, waiting for the block chain"
                     );
+                    self.unstored = headers;
                     Ok(Round {
                         at_limit: true,
                         quiet: true,
@@ -698,6 +722,45 @@ where
         Ok(committed)
     }
 
+    /// Sends the headers that the state had no room for again, every
+    /// [`HEADER_LIMIT_RETRY_DELAY`], until the state has stored them, or refuses them for another
+    /// reason. Gives up after [`HEADER_LIMIT_WAIT`]. Then the next round asks the peers again.
+    ///
+    /// The state has room when its lookahead limit has moved up. The task doesn't wait for blocks
+    /// to know that. The limit follows the finalized tip, which the state moves after it has
+    /// published the best chain tip of a block. And the block chain stops at the header tip, which
+    /// can be any number of blocks away when the wait starts.
+    async fn store_when_room(&mut self) {
+        let stored = async {
+            loop {
+                sleep(HEADER_LIMIT_RETRY_DELAY).await;
+
+                match self.commit(self.unstored.clone()).await {
+                    // The header chain already has the headers that are left.
+                    Ok(committed) if committed.added == 0 => self.unstored.clear(),
+                    Ok(committed) => {
+                        let stored = committed.added.min(self.unstored.len());
+                        self.unstored.drain(..stored);
+                    }
+                    Err(error) => match error.downcast_ref() {
+                        Some(zs::CommitHeadersError::AboveLookahead { .. }) => {}
+                        _ => {
+                            debug!(?error, "the state refused headers that it had no room for");
+                            self.unstored.clear();
+                        }
+                    },
+                }
+
+                if self.unstored.is_empty() {
+                    return;
+                }
+            }
+        };
+
+        // Whatever the state answers, the task asks its peers again after this time.
+        let _ = timeout(HEADER_LIMIT_WAIT, stored).await;
+    }
+
     /// The header chain tip.
     async fn header_tip(&mut self) -> Result<Option<(Height, block::Hash)>, Report> {
         match self.call_state(zs::Request::HeaderTip).await? {
@@ -718,31 +781,6 @@ where
                 Ok(commit_error) => Report::new(*commit_error),
                 Err(error) => eyre!(error),
             })
-    }
-}
-
-/// Waits until the block chain has moved up by one response of headers, above
-/// the last checkpoint.
-///
-/// The lookahead limit is further than that above the block chain, so the
-/// engine never waits for headers while this waits for blocks.
-async fn wait_for_blocks(last_checkpoint: Height, chain_tip: &mut (impl ChainTip + Send)) {
-    // The limit doesn't move before the block chain is near the last checkpoint.
-    let start = chain_tip
-        .best_tip_height()
-        .unwrap_or(Height(0))
-        .max(last_checkpoint);
-    // The most headers in a response fit in a u32.
-    let enough = start.0.saturating_add(MAX_HEADERS_PER_RESPONSE as u32);
-
-    while chain_tip
-        .best_tip_height()
-        .is_none_or(|height| height.0 < enough)
-    {
-        if chain_tip.best_tip_changed().await.is_err() {
-            // Zebra is shutting down.
-            return sleep(HEADER_POLL_INTERVAL).await;
-        }
     }
 }
 
