@@ -1042,27 +1042,7 @@ impl StateService {
         // - we've sent the verified block for the last checkpoint, and
         // - it has been successfully written to disk.
         if self.block_write_sender.finalized.is_some() && self.checkpoint_handoff_is_ready() {
-            // Tell the block write task to stop committing checkpoint verified blocks to the finalized state,
-            // and move on to committing semantically verified blocks to the non-finalized state.
-            std::mem::drop(self.block_write_sender.finalized.take());
-            // Remove any checkpoint-verified block hashes from `non_finalized_block_write_sent_hashes`.
-            self.non_finalized_block_write_sent_hashes = SentHashes::default();
-            // Mark `SentHashes` as usable by the `can_fork_chain_at()` method.
-            self.non_finalized_block_write_sent_hashes
-                .can_fork_chain_at_hashes = true;
-            // Children queued while their finalized parent was in the write channel weren't checked.
-            for parent_hash in self.non_finalized_state_queued_blocks.parent_hashes() {
-                if let Some(parent_height) = self.read_service.db.height(parent_hash) {
-                    self.reject_queued_non_finalized_children(parent_hash, parent_height);
-                }
-            }
-            // Send blocks from non-finalized queue
-            self.send_ready_non_finalized_queued(self.finalized_block_write_last_sent_hash);
-            // We've finished committing checkpoint verified blocks to finalized state, so drop any repeated queued blocks.
-            self.clear_finalized_block_queue(CommitBlockError::new_duplicate(
-                None,
-                KnownBlock::Finalized,
-            ));
+            self.finish_checkpoint_commits();
         } else if !self.can_fork_chain_at(&parent_hash) {
             tracing::trace!("unready to verify, returning early");
         } else if self.block_write_sender.finalized.is_none() {
@@ -1089,6 +1069,33 @@ impl StateService {
         self.non_finalized_state_queued_blocks.prune_overflow();
 
         rsp_rx
+    }
+
+    /// Stops committing checkpoint verified blocks, and sends the queued non-finalized blocks.
+    ///
+    /// Only call this when [`Self::checkpoint_handoff_is_ready`].
+    fn finish_checkpoint_commits(&mut self) {
+        // Tell the block write task to stop committing checkpoint verified blocks to the finalized state,
+        // and move on to committing semantically verified blocks to the non-finalized state.
+        std::mem::drop(self.block_write_sender.finalized.take());
+        // Remove any checkpoint-verified block hashes from `non_finalized_block_write_sent_hashes`.
+        self.non_finalized_block_write_sent_hashes = SentHashes::default();
+        // Mark `SentHashes` as usable by the `can_fork_chain_at()` method.
+        self.non_finalized_block_write_sent_hashes
+            .can_fork_chain_at_hashes = true;
+        // Children queued while their finalized parent was in the write channel weren't checked.
+        for parent_hash in self.non_finalized_state_queued_blocks.parent_hashes() {
+            if let Some(parent_height) = self.read_service.db.height(parent_hash) {
+                self.reject_queued_non_finalized_children(parent_hash, parent_height);
+            }
+        }
+        // Send blocks from non-finalized queue
+        self.send_ready_non_finalized_queued(self.finalized_block_write_last_sent_hash);
+        // We've finished committing checkpoint verified blocks to finalized state, so drop any repeated queued blocks.
+        self.clear_finalized_block_queue(CommitBlockError::new_duplicate(
+            None,
+            KnownBlock::Finalized,
+        ));
     }
 
     /// Returns `true` if checkpoint verified blocks are written up to the final checkpoint,
@@ -1512,6 +1519,17 @@ impl Service<Request> for StateService {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         // Check for panics in the block write task
         let poll = self.read_service.poll_ready(cx);
+
+        // The blocks queued above the last checkpoint verified block can commit once it is on disk.
+        // Look for that on every request, so they don't have to wait for another block.
+        if self.block_write_sender.finalized.is_some()
+            && self
+                .non_finalized_state_queued_blocks
+                .has_queued_children(self.finalized_block_write_last_sent_hash)
+            && self.checkpoint_handoff_is_ready()
+        {
+            self.finish_checkpoint_commits();
+        }
 
         // Prune outdated UTXO requests
         let now = Instant::now();

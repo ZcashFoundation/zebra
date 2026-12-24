@@ -1422,6 +1422,70 @@ fn honest_child_queued_before_final_checkpoint_commits() -> Result<()> {
     Ok(())
 }
 
+/// Blocks queued above the final checkpoint commit after the next request of any kind, once the
+/// final checkpoint is on disk.
+#[test]
+fn queued_children_of_final_checkpoint_commit_after_any_request() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::Mainnet;
+    let blocks: Vec<Arc<Block>> = network
+        .blockchain_map()
+        .range(0..=10)
+        .map(|(_height, bytes)| bytes.zcash_deserialize_into().map(Arc::new))
+        .collect::<Result<_, _>>()?;
+
+    let runtime = Runtime::new()?;
+    let (mut state, _, _, _) = runtime.block_on(StateService::new(
+        Config::ephemeral(),
+        &network,
+        Height(8),
+        0,
+    ));
+
+    let commit_checkpoint = |state: &mut StateService, height: usize| {
+        state
+            .queue_and_commit_to_finalized_state(CheckpointVerifiedBlock::from(
+                blocks[height].clone(),
+            ))
+            .blocking_recv()
+            .expect("write task responds")
+            .expect("checkpoint verified block commits");
+    };
+    let is_switched_after_a_request = |state: &mut StateService| {
+        runtime
+            .block_on(async {
+                let request = Request::KnownBlock(blocks[9].hash());
+                state.ready().await?.call(request).await
+            })
+            .expect("the state answers");
+        state.block_write_sender.finalized.is_none()
+    };
+
+    for height in 0..=7 {
+        commit_checkpoint(&mut state, height);
+    }
+    let child_rx = state.queue_and_commit_to_non_finalized_state(blocks[9].clone().prepare(), None);
+    let grandchild_rx =
+        state.queue_and_commit_to_non_finalized_state(blocks[10].clone().prepare(), None);
+    assert!(
+        !is_switched_after_a_request(&mut state),
+        "the final checkpoint is still missing"
+    );
+
+    commit_checkpoint(&mut state, 8);
+    assert!(is_switched_after_a_request(&mut state));
+
+    for (rx, block) in [(child_rx, &blocks[9]), (grandchild_rx, &blocks[10])] {
+        let committed = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(30), rx).await })?
+            .expect("the block is answered")?;
+        assert_eq!(committed, block.hash());
+    }
+
+    Ok(())
+}
+
 /// A same-hash replacement must commit its own body, not the first caller's authorizing data.
 #[test]
 fn queued_replacement_commits_its_own_body() -> Result<()> {
