@@ -28,7 +28,9 @@ zebrad generate -o ~/.config/zebrad.toml
 
 The generated config file contains Zebra's default options, which take place if
 no config is present. The contents of the config file is a TOML encoding of the
-internal config structure. All config options are documented
+internal config structure. Optional options that are unset by default are listed
+as commented-out examples with a short description, so you can uncomment and
+edit the ones you need. All config options are documented
 in the [ZebradConfig documentation][config-options].
 
 [config-options]: https://docs.rs/zebrad/latest/zebrad/config/struct.ZebradConfig.html
