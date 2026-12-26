@@ -28,6 +28,16 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+/// Whether `score` is a non-zero misbehavior score below the ban threshold.
+///
+/// The address book does not accumulate scores across updates, so a score in
+/// this range is dropped and reaching it is a programming error. A score at or
+/// above the threshold is a valid ban: batched reports sum per-peer scores
+/// before they reach the address book.
+fn is_dropped_partial_misbehavior_score(score: u32) -> bool {
+    score != 0 && score < constants::MAX_PEER_MISBEHAVIOR_SCORE
+}
+
 /// A database of peer listener addresses, their advertised services, and
 /// information on when they were last seen.
 ///
@@ -528,19 +538,19 @@ impl AddressBook {
 
         if let Some(ref updated) = updated {
             let score = change.misbehavior_score();
-            // Currently, scores are always either `0` or
-            // `MAX_PEER_MISBEHAVIOR_SCORE` (ban), so there is no need to
-            // accumulate scores. Do that here if we ever support partial
-            // scores.
+            // The address book does not accumulate scores across updates, so a
+            // sub-threshold score is dropped. Batched reports sum per-peer
+            // scores first, so a score at or above the threshold is expected
+            // and bans below; only a non-zero sub-threshold score is a bug.
 
-            if score != 0 && score != constants::MAX_PEER_MISBEHAVIOR_SCORE {
+            if is_dropped_partial_misbehavior_score(score) {
                 warn!(
                     ?change,
                     score,
-                    expected = constants::MAX_PEER_MISBEHAVIOR_SCORE,
-                    "programming error: misbehavior score is not 0 or \
-                     MAX_PEER_MISBEHAVIOR_SCORE, scores are not accumulated, \
-                     so a score below the threshold is dropped",
+                    threshold = constants::MAX_PEER_MISBEHAVIOR_SCORE,
+                    "programming error: a non-zero misbehavior score below the \
+                     ban threshold is dropped, because the address book does \
+                     not accumulate scores",
                 );
             }
 

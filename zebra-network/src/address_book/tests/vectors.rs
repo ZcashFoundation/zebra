@@ -629,6 +629,32 @@ fn only_a_threshold_misbehavior_score_bans_the_peer_group() {
     }
 }
 
+/// A batched misbehavior score at or above the ban threshold is a valid ban:
+/// `MisbehaviorBatch` sums per-peer scores before they reach the address book,
+/// so two ban-threshold reports arrive as one `2 * MAX_PEER_MISBEHAVIOR_SCORE`
+/// update, which must stay clear of the programming-error warning. Regression
+/// test for #12630.
+#[test]
+fn above_threshold_misbehavior_score_is_not_a_programming_error() {
+    use super::super::is_dropped_partial_misbehavior_score;
+
+    // A non-zero score below the threshold is the only programming error.
+    assert!(is_dropped_partial_misbehavior_score(1));
+    assert!(is_dropped_partial_misbehavior_score(
+        MAX_PEER_MISBEHAVIOR_SCORE - 1
+    ));
+
+    // Zero, the threshold, and batched sums above it are all expected.
+    assert!(!is_dropped_partial_misbehavior_score(0));
+    assert!(!is_dropped_partial_misbehavior_score(MAX_PEER_MISBEHAVIOR_SCORE));
+    assert!(!is_dropped_partial_misbehavior_score(
+        2 * MAX_PEER_MISBEHAVIOR_SCORE
+    ));
+    assert!(!is_dropped_partial_misbehavior_score(
+        3 * MAX_PEER_MISBEHAVIOR_SCORE
+    ));
+}
+
 /// The score reported for an address is its whole peer group's ban state, which
 /// is what `getpeerinfo` surfaces as `banscore`.
 #[test]
