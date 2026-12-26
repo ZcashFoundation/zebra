@@ -58,7 +58,52 @@ fn optional_field_examples_parse() {
 fn generated_config_lists_every_field() {
     let _init_guard = zebra_test::init();
 
-    let sections = [
+    let sections = section_field_names();
+
+    let section_names: BTreeSet<_> = sections.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        section_names,
+        field_names::<ZebradConfig>().iter().copied().collect(),
+        "this test should check every config section",
+    );
+
+    let default_config =
+        toml::Value::try_from(ZebradConfig::default()).expect("config should be serializable");
+
+    for (section, fields) in sections {
+        let default_keys: BTreeSet<&str> = default_config[section]
+            .as_table()
+            .expect("config sections are tables")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let example_keys =
+            keys_in_section(OPTIONAL_FIELDS.iter().map(|f| (f.section, f.key)), section);
+        let hidden_keys = keys_in_section(HIDDEN_FIELDS.iter().copied(), section);
+
+        assert!(
+            default_keys.is_disjoint(&example_keys),
+            "{section} examples should only be given for fields that are unset by default",
+        );
+
+        let listed_keys: BTreeSet<&str> = default_keys
+            .iter()
+            .chain(&example_keys)
+            .chain(&hidden_keys)
+            .copied()
+            .collect();
+
+        assert_eq!(
+            listed_keys,
+            fields.iter().copied().collect(),
+            "every {section} field should be in the default config or OPTIONAL_FIELDS",
+        );
+    }
+}
+
+/// Returns each config section's name, and the fields its type accepts.
+fn section_field_names() -> [(&'static str, &'static [&'static str]); 12] {
+    [
         ("consensus", field_names::<zebra_consensus::Config>()),
         ("health", field_names::<crate::components::health::Config>()),
         (
@@ -83,54 +128,18 @@ fn generated_config_lists_every_field() {
             "zcashd_compat",
             field_names::<crate::components::zcashd_compat::Config>(),
         ),
-    ];
+    ]
+}
 
-    let section_names: BTreeSet<_> = sections.iter().map(|(name, _)| *name).collect();
-    assert_eq!(
-        section_names,
-        field_names::<ZebradConfig>().iter().copied().collect(),
-        "this test should check every config section",
-    );
-
-    let default_config =
-        toml::Value::try_from(ZebradConfig::default()).expect("config should be serializable");
-
-    for (section, fields) in sections {
-        let default_keys: BTreeSet<&str> = default_config[section]
-            .as_table()
-            .expect("config sections are tables")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        let example_keys: BTreeSet<&str> = OPTIONAL_FIELDS
-            .iter()
-            .filter(|field| field.section == section)
-            .map(|field| field.key)
-            .collect();
-        let hidden_keys: BTreeSet<&str> = HIDDEN_FIELDS
-            .iter()
-            .filter(|(hidden_section, _)| *hidden_section == section)
-            .map(|(_, key)| *key)
-            .collect();
-
-        assert!(
-            default_keys.is_disjoint(&example_keys),
-            "{section} examples should only be given for fields that are unset by default",
-        );
-
-        let listed_keys: BTreeSet<&str> = default_keys
-            .iter()
-            .chain(&example_keys)
-            .chain(&hidden_keys)
-            .copied()
-            .collect();
-
-        assert_eq!(
-            listed_keys,
-            fields.iter().copied().collect(),
-            "every {section} field should be in the default config or OPTIONAL_FIELDS",
-        );
-    }
+/// Returns the keys of the `(section, key)` pairs that are in `section`.
+fn keys_in_section(
+    fields: impl Iterator<Item = (&'static str, &'static str)>,
+    section: &str,
+) -> BTreeSet<&'static str> {
+    fields
+        .filter(|(field_section, _)| *field_section == section)
+        .map(|(_, key)| key)
+        .collect()
 }
 
 /// Returns the field names and aliases that `T`'s derived `Deserialize` implementation accepts.
