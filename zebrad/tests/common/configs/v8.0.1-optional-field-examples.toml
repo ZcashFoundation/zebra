@@ -1,0 +1,227 @@
+# Default configuration for zebrad.
+#
+# This file can be used as a skeleton for custom configs.
+#
+# Unspecified fields use default values. Optional fields are Some(field) if the
+# field is present and None if it is absent.
+#
+# This file is generated as an example using zebrad's current defaults.
+# You should set only the config options you want to keep, and delete the rest.
+# Optional fields that are unset by default are listed as commented-out
+# examples. To set one, uncomment its line and change the example value.
+#
+# The config format (including a complete list of sections and fields) is
+# documented here:
+# https://docs.rs/zebrad/latest/zebrad/config/struct.ZebradConfig.html
+#
+# CONFIGURATION SOURCES (in order of precedence, highest to lowest):
+#
+# 1. Environment variables with ZEBRA_ prefix (highest precedence)
+#    - Format: ZEBRA_SECTION__KEY (double underscore for nested keys)
+#    - Examples:
+#      - ZEBRA_NETWORK__NETWORK=Testnet
+#      - ZEBRA_RPC__LISTEN_ADDR=127.0.0.1:8232
+#      - ZEBRA_STATE__CACHE_DIR=/path/to/cache
+#      - ZEBRA_TRACING__FILTER=debug
+#      - ZEBRA_METRICS__ENDPOINT_ADDR=0.0.0.0:9999
+#
+# 2. Configuration file (TOML format)
+#    - At the path specified via -c flag, e.g. `zebrad -c myconfig.toml start`, or
+#    - At the default path in the user's preference directory (platform-dependent, see below)
+#
+# 3. Hard-coded defaults (lowest precedence)
+#
+# The user's preference directory and the default path to the `zebrad` config are platform dependent,
+# based on `dirs::preference_dir`, see https://docs.rs/dirs/latest/dirs/fn.preference_dir.html :
+#
+# | Platform | Value                                 | Example                                        |
+# | -------- | ------------------------------------- | ---------------------------------------------- |
+# | Linux    | `$XDG_CONFIG_HOME` or `$HOME/.config` | `/home/alice/.config/zebrad.toml`              |
+# | macOS    | `$HOME/Library/Preferences`           | `/Users/Alice/Library/Preferences/zebrad.toml` |
+# | Windows  | `{FOLDERID_RoamingAppData}`           | `C:\Users\Alice\AppData\Local\zebrad.toml`     |
+
+[consensus]
+checkpoint_sync = true
+
+# Heights from which the Sapling, Orchard or Ironwood pools are frozen.
+# Set a height only when a freeze announcement asks you to.
+# shielded_pool_freeze_heights = { sapling = 3_500_000 }
+
+[health]
+enforce_on_test_networks = false
+min_connected_peers = 1
+ready_max_blocks_behind = 2
+ready_max_tip_age = "5m"
+
+# Address for the health check HTTP server. Disabled when unset.
+# listen_addr = "127.0.0.1:8080"
+
+[mempool]
+eviction_memory_time = "1h"
+max_datacarrier_bytes = 83
+tx_cost_limit = 80000000
+
+# Always enable the mempool once the best chain tip reaches this height,
+# regardless of the sync status.
+# debug_enable_at_height = 0
+
+# Shielded pools whose transactions this node won't accept, relay or mine:
+# any of "sapling", "orchard" and "ironwood".
+# reject_shielded_pools = ["sapling"]
+
+[metrics]
+
+# Address for the Prometheus metrics endpoint. Disabled when unset.
+# Needs zebrad built with the `prometheus` feature.
+# endpoint_addr = "127.0.0.1:9999"
+
+[mining]
+internal_miner = false
+
+# Address that receives the miner subsidy and transaction fees.
+# miner_address = "t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak"
+
+# Tag appended to the coinbase data of every block Zebra builds.
+# extra_coinbase_data = "my pool"
+
+# Memo for the shielded coinbase output, up to 512 bytes.
+# Applies only if `miner_address` has a shielded receiver.
+# miner_memo = "Mined by Zebra"
+
+[network]
+cache_dir = true
+compact_block_relay = false
+crawl_new_peer_interval = "1m 1s"
+initial_mainnet_peers = [
+    "dnsseed.str4d.xyz:8233",
+    "mainnet.seeder.shieldedinfra.net:8233",
+    "mainnet.seeder.zfnd.org:8233",
+    "mainnet.zodl.com:8233",
+    "seeder.zec.rocks:8233",
+]
+initial_testnet_peers = [
+    "dnsseed.testnet.zodl.com:18233",
+    "seeder.testnet.zec.rocks:18233",
+    "testnet.seeder.zfnd.org:18233",
+]
+listen_addr = "[::]:8233"
+max_connections_per_ip = 1
+network = "Mainnet"
+peerset_initial_target_size = 25
+
+# Address advertised to peers, if it differs from `listen_addr`,
+# for example behind a firewall, load balancer or NAT.
+# external_addr = "203.0.113.1:8233"
+
+[notify]
+
+# Command run when the best chain tip changes, like zcashd's `-blocknotify`.
+# Every `%s` is replaced with the new tip's block hash.
+# block_notify_command = "echo %s >> /tmp/zebrad-tips.log"
+
+[rpc]
+cookie_dir = "cache_dir"
+debug_force_finished_sync = false
+enable_cookie_auth = true
+max_response_body_size = 52428800
+parallel_cpu_threads = 0
+
+# Address for the JSON-RPC server. Disabled when unset.
+# Use 127.0.0.1:8232 on Mainnet or 127.0.0.1:18232 on Testnet.
+# Don't expose it publicly: anyone who can reach it can query the node and send transactions.
+# listen_addr = "127.0.0.1:8232"
+
+# Address for the indexer gRPC server. Disabled when unset.
+# Needs zebrad built with the `indexer` feature. It has no TLS and no authentication.
+# indexer_listen_addr = "127.0.0.1:8230"
+
+# Address for the experimental lightwalletd-compatible gRPC server. Disabled when unset.
+# It has no TLS and no authentication.
+# lightwalletd_listen_addr = "127.0.0.1:9067"
+
+# Username for static HTTP Basic RPC authentication, instead of cookie authentication.
+# Needs `rpc_password` or `rpc_password_file`.
+# rpc_user = "zebra"
+
+# Password for static HTTP Basic RPC authentication.
+# rpc_password = "change-me"
+
+# File containing the password for static HTTP Basic RPC authentication.
+# Takes precedence over `rpc_password`.
+# rpc_password_file = "/run/secrets/zebra-rpc-password"
+
+[state]
+cache_dir = "cache_dir"
+debug_skip_non_finalized_state_backup_task = false
+delete_old_database = true
+ephemeral = false
+should_backup_non_finalized_state = true
+
+# Commit blocks up to this height, then exit Zebra.
+# debug_stop_at_height = 1000
+
+# Check the state format validity this often while Zebra is running.
+# debug_validity_check_interval = "1h"
+
+[sync]
+checkpoint_verify_concurrency_limit = 1000
+download_concurrency_limit = 50
+full_verify_concurrency_limit = 20
+parallel_cpu_threads = 0
+
+[tracing]
+buffer_limit = 128000
+force_use_color = false
+log_format = "text"
+use_color = true
+use_journald = false
+
+# Tracing filter directives. Defaults to `info` with the `-v` flag, and `warn` without it.
+# filter = "warn,zebrad=info,zebra_network=debug"
+
+# Address for an endpoint that changes the tracing filter at runtime. Disabled when unset.
+# Needs zebrad built with the `filter-reload` feature.
+# endpoint_addr = "127.0.0.1:3000"
+
+# Path for a flamegraph of tracing spans. Disabled when unset.
+# Needs zebrad built with the `flamegraph` feature.
+# flamegraph = "/path/to/flamegraph"
+
+# Show "summary" or "detailed" progress bars, and send logs to the default log file.
+# Needs zebrad built with the `progress-bar` feature.
+# progress_bar = "summary"
+
+# Write logs to this file instead of the terminal.
+# log_file = "/path/to/zebrad.log"
+
+# OpenTelemetry OTLP HTTP endpoint for distributed tracing. Disabled when unset.
+# Needs zebrad built with the `opentelemetry` feature.
+# opentelemetry_endpoint = "http://localhost:4318"
+
+# Service name reported to OpenTelemetry. Defaults to "zebra".
+# opentelemetry_service_name = "zebra"
+
+# Percentage of traces exported to OpenTelemetry, from 0 to 100.
+# opentelemetry_sample_percent = 10
+
+[zcashd_compat]
+block_gossip_peer_ips = []
+enabled = false
+manage_zcashd = false
+restart_backoff = "2s"
+restart_backoff_max = "5m"
+restart_reset_after = "1h"
+shutdown_grace_period = "5m"
+startup_delay = "1s"
+zcashd_extra_args = []
+zcashd_source = "path"
+
+# Path to a local zcashd binary with zcashd-compat support, instead of a download.
+# zcashd_path = "/usr/local/bin/zcashd"
+
+# zcashd datadir. Defaults to a subdirectory of `state.cache_dir`.
+# zcashd_datadir = "/path/to/zcashd-datadir"
+
+# Zebra P2P address that the supervised zcashd connects to.
+# Defaults to Zebra's own `network.listen_addr`.
+# p2p_connect_addr = "127.0.0.1:8233"

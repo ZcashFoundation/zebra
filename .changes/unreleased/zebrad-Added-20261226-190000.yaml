@@ -1,0 +1,7 @@
+project: zebrad
+kind: Added
+body: '`zebrad generate` now lists every config option. Options that are unset by default, such as `rpc.listen_addr` and `metrics.endpoint_addr`, appear as commented-out examples with a short description.'
+custom:
+  Area: node
+  Impact: none
+time: 2026-12-26T19:00:00.000000000Z
