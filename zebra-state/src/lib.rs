@@ -70,7 +70,7 @@ pub use service::{
     finalized_state::FinalizedState,
     init, init_read_only,
     non_finalized_state::NonFinalizedState,
-    read::{AddressUtxos, PqKeyUtxos},
+    read::{AddressUtxos, ChainTipInfo, ChainTipStatus, PqKeyUtxos},
     spawn_init_read_only,
     watch_receiver::WatchReceiver,
     OutputLocation, ReadState, State, TransactionIndex, TransactionLocation,
